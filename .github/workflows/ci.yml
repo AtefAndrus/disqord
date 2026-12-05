@@ -87,9 +87,9 @@ jobs:
             echo "::error::biome schema drift (expected=$expected)"; exit 1
           }
       # mise.toml を SSOT に bun のみ取得（setup-bun は使わない。git-cliff は入れない）
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          version: "2026.10.19" # mise 本体を固定（既定 latest=可変）。Renovate が jdx/mise として更新する
+          version: "2026.12.1" # mise 本体を固定（既定 latest=可変）。Renovate が jdx/mise として更新する
           install_args: bun # bun のみ。git-cliff は CI に入れない
       - run: bun install --frozen-lockfile
       - run: bun run lint
@@ -124,9 +124,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # base の bun.lock を git show で読むため
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          version: "2026.10.19"
+          version: "2026.12.1"
           install_args: bun
       - name: Check the age of packages bun.lock adds
         env:
@@ -153,7 +153,7 @@ jobs:
         run: |
           docker save disqord:ci -o "$RUNNER_TEMP/image.tar"
           if ! docker run --rm -v "$RUNNER_TEMP:/scan" \
-            docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            docker.io/aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             image --quiet --input /scan/image.tar --scanners vuln --ignore-unfixed \
             --format json --output /scan/trivy.json; then
             echo "::warning title=trivy::could not scan the image; see the log above"; exit 0
