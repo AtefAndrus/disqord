@@ -22,6 +22,8 @@
     },
   ],
   schedule: ["* 0-8 * * 1"], // 月曜 0-8 時台 (JST)
+  // 既定の true のままだと、開いている PR の branch が予定の外でも更新され、そのたびに CI が動く。
+  updateNotScheduled: false,
   lockFileMaintenance: { enabled: false },
   // 実行時の依存も devDependencies と同じく exact に固定し、版の更新 PR で動かす。
   // bun マネージャは lock の解決版 (lockedVersion) を持たないため、範囲指定のままだと範囲内の新版が
