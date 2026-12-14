@@ -893,7 +893,8 @@ export function createMessageCreateHandler(
         errorId,
         error: operationError(error),
         guildId: message.guild.id,
-        channelId: message.channel.id,
+        // message.channel はスレッドが削除されると null になるため使わない
+        channelId: message.channelId,
         messageId: message.id,
         model: settings.defaultModel,
       });
