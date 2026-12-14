@@ -893,6 +893,9 @@ export function createMessageCreateHandler(
         errorId,
         error: operationError(error),
         guildId: message.guild.id,
+        channelId: message.channel.id,
+        messageId: message.id,
+        model: settings.defaultModel,
       });
 
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、

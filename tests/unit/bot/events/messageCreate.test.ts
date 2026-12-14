@@ -1489,6 +1489,14 @@ describe("createMessageCreateHandler", () => {
     expect(errorIdMatch).not.toBeNull();
     const errorId = errorIdMatch?.[1];
 
+    // 失敗したログの行だけで、返答の元の発言と要求したモデルが分かる
+    const logged = String(errorLogCall?.[0]);
+    expect(logged).toContain(`"channelId":"${mockMessage.channel.id}"`);
+    expect(logged).toContain(`"messageId":"${mockMessage.id}"`);
+    expect(logged).toContain('"model":"test-model:fixture"');
+    // 発言の本文はログに出さない
+    expect(logged).not.toContain("Hello");
+
     // エラーreply本文の末尾に同じエラーIDが含まれる
     const replyArg = lastCallArg(mockReply);
     const replyText = extractTextContents(toContainerJSON(replyArg)).join("\n");
