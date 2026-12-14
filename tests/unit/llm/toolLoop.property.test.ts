@@ -360,13 +360,13 @@ test("however the model, the tools, the updater, and a cancel interleave, the lo
       // Every call has exactly one result, in order, in the returned history and
       // in each request, which the API would refuse otherwise.
       const answered = ids.map((calls) => ({ calls, results: calls }));
-      const told = exchanges(r.result.history);
-      expect(told).toEqual(answered.slice(0, told.length));
+      const committed = r.calls.filter(({ call }) => call === "commitToolCalls").length;
+      expect(exchanges(r.result.history)).toEqual(answered.slice(0, committed));
       for (const [turn, messages] of r.requests.entries())
         expect(exchanges(messages)).toEqual(answered.slice(0, turn));
       expect(r.handled).toEqual(runnable.slice(0, r.handled.length));
       if (!r.cancelledBeforeReturn) {
-        expect(told).toHaveLength(answered.length);
+        expect(committed).toBe(answered.length);
         expect(r.handled).toHaveLength(runnable.length);
       }
     }),
