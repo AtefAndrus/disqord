@@ -104,7 +104,7 @@ const FORBIDDEN_AFTER_CANCEL: readonly Call[] = [
   "commitFinal",
 ];
 
-/** Over any budget the loop can leave for one result. */
+/** Over the budget the loop uses when the model's context length is unknown, as it is here. */
 const TOO_LARGE = "x".repeat(200_000);
 
 interface Run {
@@ -120,6 +120,10 @@ interface Run {
   callsAfterReturn: number;
   /** Whether the loop, once cancelled, still waited for the model, the tool, or the updater. */
   waitedAfterCancel: boolean;
+  /** Whether the loop, not cancelled, went on before an updater call had settled. */
+  overtookUpdater: boolean;
+  /** Whether a running handler's signal and the request's ever disagreed. */
+  handlerMissedCancel: boolean;
 }
 
 /** Lets everything that needs no further release run to its end, however many microtasks it takes. */
@@ -135,6 +139,9 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
   const requests: Run["requests"] = [];
   let moments = 0;
   let closedBeforeCancel = false;
+  let updating = false;
+  let overtookUpdater = false;
+  let handlerMissedCancel = false;
 
   async function cancelAfter(microtasks: number): Promise<void> {
     for (let i = 0; i < microtasks; i++) await undefined;
@@ -145,6 +152,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
   }
   function record(call: Call): void {
     calls.push({ call, afterCancel: controller.signal.aborted });
+    if (updating && !controller.signal.aborted) overtookUpdater = true;
     moment(call);
   }
   async function settleLater(what: Call | "chunk"): Promise<void> {
@@ -157,6 +165,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
     record(call);
     const closes = call === "commitFinal" || call === "abortTurn";
     const settled = (): void => {
+      updating = false;
       if (closes) closedBeforeCancel = !controller.signal.aborted;
     };
     const behaviour = behaviours[updaterCalls++ % behaviours.length];
@@ -165,6 +174,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
       if (behaviour === "throw") throw new Error(`${call} threw`);
       return;
     }
+    updating = true;
     return settleLater(call).then(() => {
       settled();
       if (behaviour === "reject") throw new Error(`${call} rejected`);
@@ -186,10 +196,11 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
     isEnabled: () => true,
     validate: (args) => ({ ok: true, value: args as { id: string; kind: ToolKind } }),
     // Ignores the abort signal, as a tool that already reached Discord does.
-    handler: async (args) => {
+    handler: async (args, _ctx, signal) => {
       handled.push(args.id);
       record("handler");
       await settleLater("handler");
+      if (signal.aborted !== controller.signal.aborted) handlerMissedCancel = true;
       if (args.kind === "fail") throw new Error("tool failed");
       return { llmResult: args.kind === "tooLarge" ? TOO_LARGE : "done" };
     },
@@ -297,6 +308,8 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
     closedBeforeCancel,
     callsAfterReturn: calls.length - callsAtReturn,
     waitedAfterCancel,
+    overtookUpdater,
+    handlerMissedCancel,
   };
 }
 
@@ -337,6 +350,8 @@ test("however the model, the tools, the updater, and a cancel interleave, the lo
       expect(r.calls.map(({ call }) => CALLS[call]).join("")).toMatch(PROTOCOL);
       expect(r.callsAfterReturn).toBe(0);
       expect(r.waitedAfterCancel).toBe(false);
+      expect(r.overtookUpdater).toBe(false);
+      expect(r.handlerMissedCancel).toBe(false);
       expect(
         r.calls.filter((c) => c.afterCancel && FORBIDDEN_AFTER_CANCEL.includes(c.call)),
       ).toEqual([]);
