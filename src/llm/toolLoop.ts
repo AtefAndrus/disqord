@@ -191,8 +191,8 @@ const CONTEXT_OVERFLOW_RESULT = '{"error":"result_dropped","reason":"context_ove
  *
  * Dropping `tools` without this message is not enough: that model then
  * repeated "still looking" until the output limit in 8 of 10 runs. With the
- * message it called no tool in 10 runs, whether `tools` was sent or not, so
- * the request keeps them.
+ * message none of 10 runs returned a tool call, whether `tools` was sent or
+ * not, so the request keeps them.
  */
 const ANSWER_NOW_MESSAGE: ChatMessage = {
   role: "system",
@@ -1321,7 +1321,9 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
             history[index] = { ...message, content: CONTEXT_OVERFLOW_RESULT };
           }
         }
-        console.warn("[toolLoop] context length exceeded; answering once without tools");
+        console.warn(
+          "[toolLoop] context length exceeded; dropping the last tool results and resending",
+        );
         await decideAbort(updater, "context length exceeded", requestSignal, updaterCallMs);
         if (requestSignal?.aborted) {
           return { status: "cancelled", history, usage: aggregatedUsage };

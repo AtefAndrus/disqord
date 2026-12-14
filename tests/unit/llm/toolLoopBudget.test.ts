@@ -363,7 +363,9 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
     expect(resent?.messages.slice(0, -1)).toEqual(final?.messages as ChatMessage[]);
     const instruction = resent?.messages.at(-1);
     expect(instruction?.role).toBe("system");
-    expect(instruction?.content).toContain("これ以上ツールを呼ばず");
+    expect(instruction?.content).toContain(
+      "これ以上ツールを呼ばず、ここまでに得た情報だけで今すぐ利用者に答えること",
+    );
     expect(result.history).not.toContainEqual(instruction);
     expect(loopUpdater.aborts).toEqual(["final turn rejected"]);
     expect(loopUpdater.turns.slice(-4)).toEqual(["begin", "abort", "begin", "final"]);
@@ -385,13 +387,19 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
     expect(requests).toHaveLength(MAX_TURNS);
   });
 
-  test.each(["tool_calls", "length"] as const)(
-    "answers with the text of a resent turn that also calls a tool (%s)",
-    async (finishReason) => {
+  test.each([
+    ["resent", "tool_calls"],
+    ["resent", "length"],
+    ["resent", "content_filter"],
+    ["original", "length"],
+    ["original", "content_filter"],
+  ] as const)(
+    "answers with the text of a final turn that also calls a tool (%s, %s)",
+    async (sent, finishReason) => {
       const handler = mock(async () => ({ llmResult: "r" }));
       const { client } = makeClient([
         ...toolTurns(),
-        rejected(),
+        ...(sent === "resent" ? [rejected()] : []),
         scripted(
           { content: "text", done: false },
           { toolCall: { index: 0, id: "ignored", name: "a", argumentsDelta: "{" }, done: false },
@@ -404,7 +412,7 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
       expect(result.status).toBe("final");
       if (result.status === "final") {
         expect(result.text).toBe("text");
-        expect(result.finishReason).toBe(finishReason === "length" ? "length" : "stop");
+        expect(result.finishReason).toBe(finishReason === "tool_calls" ? "stop" : finishReason);
       }
       expect(handler).toHaveBeenCalledTimes(MAX_TURNS - 1);
     },
