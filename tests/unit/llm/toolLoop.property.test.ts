@@ -1,0 +1,346 @@
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import fc from "fast-check";
+import type { ILLMClient } from "../../../src/llm/openrouter";
+import { type IToolLoopUpdater, runToolLoop, type ToolLoopResult } from "../../../src/llm/toolLoop";
+import { type IClientTool, ToolRegistry } from "../../../src/llm/tools/registry";
+import type {
+  ChatMessage,
+  StreamChunk,
+  StreamFinalResult,
+  StreamHeartbeatChunk,
+  StreamToolCallChunk,
+} from "../../../src/types";
+
+// Runs the real runToolLoop() and ToolDispatcher against a fake model, tool,
+// and updater. fast-check's scheduler decides the order in which their pending
+// promises settle, and a generated plan decides when the request is cancelled.
+//
+// The scheduler alone cannot produce a cancel and a settlement in the same
+// microtask batch, because it drains microtasks between two released tasks. The
+// plan therefore names a moment at which a fake is called or is about to settle,
+// and cancels a generated number of microtasks after it (0 is before the fake
+// goes on).
+//
+// The loop's timeouts run on real timers and never fire here; the example tests
+// in toolLoop.test.ts cover them.
+
+/** One letter per call the loop makes, so that the whole protocol is one regular expression. */
+const CALLS = {
+  beginTurn: "B",
+  request: "M",
+  stageContent: "S",
+  commitToolCalls: "C",
+  beginToolBlock: "b",
+  handler: "H",
+  endToolBlock: "e",
+  commitFinal: "F",
+  abortTurn: "A",
+} as const;
+type Call = keyof typeof CALLS;
+
+type ToolKind = "ok" | "fail" | "tooLarge";
+type Ending = "stop" | "throw" | "disconnect";
+type UpdaterBehaviour = "sync" | "async" | "throw" | "reject";
+type Cancel =
+  | { at: "never" }
+  | { at: "task" }
+  | { at: Call | "chunk"; moment: number; microtasks: number };
+
+interface Scenario {
+  /** The tools each turn calls before the last turn. */
+  toolTurns: ToolKind[][];
+  /** Chunks that precede the tool calls or the ending of every turn. */
+  lead: ("text" | "heartbeat")[];
+  ending: Ending;
+  /** Used in turn, one per updater call. */
+  updater: UpdaterBehaviour[];
+  cancel: Cancel;
+}
+
+const scenarios: fc.Arbitrary<Scenario> = fc.record({
+  // Three tool turns and the last one stay under MAX_TURNS.
+  toolTurns: fc.array(
+    fc.array(
+      fc.oneof(
+        { weight: 4, arbitrary: fc.constant<ToolKind>("ok") },
+        { weight: 1, arbitrary: fc.constantFrom<ToolKind>("fail", "tooLarge") },
+      ),
+      { minLength: 1, maxLength: 3 },
+    ),
+    { maxLength: 3 },
+  ),
+  lead: fc.array(fc.constantFrom("text" as const, "heartbeat" as const), { maxLength: 2 }),
+  ending: fc.constantFrom<Ending>("stop", "throw", "disconnect"),
+  updater: fc.array(fc.constantFrom<UpdaterBehaviour>("sync", "async", "throw", "reject"), {
+    minLength: 1,
+    maxLength: 4,
+  }),
+  cancel: fc.oneof(
+    { weight: 1, arbitrary: fc.constant<Cancel>({ at: "never" }) },
+    { weight: 1, arbitrary: fc.constant<Cancel>({ at: "task" }) },
+    {
+      weight: 6,
+      arbitrary: fc.record({
+        at: fc.constantFrom(...(Object.keys(CALLS) as Call[]), "chunk" as const),
+        // Each call has up to two moments, when it starts and when it settles.
+        moment: fc.nat({ max: 5 }),
+        microtasks: fc.nat({ max: 12 }),
+      }),
+    },
+  ),
+});
+
+// Every turn that began is closed exactly once, content is staged only while a
+// turn is open, and tools run only after their turn was committed.
+const PROTOCOL = /^(BMS*C(bH?e)*)*(BMS*F|B(MS*)?A)?$/;
+
+/** What the stop button promises never to start again. Content and the closing calls may follow it. */
+const FORBIDDEN_AFTER_CANCEL: readonly Call[] = [
+  "beginTurn",
+  "request",
+  "commitToolCalls",
+  "beginToolBlock",
+  "handler",
+  "commitFinal",
+];
+
+/** Over any budget the loop can leave for one result. */
+const TOO_LARGE = "x".repeat(200_000);
+
+interface Run {
+  result: ToolLoopResult;
+  calls: { call: Call; afterCancel: boolean }[];
+  /** Arguments of each handler call, in order. */
+  handled: { id: string; kind: ToolKind }[];
+  cancelledBeforeReturn: boolean;
+  /** Whether the updater call that closed the last turn settled before any cancel. */
+  closedBeforeCancel: boolean;
+  callsAfterReturn: number;
+  /** Whether the loop, once cancelled, still waited for the model, the tool, or the updater. */
+  waitedAfterCancel: boolean;
+}
+
+async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
+  const { toolTurns, lead, ending, updater: behaviours, cancel } = scenario;
+  const controller = new AbortController();
+  const calls: Run["calls"] = [];
+  const handled: Run["handled"] = [];
+  let moments = 0;
+  let closedBeforeCancel = false;
+
+  async function cancelAfter(microtasks: number): Promise<void> {
+    for (let i = 0; i < microtasks; i++) await undefined;
+    controller.abort();
+  }
+  function moment(of: Call | "chunk"): void {
+    if (cancel.at === of && moments++ === cancel.moment) void cancelAfter(cancel.microtasks);
+  }
+  function record(call: Call): void {
+    calls.push({ call, afterCancel: controller.signal.aborted });
+    moment(call);
+  }
+  async function settleLater(what: Call | "chunk"): Promise<void> {
+    await s.schedule(Promise.resolve(), what);
+    moment(what);
+  }
+
+  let updaterCalls = 0;
+  function update(call: Call): void | Promise<void> {
+    record(call);
+    const closes = call === "commitFinal" || call === "abortTurn";
+    const settled = (): void => {
+      if (closes) closedBeforeCancel = !controller.signal.aborted;
+    };
+    const behaviour = behaviours[updaterCalls++ % behaviours.length];
+    if (behaviour === "sync" || behaviour === "throw") {
+      settled();
+      if (behaviour === "throw") throw new Error(`${call} threw`);
+      return;
+    }
+    return settleLater(call).then(() => {
+      settled();
+      if (behaviour === "reject") throw new Error(`${call} rejected`);
+    });
+  }
+  const updater: IToolLoopUpdater = {
+    beginTurn: () => update("beginTurn"),
+    stageContent: () => update("stageContent"),
+    commitTurn: (kind) => update(kind === "final" ? "commitFinal" : "commitToolCalls"),
+    abortTurn: () => update("abortTurn"),
+    beginToolBlock: () => update("beginToolBlock"),
+    endToolBlock: () => update("endToolBlock"),
+  };
+
+  const tool: IClientTool<{ id: string; kind: ToolKind }> = {
+    name: "act",
+    description: "Records that it ran.",
+    parameters: { type: "object", properties: {} },
+    isEnabled: () => true,
+    validate: (args) => ({ ok: true, value: args as { id: string; kind: ToolKind } }),
+    // Ignores the abort signal, as a tool that already reached Discord does.
+    handler: async (args) => {
+      handled.push(args);
+      record("handler");
+      await settleLater("handler");
+      if (args.kind === "fail") throw new Error("tool failed");
+      return { llmResult: args.kind === "tooLarge" ? TOO_LARGE : "done" };
+    },
+  };
+  const registry = new ToolRegistry();
+  registry.register(tool);
+
+  /** A chunk that arrives when the scheduler lets it, or fails with the transport. */
+  function arrival(signal: AbortSignal): Promise<void> {
+    const aborted = new Promise<never>((_resolve, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    return Promise.race([settleLater("chunk"), aborted]);
+  }
+  async function* stream(
+    tools: ToolKind[] | undefined,
+    turn: number,
+    signal: AbortSignal,
+  ): AsyncGenerator<
+    StreamChunk | StreamHeartbeatChunk | StreamToolCallChunk | StreamFinalResult,
+    void,
+    void
+  > {
+    for (const chunk of lead) {
+      await arrival(signal);
+      yield chunk === "text" ? { content: "t", done: false } : { heartbeat: true, done: false };
+    }
+    for (const [index, kind] of (tools ?? []).entries()) {
+      const id = `call-${turn}-${index}`;
+      await arrival(signal);
+      yield {
+        toolCall: { index, id, name: "act", argumentsDelta: JSON.stringify({ id, kind }) },
+        done: false,
+      };
+    }
+    if (tools === undefined && ending === "stop") {
+      await arrival(signal);
+      yield { content: "end", done: false };
+    }
+    await arrival(signal);
+    if (tools === undefined && ending === "throw") throw new Error("stream failed");
+    if (tools === undefined && ending === "disconnect") return;
+    yield { done: true, fullText: "", finishReason: tools ? "tool_calls" : "stop" };
+  }
+  let turns = 0;
+  const unused = async (): Promise<never> => {
+    throw new Error("not used by the tool loop");
+  };
+  const llmClient: ILLMClient = {
+    chat: unused,
+    chatStream: (request, signal) => {
+      record("request");
+      const turn = turns++;
+      // Like a model that obeys tool_choice, which the loop sets to "none" after `tooLarge`.
+      const tools = request.tool_choice === "none" ? undefined : toolTurns[turn];
+      return stream(tools, turn, signal ?? new AbortController().signal);
+    },
+    listModels: unused,
+    listModelsWithPricing: unused,
+    getCredits: unused,
+    isRateLimited: () => false,
+  };
+
+  if (cancel.at === "task") void s.schedule(Promise.resolve(), "cancel").then(() => cancelAfter(0));
+  let returned = false;
+  let cancelledBeforeReturn = false;
+  let callsAtReturn = 0;
+  let waitedAfterCancel = false;
+  const result = await s.waitFor(
+    runToolLoop({
+      llmClient,
+      model: "test-model",
+      messages: [{ role: "user", content: "hi" }],
+      registry,
+      ctx: { guildId: "g", channelId: "c", userId: "u" },
+      updater,
+      signal: controller.signal,
+      requestId: "r",
+    }).then((value) => {
+      returned = true;
+      cancelledBeforeReturn = controller.signal.aborted;
+      callsAtReturn = calls.length;
+      return value;
+    }),
+    // Runs before each release. A cancelled loop must return on its own, given
+    // enough microtasks to unwind.
+    async (release) => {
+      for (let i = 0; controller.signal.aborted && i < 100; i++) await undefined;
+      if (controller.signal.aborted && !returned) waitedAfterCancel = true;
+      await release();
+    },
+  );
+  // Lets a handler and updater calls the loop stopped waiting for settle.
+  await s.waitIdle();
+  return {
+    result,
+    calls,
+    handled,
+    cancelledBeforeReturn,
+    closedBeforeCancel,
+    callsAfterReturn: calls.length - callsAtReturn,
+    waitedAfterCancel,
+  };
+}
+
+/** Each assistant message's call ids, beside the ids of the tool results right after it. */
+function callsAndResults(history: ChatMessage[]): { calls: string[]; results: string[] }[] {
+  const pairs: { calls: string[]; results: string[] }[] = [];
+  for (const message of history) {
+    if (message.role === "assistant" && message.tool_calls)
+      pairs.push({ calls: message.tool_calls.map((call) => call.id), results: [] });
+    if (message.role === "tool") pairs.at(-1)?.results.push(message.tool_call_id);
+  }
+  return pairs;
+}
+
+beforeEach(() => {
+  for (const level of ["info", "warn", "error"] as const)
+    spyOn(console, level).mockImplementation(() => {});
+});
+afterEach(() => {
+  mock.restore();
+});
+
+test("however the model, the tools, the updater, and a cancel interleave, the loop keeps its protocol", async () => {
+  const statuses = new Set<ToolLoopResult["status"]>();
+
+  await fc.assert(
+    fc.asyncProperty(fc.scheduler(), scenarios, async (s, scenario) => {
+      const r = await run(s, scenario);
+      statuses.add(r.result.status);
+
+      expect(r.calls.map(({ call }) => CALLS[call]).join("")).toMatch(PROTOCOL);
+      expect(r.callsAfterReturn).toBe(0);
+      expect(r.waitedAfterCancel).toBe(false);
+      expect(
+        r.calls.filter((c) => c.afterCancel && FORBIDDEN_AFTER_CANCEL.includes(c.call)),
+      ).toEqual([]);
+
+      // A cancel wins over the model's answer or failure until the turn's closing
+      // call has settled. One that lands later can still be seen by the last check.
+      const withoutCancel = scenario.ending === "stop" ? "final" : "error";
+      if (!r.cancelledBeforeReturn) expect(r.result.status).toBe(withoutCancel);
+      else if (!r.closedBeforeCancel) expect(r.result.status).toBe("cancelled");
+      else expect(["cancelled", withoutCancel]).toContain(r.result.status);
+
+      // The next request would be refused if a call had no result, or had two.
+      for (const { calls, results } of callsAndResults(r.result.history))
+        expect(results).toEqual(calls);
+      expect(new Set(r.handled.map(({ id }) => id)).size).toBe(r.handled.length);
+
+      // No tool runs once a result did not fit the budget.
+      const firstTooLarge = r.handled.findIndex(({ kind }) => kind === "tooLarge");
+      if (firstTooLarge >= 0) expect(r.handled).toHaveLength(firstTooLarge + 1);
+    }),
+    { numRuns: 3_000 },
+  );
+
+  expect([...statuses].sort()).toEqual(["cancelled", "error", "final"]);
+  // About a second locally; bun's default of 5 seconds leaves a slow CI runner little room.
+}, 30_000);

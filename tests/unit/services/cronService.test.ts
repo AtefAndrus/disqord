@@ -917,6 +917,23 @@ describe("cron service", () => {
     expect(send).not.toHaveBeenCalled();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null });
   });
+  test("a guild disabled and a channel disallowed during generation still get the post, and the next run is skipped", async () => {
+    const job = await add();
+    generate.mockImplementation(async () => {
+      await settings.addAllowedChannel("guild", "other");
+      await settings.setCronEnabled("guild", false);
+      return { text: "hello", model: "free/model" };
+    });
+    now += 5 * 60_000;
+    await service.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null, lastRunAt: now });
+
+    now += 5 * 60_000;
+    await service.tick();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
   test("run now by an admin role holder whose role stops being the admin role while the destination is resolved is neither generated nor posted", async () => {
     const job = await add();
     await settings.setAdminRoleId("guild", "admin");
