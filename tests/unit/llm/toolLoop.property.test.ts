@@ -317,16 +317,19 @@ function callId(turn: number, index: number): string {
   return `call-${turn}-${index}`;
 }
 
-/** The tool calls in a history, turn by turn, beside the ids of the results that follow them. */
+/** The tool calls in a history, turn by turn, beside the ids of the results that directly follow them. */
 function exchanges(history: ChatMessage[]): { calls: string[]; results: string[] }[] {
   const turns: { calls: string[]; results: string[] }[] = [];
-  for (const message of history) {
+  for (const [i, message] of history.entries()) {
     if (message.role === "assistant" && message.tool_calls)
       turns.push({ calls: message.tool_calls.map((call) => call.id), results: [] });
-    if (message.role === "tool") {
-      if (turns.length === 0) turns.push({ calls: [], results: [] });
-      turns.at(-1)?.results.push(message.tool_call_id);
-    }
+    if (message.role !== "tool") continue;
+    // A result that follows neither a call nor another result gets a turn of its
+    // own, which no plan has.
+    const before = history[i - 1];
+    if (before?.role !== "tool" && !(before?.role === "assistant" && before.tool_calls))
+      turns.push({ calls: [], results: [] });
+    turns.at(-1)?.results.push(message.tool_call_id);
   }
   return turns;
 }
@@ -362,6 +365,12 @@ test("however the model, the tools, the updater, and a cancel interleave, the lo
       if (!r.cancelledBeforeReturn) expect(r.result.status).toBe(withoutCancel);
       else if (!r.closedBeforeCancel) expect(r.result.status).toBe("cancelled");
       else expect(["cancelled", withoutCancel]).toContain(r.result.status);
+
+      // The updater is told the same outcome as the caller.
+      if (r.result.status !== "cancelled")
+        expect(r.calls.at(-1)?.call).toBe(
+          r.result.status === "final" ? "commitFinal" : "abortTurn",
+        );
 
       // A result that does not fit the budget ends the tools: its turn is the last
       // with calls, and the calls after it are answered without running.
