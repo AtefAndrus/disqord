@@ -131,6 +131,7 @@ interface MockMessage {
   mentions: { has: ReturnType<typeof mock>; repliedUser?: { id: string } };
   content: string;
   attachments: Collection<string, Attachment>;
+  channelId: string;
   channel: {
     id: string;
     type: ChannelType;
@@ -415,6 +416,7 @@ describe("createMessageCreateHandler", () => {
       mentions: { has: mock(() => true) },
       content: "<@123456789> Hello",
       attachments: makeAttachments([]),
+      channelId: "channel-123",
       channel: {
         id: "channel-123",
         type: ChannelType.GuildText,
@@ -1464,6 +1466,33 @@ describe("createMessageCreateHandler", () => {
     );
   });
 
+  test("返答の途中でスレッドが削除されても、失敗をログに残してエラーreplyを試みる", async () => {
+    const consoleErrorSpy = spyOn(console, "error");
+    consoleErrorSpy.mockClear();
+    const fail = createFatalErrorChatResponseFn("", new Error("Unexpected failure"));
+    const respond: ChatResponseFn = async (...args) => {
+      mockMessage.channel = null as never;
+      return fail(...args);
+    };
+    (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(respond);
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+    );
+
+    await handler(mockMessage as never);
+
+    const errorLogCall = consoleErrorSpy.mock.calls.find((call) =>
+      String(call[0]).includes("Failed to generate response"),
+    );
+    expect(String(errorLogCall?.[0])).toContain('"channelId":"channel-123"');
+    expect(extractTextContents(toContainerJSON(lastCallArg(mockReply))).join("\n")).toContain(
+      "エラーID:",
+    );
+  });
+
   test("予期しないエラー時、エラーreplyにエラーIDが含まれ、ログに同じIDが渡る", async () => {
     const consoleErrorSpy = spyOn(console, "error");
     const error = new Error("Unexpected failure");
@@ -1488,6 +1517,14 @@ describe("createMessageCreateHandler", () => {
     const errorIdMatch = String(errorLogCall?.[0]).match(/"errorId":"([0-9a-f]{8})"/);
     expect(errorIdMatch).not.toBeNull();
     const errorId = errorIdMatch?.[1];
+
+    // 失敗したログの行だけで、返答の元の発言とモデルの設定が分かる
+    const logged = String(errorLogCall?.[0]);
+    expect(logged).toContain('"channelId":"channel-123"');
+    expect(logged).toContain(`"messageId":"${mockMessage.id}"`);
+    expect(logged).toContain('"model":"test-model:fixture"');
+    // 発言の本文はログに出さない
+    expect(logged).not.toContain("Hello");
 
     // エラーreply本文の末尾に同じエラーIDが含まれる
     const replyArg = lastCallArg(mockReply);
