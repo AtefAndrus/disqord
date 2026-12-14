@@ -1,4 +1,4 @@
-import { ContextLengthExceededError, ToolProtocolError } from "../errors";
+import { BadRequestError, ContextLengthExceededError, ToolProtocolError } from "../errors";
 import type {
   AssistantChatMessage,
   ChatCompletionRequest,
@@ -183,6 +183,22 @@ export const FINISHING_RESERVE_TOKENS =
   MAX_DISTINCT_TOOL_CALLS_HARD_CAP * FIXED_RESULT_TOKENS + ASSISTANT_TURN_ALLOWANCE_TOKENS;
 /** Replaces the previous turn's tool results when the provider rejects the request as too long. */
 const CONTEXT_OVERFLOW_RESULT = '{"error":"result_dropped","reason":"context_overflow"}';
+/**
+ * Added to a final turn that is resent with `tool_choice:"auto"` after the
+ * provider rejected `"none"`. Meta's endpoint for meta/muse-ember-1.1:free
+ * answers that only `"auto"` is supported (2026-12-14), and the models API
+ * does not show it: it lists `tool_choice` as supported there.
+ *
+ * Dropping `tools` without this message is not enough: that model then
+ * repeated "still looking" until the output limit in 8 of 10 runs. With the
+ * message none of 10 runs returned a tool call, whether `tools` was sent or
+ * not, so the request keeps them.
+ */
+const ANSWER_NOW_MESSAGE: ChatMessage = {
+  role: "system",
+  content:
+    "この応答で使えるツールの呼び出しは終わった。これ以上ツールを呼ばず、ここまでに得た情報だけで今すぐ利用者に答えること。分からなかったことは、分からなかったと書くこと。",
+};
 
 /**
  * Tokens the response may still add to the history. Decided once when the
@@ -1049,7 +1065,9 @@ async function dispatchCalls(
  * normalizes and sequentially dispatches any `tool_calls`, and repeats up to
  * `MAX_TURNS`. A turn is sent with `tool_choice:"none"` when it is the last
  * one, when the context budget is down to the finishing reserve, after a
- * `result_too_large`, and when recovering from a context overflow. See
+ * `result_too_large`, and when recovering from a context overflow. If the
+ * provider rejects that turn, it is resent once with `tool_choice:"auto"`
+ * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. See
  * `docs/changes/tool-calling-foundation/design.md` for the full protocol
  * this implements.
  */
@@ -1164,8 +1182,12 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
   let lastToolResultsStart: number | undefined;
   let recovering = false;
 
-  // The recovery turn after a context overflow does not count toward MAX_TURNS.
-  for (let turn = 1; turn <= MAX_TURNS + (recovering ? 1 : 0); turn++) {
+  // Set once a final turn sent with `tool_choice:"none"` was rejected.
+  let noneRejected = false;
+
+  // Neither the recovery turn after a context overflow nor the resend of a
+  // rejected final turn counts toward MAX_TURNS.
+  for (let turn = 1; turn <= MAX_TURNS + (recovering ? 1 : 0) + (noneRejected ? 1 : 0); turn++) {
     // Covers both "before the first request" and "before the next model
     // request after a turn's tool dispatch" — in both cases `beginTurn()`
     // for the *new* turn has not been called yet, so no updater call is made.
@@ -1178,11 +1200,11 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
       recovering ||
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);
-    const toolChoice: ToolChoice = finalTurn ? "none" : "auto";
+    const toolChoice: ToolChoice = finalTurn && !noneRejected ? "none" : "auto";
     const request: ChatCompletionRequest = {
       ...passthroughFields,
       model,
-      messages: [...history],
+      messages: noneRejected ? [...history, ANSWER_NOW_MESSAGE] : [...history],
       ...(plugins && { plugins }),
       ...(hasTools && { tools, tool_choice: toolChoice }),
     };
@@ -1202,14 +1224,17 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
       return { status: "cancelled", history, usage: aggregatedUsage };
     }
 
+    let textReceived = false;
     const turnResult = await runTurn({
       llmClient,
       request,
       requestSignal,
       idleMs,
       wallMs,
-      onContent: (full) =>
-        invokeUpdater(() => updater.stageContent(full), requestSignal, updaterCallMs),
+      onContent: (full) => {
+        textReceived = true;
+        return invokeUpdater(() => updater.stageContent(full), requestSignal, updaterCallMs);
+      },
     });
 
     // `runTurn()`'s own cleanup (`boundedIteratorReturn`, bounded by
@@ -1296,12 +1321,32 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
             history[index] = { ...message, content: CONTEXT_OVERFLOW_RESULT };
           }
         }
-        console.warn("[toolLoop] context length exceeded; answering once without tools");
+        console.warn(
+          "[toolLoop] context length exceeded; dropping the last tool results and resending",
+        );
         await decideAbort(updater, "context length exceeded", requestSignal, updaterCallMs);
         if (requestSignal?.aborted) {
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         recovering = true;
+        continue;
+      }
+      // Any other 400 on a `tool_choice:"none"` turn is resent once, whatever
+      // its message says: with a server tool in the request OpenRouter
+      // replaces the provider's reason with a generic one. A 400 that comes
+      // after text is not a rejected request, and resending would clear it.
+      if (
+        turnResult.error instanceof BadRequestError &&
+        !(turnResult.error instanceof ContextLengthExceededError) &&
+        request.tool_choice === "none" &&
+        !textReceived
+      ) {
+        console.warn('[toolLoop] final turn rejected; resending with tool_choice "auto"');
+        await decideAbort(updater, "final turn rejected", requestSignal, updaterCallMs);
+        if (requestSignal?.aborted) {
+          return { status: "cancelled", history, usage: aggregatedUsage };
+        }
+        noneRejected = true;
         continue;
       }
       return await abortToErrorOrCancelled(
@@ -1375,8 +1420,8 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     }
 
     if (finishReason === "tool_calls") {
-      if (toolChoice === "none") {
-        // tool_choice:"none" で送ったターンは何ターン目でも最終ターンだが、従わずに tool を呼ぶモデルがある。
+      if (finalTurn) {
+        // 最終ターンは tool_choice:"none" (断られた後の再送では ANSWER_NOW_MESSAGE) で送るが、従わずに tool を呼ぶモデルがある。
         // その要求は通せない一方、本文を書いていればそれが利用者への答えになる。
         // 捨てるとエラー表示だけが残り、ここまでの tool の往復も無駄になる。
         // ここは正規化 (normalizeToolCalls) より前なので、断片が 0 件や関数名の欠けた
@@ -1411,7 +1456,9 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
           history,
           aggregatedUsage,
           new ToolProtocolError(
-            'Model returned "tool_calls" on a final turn despite tool_choice:"none".',
+            noneRejected
+              ? 'Model returned "tool_calls" on a final turn resent with tool_choice:"auto".'
+              : 'Model returned "tool_calls" on a final turn despite tool_choice:"none".',
           ),
         );
       }
@@ -1514,7 +1561,8 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     }
 
     if (finishReason === "length" || finishReason === "content_filter") {
-      if (hasToolFragments) {
+      // As above, the text of a final turn is the answer whatever call came with it.
+      if (hasToolFragments && !(finalTurn && content.length > 0)) {
         return await abortToErrorOrCancelled(
           updater,
           `received tool_call fragments with finish_reason "${finishReason}"`,
@@ -1586,9 +1634,9 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
   }
 
   // Unreachable: every branch above either `return`s or `continue`s, and
-  // `continue` only happens on a turn sent with tool_choice:"auto" (whose
-  // successor is at most MAX_TURNS) or to enter the one recovery turn, which
-  // is sent with tool_choice:"none" and so always returns. Kept for
-  // type-safety.
+  // `continue` only happens on a turn that is not final (whose successor is
+  // at most MAX_TURNS), to enter the one recovery turn, or to enter the one
+  // resend of a rejected final turn, and the last two each extend the bound
+  // by one. Kept for type-safety.
   throw new ToolProtocolError("Tool loop exited without producing a result.");
 }

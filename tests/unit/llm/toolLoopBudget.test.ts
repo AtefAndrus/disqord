@@ -1,13 +1,18 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
-import { BadRequestError, ContextLengthExceededError } from "../../../src/errors";
+import {
+  BadRequestError,
+  ContextLengthExceededError,
+  ToolProtocolError,
+} from "../../../src/errors";
 import { estimateToolResultTokens, MESSAGE_OVERHEAD_TOKENS } from "../../../src/llm/contextBudget";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import type { IToolLoopParams, IToolLoopUpdater } from "../../../src/llm/toolLoop";
-import { FINISHING_RESERVE_TOKENS, runToolLoop } from "../../../src/llm/toolLoop";
+import { FINISHING_RESERVE_TOKENS, MAX_TURNS, runToolLoop } from "../../../src/llm/toolLoop";
 import type { IClientTool, IToolContext } from "../../../src/llm/tools/registry";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
 import type {
   ChatCompletionRequest,
+  ChatMessage,
   StreamChunk,
   StreamFinalResult,
   StreamToolCallChunk,
@@ -85,15 +90,22 @@ function makeClient(scripts: TurnScript[]): {
   return { client, requests };
 }
 
-function updater(): IToolLoopUpdater & { aborts: string[] } {
+function updater(): IToolLoopUpdater & { aborts: string[]; turns: string[] } {
   const aborts: string[] = [];
+  const turns: string[] = [];
   return {
     aborts,
-    beginTurn: () => {},
+    turns,
+    beginTurn: () => {
+      turns.push("begin");
+    },
     stageContent: () => {},
-    commitTurn: () => {},
+    commitTurn: (kind) => {
+      turns.push(kind);
+    },
     abortTurn: (reason) => {
       aborts.push(reason);
+      turns.push("abort");
     },
     beginToolBlock: () => {},
     endToolBlock: () => {},
@@ -323,5 +335,128 @@ describe("runToolLoop context overflow recovery", () => {
 
     expect(result.status).toBe("error");
     expect(requests).toHaveLength(2);
+  });
+});
+
+describe("runToolLoop final turn rejected by a provider that takes only tool_choice auto", () => {
+  const rejected = (): TurnScript =>
+    failing(new BadRequestError("Model call failed: invalid request (400)"));
+  const toolTurns = (): TurnScript[] => Array.from({ length: MAX_TURNS - 1 }, () => callTurn("a"));
+
+  test("resends the final turn with auto and an instruction to answer", async () => {
+    const loopUpdater = updater();
+    const { client, requests } = makeClient([...toolTurns(), rejected(), answer("done")]);
+
+    const result = await runToolLoop(
+      params(client, [tool("a", async () => ({ llmResult: "r" }))], { updater: loopUpdater }),
+    );
+
+    expect(result.status).toBe("final");
+    if (result.status === "final") expect(result.text).toBe("done");
+    expect(requests.map((request) => request.tool_choice)).toEqual([
+      ...Array.from({ length: MAX_TURNS - 1 }, () => "auto" as const),
+      "none",
+      "auto",
+    ]);
+    const [final, resent] = requests.slice(-2);
+    expect(resent?.tools).toEqual(final?.tools);
+    expect(resent?.messages.slice(0, -1)).toEqual(final?.messages as ChatMessage[]);
+    const instruction = resent?.messages.at(-1);
+    expect(instruction?.role).toBe("system");
+    expect(instruction?.content).toContain(
+      "これ以上ツールを呼ばず、ここまでに得た情報だけで今すぐ利用者に答えること",
+    );
+    expect(result.history).not.toContainEqual(instruction);
+    expect(loopUpdater.aborts).toEqual(["final turn rejected"]);
+    expect(loopUpdater.turns.slice(-4)).toEqual(["begin", "abort", "begin", "final"]);
+    expect(loopUpdater.turns).toHaveLength(2 * (MAX_TURNS + 1));
+  });
+
+  test("does not resend when the 400 comes after text", async () => {
+    const { client, requests } = makeClient([
+      ...toolTurns(),
+      async function* () {
+        yield { content: "partial", done: false };
+        throw new BadRequestError("stream failed");
+      },
+    ]);
+
+    const result = await runToolLoop(params(client, [tool("a", async () => ({ llmResult: "r" }))]));
+
+    expect(result.status).toBe("error");
+    expect(requests).toHaveLength(MAX_TURNS);
+  });
+
+  test.each([
+    ["resent", "tool_calls"],
+    ["resent", "length"],
+    ["resent", "content_filter"],
+    ["original", "length"],
+    ["original", "content_filter"],
+  ] as const)(
+    "answers with the text of a final turn that also calls a tool (%s, %s)",
+    async (sent, finishReason) => {
+      const handler = mock(async () => ({ llmResult: "r" }));
+      const { client } = makeClient([
+        ...toolTurns(),
+        ...(sent === "resent" ? [rejected()] : []),
+        scripted(
+          { content: "text", done: false },
+          { toolCall: { index: 0, id: "ignored", name: "a", argumentsDelta: "{" }, done: false },
+          { done: true, fullText: "text", finishReason },
+        ),
+      ]);
+
+      const result = await runToolLoop(params(client, [tool("a", handler)]));
+
+      expect(result.status).toBe("final");
+      if (result.status === "final") {
+        expect(result.text).toBe("text");
+        expect(result.finishReason).toBe(finishReason === "tool_calls" ? "stop" : finishReason);
+      }
+      expect(handler).toHaveBeenCalledTimes(MAX_TURNS - 1);
+    },
+  );
+
+  test("resends at most once", async () => {
+    const { client, requests } = makeClient([...toolTurns(), rejected(), rejected()]);
+
+    const result = await runToolLoop(params(client, [tool("a", async () => ({ llmResult: "r" }))]));
+
+    expect(result.status).toBe("error");
+    if (result.status === "error") expect(result.error).toBeInstanceOf(BadRequestError);
+    expect(requests).toHaveLength(MAX_TURNS + 1);
+  });
+
+  test("does not run a tool the model calls on the resent turn", async () => {
+    const handler = mock(async () => ({ llmResult: "r" }));
+    const { client, requests } = makeClient([...toolTurns(), rejected(), callTurn("a")]);
+
+    const result = await runToolLoop(params(client, [tool("a", handler)]));
+
+    expect(result.status).toBe("error");
+    if (result.status === "error") expect(result.error).toBeInstanceOf(ToolProtocolError);
+    expect(handler).toHaveBeenCalledTimes(MAX_TURNS - 1);
+    expect(requests).toHaveLength(MAX_TURNS + 1);
+  });
+
+  test("combines with the context overflow recovery in either order", async () => {
+    const overflow = (): TurnScript => failing(new ContextLengthExceededError("too long"));
+    for (const failures of [
+      [overflow(), rejected()],
+      [rejected(), overflow()],
+    ]) {
+      const { client, requests } = makeClient([...toolTurns(), ...failures, answer("done")]);
+
+      const result = await runToolLoop(
+        params(client, [tool("a", async () => ({ llmResult: "r" }))]),
+      );
+
+      expect(result.status).toBe("final");
+      expect(requests).toHaveLength(MAX_TURNS + 2);
+      expect(requests.at(-1)?.tool_choice).toBe("auto");
+      const lastResult = requests.at(-1)?.messages.findLast((message) => message.role === "tool");
+      expect(lastResult?.content).toBe('{"error":"result_dropped","reason":"context_overflow"}');
+    }
   });
 });
