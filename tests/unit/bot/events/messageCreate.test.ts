@@ -1518,7 +1518,7 @@ describe("createMessageCreateHandler", () => {
     expect(errorIdMatch).not.toBeNull();
     const errorId = errorIdMatch?.[1];
 
-    // 失敗したログの行だけで、返答の元の発言と要求したモデルが分かる
+    // 失敗したログの行だけで、返答の元の発言とモデルの設定が分かる
     const logged = String(errorLogCall?.[0]);
     expect(logged).toContain('"channelId":"channel-123"');
     expect(logged).toContain(`"messageId":"${mockMessage.id}"`);
