@@ -16,8 +16,8 @@ import type {
 // promises settle, and a generated plan decides when the request is cancelled.
 //
 // The scheduler alone cannot produce a cancel and a settlement in the same
-// microtask batch, because it drains microtasks between two released tasks. The
-// plan therefore names a moment at which a fake is called or is about to settle,
+// microtask batch, because it lets dozens of microtasks run between two released
+// tasks. The plan therefore names a moment at which a fake is called or is about to settle,
 // and cancels a generated number of microtasks after it (0 is before the fake
 // goes on).
 //
@@ -110,8 +110,10 @@ const TOO_LARGE = "x".repeat(200_000);
 interface Run {
   result: ToolLoopResult;
   calls: { call: Call; afterCancel: boolean }[];
-  /** Arguments of each handler call, in order. */
-  handled: { id: string; kind: ToolKind }[];
+  /** Call ids the handler ran for, in order. */
+  handled: string[];
+  /** The history each request carried. */
+  requests: ChatMessage[][];
   cancelledBeforeReturn: boolean;
   /** Whether the updater call that closed the last turn settled before any cancel. */
   closedBeforeCancel: boolean;
@@ -120,11 +122,17 @@ interface Run {
   waitedAfterCancel: boolean;
 }
 
+/** Lets everything that needs no further release run to its end, however many microtasks it takes. */
+function settleOthers(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
   const { toolTurns, lead, ending, updater: behaviours, cancel } = scenario;
   const controller = new AbortController();
   const calls: Run["calls"] = [];
   const handled: Run["handled"] = [];
+  const requests: Run["requests"] = [];
   let moments = 0;
   let closedBeforeCancel = false;
 
@@ -179,7 +187,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
     validate: (args) => ({ ok: true, value: args as { id: string; kind: ToolKind } }),
     // Ignores the abort signal, as a tool that already reached Discord does.
     handler: async (args) => {
-      handled.push(args);
+      handled.push(args.id);
       record("handler");
       await settleLater("handler");
       if (args.kind === "fail") throw new Error("tool failed");
@@ -211,7 +219,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
       yield chunk === "text" ? { content: "t", done: false } : { heartbeat: true, done: false };
     }
     for (const [index, kind] of (tools ?? []).entries()) {
-      const id = `call-${turn}-${index}`;
+      const id = callId(turn, index);
       await arrival(signal);
       yield {
         toolCall: { index, id, name: "act", argumentsDelta: JSON.stringify({ id, kind }) },
@@ -235,6 +243,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
     chat: unused,
     chatStream: (request, signal) => {
       record("request");
+      requests.push(request.messages);
       const turn = turns++;
       // Like a model that obeys tool_choice, which the loop sets to "none" after `tooLarge`.
       const tools = request.tool_choice === "none" ? undefined : toolTurns[turn];
@@ -267,20 +276,23 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
       callsAtReturn = calls.length;
       return value;
     }),
-    // Runs before each release. A cancelled loop must return on its own, given
-    // enough microtasks to unwind.
+    // Runs before each release. A cancelled loop must return without one.
     async (release) => {
-      for (let i = 0; controller.signal.aborted && i < 100; i++) await undefined;
-      if (controller.signal.aborted && !returned) waitedAfterCancel = true;
+      if (controller.signal.aborted && !returned) {
+        await settleOthers();
+        if (!returned) waitedAfterCancel = true;
+      }
       await release();
     },
   );
   // Lets a handler and updater calls the loop stopped waiting for settle.
   await s.waitIdle();
+  await settleOthers();
   return {
     result,
     calls,
     handled,
+    requests,
     cancelledBeforeReturn,
     closedBeforeCancel,
     callsAfterReturn: calls.length - callsAtReturn,
@@ -288,15 +300,22 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
   };
 }
 
-/** Each assistant message's call ids, beside the ids of the tool results right after it. */
-function callsAndResults(history: ChatMessage[]): { calls: string[]; results: string[] }[] {
-  const pairs: { calls: string[]; results: string[] }[] = [];
+function callId(turn: number, index: number): string {
+  return `call-${turn}-${index}`;
+}
+
+/** The tool calls in a history, turn by turn, beside the ids of the results that follow them. */
+function exchanges(history: ChatMessage[]): { calls: string[]; results: string[] }[] {
+  const turns: { calls: string[]; results: string[] }[] = [];
   for (const message of history) {
     if (message.role === "assistant" && message.tool_calls)
-      pairs.push({ calls: message.tool_calls.map((call) => call.id), results: [] });
-    if (message.role === "tool") pairs.at(-1)?.results.push(message.tool_call_id);
+      turns.push({ calls: message.tool_calls.map((call) => call.id), results: [] });
+    if (message.role === "tool") {
+      if (turns.length === 0) turns.push({ calls: [], results: [] });
+      turns.at(-1)?.results.push(message.tool_call_id);
+    }
   }
-  return pairs;
+  return turns;
 }
 
 beforeEach(() => {
@@ -329,14 +348,27 @@ test("however the model, the tools, the updater, and a cancel interleave, the lo
       else if (!r.closedBeforeCancel) expect(r.result.status).toBe("cancelled");
       else expect(["cancelled", withoutCancel]).toContain(r.result.status);
 
-      // The next request would be refused if a call had no result, or had two.
-      for (const { calls, results } of callsAndResults(r.result.history))
-        expect(results).toEqual(calls);
-      expect(new Set(r.handled.map(({ id }) => id)).size).toBe(r.handled.length);
+      // A result that does not fit the budget ends the tools: its turn is the last
+      // with calls, and the calls after it are answered without running.
+      const tooLargeTurn = scenario.toolTurns.findIndex((kinds) => kinds.includes("tooLarge"));
+      const toolTurns =
+        tooLargeTurn < 0 ? scenario.toolTurns : scenario.toolTurns.slice(0, tooLargeTurn + 1);
+      const ids = toolTurns.map((kinds, turn) => kinds.map((_kind, index) => callId(turn, index)));
+      const tooLarge = toolTurns.flat().indexOf("tooLarge");
+      const runnable = tooLarge < 0 ? ids.flat() : ids.flat().slice(0, tooLarge + 1);
 
-      // No tool runs once a result did not fit the budget.
-      const firstTooLarge = r.handled.findIndex(({ kind }) => kind === "tooLarge");
-      if (firstTooLarge >= 0) expect(r.handled).toHaveLength(firstTooLarge + 1);
+      // Every call has exactly one result, in order, in the returned history and
+      // in each request, which the API would refuse otherwise.
+      const answered = ids.map((calls) => ({ calls, results: calls }));
+      const told = exchanges(r.result.history);
+      expect(told).toEqual(answered.slice(0, told.length));
+      for (const [turn, messages] of r.requests.entries())
+        expect(exchanges(messages)).toEqual(answered.slice(0, turn));
+      expect(r.handled).toEqual(runnable.slice(0, r.handled.length));
+      if (!r.cancelledBeforeReturn) {
+        expect(told).toHaveLength(answered.length);
+        expect(r.handled).toHaveLength(runnable.length);
+      }
     }),
     { numRuns: 3_000 },
   );

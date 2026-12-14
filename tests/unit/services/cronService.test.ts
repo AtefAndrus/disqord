@@ -917,7 +917,7 @@ describe("cron service", () => {
     expect(send).not.toHaveBeenCalled();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null });
   });
-  test("a guild disabled and a channel disallowed during generation still get the post, and the next run is skipped", async () => {
+  test("a guild disabled and a channel disallowed during generation still get the post, and each applies from the next run", async () => {
     const job = await add();
     generate.mockImplementation(async () => {
       await settings.addAllowedChannel("guild", "other");
@@ -929,8 +929,17 @@ describe("cron service", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null, lastRunAt: now });
 
+    const postedAt = now;
     now += 5 * 60_000;
     await service.tick();
+    expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastRunAt: postedAt });
+    expect(repo.getJob(job.id)?.nextRunAt).toBeGreaterThan(now);
+
+    await settings.setCronEnabled("guild", true);
+    now += 6 * 60_000;
+    await service.tick();
+    expect(repo.getJob(job.id)).toMatchObject({ failCount: 1 });
+    expect(repo.getJob(job.id)?.lastError).toContain("許可チャンネル外");
     expect(generate).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(1);
   });
