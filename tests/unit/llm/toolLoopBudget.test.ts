@@ -90,15 +90,22 @@ function makeClient(scripts: TurnScript[]): {
   return { client, requests };
 }
 
-function updater(): IToolLoopUpdater & { aborts: string[] } {
+function updater(): IToolLoopUpdater & { aborts: string[]; turns: string[] } {
   const aborts: string[] = [];
+  const turns: string[] = [];
   return {
     aborts,
-    beginTurn: () => {},
+    turns,
+    beginTurn: () => {
+      turns.push("begin");
+    },
     stageContent: () => {},
-    commitTurn: () => {},
+    commitTurn: (kind) => {
+      turns.push(kind);
+    },
     abortTurn: (reason) => {
       aborts.push(reason);
+      turns.push("abort");
     },
     beginToolBlock: () => {},
     endToolBlock: () => {},
@@ -356,9 +363,52 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
     expect(resent?.messages.slice(0, -1)).toEqual(final?.messages as ChatMessage[]);
     const instruction = resent?.messages.at(-1);
     expect(instruction?.role).toBe("system");
+    expect(instruction?.content).toContain("これ以上ツールを呼ばず");
     expect(result.history).not.toContainEqual(instruction);
     expect(loopUpdater.aborts).toEqual(["final turn rejected"]);
+    expect(loopUpdater.turns.slice(-4)).toEqual(["begin", "abort", "begin", "final"]);
+    expect(loopUpdater.turns).toHaveLength(2 * (MAX_TURNS + 1));
   });
+
+  test("does not resend when the 400 comes after text", async () => {
+    const { client, requests } = makeClient([
+      ...toolTurns(),
+      async function* () {
+        yield { content: "partial", done: false };
+        throw new BadRequestError("stream failed");
+      },
+    ]);
+
+    const result = await runToolLoop(params(client, [tool("a", async () => ({ llmResult: "r" }))]));
+
+    expect(result.status).toBe("error");
+    expect(requests).toHaveLength(MAX_TURNS);
+  });
+
+  test.each(["tool_calls", "length"] as const)(
+    "answers with the text of a resent turn that also calls a tool (%s)",
+    async (finishReason) => {
+      const handler = mock(async () => ({ llmResult: "r" }));
+      const { client } = makeClient([
+        ...toolTurns(),
+        rejected(),
+        scripted(
+          { content: "text", done: false },
+          { toolCall: { index: 0, id: "ignored", name: "a", argumentsDelta: "{" }, done: false },
+          { done: true, fullText: "text", finishReason },
+        ),
+      ]);
+
+      const result = await runToolLoop(params(client, [tool("a", handler)]));
+
+      expect(result.status).toBe("final");
+      if (result.status === "final") {
+        expect(result.text).toBe("text");
+        expect(result.finishReason).toBe(finishReason === "length" ? "length" : "stop");
+      }
+      expect(handler).toHaveBeenCalledTimes(MAX_TURNS - 1);
+    },
+  );
 
   test("resends at most once", async () => {
     const { client, requests } = makeClient([...toolTurns(), rejected(), rejected()]);
@@ -397,6 +447,8 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
       expect(result.status).toBe("final");
       expect(requests).toHaveLength(MAX_TURNS + 2);
       expect(requests.at(-1)?.tool_choice).toBe("auto");
+      const lastResult = requests.at(-1)?.messages.findLast((message) => message.role === "tool");
+      expect(lastResult?.content).toBe('{"error":"result_dropped","reason":"context_overflow"}');
     }
   });
 });

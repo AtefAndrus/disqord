@@ -185,13 +185,14 @@ export const FINISHING_RESERVE_TOKENS =
 const CONTEXT_OVERFLOW_RESULT = '{"error":"result_dropped","reason":"context_overflow"}';
 /**
  * Added to a final turn that is resent with `tool_choice:"auto"` after the
- * provider rejected `"none"`. Meta's own endpoints for the Muse Ember models
- * accept only `"auto"` (2026-12-14), and the models API cannot tell them
- * apart: it lists `tool_choice` as supported there.
+ * provider rejected `"none"`. Meta's endpoint for meta/muse-ember-1.1:free
+ * answers that only `"auto"` is supported (2026-12-14), and the models API
+ * does not show it: it lists `tool_choice` as supported there.
  *
- * Dropping `tools` instead is not done: without this message
- * meta/muse-ember-1.1:free then mostly repeated "still looking" until the
- * output limit (8 of 10 runs), and with it dropping them gained nothing.
+ * Dropping `tools` without this message is not enough: that model then
+ * repeated "still looking" until the output limit in 8 of 10 runs. With the
+ * message it called no tool in 10 runs, whether `tools` was sent or not, so
+ * the request keeps them.
  */
 const ANSWER_NOW_MESSAGE: ChatMessage = {
   role: "system",
@@ -1066,7 +1067,7 @@ async function dispatchCalls(
  * one, when the context budget is down to the finishing reserve, after a
  * `result_too_large`, and when recovering from a context overflow. If the
  * provider rejects that turn, it is resent once with `tool_choice:"auto"`
- * and `ANSWER_NOW_MESSAGE`; a tool call there is not run either. See
+ * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. See
  * `docs/changes/tool-calling-foundation/design.md` for the full protocol
  * this implements.
  */
@@ -1197,7 +1198,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     const finalTurn =
       turn >= MAX_TURNS ||
       recovering ||
-      noneRejected ||
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);
     const toolChoice: ToolChoice = finalTurn && !noneRejected ? "none" : "auto";
@@ -1224,14 +1224,17 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
       return { status: "cancelled", history, usage: aggregatedUsage };
     }
 
+    let textReceived = false;
     const turnResult = await runTurn({
       llmClient,
       request,
       requestSignal,
       idleMs,
       wallMs,
-      onContent: (full) =>
-        invokeUpdater(() => updater.stageContent(full), requestSignal, updaterCallMs),
+      onContent: (full) => {
+        textReceived = true;
+        return invokeUpdater(() => updater.stageContent(full), requestSignal, updaterCallMs);
+      },
     });
 
     // `runTurn()`'s own cleanup (`boundedIteratorReturn`, bounded by
@@ -1328,11 +1331,13 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
       }
       // Any other 400 on a `tool_choice:"none"` turn is resent once, whatever
       // its message says: with a server tool in the request OpenRouter
-      // replaces the provider's reason with a generic one.
+      // replaces the provider's reason with a generic one. A 400 that comes
+      // after text is not a rejected request, and resending would clear it.
       if (
         turnResult.error instanceof BadRequestError &&
         !(turnResult.error instanceof ContextLengthExceededError) &&
-        request.tool_choice === "none"
+        request.tool_choice === "none" &&
+        !textReceived
       ) {
         console.warn('[toolLoop] final turn rejected; resending with tool_choice "auto"');
         await decideAbort(updater, "final turn rejected", requestSignal, updaterCallMs);
@@ -1554,7 +1559,8 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     }
 
     if (finishReason === "length" || finishReason === "content_filter") {
-      if (hasToolFragments) {
+      // As above, the text of a final turn is the answer whatever call came with it.
+      if (hasToolFragments && !(finalTurn && content.length > 0)) {
         return await abortToErrorOrCancelled(
           updater,
           `received tool_call fragments with finish_reason "${finishReason}"`,
