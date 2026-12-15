@@ -1,6 +1,6 @@
 ---
 title: "定期実行の結論だけの投稿、[SILENT] 判定、実行ログ"
-status: planned
+status: implemented
 priority: high
 summary: "定期実行では検索の前置きを除いた結論だけを投稿し、前置きの後に [SILENT] を書いた回を投稿せず、成功と失敗をジョブ ID 付きでログに残す"
 ---
@@ -79,13 +79,14 @@ URL の引用（`url_citation`）は今どおり全 `message` から集める。
 
 ## Tasks
 
-- [ ] 前置きと結論が、検索の item を挟んだ 2 つの `message` に分かれて返ることを、`meta/muse-ember-1.1:free` に Web 検索付きで前置きを誘う依頼を送って確認する（無料モデルで、検索代は数セント）
-- [ ] 定期実行の投稿を結論の本文だけにし、結論だけを書く指示を足す
-- [ ] 黙る回の判定を末尾一致にし、途中の `[SILENT]` を取り除く
-- [ ] `Cron run` と定期実行の `Web search` をログに残す
+- [x] 前置きと結論が、検索の item を挟んだ 2 つの `message` に分かれて返ることを、`meta/muse-ember-1.1:free` に Web 検索付きで前置きを誘う依頼を送って確認する（無料モデルで、検索代は数セント）
+- [x] 定期実行の投稿を結論の本文だけにし、結論だけを書く指示を足す
+- [x] 黙る回の判定を末尾一致にし、途中の `[SILENT]` を取り除く
+- [x] `Cron run` と定期実行の `Web search` をログに残す
 - [ ] `bun run e2e cron` と `bun run e2e cron-search` を通す
 - [ ] `docs/changes/cron-silent-and-logs/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
 
-- 本番の前置きが、検索の item の前の別の `message` として返っていたかは確認していない。投稿された本文が前置きの文と `[SILENT]` を区切り無しでつないだ形だったことからの推測である。1 つの `message` の中に前置きと結論が並ぶモデルでは、出力の並びでは除けず、結論だけを書く指示に頼ることになる。Tasks の最初の項目で確認する
+2026-12-15 に `meta/muse-ember-1.1:free` へ Web 検索付きで前置きを誘う依頼を送ったところ、3 回中 3 回とも前置きと結論が `openrouter:web_search` を挟んだ別々の `message` に入り、全 `message` を使うと両者が区切りなしで連結された。
+前置きと結論が 1 つの `message` に並ぶモデルでは、結論だけを書く指示に頼る。

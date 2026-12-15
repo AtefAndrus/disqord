@@ -41,6 +41,7 @@ const INTERPRET_TIMEOUT_MS = 60_000;
 const PAGE_TIMEOUT_MS = 15_000;
 const STARTUP_GRACE_MS = 10 * 60_000;
 const MAX_SCHEDULE_LENGTH = 200;
+const SILENT_MARKER = "[SILENT]";
 
 export interface CronDestination {
   parentId: string | null;
@@ -690,83 +691,116 @@ export class CronService implements ICronService {
     signal: AbortSignal,
     actor?: SettingsActor,
   ): Promise<CronResult<void>> {
+    const startedAt = this.now();
+    let model: string | null = null;
     let destination: CronDestination | undefined;
+    const logRun = (
+      result:
+        | { outcome: "posted" | "silent" | "interrupted" }
+        | { outcome: "failed"; error: string | number; failCount: number | null },
+    ): void => {
+      const log = result.outcome === "failed" ? logger.warn : logger.info;
+      log("Cron run", {
+        jobId: job.id,
+        guildId: job.guildId,
+        channelId: job.channelId,
+        scheduled,
+        model,
+        elapsed: this.now() - startedAt,
+        ...result,
+      });
+    };
+    const interrupt = (reason = "中断されました。"): CronResult<void> => {
+      logRun({ outcome: "interrupted" });
+      return failure(reason);
+    };
     try {
-      if (this.closing || signal.aborted) return failure("中断されました。");
+      if (this.closing || signal.aborted) return interrupt();
       destination = await this.delivery.resolve(job.guildId, job.channelId);
       const channel = destination;
       const settings = await this.checkRunnable(job, channel, actor);
       // withTimeout also refuses an already aborted signal before generation starts; this
       // check stays so that a stop during resolve does not depend on that helper alone.
-      if (this.closing || signal.aborted) return failure("中断されました。");
-      if (!settings) return failure("定期実行が無効になりました。");
+      if (this.closing || signal.aborted) return interrupt();
+      if (!settings) return interrupt("定期実行が無効になりました。");
+      model = settings.defaultModel;
       const response = await withTimeout(
         (s) => this.chat.generateScheduledResponse(job, s),
         GENERATION_TIMEOUT_MS,
         signal,
       );
-      if (this.closing || signal.aborted || !this.current(job)) return failure("中断されました。");
-      if (!job.silent || response.text.trim() !== "[SILENT]") {
-        const metadata: FinalMetadata = {
-          showDetails: settings.showLlmDetails,
-          model: response.model,
-          usage: response.usage,
-        };
-        for (const [index, container] of buildScheduledPages(
-          job.name,
-          response.text,
-          response.model,
-          metadata,
-          {
-            ...(response.webSearchSkipped && {
-              notice: "Web 検索に失敗したため検索なしで答えました。",
-            }),
-            ...(response.webSearch && {
-              links: formatSearchResultLinks(response.webSearch),
-            }),
-          },
-        ).entries()) {
-          if (this.closing || signal.aborted || !this.current(job))
-            return failure("中断されました。");
-          try {
-            await withTimeout(
-              () => channel.send(toComponentsV2Payload(container)),
-              PAGE_TIMEOUT_MS,
-              signal,
-            );
-          } catch (error) {
-            if (index === 0) throw error;
-            logger.error("Cron later page failed", { jobId: job.id, page: index + 1, error });
-            break;
-          }
-          // The run succeeds once the first page is out; what happens to the later pages
-          // (an interruption or a failure) is not counted against the job.
-          if (index === 0 && scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
+      model = response.model;
+      if (this.closing || signal.aborted || !this.current(job)) return interrupt();
+      const text = response.text.replaceAll(SILENT_MARKER, "");
+      if (
+        (job.silent && response.text.trimEnd().endsWith(SILENT_MARKER)) ||
+        (!text.trim() && (job.silent || text !== response.text))
+      ) {
+        if (scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
+        logRun({ outcome: "silent" });
+        return { ok: true, value: undefined };
+      }
+      const metadata: FinalMetadata = {
+        showDetails: settings.showLlmDetails,
+        model,
+        usage: response.usage,
+      };
+      for (const [index, container] of buildScheduledPages(job.name, text, model, metadata, {
+        ...(response.webSearchSkipped && {
+          notice: "Web 検索に失敗したため検索なしで答えました。",
+        }),
+        ...(response.webSearch && {
+          links: formatSearchResultLinks(response.webSearch),
+        }),
+      }).entries()) {
+        if (this.closing || signal.aborted || !this.current(job)) return interrupt();
+        try {
+          await withTimeout(
+            () => channel.send(toComponentsV2Payload(container)),
+            PAGE_TIMEOUT_MS,
+            signal,
+          );
+        } catch (error) {
+          if (index === 0) throw error;
+          logger.error("Cron later page failed", { jobId: job.id, page: index + 1, error });
+          break;
         }
-      } else if (scheduled && !this.closing && !signal.aborted && this.current(job))
-        this.repo.saveSuccess(job.id, job.version, this.now());
+        // Only delivery of the first page affects the job's failure count.
+        if (index === 0 && scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
+      }
+      logRun({ outcome: "posted" });
       return { ok: true, value: undefined };
     } catch (error) {
-      if (this.closing || signal.aborted || !this.current(job)) return failure("中断されました。");
+      if (this.closing || signal.aborted || !this.current(job)) return interrupt();
       if (isUnknownChannel(error)) {
         this.repo.deleteByChannel(job.channelId);
+        logRun({ outcome: "failed", error: RESTJSONErrorCodes.UnknownChannel, failCount: null });
         return failure("配信先が削除されました。");
       }
       const reason = errorText(error);
-      if (scheduled) {
-        const updated = this.repo.saveFailure(job.id, job.version, this.now(), reason);
-        if (updated?.status === "paused" && updated.failCount === 3 && destination) {
-          try {
-            // A destination taken off the allowed channels is not posted to even for this
-            // notice; the panel's status and last error are left to tell the owner.
-            const settings = await this.settings.getGuildSettings(job.guildId);
-            if (isChannelAllowed(settings.allowedChannels, job.channelId, destination.parentId))
-              await destination.notifyPaused(job.userId, job.name);
-          } catch (notifyError) {
-            logger.error("Cron pause notice failed", { jobId: job.id, error: notifyError });
-          }
+      const updated = scheduled
+        ? this.repo.saveFailure(job.id, job.version, this.now(), reason)
+        : null;
+      if (updated?.status === "paused" && updated.failCount === 3 && destination) {
+        try {
+          // The panel shows the failure even if the destination can no longer receive a pause notice.
+          const settings = await this.settings.getGuildSettings(job.guildId);
+          if (isChannelAllowed(settings.allowedChannels, job.channelId, destination.parentId))
+            await destination.notifyPaused(job.userId, job.name);
+        } catch (notifyError) {
+          logger.error("Cron pause notice failed", { jobId: job.id, error: notifyError });
         }
       }
+      logRun({
+        outcome: "failed",
+        error:
+          error instanceof AppError
+            ? (error.statusCode ?? error.name)
+            : error instanceof Error
+              ? error.name
+              : typeof error,
+        failCount: updated?.failCount ?? null,
+      });
       return failure(reason);
     }
   }

@@ -30,6 +30,7 @@ import type {
   WebSearchTrace,
 } from "../types";
 import { messageBody } from "../utils/discordMessageNormalizer";
+import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
@@ -316,6 +317,7 @@ export class ChatService implements IChatService {
         DISCORD_FORMAT_SYSTEM_MESSAGE,
         ...(withSearch ? [buildWebSearchStaticSystemMessage()] : []),
         buildDateTimeSystemMessage(now, withSearch),
+        { role: "system", content: "作業の経過を書かず、結論だけを書くこと。" },
         ...(job.silent
           ? [
               {
@@ -328,7 +330,7 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
     });
-    let response: ChatCompletionResponse;
+    let response: Awaited<ReturnType<ILLMClient["chat"]>>;
     let webSearchSkipped: true | undefined;
     try {
       response = await client.chat(request(search), signal);
@@ -337,8 +339,16 @@ export class ChatService implements IChatService {
       webSearchSkipped = true;
       response = await client.chat(request(false), signal);
     }
+    if (response.webSearch) {
+      logger.info("Web search", {
+        guildId: job.guildId,
+        jobId: job.id,
+        engine: this.webSearchEngine,
+        searches: response.webSearch.calls,
+      });
+    }
     return {
-      text: response.choices[0]?.message.content ?? "",
+      text: response.finalText ?? response.choices[0]?.message.content ?? "",
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),

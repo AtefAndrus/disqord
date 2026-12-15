@@ -21,7 +21,6 @@ import {
 } from "../../../src/llm/openrouter";
 import type {
   ChatCompletionRequest,
-  ChatCompletionResponse,
   StreamChunk,
   StreamFinalResult,
   StreamHeartbeatChunk,
@@ -268,36 +267,80 @@ describe("OpenRouterClient", () => {
   });
 
   describe("chat", () => {
-    test("non-stream response includes web search calls and cited links", async () => {
+    test("non-stream response preserves all text and citations but isolates text after the last search", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({
           status: "completed",
           output: [
             {
+              type: "message",
+              content: [{ type: "output_text", text: "Searching. " }],
+            },
+            {
               type: "openrouter:web_search",
-              action: { query: "news", sources: [{ url: "https://example.com" }] },
+              action: { query: "news", sources: [{ url: "https://example.com/first" }] },
             },
             {
               type: "message",
               content: [
                 {
                   type: "output_text",
-                  text: "answer",
+                  text: "Checking another source. ",
+                  annotations: [{ type: "url_citation", url: "https://example.com/first" }],
+                },
+              ],
+            },
+            {
+              type: "openrouter:web_search",
+              action: { query: "follow-up", sources: [{ url: "https://example.com" }] },
+            },
+            { type: "reasoning" },
+            {
+              type: "message",
+              content: [
+                {
+                  type: "output_text",
+                  text: "Final ",
                   annotations: [
                     { type: "url_citation", url: "https://example.com", title: "Source" },
                   ],
                 },
               ],
             },
+            { type: "message", content: [{ type: "output_text", text: "answer." }] },
           ],
         }),
       });
       const result = await client.chat(REQUEST);
+      expect(result.choices[0]?.message.content).toBe(
+        "Searching. Checking another source. Final answer.",
+      );
+      expect(result.finalText).toBe("Final answer.");
       expect(result.webSearch).toEqual({
-        calls: [{ query: "news", sources: ["https://example.com"] }],
-        results: [{ url: "https://example.com", title: "Source" }],
+        calls: [
+          { query: "news", sources: ["https://example.com/first"] },
+          { query: "follow-up", sources: ["https://example.com"] },
+        ],
+        results: [
+          { url: "https://example.com/first" },
+          { url: "https://example.com", title: "Source" },
+        ],
       });
+    });
+    test("no message after a search leaves the final text empty", async () => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json({
+          output: [
+            { type: "message", content: [{ type: "output_text", text: "Searching." }] },
+            { type: "openrouter:web_search" },
+            { type: "reasoning" },
+          ],
+        }),
+      );
+      const result = await client.chat(REQUEST);
+      expect(result.choices[0]?.message.content).toBe("Searching.");
+      expect(result.finalText).toBe("");
     });
     test.each([false, true])(
       "non-stream search failure maps to WebSearchFailedError with HTTP 200=%s",
@@ -358,8 +401,9 @@ describe("OpenRouterClient", () => {
         model: "openai/gpt-5-nano",
         provider: "OpenAI",
         choices: [{ message: { role: "assistant", content: "Hello!" } }],
+        finalText: "Hello!",
         usage: MAPPED_USAGE,
-      } satisfies ChatCompletionResponse);
+      } satisfies Awaited<ReturnType<OpenRouterClient["chat"]>>);
     });
 
     test("HTTP 200 でも status:'failed' の結果は API エラーとして throw する", async () => {

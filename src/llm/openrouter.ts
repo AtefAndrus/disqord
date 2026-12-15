@@ -255,12 +255,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+interface ChatResponse extends ChatCompletionResponse {
+  finalText?: string;
+}
+
 export interface ILLMClient {
   chat(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
-  ): Promise<ChatCompletionResponse>;
+  ): Promise<ChatResponse>;
   chatStream(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
@@ -769,7 +773,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
-  ): Promise<ChatCompletionResponse> {
+  ): Promise<ChatResponse> {
     if (this.isRateLimited()) {
       const retryAfterSeconds = this.rateLimitResetAt
         ? Math.max(0, Math.ceil((this.rateLimitResetAt - Date.now()) / 1000))
@@ -812,27 +816,32 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       }
       const { model, provider, usage } = readResultMetadata(data);
       const webSearch: WebSearchTrace = { calls: [], results: [] };
-      if (Array.isArray(data.output))
-        for (const item of data.output) {
-          if (!isPlainObject(item)) continue;
-          if (item.type === "openrouter:web_search") {
-            const call = readWebSearchCall(item);
-            if (call) webSearch.calls.push(call);
-          }
-          if (item.type === "message" && Array.isArray(item.content))
-            for (const part of item.content) {
-              if (!isPlainObject(part) || !Array.isArray(part.annotations)) continue;
-              for (const annotation of part.annotations) {
-                const link = readUrlCitation(annotation);
-                if (link) webSearch.results.push(link);
-              }
-            }
+      const output: unknown[] = Array.isArray(data.output) ? data.output : [];
+      let lastSearchIndex = -1;
+      for (const [index, item] of output.entries()) {
+        if (!isPlainObject(item)) continue;
+        if (item.type === "openrouter:web_search") {
+          lastSearchIndex = index;
+          const call = readWebSearchCall(item);
+          if (call) webSearch.calls.push(call);
         }
+        if (item.type === "message" && Array.isArray(item.content))
+          for (const part of item.content) {
+            if (!isPlainObject(part) || !Array.isArray(part.annotations)) continue;
+            for (const annotation of part.annotations) {
+              const link = readUrlCitation(annotation);
+              if (link) webSearch.results.push(link);
+            }
+          }
+      }
+      const text = readOutputText(output);
       return {
         ...(typeof data.id === "string" && { id: data.id }),
         ...(model !== undefined && { model }),
         ...(provider !== undefined && { provider }),
-        choices: [{ message: { role: "assistant", content: readOutputText(data.output) } }],
+        choices: [{ message: { role: "assistant", content: text } }],
+        finalText:
+          lastSearchIndex === -1 ? text : readOutputText(output.slice(lastSearchIndex + 1)),
         ...(usage !== undefined && { usage }),
         ...(webSearch.calls.length > 0 || webSearch.results.length > 0 ? { webSearch } : {}),
       };

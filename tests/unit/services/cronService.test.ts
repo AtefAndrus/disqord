@@ -4,7 +4,7 @@ import { PermissionFlagsBits, PermissionsBitField, RESTJSONErrorCodes } from "di
 import { type CronJob, CronRepository } from "../../../src/db/repositories/cronRepository";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
-import { WebSearchFailedError } from "../../../src/errors";
+import { RateLimitError, WebSearchFailedError } from "../../../src/errors";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
 import { ChatService } from "../../../src/services/chatService";
 import {
@@ -42,6 +42,8 @@ describe("cron service", () => {
   let generate: ReturnType<typeof mock>;
   let resolve: ReturnType<typeof mock>;
   let service: CronService;
+  let info: ReturnType<typeof spyOn<typeof console, "info">>;
+  let warn: ReturnType<typeof spyOn<typeof console, "warn">>;
   beforeEach(async () => {
     db = new Database(":memory:");
     applyMigrations(db);
@@ -53,6 +55,8 @@ describe("cron service", () => {
     notify = mock(async () => {});
     generate = mock(async () => ({ text: "hello", model: "free/model" }));
     resolve = mock(async () => ({ parentId: null, send, notifyPaused: notify }));
+    info = spyOn(console, "info").mockImplementation(() => {});
+    warn = spyOn(console, "warn").mockImplementation(() => {});
     service = new CronService(
       repo,
       settings,
@@ -67,6 +71,8 @@ describe("cron service", () => {
   afterEach(async () => {
     await service.stop();
     db.close();
+    info.mockRestore();
+    warn.mockRestore();
   });
   async function add(schedule = "5m", silent = false): Promise<CronJob> {
     const p = await service.createProposal(
@@ -244,13 +250,50 @@ describe("cron service", () => {
     await service.tick();
     expect(generate).toHaveBeenCalledTimes(1);
   });
-  test("SILENT is a success without a post", async () => {
+  test.each(["[SILENT]", "Searching.[SILENT]\n  ", ""])("a silent job skips %j", async (text) => {
     const job = await add("5m", true);
+    repo.saveFailure(job.id, job.version, now, "prior");
     now += 5 * 60_000;
-    generate.mockImplementation(async () => ({ text: "[SILENT]", model: "free/model" }));
+    generate.mockResolvedValueOnce({ text, model: "free/model" });
     await service.tick();
     expect(send).not.toHaveBeenCalled();
     expect(repo.getJob(job.id)?.failCount).toBe(0);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("[INFO] Cron run "));
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"silent"'));
+    expect(warn).not.toHaveBeenCalled();
+  });
+  test.each([
+    [true, "[SILENT] Finding: [SILENT] new data", "Finding:  new data"],
+    [false, "New data [SILENT]", "New data"],
+  ] as const)(
+    "a job with silent=%s posts the remaining text from %j",
+    async (silent, text, expected) => {
+      await add("5m", silent);
+      now += 5 * 60_000;
+      generate.mockResolvedValueOnce({ text, model: "free/model" });
+      await service.tick();
+      expect(send).toHaveBeenCalledTimes(1);
+      const payload = JSON.stringify(send.mock.calls[0]?.[0]);
+      expect(payload).toContain(expected);
+      expect(payload).not.toContain("[SILENT]");
+    },
+  );
+  test("a non-silent job skips a response made only of markers", async () => {
+    await add();
+    now += 5 * 60_000;
+    generate.mockResolvedValueOnce({ text: "[SILENT] [SILENT]", model: "free/model" });
+    await service.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"silent"'));
+  });
+  test("a non-silent job still posts the heading for an empty response", async () => {
+    await add();
+    now += 5 * 60_000;
+    generate.mockResolvedValueOnce({ text: "", model: "free/model" });
+    await service.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(send.mock.calls[0]?.[0])).toContain("定期実行「name」");
   });
   test("SILENT after search fallback remains a success without a post", async () => {
     const job = await add("5m", true);
@@ -284,6 +327,87 @@ describe("cron service", () => {
     now += 5 * 60_000;
     await service.tick();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 1, lastError: "retry failed" });
+  });
+  test("a scheduled model error logs its status and the updated failure count", async () => {
+    const job = await add();
+    repo.saveFailure(job.id, job.version, now, "prior");
+    generate.mockRejectedValueOnce(new RateLimitError("private provider error"));
+    now += 5 * 60_000;
+    await service.tick();
+    expect(info).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0]?.[0]);
+    expect(line).toContain("[WARN] Cron run ");
+    expect(JSON.parse(line.split("Cron run ")[1])).toEqual({
+      jobId: job.id,
+      guildId: job.guildId,
+      channelId: job.channelId,
+      scheduled: true,
+      outcome: "failed",
+      model: "free/model",
+      elapsed: 0,
+      error: 429,
+      failCount: 2,
+    });
+    expect(line).not.toContain("private provider error");
+  });
+  test("a manual run posts only the final text and logs the run and searches", async () => {
+    const job = await add();
+    expect(repo.setJobWebSearch(job.id, job.version, true, now)).toBe(true);
+    await settings.setWebSearchEnabled("guild", true);
+    const llm = createMockLLMClient();
+    const calls = [{ query: "news", sources: ["https://example.com/"] }];
+    const chatRequest = spyOn(llm, "chat").mockImplementation(async () => {
+      now += 42;
+      return {
+        model: "resolved/model",
+        choices: [{ message: { role: "assistant", content: "Searching. Final answer." } }],
+        finalText: "Final answer.",
+        webSearch: { calls, results: [{ url: "https://example.com/", title: "Source title" }] },
+      };
+    });
+    const chat = new ChatService(
+      llm,
+      settings,
+      new ToolRegistry(),
+      "perplexity",
+      createMockTweetService(),
+      new ModelService(llm),
+      createMockApiKeyService(llm),
+    );
+    service = new CronService(repo, settings, chat, { resolve }, () => now);
+
+    expect((await service.runNow(job.id, "guild", actor, job.version + 1)).ok).toBe(true);
+
+    expect(chatRequest.mock.calls[0]?.[0].messages).toContainEqual({
+      role: "system",
+      content: "作業の経過を書かず、結論だけを書くこと。",
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    const payload = JSON.stringify(send.mock.calls[0]?.[0]);
+    expect(payload).toContain("Final answer.");
+    expect(payload).toContain("https://example.com/");
+    expect(payload).not.toContain("Searching.");
+    expect(info).toHaveBeenCalledTimes(2);
+    const [searchLine, runLine] = info.mock.calls.map(([line]) => String(line));
+    expect(searchLine).toContain("[INFO] Web search ");
+    expect(JSON.parse(searchLine.split("Web search ")[1])).toEqual({
+      jobId: job.id,
+      guildId: job.guildId,
+      engine: "perplexity",
+      searches: calls,
+    });
+    expect(runLine).toContain("[INFO] Cron run ");
+    expect(JSON.parse(runLine.split("Cron run ")[1])).toEqual({
+      jobId: job.id,
+      guildId: job.guildId,
+      channelId: job.channelId,
+      scheduled: false,
+      outcome: "posted",
+      model: "resolved/model",
+      elapsed: 42,
+    });
+    expect(warn).not.toHaveBeenCalled();
   });
   test("a non-search failure still counts when guild search is off", async () => {
     const job = await add();
@@ -1181,6 +1305,9 @@ describe("cron service", () => {
     await service.stop();
     await tick;
     expect(repo.getJob(job.id)?.failCount).toBe(0);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"interrupted"'));
+    expect(warn).not.toHaveBeenCalled();
   });
   test("pause, resume, edit and deletion invalidate a running version before posting", async () => {
     for (const operation of ["pause", "resume", "edit", "delete"] as const) {
