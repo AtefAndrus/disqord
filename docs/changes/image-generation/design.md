@@ -24,7 +24,7 @@ planner は画像に限らない生成物を扱う形にし、[コード実行](
 - 連携: [コード実行](../code-execution/design.md) — 生成ファイルの表示に本 change の planner を使う。どちらが先に実装されても、planner は本 change の仕様どおりに実装する
 - 先行: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) — 画像生成のトグルの変更は同 change の共通認可関数で判定する
 - 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 画像生成のトグルは同 change の「機能」ページの項目として足す
-- 連携: [使用統計](../usage-stats/design.md) — 画像生成の費用を保存対象に含める
+- 連携: [使用統計](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/usage-stats/design.md) — 画像生成の費用を保存対象に含める
 
 ## Goals / Non-Goals
 

@@ -83,7 +83,7 @@ Guild の `free_models_only` が有効で、User または Channel で解決し�
 Guild のモデルも解決時に同じく確かめる。
 `free_models_only` を有効にする時点の確認（`src/services/settingsService.ts` の `assertCanEnableFreeOnly`）はその時点の価格に対するもので、後でモデルが有料に変わると Guild のモデルも制約を満たさなくなる。
 Guild のモデルまで制約を満たさない場合はリクエストを送らず、管理者に `/model <model>` で無料モデルを選び直すよう促すエラーを返す。
-モデルを変更するときは、[コマンド体系の作り直し](../command-redesign/design.md#decisions) と同じく、`ModelService.getFreshModelDetails(model)` で OpenRouter から最新のモデル一覧を取得し、選んだモデルの存在と価格を確認する。
+モデルを変更するときは、[コマンド体系の作り直し](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/command-redesign/design.md#decisions) と同じく、`ModelService.getFreshModelDetails(model)` で OpenRouter から最新のモデル一覧を取得し、選んだモデルの存在と価格を確認する。
 一覧を取得できなかった場合や一覧が空の場合は、取得できなかったことを伝えて変更を保存しない。
 保存の直前に最新の `free_models_only` と取得した価格を照合し、制約を満たす場合だけ保存する。
 それでも解決時に確かめるのは、上書きを保存した後に `free_models_only` が有効になる場合や、モデルが有料に変わる場合があるからである。
