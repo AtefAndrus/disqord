@@ -121,14 +121,15 @@ Bot に届くパスは `/auth/callback` とし、必要ならプロキシで書�
 このリポジトリから本番へ届く workflow はない。
 デプロイ先では、Release のタグとその digest にイメージを替えて起動し直す。
 手で替えるほか、Kubernetes では GitOps の image automation に、GHCR のタグのうち `v<major>.<minor>.<patch>` の形で semver が最も新しいものと、その digest を定義へ書き戻させることもできる。
-この形にすると、Release を正式版として公開すれば、`publish-image.yml` が push したイメージがそのまま本番に入り、公開から起動し直すまでの時間は image automation の間隔で決まる。
+この形にすると、Release を正式版として公開すれば、`publish-image.yml` が push したイメージがそのまま本番に入る。公開から起動し直すまでの時間は、image automation とデプロイ先の適用の設定で決まる。
 workflow の手動実行で付くのは完全な SHA のタグだけで、この形に合わないので、本番には入らない。
 
 同じ Discord の token で 2 つのプロセスを同時に接続させないよう、古いプロセスを止めてから新しいプロセスを起動する（Kubernetes ではレプリカ 1 つの StatefulSet がこの順序で入れ替える）。
 SQLite のデータベースは `/app/data` に置き、永続ボリュームをここへマウントする。
 bot は SIGTERM を受けると応答中の返答を打ち切り、`🛑 Stopped by restart` を付けて閉じ終わるのを最大 8 秒待ってから終了する（`src/index.ts` の `CHAT_SHUTDOWN_TIMEOUT_MS`）ので、停止の猶予はそれより長くする（Kubernetes の既定は 30 秒）。
-新しいバージョンが動き始めたかは、管理 API の `/health` が HTTP 200 と新しい `version` を返すかで確認する。
+新しいバージョンが Discord に接続して動き始めたかは、管理 API の `/health` が HTTP 200 と新しい `version` を返すかで確認する。
 それ以外の応答や応答がないときは、切り替わったとはみなさない。
+`version` は `package.json` の値なので、公開したイメージで動いていることまでは示さない。それは、動いているコンテナのイメージの digest が公開したタグの digest と一致することで確認する。
 bot は Discord との接続が切れている間 `/health` に 503 を返すので、readiness probe に `/health` を使うと、起動の途中のプロセスにも接続が切れたプロセスにも Service から届かない。
 管理 API の公開の仕方は [docs/admin-api.md](docs/admin-api.md) にある。
 

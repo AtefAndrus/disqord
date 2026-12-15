@@ -22,7 +22,7 @@ Copy this checklist and work through it:
 
 Procedures specific to the deployment live in `.ops/README.md` at the repository root, which the operator links in and git ignores (AGENTS.md, Release). Read it before the first command.
 
-Every `scripts/admin.ts` command contacts the admin API as soon as it starts, so check its target first. From the repository root, `bun -e 'console.log(new URL(process.env.ADMIN_API_BASE_URL ?? "").origin)'` prints the origin the commands will use, without contacting it (Bun loads `.env` the same way, and an exported variable overrides it).
+Every `scripts/admin.ts` command contacts the admin API as soon as it starts, so check its target first. From the repository root, `bun -e 'try { console.log(new URL(process.env.ADMIN_API_BASE_URL ?? "").origin) } catch { console.log("ADMIN_API_BASE_URL is not a URL") }'` prints the origin the commands will use, without contacting it (Bun resolves the variable the same way for both commands).
 
 - When `.ops/README.md` can be read and names the deployment's origin, stop and tell the user if the printed origin differs.
 - When it cannot be read, treat the origin as the deployment the user means, and say in the report that the deployment's procedures could not be read.
