@@ -23,6 +23,7 @@ import {
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import type { StatsService } from "../../services/statsService";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
@@ -39,6 +40,7 @@ import { buildStatusMessage, type GuildPayer } from "../../utils/statusMessage";
 import type { CommandHandlers } from "../events/interactionCreate";
 import { commandDefinitions } from ".";
 import { flattenCommandDefinitions } from "./commandRows";
+import { createStatsHandler } from "./stats";
 
 function errorNotice(message: string, title?: string, ephemeral = false): InteractionReplyOptions {
   return toNoticePayload(buildErrorContainer(message, title), ephemeral);
@@ -67,8 +69,10 @@ export function createCommandHandlers(
   /** Undefined when CHANGELOG.md could not be read at startup. */
   releaseNotes?: ReleaseNotes,
   apiKeyService?: IApiKeyService,
+  statsService?: StatsService,
 ): CommandHandlers {
   return {
+    stats: statsService && createStatsHandler(settingsService, statsService),
     async help(interaction: ChatInputCommandInteraction): Promise<void> {
       await interaction.reply(toNoticePayload(buildHelpContainer()));
     },

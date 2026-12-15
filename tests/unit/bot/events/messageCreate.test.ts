@@ -18,7 +18,7 @@ import type {
   ReplyGeneration,
 } from "../../../../src/db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError, RateLimitError } from "../../../../src/errors";
-import type { IToolLoopUpdater, ToolLoopResult } from "../../../../src/llm/toolLoop";
+import type { IToolLoopUpdater, ToolLoopOutcome } from "../../../../src/llm/toolLoop";
 import type {
   ChatRequestContext,
   ChatUserInput,
@@ -167,7 +167,7 @@ type ChatResponseFn = (
   requestId: string,
   updater: IToolLoopUpdater,
   ctx: ChatRequestContext,
-) => Promise<ToolLoopResult & { generations: ReplyGeneration[] }>;
+) => Promise<ToolLoopOutcome & { generations: ReplyGeneration[] }>;
 
 /**
  * chatService.generateChatResponse() のフェイク実装。runToolLoop() 自体は経由せず、
@@ -2217,7 +2217,7 @@ describe("createMessageCreateHandler", () => {
     let stageText: string | undefined;
     let fixedPageEditCount = 0;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
-      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopResult> => {
+      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopOutcome> => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent(raw);
         fixedPage = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit)));
@@ -2260,7 +2260,7 @@ describe("createMessageCreateHandler", () => {
     let streaming: string | undefined;
     let stagedText: string | undefined;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
-      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopResult> => {
+      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopOutcome> => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent(raw);
         streaming = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join(

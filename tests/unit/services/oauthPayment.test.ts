@@ -170,11 +170,15 @@ describe("BYOK payment", () => {
       1,
       expect.objectContaining({ tools: expect.any(Array) }),
       signal,
+      undefined,
+      expect.any(Function),
     );
     expect(guildClient.chat).toHaveBeenNthCalledWith(
       2,
       expect.not.objectContaining({ tools: expect.anything() }),
       signal,
+      undefined,
+      expect.any(Function),
     );
     expect(defaultClient.chat).not.toHaveBeenCalled();
   });

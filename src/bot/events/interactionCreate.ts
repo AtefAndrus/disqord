@@ -49,6 +49,7 @@ export interface CommandHandlers {
   help: (interaction: ChatInputCommandInteraction) => Promise<void>;
   model: (interaction: ChatInputCommandInteraction) => Promise<void>;
   status: (interaction: ChatInputCommandInteraction) => Promise<void>;
+  stats?: (interaction: ChatInputCommandInteraction) => Promise<void>;
   config: (interaction: ChatInputCommandInteraction) => Promise<void>;
   releaseNote: (interaction: ChatInputCommandInteraction) => Promise<void>;
   releaseNoteAutocomplete: (interaction: AutocompleteInteraction) => Promise<void>;
@@ -166,6 +167,10 @@ export function createInteractionCreateHandler(
           await handlers.status(interaction);
           break;
 
+        case "stats":
+          await handlers.stats?.(interaction);
+          break;
+
         case "release-note":
           await handlers.releaseNote(interaction);
           break;
@@ -217,7 +222,9 @@ export function createInteractionCreateHandler(
         await reply(
           toNoticePayload(
             container,
-            ["account", "model", "config", "cron", "newtopic"].includes(interaction.commandName),
+            ["account", "model", "config", "cron", "newtopic", "stats"].includes(
+              interaction.commandName,
+            ),
           ),
         );
       } catch (replyError) {

@@ -264,11 +264,13 @@ export interface ILLMClient {
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
+    onResponse?: () => void,
   ): Promise<ChatResponse>;
   chatStream(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
+    onResponse?: () => void,
   ): AsyncGenerator<
     | StreamChunk
     | StreamToolCallChunk
@@ -773,6 +775,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
+    onResponse?: () => void,
   ): Promise<ChatResponse> {
     if (this.isRateLimited()) {
       const retryAfterSeconds = this.rateLimitResetAt
@@ -783,7 +786,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
 
     metrics.increment("openrouter.requests");
     try {
-      const response = await this.postResponses(request, false, signal);
+      const response = await this.postResponses(request, false, signal, onResponse);
       const generationId = onGenerationId ? response.headers.get("x-generation-id") : null;
       if (generationId !== null) {
         try {
@@ -851,12 +854,14 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     }
   }
 
-  private postResponses(
+  private async postResponses(
     request: ChatCompletionRequest,
     stream: boolean,
     signal?: AbortSignal,
+    onResponse?: () => void,
   ): Promise<Response> {
-    return fetch(`${OPENROUTER_BASE_URL}/responses`, {
+    if (signal?.aborted) throw signal.reason;
+    const response = await fetch(`${OPENROUTER_BASE_URL}/responses`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
@@ -871,12 +876,19 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       body: JSON.stringify(toResponsesBody(request, stream)),
       signal,
     });
+    try {
+      onResponse?.();
+    } catch {
+      // Observing the response must not interrupt the request.
+    }
+    return response;
   }
 
   async *chatStream(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
+    onResponse?: () => void,
   ): AsyncGenerator<
     | StreamChunk
     | StreamToolCallChunk
@@ -895,7 +907,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
 
     metrics.increment("openrouter.requests");
     try {
-      const response = await this.postResponses(request, true, signal);
+      const response = await this.postResponses(request, true, signal, onResponse);
       let generationIdReported = false;
       const reportGenerationId = (id: string): void => {
         if (generationIdReported) return;

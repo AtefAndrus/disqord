@@ -296,10 +296,14 @@ describe("interactionCreate: コマンドのエラー表示", () => {
     expect(config).toHaveBeenCalledTimes(1);
   });
 
-  async function run(error: Error): Promise<ReturnType<typeof mock>> {
+  async function run(
+    error: Error,
+    commandName: "config" | "stats" = "config",
+    replied = false,
+  ): Promise<ReturnType<typeof mock>> {
     spyOn(console, "error").mockImplementation(() => {});
     const handlers = {
-      config: mock(() => Promise.reject(error)),
+      [commandName]: mock(() => Promise.reject(error)),
     } as unknown as CommandHandlers;
     const handler = createInteractionCreateHandler(
       handlers,
@@ -310,8 +314,9 @@ describe("interactionCreate: コマンドのエラー表示", () => {
       {} as ICronService,
     );
     const reply = mock(() => Promise.resolve());
+    const followUp = mock(() => Promise.resolve());
     await handler({
-      commandName: "config",
+      commandName,
       isAutocomplete: () => false,
       isButton: () => false,
       isStringSelectMenu: () => false,
@@ -321,11 +326,13 @@ describe("interactionCreate: コマンドのエラー表示", () => {
       isChatInputCommand: () => true,
       isMessageContextMenuCommand: () => false,
       options: { getSubcommandGroup: () => null, getSubcommand: () => "free-only" },
-      replied: false,
+      replied,
       deferred: false,
       reply,
+      followUp,
     } as never);
-    return reply;
+    expect(replied ? reply : followUp).not.toHaveBeenCalled();
+    return replied ? followUp : reply;
   }
 
   test("設定の競合と規則違反はephemeralの設定エラーContainerで案内する", async () => {
@@ -339,43 +346,20 @@ describe("interactionCreate: コマンドのエラー表示", () => {
     expect(responseText(rule)).toContain("先に無料モデルに変更してください。");
   });
 
-  test("それ以外の失敗は汎用エラーをComponents V2で返す", async () => {
-    const reply = await run(new Error("boom"));
-    expectComponentsV2(reply, true);
-    expect(responseText(reply)).toContain("コマンドの実行中にエラーが発生しました。");
-  });
+  test.each(["config", "stats"] as const)(
+    "%s の失敗は汎用エラーを Components V2 で本人にだけ返す",
+    async (commandName) => {
+      const reply = await run(new Error("boom"), commandName);
+      expectComponentsV2(reply, true);
+      expect(responseText(reply)).toContain("コマンドの実行中にエラーが発生しました。");
+    },
+  );
 
-  test("既にacknowledge済みのコマンドエラーはComponents V2 followUpで返す", async () => {
-    spyOn(console, "error").mockImplementation(() => {});
-    const handler = createInteractionCreateHandler(
-      {
-        config: mock(() => Promise.reject(new Error("boom"))),
-      } as unknown as CommandHandlers,
-      {} as ISettingsService,
-      {} as IModelService,
-      { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
-      "perplexity",
-      {} as ICronService,
-    );
-    const followUp = mock(() => Promise.resolve());
-
-    await handler({
-      commandName: "config",
-      isAutocomplete: () => false,
-      isButton: () => false,
-      isStringSelectMenu: () => false,
-      isModalSubmit: () => false,
-      isChannelSelectMenu: () => false,
-      isRoleSelectMenu: () => false,
-      isChatInputCommand: () => true,
-      isMessageContextMenuCommand: () => false,
-      options: { getSubcommandGroup: () => null, getSubcommand: () => "free-only" },
-      replied: true,
-      deferred: false,
-      followUp,
-      reply: mock(() => Promise.resolve()),
-    } as never);
-
-    expectComponentsV2(followUp, true);
-  });
+  test.each(["config", "stats"] as const)(
+    "%s の返信後のエラーも本人にだけ返す",
+    async (commandName) => {
+      const followUp = await run(new Error("boom"), commandName, true);
+      expectComponentsV2(followUp, true);
+    },
+  );
 });
