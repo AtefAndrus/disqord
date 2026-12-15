@@ -1,0 +1,150 @@
+import { expect, mock, test } from "bun:test";
+import {
+  type ChatInputCommandInteraction,
+  type ContainerBuilder,
+  type InteractionReplyOptions,
+  MessageFlags,
+  PermissionFlagsBits,
+  PermissionsBitField,
+} from "discord.js";
+import { commandDefinitions } from "../../../../src/bot/commands";
+import { createStatsHandler } from "../../../../src/bot/commands/stats";
+import type { UsageStats } from "../../../../src/services/statsService";
+import { createMockGuildSettings, createMockSettingsService } from "../../../helpers/mockFactories";
+
+const EMPTY_STATS: UsageStats = {
+  totals: {
+    requests: 0,
+    stopped: 0,
+    failed: 0,
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    cost: null,
+    unknownCost: 0,
+    averageLatencyMs: null,
+  },
+  topModels: [],
+  topUsers: [],
+  models: [],
+};
+
+function fixture({
+  subcommand = "user",
+  userId,
+  model,
+  adminRole = false,
+  manageGuild = false,
+}: {
+  subcommand?: string;
+  userId?: string;
+  model?: string;
+  adminRole?: boolean;
+  manageGuild?: boolean;
+} = {}) {
+  const reply = mock(async (_payload: InteractionReplyOptions): Promise<void> => {});
+  const followUp = mock(async (_payload: InteractionReplyOptions): Promise<void> => {});
+  const interaction = {
+    guildId: "guild",
+    user: { id: "self" },
+    options: {
+      getSubcommand: () => subcommand,
+      getUser: () => (userId === undefined ? null : { id: userId }),
+      getString: (name: string) => (name === "model" ? model : null),
+    },
+    member: { roles: adminRole ? ["admin"] : [] },
+    memberPermissions: new PermissionsBitField(manageGuild ? PermissionFlagsBits.ManageGuild : 0n),
+    reply,
+    followUp,
+  } as unknown as ChatInputCommandInteraction;
+  const settings = createMockSettingsService();
+  settings.getGuildSettings = mock(async () => createMockGuildSettings({ adminRoleId: "admin" }));
+  const getStats = mock(() => EMPTY_STATS);
+  return { interaction, reply, followUp, settings, getStats };
+}
+
+function text(payload: InteractionReplyOptions | undefined): string {
+  const container = payload?.components?.[0] as ContainerBuilder | undefined;
+  return (container?.components ?? [])
+    .map((item) => (item.toJSON() as { content?: string }).content ?? "")
+    .join("\n");
+}
+
+test.each([undefined, "self"])("any member can see their own usage (%s)", async (userId) => {
+  const { interaction, settings, getStats, reply } = fixture({ userId });
+  await createStatsHandler(settings, { getStats })(interaction);
+  expect(settings.getGuildSettings).not.toHaveBeenCalled();
+  expect(getStats).toHaveBeenCalledWith("guild", { type: "user", userId: "self" }, "month");
+  const payload = reply.mock.calls[0]?.[0];
+  expect(payload?.flags).toBe(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+  expect(payload?.allowedMentions).toEqual({ parse: [] });
+  expect(text(payload)).toContain("この期間の使用記録はありません。");
+});
+
+test.each([
+  { subcommand: "user", userId: "other" },
+  { subcommand: "server" },
+  { subcommand: "model" },
+  { subcommand: "model", model: "model-a" },
+])("denies access before reading privileged statistics (%j)", async (options) => {
+  const { interaction, settings, getStats, reply } = fixture(options);
+  await createStatsHandler(settings, { getStats })(interaction);
+  expect(getStats).not.toHaveBeenCalled();
+  expect(text(reply.mock.calls[0]?.[0])).toContain("閲覧には「サーバーの管理」権限");
+});
+
+test.each([{ adminRole: true }, { manageGuild: true }])(
+  "allows another member's statistics with guild settings authorization (%j)",
+  async (permission) => {
+    const { interaction, settings, getStats, reply } = fixture({ userId: "other", ...permission });
+    await createStatsHandler(settings, { getStats })(interaction);
+    expect(getStats).toHaveBeenCalledWith("guild", { type: "user", userId: "other" }, "month");
+    expect(reply.mock.calls[0]?.[0]?.flags).toBe(
+      MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+    );
+  },
+);
+
+test("registers all three scopes with the available periods", () => {
+  const definition = commandDefinitions.find((command) => command.name === "stats")?.toJSON();
+  expect(definition?.options?.map((option) => option.name)).toEqual(["user", "server", "model"]);
+  for (const subcommand of definition?.options ?? []) {
+    expect(subcommand).toMatchObject({
+      options: expect.arrayContaining([
+        expect.objectContaining({
+          name: "period",
+          choices: ["today", "week", "month", "all"].map((value) =>
+            expect.objectContaining({ value }),
+          ),
+        }),
+      ]),
+    });
+  }
+});
+
+test("keeps all model rows when the private comparison spans messages", async () => {
+  const { interaction, settings, getStats, reply, followUp } = fixture({
+    subcommand: "model",
+    manageGuild: true,
+  });
+  const totals = {
+    ...EMPTY_STATS.totals,
+    requests: 1,
+    stopped: 1,
+    unknownCost: 1,
+  };
+  const models = Array.from({ length: 50 }, (_, index) => ({
+    ...totals,
+    model: `provider/model-${index}`,
+  }));
+  getStats.mockReturnValueOnce({ ...EMPTY_STATS, totals, models });
+  await createStatsHandler(settings, { getStats })(interaction);
+  const replies = [...reply.mock.calls, ...followUp.mock.calls].map(([payload]) => payload);
+  expect(replies.length).toBeGreaterThan(1);
+  const combined = replies.map((payload) => text(payload)).join("\n");
+  expect(combined.match(/### provider\/model-\d+/g)).toHaveLength(50);
+  expect(combined).toContain("停止・失敗 1 件の使用量は含みません。");
+  for (const payload of replies) {
+    expect(payload.flags).toBe(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+  }
+});

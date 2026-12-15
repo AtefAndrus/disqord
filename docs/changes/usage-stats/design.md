@@ -1,6 +1,6 @@
 ---
 title: "使用統計"
-status: planned
+status: implemented
 priority: low
 summary: "サーバー/ユーザー/モデル別の使用量とコストを記録し /stats で表示する"
 ---
@@ -134,12 +134,13 @@ period: today | week | month | all（既定: month）
 
 ## Tasks
 
-- [ ] `usage_logs` テーブル追加
-- [ ] `usageRepository` 実装
-- [ ] `chatService.generateChatResponse` に記録を追加（完了・停止・エラーの 3 経路）
-- [ ] `statsService` 実装（不完全な行を合計から除く）
-- [ ] `/stats` コマンド実装（server / user / model、認可の判定を含む）
-- [ ] テスト追加（停止時の `usage_complete = 0`、不明なコストの NULL 保存と集計での除外、他メンバーの統計の認可）
+- [x] `usage_logs` テーブル追加
+- [x] `usageRepository` 実装
+- [x] `chatService.generateChatResponse` に記録を追加（完了・停止・エラーの 3 経路）
+- [x] `chatService.generateScheduledResponse` に記録を追加
+- [x] `statsService` 実装（不完全な行を合計から除く）
+- [x] `/stats` コマンド実装（server / user / model、認可の判定を含む）
+- [x] テスト追加（停止時の `usage_complete = 0`、不明なコストの NULL 保存と集計での除外、他メンバーの統計の認可）
 - [ ] `docs/changes/usage-stats/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks

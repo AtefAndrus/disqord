@@ -84,22 +84,32 @@ type LoopOwnedRequestField = (typeof LOOP_OWNED_REQUEST_FIELDS)[number];
  */
 export type ToolLoopRequestFields = Omit<ChatCompletionRequest, LoopOwnedRequestField>;
 
-export type ToolLoopResult =
+export type ToolLoopOutcome = {
+  history: ChatMessage[];
+  usage?: AggregatedUsage;
+  model?: string;
+} & (
   | {
       status: "final";
       text: string;
       finishReason: "stop" | "length" | "content_filter";
-      history: ChatMessage[];
-      usage?: AggregatedUsage;
-      model?: string;
       provider?: string;
       webSearch?: WebSearchTrace;
       reasoningText?: ReasoningDisplayText;
       /** Set by the chat service when it answered again without web search after the search failed. */
       webSearchSkipped?: true;
     }
-  | { status: "cancelled"; history: ChatMessage[]; usage?: AggregatedUsage }
-  | { status: "error"; error: unknown; history: ChatMessage[]; usage?: AggregatedUsage };
+  | { status: "cancelled" }
+  | { status: "error"; error: unknown }
+);
+
+interface ToolLoopAccounting {
+  turnCount: number;
+  costReportedTurnCount: number;
+  model?: string;
+}
+
+export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
 
 export interface IToolLoopParams {
   llmClient: ILLMClient;
@@ -371,7 +381,7 @@ async function abortToErrorOrCancelled(
   history: ChatMessage[],
   usage: AggregatedUsage | undefined,
   error: unknown,
-): Promise<ToolLoopResult> {
+): Promise<ToolLoopOutcome> {
   await decideAbort(updater, reason, requestSignal, updaterCallMs);
   if (requestSignal?.aborted) {
     return { status: "cancelled", history, usage };
@@ -397,8 +407,8 @@ async function commitFinalOrCancelled(
   updaterCallMs: number,
   history: ChatMessage[],
   usage: AggregatedUsage | undefined,
-  finalResult: Extract<ToolLoopResult, { status: "final" }>,
-): Promise<ToolLoopResult> {
+  finalResult: Extract<ToolLoopOutcome, { status: "final" }>,
+): Promise<ToolLoopOutcome> {
   await decideCommit(updater, "final", requestSignal, updaterCallMs);
   if (requestSignal?.aborted) {
     return { status: "cancelled", history, usage };
@@ -1072,6 +1082,14 @@ async function dispatchCalls(
  * this implements.
  */
 export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResult> {
+  const accounting: ToolLoopAccounting = { turnCount: 0, costReportedTurnCount: 0 };
+  return { ...(await runTurns(params, accounting)), ...accounting };
+}
+
+async function runTurns(
+  params: IToolLoopParams,
+  accounting: ToolLoopAccounting,
+): Promise<ToolLoopOutcome> {
   const {
     llmClient,
     model,
@@ -1169,7 +1187,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
   // design requires the loop's own result to reflect whatever was observed
   // across the whole tool-calling conversation, not just whichever turn
   // happened to finish last.
-  let lastObservedModel: string | undefined;
   let lastObservedProvider: string | undefined;
   // Every turn's server-side searches, in order, for the final result only:
   // a cancelled or failed reply shows no search results.
@@ -1236,6 +1253,13 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
         return invokeUpdater(() => updater.stageContent(full), requestSignal, updaterCallMs);
       },
     });
+    const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
+    aggregatedUsage = addUsage(aggregatedUsage, turnUsage);
+    accounting.turnCount++;
+    if (Number.isFinite(turnUsage?.cost)) accounting.costReportedTurnCount++;
+    if (turnResult.kind === "completed" && turnResult.final.model !== undefined) {
+      accounting.model = turnResult.final.model;
+    }
 
     // `runTurn()`'s own cleanup (`boundedIteratorReturn`, bounded by
     // `ITERATOR_CLEANUP_TIMEOUT_MS`) runs in its `finally` after a terminal
@@ -1250,35 +1274,16 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     // defense in depth — `abortTurn()` is idempotent for the loop's "decide
     // the turn's outcome exactly once" contract.
     if (requestSignal?.aborted) {
-      // `turnResult` is already `kind:"completed"` here whenever the cancel
-      // landed during cleanup (as opposed to mid-stream), and its `final.usage`
-      // was never folded into `aggregatedUsage` — that fold normally happens a
-      // few lines below, which this early return skips. Without this, a turn
-      // whose terminal chunk (with usage) was fully received still reports
-      // `cancelled` with only the *previous* turns' usage (or `undefined` on
-      // turn 1), silently dropping the very usage this turn already paid for.
-      if (turnResult.kind === "completed") {
-        aggregatedUsage = addUsage(aggregatedUsage, turnResult.final.usage);
-      } else {
-        // Same rationale as the `completed` branch above, for a cancel
-        // observed during cleanup on any other turn outcome: `turnResult.usage`
-        // is whatever usage this turn's heartbeat(s) already observed (see the
-        // `TurnOutcome` doc comment) and must not be dropped just because the
-        // terminal chunk itself was never reached.
-        aggregatedUsage = addUsage(aggregatedUsage, turnResult.usage);
-      }
       await decideAbort(updater, "request cancelled", requestSignal, updaterCallMs);
       return { status: "cancelled", history, usage: aggregatedUsage };
     }
 
     if (turnResult.kind === "cancelled") {
-      aggregatedUsage = addUsage(aggregatedUsage, turnResult.usage);
       await decideAbort(updater, "request cancelled", requestSignal, updaterCallMs);
       return { status: "cancelled", history, usage: aggregatedUsage };
     }
 
     if (turnResult.kind === "timeout") {
-      aggregatedUsage = addUsage(aggregatedUsage, turnResult.usage);
       return await abortToErrorOrCancelled(
         updater,
         "stream timed out",
@@ -1291,7 +1296,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     }
 
     if (turnResult.kind === "guard-violation") {
-      aggregatedUsage = addUsage(aggregatedUsage, turnResult.usage);
       return await abortToErrorOrCancelled(
         updater,
         turnResult.message,
@@ -1304,7 +1308,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     }
 
     if (turnResult.kind === "transport-error") {
-      aggregatedUsage = addUsage(aggregatedUsage, turnResult.usage);
       // Only a rejection after tool results were appended is recovered: the
       // first request has nothing the loop added, and a second overflow means
       // dropping the results was not enough. The tools' own state for the
@@ -1363,14 +1366,12 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
     const { final, content, calls, reasoningItems } = turnResult;
     reasoningTurns.push(reasoningItems);
     const reasoningText = buildReasoningDisplayText(reasoningTurns);
-    aggregatedUsage = addUsage(aggregatedUsage, final.usage);
     if (final.webSearch) {
       webSearch = {
         calls: [...(webSearch?.calls ?? []), ...final.webSearch.calls],
         results: [...(webSearch?.results ?? []), ...final.webSearch.results],
       };
     }
-    if (final.model !== undefined) lastObservedModel = final.model;
     if (final.provider !== undefined) lastObservedProvider = final.provider;
     const hasToolFragments = calls.size > 0;
     const finishReason = final.finishReason;
@@ -1441,7 +1442,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
               finishReason: "stop",
               history,
               usage: aggregatedUsage,
-              model: lastObservedModel,
               provider: lastObservedProvider,
               ...(webSearch && { webSearch }),
               ...(reasoningText !== undefined && { reasoningText }),
@@ -1552,7 +1552,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
           finishReason: "stop",
           history,
           usage: aggregatedUsage,
-          model: lastObservedModel,
           provider: lastObservedProvider,
           ...(webSearch && { webSearch }),
           ...(reasoningText !== undefined && { reasoningText }),
@@ -1601,7 +1600,6 @@ export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResu
           finishReason,
           history,
           usage: aggregatedUsage,
-          model: lastObservedModel,
           provider: lastObservedProvider,
           ...(webSearch && { webSearch }),
           ...(reasoningText !== undefined && { reasoningText }),
