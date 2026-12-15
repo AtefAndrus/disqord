@@ -1,6 +1,6 @@
 ---
 title: "定期実行の結論だけの投稿、[SILENT] 判定、実行ログ"
-status: planned
+status: implemented
 priority: high
 summary: "定期実行では検索の前置きを除いた結論だけを投稿し、前置きの後に [SILENT] を書いた回を投稿せず、成功と失敗をジョブ ID 付きでログに残す"
 ---
@@ -49,7 +49,7 @@ summary: "定期実行では検索の前置きを除いた結論だけを投稿�
 | 結論だけを書かせる指示 | 定期実行の system メッセージに「作業の経過を書かず、結論だけを書くこと」を足す | 最後の検索の後に「検索結果を確認しました」と書く場合は、出力の並びでは除けない。指示はこの残りを減らすためのもので、前置きを除く主な手段は上の切り方である |
 | 黙る回の判定 | 本文から末尾の空白を除いた最後が `[SILENT]` なら黙る | 指示は「伝えることが無ければ `[SILENT]` だけ」なので、`[SILENT]` を書いた時点でモデルは伝えることが無いと判断している。本番の 16 回はすべて最後が `[SILENT]` だった。本文のどこかに含まれていれば黙る案は採らない。報告の途中で指示を説明するような文（「該当が無ければ [SILENT] と書く」）を引用した本文まで黙らせるからである |
 | 最後以外にある `[SILENT]` | 投稿する本文から取り除く | 内容を伝えながら途中に `[SILENT]` を書く本文は、伝える内容があるので投稿する。そのまま投稿すると利用者に内部の記号が見える |
-| 実行ログの形 | `Cron run` を info で 1 行、`jobId`、`guildId`、`channelId`、`scheduled`、`outcome`（`posted`、`silent`、`failed`、`interrupted`）、`model`、`elapsed`、失敗時は `error` と `failCount` を持つ | 投稿の無い回を、黙った回、失敗した回、中断した回に分けられる。返答の失敗は `Failed to generate response` が error で残るので、定期実行の失敗も `failed` を warn で残し、`logs --level warn` で拾えるようにする |
+| 実行ログの形 | `Cron run` を 1 行残し、`jobId`、`guildId`、`channelId`、`scheduled`、`outcome`（`posted`、`silent`、`failed`、`interrupted`）、`model`、`elapsed` を持つ。失敗だけを warn で記録し、`error`（原因の識別子、`http:<ステータス>`、`discord:<エラーコード>`、またはエラーの種類）と `failCount` を付ける | 投稿の無い回を、黙った回、失敗した回、中断した回に分けられる。`logs --level warn` で失敗を探せる |
 | 定期実行の Web 検索のログ | 返答の `Web search` と同じ形で、`messageId` の代わりに `jobId` を持つ行を残す | 本番のジョブは 1 回に 5〜9 回検索しているが、今はどの検索語で何を見たかが残らない |
 | 本文や検索結果の文章をログに残すか | 残さない | ログには返答の本文を残さない方針と揃える。結果の本文はチャンネルに投稿されたものを読めばよい |
 
@@ -71,21 +71,24 @@ summary: "定期実行では検索の前置きを除いた結論だけを投稿�
 URL の引用（`url_citation`）は今どおり全 `message` から集める。結論の `message` に付いた引用だけに絞ると、前置きの側に付いた引用を失うからである。
 
 黙る判定は、`text.trimEnd().endsWith("[SILENT]")` とする。
-黙らない本文は、`[SILENT]` をすべて取り除き、取り除いた後に本文が空なら黙る回として扱う。
+投稿する本文は、`[SILENT]` をすべて取り除き、前後の空白を除く。
+マーカーを取り除いた結果、本文が空になった回は投稿しない。
 
 `Cron run` は、`perform` の戻り値が決まる箇所ごとに残す。
-`interrupted` は終了処理や中断で返る場合で、`failed` だけを warn にする。
-`failCount` は `saveFailure` が返した値を書く。
+最初のページを投稿した回は、その後に配信が中断しても `posted` とする。
+投稿前に中断した回は `interrupted` とする。
+`failCount` には `saveFailure` が返した値を書き、カウントを更新しない失敗では `null` とする。
 
 ## Tasks
 
-- [ ] 前置きと結論が、検索の item を挟んだ 2 つの `message` に分かれて返ることを、`meta/muse-ember-1.1:free` に Web 検索付きで前置きを誘う依頼を送って確認する（無料モデルで、検索代は数セント）
-- [ ] 定期実行の投稿を結論の本文だけにし、結論だけを書く指示を足す
-- [ ] 黙る回の判定を末尾一致にし、途中の `[SILENT]` を取り除く
-- [ ] `Cron run` と定期実行の `Web search` をログに残す
-- [ ] `bun run e2e cron` と `bun run e2e cron-search` を通す
+- [x] 前置きと結論が、検索の item を挟んだ 2 つの `message` に分かれて返ることを、`meta/muse-ember-1.1:free` に Web 検索付きで前置きを誘う依頼を送って確認する（無料モデルで、検索代は数セント）
+- [x] 定期実行の投稿を結論の本文だけにし、結論だけを書く指示を足す
+- [x] 黙る回の判定を末尾一致にし、途中の `[SILENT]` を取り除く
+- [x] `Cron run` と定期実行の `Web search` をログに残す
+- [x] `bun run e2e cron` と `bun run e2e cron-search` を通す
 - [ ] `docs/changes/cron-silent-and-logs/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
 
-- 本番の前置きが、検索の item の前の別の `message` として返っていたかは確認していない。投稿された本文が前置きの文と `[SILENT]` を区切り無しでつないだ形だったことからの推測である。1 つの `message` の中に前置きと結論が並ぶモデルでは、出力の並びでは除けず、結論だけを書く指示に頼ることになる。Tasks の最初の項目で確認する
+2026-12-15 に `meta/muse-ember-1.1:free` へ Web 検索付きで前置きを誘う依頼を送ったところ、3 回中 3 回とも前置きと結論が `openrouter:web_search` を挟んだ別々の `message` に入り、全 `message` を使うと両者が区切りなしで連結された。
+前置きと結論が 1 つの `message` に並ぶモデルでは、結論だけを書く指示に頼る。

@@ -7,10 +7,11 @@ import {
   ApiKeyUnreadableError,
   AppError,
   BadRequestError,
+  CronRunError,
   WebSearchFailedError,
 } from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
-import { type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
+import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
 import type { IToolLoopUpdater, ToolLoopResult } from "../llm/toolLoop";
 import { addUsage, runToolLoop } from "../llm/toolLoop";
 import type {
@@ -41,6 +42,7 @@ import type {
 import { isAutoReplyChannel } from "../utils/autoReplyChannel";
 import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
 import { messageBody } from "../utils/discordMessageNormalizer";
+import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
@@ -249,11 +251,15 @@ export class ChatService implements IChatService {
       const free = await this.modelService.isFreeModelWithFreshData(settings.defaultModel);
       // Two messages so that last_error tells a paid model from a models list that could not be read.
       if (free === false)
-        throw new Error(
+        throw new CronRunError(
+          "paid_model",
           `無料モデル限定のため、有料の既定モデル \`${settings.defaultModel}\` では実行しません。`,
         );
       if (free !== true)
-        throw new Error("無料モデル限定のため、既定モデルの無料状態を確認できません。");
+        throw new CronRunError(
+          "model_price_unknown",
+          "無料モデル限定のため、既定モデルの無料状態を確認できません。",
+        );
     }
     return settings.defaultModel;
   }
@@ -330,6 +336,7 @@ export class ChatService implements IChatService {
         DISCORD_FORMAT_SYSTEM_MESSAGE,
         ...(withSearch ? [buildWebSearchStaticSystemMessage()] : []),
         buildDateTimeSystemMessage(now, withSearch),
+        { role: "system", content: "作業の経過を書かず、結論だけを書くこと。" },
         ...(job.silent
           ? [
               {
@@ -342,7 +349,7 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
     });
-    let response: ChatCompletionResponse;
+    let response: ChatResponse;
     let webSearchSkipped: true | undefined;
     try {
       response = await client.chat(request(search), signal);
@@ -351,8 +358,16 @@ export class ChatService implements IChatService {
       webSearchSkipped = true;
       response = await client.chat(request(false), signal);
     }
+    if (response.webSearch) {
+      logger.info("Web search", {
+        guildId: job.guildId,
+        jobId: job.id,
+        engine: this.webSearchEngine,
+        searches: response.webSearch.calls,
+      });
+    }
     return {
-      text: response.choices[0]?.message.content ?? "",
+      text: response.finalText ?? response.choices[0]?.message.content ?? "",
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),

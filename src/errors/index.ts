@@ -18,6 +18,25 @@ export class AppError extends Error {
   }
 }
 
+export class CronRunError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class MessageChannelError extends AppError {
+  constructor(
+    public readonly reason: "invalid_destination" | "missing_destination_permissions",
+    message: string,
+    userMessage: string,
+  ) {
+    super(message, userMessage);
+  }
+}
+
 export class RateLimitError extends AppError {
   constructor(message: string, retryAfterSeconds?: number) {
     const userMessage =
