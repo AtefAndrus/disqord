@@ -332,7 +332,7 @@ test("BYOK invalid-key scenario requires a user authentication error rather than
     messages: [],
     footers: [],
     isError: true,
-    body: "接続した OpenRouter キーが使えなくなっています。`/connect user` で接続し直してください。",
+    body: "接続した OpenRouter キーが使えなくなっています。`/account` で接続し直してください。",
   };
   expect(scenario.check(reply)).toEqual([]);
   expect(scenario.check({ ...reply, isError: false, body: "こんにちは" }).length).toBeGreaterThan(
@@ -341,7 +341,7 @@ test("BYOK invalid-key scenario requires a user authentication error rather than
   expect(
     scenario.check({
       ...reply,
-      body: "保存した OpenRouter キーを読み取れません。`/connect user` で接続し直してください。",
+      body: "保存した OpenRouter キーを読み取れません。`/account` で接続し直してください。",
     }).length,
   ).toBeGreaterThan(0);
 });

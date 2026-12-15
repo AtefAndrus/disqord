@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import {
   ComponentType,
   type ContainerBuilder,
@@ -9,23 +9,13 @@ import type { InspectInputInteraction } from "../../../../src/bot/events/inspect
 import type { CommandHandlers } from "../../../../src/bot/events/interactionCreate";
 import { createInteractionCreateHandler } from "../../../../src/bot/events/interactionCreate";
 import { SettingsConflictError, SettingsRuleError } from "../../../../src/errors";
-import type { ILLMClient } from "../../../../src/llm/openrouter";
 import type { IApiKeyService } from "../../../../src/services/apiKeyService";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { ISettingsService } from "../../../../src/services/settingsService";
 import { logger } from "../../../../src/utils/logger";
-import {
-  createMockApiKeyService,
-  createMockGuildSettings,
-  createMockSettingsService,
-} from "../../../helpers/mockFactories";
-
-const originalFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
+import { createMockGuildSettings, createMockSettingsService } from "../../../helpers/mockFactories";
 
 interface ButtonInteractionFixture {
   customId: string;
@@ -89,24 +79,19 @@ function createStatusHarness(
   );
   const modelService = {
     isFreeModel: mock(() => Promise.resolve(isFree)),
-    getCacheStatus: mock(() => ({ lastUpdatedAt: null, modelCount: 0 })),
     refreshCache: mock(() => Promise.resolve()),
   } as unknown as IModelService;
-  const llmClient = {
-    getCredits: mock(() => Promise.resolve({ remaining: 1 })),
-  } as unknown as ILLMClient;
   const handler = createInteractionCreateHandler(
     {} as CommandHandlers,
     settingsService,
     modelService,
-    llmClient,
     { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
     "perplexity",
     { countJobs: mock(() => 2) } as unknown as ICronService,
     inspectInput,
     apiKeyService,
   );
-  return { handler, settingsService, modelService, llmClient };
+  return { handler, settingsService, modelService };
 }
 
 function payloadOf(callable: ReturnType<typeof mock>): {
@@ -206,56 +191,30 @@ describe("interactionCreate: 停止ボタン", () => {
     expect(inspect).toHaveBeenCalledWith(interaction);
     expect(modelService.refreshCache).not.toHaveBeenCalled();
   });
-  test("status refresh defers and redraws without changing settings", async () => {
-    const { handler, modelService, settingsService } = createStatusHarness();
-    const interaction = buttonInteraction("status_model_refresh");
-    await handler(interaction as never);
-    expect(interaction.deferUpdate).toHaveBeenCalledTimes(1);
-    expect(modelService.refreshCache).toHaveBeenCalledTimes(1);
-    expectComponentsV2(interaction.editReply);
-    expect(JSON.stringify(interaction.editReply.mock.calls[0]?.[0])).toContain(
-      "定期実行の登録数**\\n2 件",
-    );
-    expect(settingsService.setShowLlmDetails).not.toHaveBeenCalled();
-  });
-  test("status button redraw shows guild key balance without querying default credits", async () => {
-    const keys = createMockApiKeyService();
-    keys.getConnection = mock(() => ({ status: "connected" as const, keyHash: "guild-hash" }));
-    keys.resolveForGuild = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
-    const fetch = mock(async (_input: unknown, init?: RequestInit) => {
-      expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
-        "Bearer guild-fixture",
-      );
-      return Response.json({ data: { limit_remaining: 23.75 } });
-    });
-    globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
-    const { handler, llmClient } = createStatusHarness("free/model:free", true, undefined, keys);
-    const interaction = buttonInteraction("status_model_refresh");
-    await handler(interaction as never);
-    const text = responseText(interaction.editReply);
-    expect(text).toContain("サーバーの OpenRouter キー");
-    expect(text).toContain("キーの上限までの残額 $23.75");
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(keys.resolveForGuild).toHaveBeenCalledWith("guild-1");
-    expect(llmClient.getCredits).not.toHaveBeenCalled();
-  });
-  test("old auto-reply list button still returns the list", async () => {
-    const { handler, settingsService } = createStatusHarness();
-    settingsService.getGuildSettings = mock(async () =>
-      createMockGuildSettings({ autoReplyChannels: ["channel"] }),
-    );
-    const interaction = buttonInteraction("status_auto_reply_list");
-    await handler(interaction as never);
-    expect(responseText(interaction.reply)).toContain("<#channel>");
-    expectComponentsV2(interaction.reply);
-  });
+  test.each([
+    ["status_model_refresh", "/model", "モデルの確認と変更"],
+    ["status_auto_reply_list", "「チャンネル」ページ", "設定パネル"],
+  ])(
+    "old %s button redirects privately without redrawing the panel",
+    async (id, guidance, title) => {
+      const { handler, modelService, settingsService } = createStatusHarness();
+      const interaction = buttonInteraction(id);
+      await handler(interaction as never);
+      expectComponentsV2(interaction.reply, true);
+      expect(responseText(interaction.reply)).toContain(guidance);
+      expect(responseText(interaction.reply)).toStartWith(`## ${title}\n`);
+      expect(interaction.deferUpdate).not.toHaveBeenCalled();
+      expect(interaction.editReply).not.toHaveBeenCalled();
+      expect(modelService.refreshCache).not.toHaveBeenCalled();
+      expect(settingsService.getGuildSettings).not.toHaveBeenCalled();
+    },
+  );
   test("停止対象があれば deferUpdate する", async () => {
     const cancelRequest = mock(() => true);
     const handler = createInteractionCreateHandler(
       {} as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelRequest, cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -275,7 +234,6 @@ describe("interactionCreate: 停止ボタン", () => {
       {} as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelRequest, cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -297,7 +255,6 @@ describe("interactionCreate: 停止ボタン", () => {
       {} as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelRequest, cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -318,7 +275,6 @@ describe("interactionCreate: コマンドのエラー表示", () => {
       { config } as unknown as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -353,7 +309,6 @@ describe("interactionCreate: コマンドのエラー表示", () => {
       handlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,

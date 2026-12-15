@@ -50,7 +50,7 @@ temperature などの LLM パラメータや、システムプロンプトを変
 | パラメータ形式 | JSON 文字列（SQLite カラム） | 送信できるパラメータが増えてもスキーマを変えずに済む |
 | パラメータの許可リスト | 本 change が持つ対応表のキー | Models API の `supported_parameters` は Chat Completions の名前を返し、Responses API で送れる名前と一致しない |
 | カスタムプロンプトの置き場所 | Responses の `input` 先頭の system メッセージ | 設計メモ「プロンプトの置き場所と順序」に書く |
-| 編集の入口 | プロンプトとパラメータは [設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「プロンプトとパラメータ」ページと「自分の設定」のパネルで編集する。モデルは `/model set <model> [scope]` で設定する | 自由入力は modal に向き、保存値と実効値と由来を並べて見せられる。モデルは数百件から autocomplete で選ぶ必要があり、選択メニュー（最大 25 件）に収まらないのでスラッシュコマンドに残す |
+| 編集の入口 | プロンプトとパラメータは [設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「プロンプトとパラメータ」ページと「自分の設定」のパネルで編集する。モデルは `/model <model> [scope]` で設定する | 自由入力は modal に向き、保存値と実効値と由来を並べて見せられる。モデルは数百件から autocomplete で選ぶ必要があり、選択メニュー（最大 25 件）に収まらないのでスラッシュコマンドに残す |
 
 ## Design
 
@@ -82,8 +82,10 @@ LLM パラメータだけは JSON のキー単位でマージし、モデル既�
 Guild の `free_models_only` が有効で、User または Channel で解決したモデルが無料でない場合は、そのスコープを飛ばして次のスコープのモデルを使う。
 Guild のモデルも解決時に同じく確かめる。
 `free_models_only` を有効にする時点の確認（`src/services/settingsService.ts` の `assertCanEnableFreeOnly`）はその時点の価格に対するもので、後でモデルが有料に変わると Guild のモデルも制約を満たさなくなる。
-Guild のモデルまで制約を満たさない場合はリクエストを送らず、管理者に `/model set` で無料モデルを選び直すよう促すエラーを返す。
-書き込み時にも、channel や user のモデルを `ModelService.validateModelSelection(model, freeModelsOnly)` で検証する。
+Guild のモデルまで制約を満たさない場合はリクエストを送らず、管理者に `/model <model>` で無料モデルを選び直すよう促すエラーを返す。
+モデルを変更するときは、[コマンド体系の作り直し](../command-redesign/design.md#decisions) と同じく、`ModelService.getFreshModelDetails(model)` で OpenRouter から最新のモデル一覧を取得し、選んだモデルの存在と価格を確認する。
+一覧を取得できなかった場合や一覧が空の場合は、取得できなかったことを伝えて変更を保存しない。
+保存の直前に最新の `free_models_only` と取得した価格を照合し、制約を満たす場合だけ保存する。
 それでも解決時に確かめるのは、上書きを保存した後に `free_models_only` が有効になる場合や、モデルが有料に変わる場合があるからである。
 
 解決結果のモデルは、`ChatService.generateChatResponse` が現在 `settings.defaultModel` を使っているすべての箇所（ツイート展開の画像対応判定、モデル詳細の取得、リクエストの組み立て）と、`messageCreate` のモデル名表示と画像対応判定で使う。
@@ -91,7 +93,8 @@ Guild のモデルまで制約を満たさない場合はリクエストを送�
 
 ### 書き込みの認可
 
-- guild スコープと channel スコープ: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) の共通認可関数 `canManageGuildSettings` で、書き込みのたびに認可する。パネルの「編集」の modal の送信と「上書きを削除」の押下、`/model set` の実行のすべてが対象である。
+- guild スコープと channel スコープ: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) の共通認可関数 `canManageGuildSettings` で、書き込みのたびに認可する。
+  パネルの「編集」の modal の送信、「上書きを削除」の押下、`/model <model>` の実行が対象である。
 - user スコープ: 本人が自分の設定だけを書き換えられる。「自分の設定」のパネルは本人にだけ見える（ephemeral）ので、他のメンバーからは押せない。解決時に Guild 制約が常に勝つので、本人の上書きで Guild の費用方針を迂回することはできない。
 
 ### DB スキーマ変更
@@ -132,7 +135,9 @@ DB は `PRAGMA foreign_keys = ON` で開く（`src/db/index.ts:11`）が、`guil
 - 「プロンプトとパラメータ」ページ（チャンネルに公開）は guild と channel のスコープを扱う。対象のスコープを String Select で選び、channel のときは Channel Select で対象のチャンネルを選ぶ。
 - 項目はモデル、LLM パラメータ、システムプロンプトの 3 つで、それぞれに選んだスコープの保存値、実際に効いている値、その値がどのスコープ由来か（モデル既定値を含む）を表示する。LLM パラメータの由来はキーごとに示す。
 - LLM パラメータとシステムプロンプトは「編集」で modal を開いて書き換える。LLM パラメータは JSON の Text Input とし、送信時に後述の検証を行う。
-- channel と user のスコープでは、3 項目とも「上書きを削除」で選んだスコープの値を NULL に戻して上位を継承させる。guild スコープでは LLM パラメータとシステムプロンプトだけを削除でき、モデルは削除できない（`guild_settings.default_model` は NOT NULL で、解決の最後の段なので継承先が無い）。モデルの設定は `/model set` で行い、パネルでは表示と上書きの削除だけを扱う。
+- channel と user のスコープでは、3 項目とも「上書きを削除」で選んだスコープの値を NULL に戻して上位を継承させる。
+  guild スコープでは LLM パラメータとシステムプロンプトだけを削除でき、モデルは削除できない（`guild_settings.default_model` は NOT NULL で、解決の最後の段なので継承先が無い）。
+  モデルの設定は `/model <model>` で行い、パネルでは表示と上書きの削除を扱う。
 - user スコープは、パネルの「自分の設定」ボタンから開く、本人にだけ見えるパネルで同じ操作を行う。
 - modal の版の比較、下書き、「入力を修正する」による復旧は設定パネルの仕組みをそのまま使う。`channel_settings` と `user_settings` は、`guild_settings.settings_version` と同じ意味の `version` 列を行ごとに持ち、書き換えるたびに 1 増やす。modal はその行の版と比べる。
 
@@ -150,7 +155,7 @@ user スコープの値は `/status` には出さず、本人が「自分の設�
 - 修正: `src/services/modelService.ts` — モデル既定パラメータの取得
 - 修正: `src/services/chatService.ts` — 解決済みのモデル、パラメータ、プロンプトの適用
 - 修正: `src/bot/events/messageCreate.ts` — 解決済みモデルでの表示と画像対応判定
-- 修正: `src/bot/commands/` — `/model set` の scope
+- 修正: `src/bot/commands/` — `/model <model>` の scope
 - 修正: `src/utils/configPanel.ts` / `src/bot/events/configPanelHandler.ts` — 「プロンプトとパラメータ」ページ、「自分の設定」のパネル、編集の modal と上書きの削除
 - 修正: `src/utils/statusMessage.ts` — channel 上書きの表示
 
@@ -194,7 +199,9 @@ Responses API（`POST /api/v1/responses`、`ResponsesRequest`）で送れるパ�
 
 **設定の入口**:
 
-- モデル: `/model set <model> [scope]`。scope は `guild`（既定）/ `channel` / `user` で、`channel` は実行したチャンネルを対象にする
+- モデルは `/model <model> [scope]` で設定する。
+  scope は `guild`（既定）、`channel`、`user` から選べる。
+  `channel` を選ぶと、コマンドを実行したチャンネルが対象になる。
 - LLM パラメータ: 設定パネルの「編集」の modal に JSON で入力する。「上書きを削除」でそのスコープの設定を消して上位を継承させる
 - 解決後の値と、各キーがどのスコープ由来かは、設定パネルの「プロンプトとパラメータ」ページと「自分の設定」のパネルに表示する
 
@@ -239,7 +246,7 @@ OpenRouter が `instructions` と `input` 内の system 項目を、OpenAI 以�
 - [ ] `channel_settings`, `user_settings` テーブル追加と `guild_settings` へのカラム追加
 - [ ] 階層解決と Guild 制約の適用（`SettingsService`）
 - [ ] `ChatService` と `messageCreate` で解決済みモデルを使う
-- [ ] `/model set` の scope 対応と書き込み時の認可
+- [ ] `/model <model>` の scope 対応と書き込み時の認可
 - [ ] モデル既定パラメータの取得と保存（`ModelService`）
 - [ ] パラメータ対応表と検証、リクエストへの適用
 - [ ] 設定パネルの「プロンプトとパラメータ」ページ（スコープと対象チャンネルの選択、保存値と実効値と由来の表示、編集の modal、上書きの削除）

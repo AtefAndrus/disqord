@@ -281,7 +281,7 @@ export interface ILLMClient {
     void
   >;
   listModels(): Promise<string[]>;
-  listModelsWithPricing(): Promise<OpenRouterModel[]>;
+  listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]>;
   getCredits(): Promise<{ remaining: number }>;
   isRateLimited(): boolean;
 }
@@ -1457,15 +1457,17 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     return models.map((model) => model.id);
   }
 
-  async listModelsWithPricing(): Promise<OpenRouterModel[]> {
+  async listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]> {
     const response = await fetch(`${OPENROUTER_BASE_URL}/models`, {
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
       },
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!response.ok) {
       logger.error("Failed to fetch models", { status: response.status });
+      if (options?.throwOnFailure) throw new Error(`Models API returned HTTP ${response.status}`);
       return [];
     }
 
@@ -1616,9 +1618,9 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
         return new AuthenticationError(
           message,
           this.source === "user"
-            ? "接続した OpenRouter キーが使えなくなっています。`/connect user` で接続し直すか、`/disconnect user` で解除してください。"
+            ? "接続した OpenRouter キーが使えなくなっています。`/account` で接続し直すか、接続を解除してください。"
             : this.source === "guild"
-              ? "このサーバーの OpenRouter キーが使えなくなっています。管理者が `/connect guild` で接続し直すか、`/disconnect guild` で解除してください。"
+              ? "このサーバーの OpenRouter キーが使えなくなっています。管理者に `/config` の「管理」ページで接続し直すか、接続を解除するよう頼んでください。"
               : undefined,
         );
 

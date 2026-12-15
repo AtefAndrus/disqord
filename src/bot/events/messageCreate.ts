@@ -34,7 +34,7 @@ import {
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import type { ISettingsService } from "../../services/settingsService";
 import type { ResolvedApiKey } from "../../types";
-import { isAutoReplyChannel } from "../../utils/autoReplyChannel";
+import { getChannelResponseMode } from "../../utils/autoReplyChannel";
 import {
   badgeText,
   buildErrorContainer,
@@ -80,19 +80,6 @@ const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 /** The permission checks behind a reaction take over a second; past this the message gets text instead. */
 const REACTION_TIMEOUT_MS = 10_000;
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
-
-function shouldRespond(
-  message: Message,
-  botId: string,
-  autoReplyChannels: string[],
-  parentChannelId: string | null,
-): { respond: boolean; isMention: boolean } {
-  // discord.js の has() は @everyone と @here にも true を返すため、対象から外す。
-  const isMention = message.mentions.has(botId, { ignoreEveryone: true });
-  const respond =
-    isMention || isAutoReplyChannel(autoReplyChannels, message.channel.id, parentChannelId);
-  return { respond, isMention };
-}
 
 /**
  * finishReason が "stop" 以外（打ち切り/モデレーション）で終わった最終応答に付ける短い注記。
@@ -289,23 +276,11 @@ export function createMessageCreateHandler(
     // Guild設定を取得して応答判定
     const settings = await settingsService.getGuildSettings(message.guild.id);
     const parentChannelId = message.channel.isThread() ? message.channel.parentId : null;
-    if (
-      settings.allowedChannels !== null &&
-      !settings.allowedChannels.includes(message.channel.id) &&
-      (!parentChannelId || !settings.allowedChannels.includes(parentChannelId))
-    ) {
-      return;
-    }
-    const { respond, isMention } = shouldRespond(
-      message,
-      botId,
-      settings.autoReplyChannels,
-      parentChannelId,
-    );
-
-    if (!respond) {
-      return;
-    }
+    const responseMode = getChannelResponseMode(settings, message.channel.id, parentChannelId);
+    if (responseMode === "blocked") return;
+    // discord.js の has() は @everyone と @here にも true を返すため、対象から外す。
+    const isMention = message.mentions.has(botId, { ignoreEveryone: true });
+    if (!isMention && responseMode === "mention-only") return;
 
     const directMention = message.mentions.has(botId, { ignoreEveryone: true, ignoreRoles: true });
     let payer: ResolvedApiKey | null;
@@ -324,7 +299,7 @@ export function createMessageCreateHandler(
       if (directMention)
         await message.reply(
           toComponentsV2ReplyPayload(
-            buildErrorContainer("`/connect user` で OpenRouter アカウントを接続してください。"),
+            buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
           ),
         );
       return;
@@ -410,7 +385,7 @@ export function createMessageCreateHandler(
         const capable = await modelService.isMultimodalCapable(settings.defaultModel, "image");
         if (capable === false) {
           const errorContainer = buildErrorContainer(
-            `現在のモデル \`${settings.defaultModel}\` は画像入力に対応していません。\n\`/disqord model set\` で画像対応モデルに切り替えてください。`,
+            `現在のモデル \`${settings.defaultModel}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
           );
           await message.reply(toComponentsV2ReplyPayload(errorContainer));
