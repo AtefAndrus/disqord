@@ -278,6 +278,63 @@ describe("model command handlers", () => {
   });
 });
 
+describe("model set の権限", () => {
+  function setup(adminRoleId: string | null): {
+    handlers: ReturnType<typeof createCommandHandlers>;
+    settingsService: ReturnType<typeof createMockSettingsService>;
+  } {
+    const llmClient = createMockLLMClient();
+    const settingsService = createMockSettingsService();
+    settingsService.getGuildSettings = mock(() =>
+      Promise.resolve(createMockGuildSettings({ guildId: "guild-1", adminRoleId })),
+    );
+    const handlers = createCommandHandlers(
+      llmClient,
+      settingsService,
+      new ModelService(llmClient),
+      "perplexity",
+      () => 0,
+    );
+    return { handlers, settingsService };
+  }
+
+  function withoutManageGuild(
+    created: ReturnType<typeof createInteraction>,
+    roleIds: string[],
+  ): ReturnType<typeof createInteraction> {
+    Object.assign(created.interaction, {
+      memberPermissions: { has: mock(() => false) },
+      member: { roles: roleIds },
+    });
+    return created;
+  }
+
+  test("サーバーの管理権限も管理ロールも無い人は変更できず、本人だけに断りが返る", async () => {
+    const { handlers, settingsService } = setup("role-admin");
+    const { interaction, reply } = withoutManageGuild(createInteraction("model-1"), ["role-other"]);
+
+    await handlers.modelSet(interaction);
+
+    expect(settingsService.setGuildModel).not.toHaveBeenCalled();
+    const payload = reply.mock.calls[0]?.[0] as { flags: number };
+    expect(payload.flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
+    expect(repliedText(reply)).toContain("<@&role-admin>");
+  });
+
+  test("管理ロールの持ち主はサーバーの管理権限が無くても変更できる", async () => {
+    const { handlers, settingsService } = setup("role-admin");
+    const { interaction } = withoutManageGuild(createInteraction("model-1"), ["role-admin"]);
+
+    await handlers.modelSet(interaction);
+
+    expect(settingsService.setGuildModel).toHaveBeenCalledWith(
+      "guild-1",
+      { model: "model-1", isFree: true },
+      "actor-1",
+    );
+  });
+});
+
 describe("model set と無料モデル限定の競合", () => {
   test("有料モデルの確認中に限定が ON になったら、モデルは保存されず規則違反になる", async () => {
     const db = new Database(":memory:");

@@ -14,6 +14,11 @@ import {
   parseVersion,
   type ReleaseNotes,
 } from "../../services/releaseNotes";
+import {
+  canManageGuildSettings,
+  settingsActorFromInteraction,
+  settingsPermissionDeniedMessage,
+} from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
 import {
   buildErrorContainer,
@@ -111,6 +116,12 @@ export function createCommandHandlers(
 
       const model = interaction.options.getString("model", true);
       const settings = await settingsService.getGuildSettings(interaction.guildId);
+      if (!canManageGuildSettings(settingsActorFromInteraction(interaction), settings)) {
+        await interaction.reply(
+          errorNotice(settingsPermissionDeniedMessage(settings), "モデル設定エラー", true),
+        );
+        return;
+      }
 
       const validation = await modelService.validateModelSelection(model, settings.freeModelsOnly);
       if (!validation.valid) {
