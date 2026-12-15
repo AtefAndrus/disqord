@@ -9,7 +9,9 @@
 <!-- AUTO:PROGRESS:START -->
 | 機能 | 優先度 | ステータス | 概要 |
 | ---- | ------ | ---------- | ---- |
+| [定期実行の \[SILENT\] 判定と実行ログ](changes/cron-silent-and-logs/design.md) | 高 | planned | 前置きの後に \[SILENT\] を書いた定期実行の結果を投稿せず、定期実行の成功と失敗をジョブ ID 付きでログに残す |
 | [OAuth BYOK（ユーザー別 OpenRouter キー）](changes/oauth-byok/design.md) | 高 | in-progress | OAuth PKCE によるユーザー別 OpenRouter API キー（BYOK） |
+| [自動応答の返答判定の再調整](changes/reply-gate-retuning/design.md) | 高 | investigating | v1.16.0 の調整後も残る、人どうしの会話への割り込みと、調べれば答えの出る疑問の取りこぼしを、判定の問いの基準で直す |
 | [ChatGPT プランでの応答](changes/chatgpt-plan-provider/design.md) | 中 | investigating | ホスティング者本人の発言に、Sign in with ChatGPT で接続した本人の ChatGPT プランで答え、OpenRouter の従量課金を減らす |
 | [コード実行（OpenRouter shell server tool）](changes/code-execution/design.md) | 中 | investigating | OpenRouter の shell server tool による hosted サンドボックスでのコード実行と、その結果の Discord 表示 |
 | [会話の区切り](changes/conversation-boundary/design.md) | 中 | planned | チャンネルに区切りを置き、以後の応答にそれより前の会話を自動では渡さず、モデルには区切りの存在を助言として示して必要なときだけ遡らせる |
@@ -18,8 +20,11 @@
 | [画像生成](changes/image-generation/design.md) | 中 | investigating | OpenRouter で画像を生成し、生成画像と生成ファイルを Discord の MediaGallery / File で表示する |
 | [数式を画像で表示する](changes/math-rendering/design.md) | 中 | investigating | 返答の別行立ての数式を PNG にして本文の該当位置に差し込み、文中の数式はコードの表記にする |
 | [メッセージの解説（コンテキストメニュー）](changes/message-explain/design.md) | 中 | planned | メッセージの右クリックメニュー「アプリ → 解説する」で、そのメッセージの専門用語や背景を本人にだけ見える返信で解説する |
+| [サーバー内のメッセージ検索ツール](changes/message-search-tool/design.md) | 中 | investigating | Discord の Search Guild Messages をクライアントツールにし、会話の窓より前やほかのチャンネルの発言を、依頼した人が読める範囲で探せるようにする |
+| [返答への不満の記録と本番の監査](changes/quality-feedback/design.md) | 中 | investigating | 利用者が返答への不満を伝える手段と、運営者が返答とその前後の会話を DisQord 自身で監査する手段を、扱う発言の範囲と保存の有無を決めてから作る |
 | [リアクションだけで応える返答](changes/reaction-only-reply/design.md) | 中 | in-progress | 礼や相づちのように答えを求めていない発言に、bot が本文を書かずリアクションだけで応えられるようにする |
 | [設定階層化 + LLMパラメータ + カスタムプロンプト](changes/settings-hierarchy/design.md) | 中 | investigating | guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト |
+| [返答に出る \[current\] を発言へのリンクにする](changes/current-ref-link/design.md) | 低 | planned | モデルが返答に書いた \[current\] を、\[m<N>\] と同じく今回の発言へのリンクに書き換える |
 | [会話の分岐 (fork)](changes/fork/design.md) | 低 | investigating | 指定した発言からスレッドを作り、そのスレッドの会話が親チャンネルの発言以前まで遡って読めるようにする |
 | [サーバーツール付きの返答の LLM 入力を見る](changes/llm-input-server-tools/design.md) | 低 | investigating | Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない。見られるようにする方法を決める |
 | [ストリーミング中の分割表示の改善](changes/streaming-split-ux/design.md) | 低 | planned | 複数メッセージに分かれる返信で、数文字だけのメッセージが現れたり文章が移動して見えたりする表示を直す |
