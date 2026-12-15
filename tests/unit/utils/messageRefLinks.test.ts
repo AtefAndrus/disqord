@@ -3,6 +3,7 @@ import type { ConversationToolContext, MessageRefTarget } from "../../../src/llm
 import {
   createMessageRefResolver,
   linkMessageRefs,
+  linkMessageRefsWithPositions,
   type MessageRefLink,
 } from "../../../src/utils/messageRefLinks";
 
@@ -13,6 +14,18 @@ const resolve = (ref: string): MessageRefLink | undefined =>
   ref === "m12" ? { name: "Alice", label: "Alice の発言", url } : undefined;
 
 describe("linkMessageRefs", () => {
+  test("tracks the source intervals of adjacent links across code fences", () => {
+    const prefix = "[m12]\r\n```\r\n[m12]\r\n```\r\n";
+    const source = `${prefix}[m12][m12] Alice`;
+    const result = linkMessageRefsWithPositions(source, resolve);
+    expect(result.text).toBe(linkMessageRefs(source, resolve));
+    expect(result.replacements).toEqual([
+      { start: 0, end: 5, outputLength: linked.length },
+      { start: prefix.length, end: prefix.length + 5, outputLength: unnamed.length },
+      { start: prefix.length + 5, end: prefix.length + 10, outputLength: unnamed.length + 1 },
+    ]);
+  });
+
   test("links known bracketed refs, leaving bare, unknown, and incomplete refs alone", () => {
     expect(linkMessageRefs("[m12] m12 m3.medium [m13] [m1", resolve)).toBe(
       `${linked} m12 m3.medium [m13] [m1`,

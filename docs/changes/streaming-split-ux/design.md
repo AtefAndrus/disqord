@@ -1,6 +1,6 @@
 ---
 title: "ストリーミング中の分割表示の改善"
-status: planned
+status: implemented
 priority: low
 summary: "複数メッセージに分かれる返信で、数文字だけのメッセージが現れたり文章が移動して見えたりする表示を直す"
 ---
@@ -70,7 +70,7 @@ updater は、固定したページの配列（各ページの本文、全文の
 
 ## Tasks
 
-- [ ] 実装とユニットテスト
+- [x] 実装とユニットテスト
 - [ ] `bun run preview` と `bun run e2e long` で見た目と分割結果を確認する
 - [ ] `docs/changes/streaming-split-ux/` 削除（リリース完了時、git 履歴がアーカイブ）
 

@@ -1,7 +1,22 @@
 import { afterEach, describe, expect, mock, setSystemTime, test } from "bun:test";
-import type { Message } from "discord.js";
+import {
+  type APIContainerComponent,
+  ComponentType,
+  ContainerBuilder,
+  type Message,
+  type MessageCreateOptions,
+  type MessageEditOptions,
+} from "discord.js";
 import { DiscordStreamingUpdater } from "../../../../src/bot/events/streamingUpdater";
-import { linkMessageRefs } from "../../../../src/utils/messageRefLinks";
+import {
+  badgeText,
+  MAX_TOTAL_CHARS_PER_MESSAGE,
+  STREAMING_LABEL,
+} from "../../../../src/utils/chatContainerBuilder";
+import {
+  type LinkedMessageText,
+  linkMessageRefsWithPositions,
+} from "../../../../src/utils/messageRefLinks";
 
 /** 手動で resolve タイミングを制御できる Promise。 */
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -11,6 +26,118 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   });
   return { promise, resolve };
 }
+
+function componentsOf(
+  payload: MessageCreateOptions | MessageEditOptions,
+): APIContainerComponent["components"] {
+  const container = payload.components?.[0];
+  if (!(container instanceof ContainerBuilder)) throw new Error("expected a ContainerBuilder");
+  return container.toJSON().components;
+}
+
+describe("DiscordStreamingUpdater — page boundaries", () => {
+  afterEach(() => setSystemTime());
+
+  const pageSize = MAX_TOTAL_CHARS_PER_MESSAGE - badgeText("Model").length - STREAMING_LABEL.length;
+
+  test("waits for 200 overflow characters and preserves the previous page when moving the stop button", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const edit = mock(async (_payload: MessageEditOptions) => {});
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextEdit = mock(async (_payload: MessageEditOptions) => {});
+    const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const firstBody = `${"a".repeat(3700)}\n`;
+    const overflow = "b".repeat(199);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(firstBody + overflow);
+    const before = componentsOf(edit.mock.calls[0][0]);
+    expect(before[1]).toMatchObject({ type: ComponentType.TextDisplay, content: firstBody });
+    expect(before.at(-1)?.type).toBe(ComponentType.Section);
+    expect(send).not.toHaveBeenCalled();
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${firstBody}${overflow}c`);
+    expect(send).toHaveBeenCalledTimes(1);
+    const previousPage = componentsOf(edit.mock.calls[1][0]);
+    expect(previousPage).toEqual(before.slice(0, 2));
+    const newPage = componentsOf(send.mock.calls[0][0]);
+    expect(newPage[0]).toMatchObject({ type: ComponentType.TextDisplay, content: `${overflow}c` });
+    expect(newPage.at(-1)?.type).toBe(ComponentType.Section);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${firstBody}${overflow}cd`);
+    expect(edit).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(nextEdit.mock.calls[0][0])[0]).toMatchObject({
+      type: ComponentType.TextDisplay,
+      content: `${overflow}cd`,
+    });
+  });
+
+  test("excludes a closing fence consumed at the boundary from the next page's character count", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const initialMessage = { id: "bot-1", edit: mock(async () => {}) } as unknown as Message;
+    const nextMessage = { id: "bot-2" } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const open = "```ts\n";
+    const code = "x".repeat(pageSize - open.length - 4);
+    const text = `${open}${code}\n\`\`\`\n${"y".repeat(198)}`;
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(text);
+    expect(send).not.toHaveBeenCalled();
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${text}z`);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(send.mock.calls[0][0])[0]).toMatchObject({
+      type: ComponentType.TextDisplay,
+      content: `\n${"y".repeat(198)}z`,
+    });
+  });
+
+  test("restores the stop button on the newest page when a later send fails in the same update", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const edit = mock(async () => {});
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextEdit = mock(async (_payload: MessageEditOptions) => {});
+    const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
+    const lastMessage = { id: "bot-3" } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => lastMessage)
+      .mockResolvedValueOnce(nextMessage)
+      .mockRejectedValueOnce(new Error("third page failed"));
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const secondBody = "b".repeat(pageSize);
+    const text = "a".repeat(pageSize) + secondBody + "c".repeat(200);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(text);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(updater.messages).toEqual([initialMessage, nextMessage]);
+    const restored = componentsOf(nextEdit.mock.calls[0][0]);
+    expect(restored[0]).toMatchObject({ type: ComponentType.TextDisplay, content: secondBody });
+    expect(restored.at(-1)?.type).toBe(ComponentType.Section);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${text}d`);
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(updater.messages).toEqual([initialMessage, nextMessage, lastMessage]);
+    const thirdPage = componentsOf(send.mock.calls[2][0]);
+    expect(thirdPage[0]).toMatchObject({
+      type: ComponentType.TextDisplay,
+      content: `${"c".repeat(200)}d`,
+    });
+    expect(thirdPage.at(-1)?.type).toBe(ComponentType.Section);
+  });
+});
 
 describe("DiscordStreamingUpdater — markFinalized", () => {
   test("transforms full streaming text before splitting, including a ref completed in a later update", async () => {
@@ -22,8 +149,8 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
     );
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
     const link = "[Alice の発言](https://discord.com/channels/guild/channel/message)";
-    const transform = (text: string): string =>
-      linkMessageRefs(text, (ref) =>
+    const transform = (text: string): LinkedMessageText =>
+      linkMessageRefsWithPositions(text, (ref) =>
         ref === "m12"
           ? {
               name: "Alice",

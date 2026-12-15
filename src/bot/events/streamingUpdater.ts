@@ -4,18 +4,29 @@ import type { ToolRenderPayload } from "../../llm/tools/registry";
 import {
   badgeText,
   buildStreamingContainer,
+  type MessageSourcePosition,
+  type MessageSplitPosition,
   measureTextBudget,
+  prepareStreamingText,
   STREAMING_LABEL,
-  splitTextIntoMessages,
+  splitPreparedTextIntoMessages,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
 } from "../../utils/chatContainerBuilder";
 import { logger } from "../../utils/logger";
+import type { LinkedMessageText } from "../../utils/messageRefLinks";
 
 export type DeleteOwnMessage = (message: Message) => Promise<void>;
 export type OnBotMessageSent = (message: Message) => Promise<void>;
 
 const STREAM_UPDATE_INTERVAL = 2000; // 2秒
+const STREAM_NEXT_PAGE_MIN_CHARS = 200;
+
+interface FixedStreamingPage {
+  text: string;
+  end: MessageSourcePosition;
+  fence: MessageSplitPosition["fence"];
+}
 
 /**
  * message の Section（停止ボタン）を isLast: true で再 edit し、復元を試みる。
@@ -60,9 +71,7 @@ async function restoreStreamingSection(
  * 長文の場合は複数メッセージに分割し、停止ボタン（Section）は最新メッセージのみに配置する。
  * edit/send の失敗（429 等）は throw させず、当該サイクルの残り処理を break で打ち切って次サイクルへ
  * 委ねる（discord.js 内蔵の rate limit queue に基本委ねる）。失敗した message より後ろを触らずに
- * 打ち切ることで「停止ボタンは常に高々 1 個」の不変条件を守る（例: message[0] の Section 除去 edit が
- * 失敗した状態で message[1] の send だけ成功すると停止ボタンが 2 個になってしまう）。次サイクルで全
- * message が再 edit されるため自己修復する。
+ * 打ち切ることで「停止ボタンは常に高々 1 個」の不変条件を守る。
  *
  * message 増加遷移（1→2 等）では、旧末尾 message から Section を先に外してから新 message を send する
  * ため、その send が失敗すると停止ボタンがどこにも無い状態になり、次 chunk 到着まで（ストールすれば
@@ -80,14 +89,12 @@ async function restoreStreamingSection(
  * その場合は botMessages に加えず（最終描画側の管理対象にしない）、停止ボタン付きメッセージが
  * 残置されないよう best-effort で削除する。
  *
- * 戻り値は `fullText` を実際に描画し終えたかどうかを表す（呼び出し元が「描画済み」を判定する材料に
- * するため）。途中の edit/send が失敗して break した場合や、finalized/送信後 finalized 検知で
- * 早期 return した場合は `false` を返す（一部の message だけ成功した部分的成功も安全側で `false`
- * 扱いにする）。全 chunk の edit/send が完了しきった場合のみ `true` を返す。
+ * 今回表示するページをすべて送信・編集できたときだけ `true` を返す。
  */
 async function updateStreamingMessages(
   botMessages: Message[],
-  fullText: string,
+  fixedPages: FixedStreamingPage[],
+  fullText: LinkedMessageText,
   modelName: string,
   color: number,
   originalMessage: Message,
@@ -97,24 +104,31 @@ async function updateStreamingMessages(
 ): Promise<boolean> {
   if (isFinalized()) return false;
 
-  const chunks = splitTextIntoMessages(
-    fullText,
+  const prepared = prepareStreamingText(fullText);
+  const lastFixed = fixedPages.at(-1);
+  const pages = splitPreparedTextIntoMessages(
+    prepared.text,
     measureTextBudget(badgeText(modelName)),
     measureTextBudget(STREAMING_LABEL),
+    lastFixed
+      ? { offset: prepared.preparedOffset(lastFixed.end), fence: lastFixed.fence }
+      : undefined,
   );
 
-  // 前サイクルまで Section（停止ボタン）を保持していた message の index
-  const oldLastIndex = botMessages.length - 1;
+  const firstIndex = fixedPages.length;
+  let remainingChars = pages.reduce((total, page) => total + page.rawChars, 0);
   // 旧末尾以降で Section を失ったまま留まっている最新の message index（未発生なら null）
   let sectionLostAtIndex: number | null = null;
 
-  for (let i = 0; i < chunks.length; i++) {
+  for (const [offset, page] of pages.entries()) {
     if (isFinalized()) return false;
 
+    const i = firstIndex + offset;
     const isFirst = i === 0;
-    const isLast = i === chunks.length - 1;
+    remainingChars -= page.rawChars;
+    const isLast = offset === pages.length - 1 || remainingChars < STREAM_NEXT_PAGE_MIN_CHARS;
     const container = buildStreamingContainer({
-      text: chunks[i],
+      text: page.text,
       modelName,
       color,
       isFirst,
@@ -126,6 +140,7 @@ async function updateStreamingMessages(
       if (i < botMessages.length) {
         await botMessages[i].edit(toComponentsV2EditPayload(container));
         if (isFinalized()) return false;
+        sectionLostAtIndex = isLast ? null : i;
       } else if ("send" in originalMessage.channel) {
         const newMessage = await originalMessage.channel.send(toComponentsV2Payload(container));
         if (isFinalized()) {
@@ -143,11 +158,14 @@ async function updateStreamingMessages(
           return false;
         }
         botMessages.push(newMessage);
-        await onBotMessageSent(newMessage);
-      }
-
-      if (i >= oldLastIndex) {
+        const previous = pages[offset - 1];
+        fixedPages.push({
+          text: previous.text,
+          end: prepared.sourcePosition(previous.end.offset),
+          fence: previous.end.fence,
+        });
         sectionLostAtIndex = isLast ? null : i;
+        await onBotMessageSent(newMessage);
       }
     } catch (error) {
       logger.warn("Failed to update streaming message, aborting this cycle to retry next cycle", {
@@ -162,7 +180,7 @@ async function updateStreamingMessages(
       ) {
         await restoreStreamingSection(
           botMessages[sectionLostAtIndex],
-          chunks[sectionLostAtIndex],
+          pages[sectionLostAtIndex - firstIndex].text,
           sectionLostAtIndex === 0,
           modelName,
           color,
@@ -174,6 +192,7 @@ async function updateStreamingMessages(
       // 失敗した）、`fullText` 全体は描画し終えていないため安全側で false を返す。
       return false;
     }
+    if (isLast) return true;
   }
   return true;
 }
@@ -225,6 +244,7 @@ async function updateStreamingMessages(
 export class DiscordStreamingUpdater implements IToolLoopUpdater {
   private readonly startTime = Date.now();
   private readonly botMessages: Message[];
+  private readonly fixedPages: FixedStreamingPage[] = [];
   private committedText = "";
   private currentTurnText = "";
   private lastUpdate = Date.now();
@@ -243,7 +263,7 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
       await message.delete();
     },
     private readonly onBotMessageSent: OnBotMessageSent = async () => {},
-    private readonly transformText?: (text: string) => string,
+    private readonly transformText?: (text: string) => LinkedMessageText,
   ) {
     this.botMessages = [initialBotMessage];
   }
@@ -325,7 +345,8 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
       try {
         const rendered = await updateStreamingMessages(
           this.botMessages,
-          this.transformText ? this.transformText(snapshotText) : snapshotText,
+          this.fixedPages,
+          this.transformText?.(snapshotText) ?? { text: snapshotText, replacements: [] },
           this.modelName,
           this.color,
           this.originalMessage,
