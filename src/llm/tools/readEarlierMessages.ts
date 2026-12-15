@@ -14,7 +14,8 @@ interface ReadEarlierArguments {
 export class ReadEarlierMessagesTool implements IClientTool<ReadEarlierArguments> {
   readonly name = "read_earlier_messages";
   readonly description =
-    "Read eligible messages older than the quoted conversation window, newest first, returned oldest first. " +
+    "Read eligible messages older than the quoted conversation window, newest first, returned oldest first, " +
+    "except that a bot reply, poll, or poll result belonging to an earlier request follows that request; use each item's time for the actual order. " +
     "Call again to go further back. has_more tells whether older history remains. " +
     "stop_reason explains an early stop: fetch_deadline (call again to continue), " +
     "rest_budget_exhausted or result_budget_exhausted (no more history can be read in this response), " +
