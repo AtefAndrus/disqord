@@ -70,6 +70,7 @@ export function createCommandHandlers(
 - \`/release-note [version]\` - リリースノート（変更点）を表示
 - \`/config\` - 設定パネルを開く
 - \`/cron\` - 定期実行のパネルを開く
+- \`/newtopic\` - このチャンネルの会話に区切りを置く
 - \`/connect user|guild|status\` - OpenRouter アカウントの接続と確認
 - \`/disconnect user|guild\` - OpenRouter アカウントの接続解除
 - 返答を右クリック → アプリ → LLM 入力を見る - 管理者向けに入出力ログを本人だけに表示

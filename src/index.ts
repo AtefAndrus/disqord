@@ -12,6 +12,7 @@ import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
 import { BotStateRepository } from "./db/repositories/botState";
+import { ConversationBoundaryRepository } from "./db/repositories/conversationBoundary";
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
@@ -82,6 +83,7 @@ async function bootstrap(): Promise<void> {
   const guildSettingsRepo = new GuildSettingsRepository(db, config.defaultModel);
   const cronRepository = new CronRepository(db);
   const replyRecordRepository = new ReplyRecordRepository(db);
+  const conversationBoundaries = new ConversationBoundaryRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
 
@@ -173,6 +175,9 @@ async function bootstrap(): Promise<void> {
     replyRecordRepository,
     () => Date.now(),
     async (model) => (await modelService.isMultimodalCapable(model, "image")) === true,
+    undefined,
+    undefined,
+    conversationBoundaries,
   );
 
   const messageCreateHandler = createMessageCreateHandler(
@@ -206,6 +211,7 @@ async function bootstrap(): Promise<void> {
       apiKeyService,
     ),
     apiKeyService,
+    conversationBoundaries,
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(
@@ -218,6 +224,7 @@ async function bootstrap(): Promise<void> {
     replyRecordService,
     cronRepository,
     apiKeyService,
+    conversationBoundaries,
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
@@ -229,6 +236,7 @@ async function bootstrap(): Promise<void> {
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
   client.on(Events.ThreadDelete, (thread) => void replyRecordCleanup.threadDelete(thread));
+  client.on(Events.MessageDelete, replyRecordCleanup.messageDelete);
   let shuttingDown = false;
   const tracker = createInFlightTracker();
   client.on("messageCreate", (message): void => {

@@ -48,6 +48,7 @@ import {
   waitForStreaming,
 } from "./runner";
 import {
+  checkToolInvocations,
   costOf,
   type DiscordMessage,
   modelOf,
@@ -355,6 +356,14 @@ async function main(): Promise<number> {
       const shutdownProblems: string[] = [];
       const deadline = startedAt + (scenario.timeoutMs ?? REPLY_TIMEOUT_MS);
       try {
+        if (!bot && (scenario.toolName || scenario.forbiddenToolName)) {
+          failures++;
+          costs.push({ name: scenario.name, cost: undefined });
+          console.log(
+            `FAIL ${scenario.name}: ${checkToolInvocations(scenario, undefined).join(", ")}`,
+          );
+          continue;
+        }
         if (scenario.input && !bot) {
           failures++;
           costs.push({ name: scenario.name, cost: undefined });
@@ -418,14 +427,34 @@ async function main(): Promise<number> {
           }
         }
         const cleanupProblems: string[] = [];
-        const { reply, problems, toolWasInvoked } = await (async () => {
+        const { reply, problems } = await (async () => {
           try {
             // Inside the cleanup's reach: Discord can accept the post and the
             // bot can answer it even when reading the response fails.
+            let setupId: string | undefined;
+            if (!scenario.setup) bot?.toolCalls.clear();
             const sent = await sendScenario(
               scenario,
-              (message, replyTo) => post(message, deadline, replyTo),
-              () => Bun.sleep(250),
+              async (message, replyTo) => {
+                const sent = await post(message, deadline, replyTo);
+                if (message === scenario.setup) setupId = sent.id;
+                return sent;
+              },
+              async () => {
+                if (scenario.beforeTrigger) {
+                  if (!setupId || !channelId)
+                    throw new Error("beforeTrigger requires a posted setup");
+                  await scenario.beforeTrigger(
+                    setupId,
+                    channelId,
+                    (path, init) => discord(path, deadline, init),
+                    (message) => post(message, deadline),
+                    env,
+                  );
+                }
+                await Bun.sleep(250);
+                bot?.toolCalls.clear();
+              },
             );
             const messageId = sent.triggerId;
             evidence.marker = sent.marker;
@@ -471,11 +500,17 @@ async function main(): Promise<number> {
               for (const line of bot?.lines ?? [])
                 if (line.includes(finishedByLog) || line.includes("Tool call"))
                   console.log(`     log: ${line}`);
-            const toolWasInvoked = scenario.toolName
-              ? spawn && bot?.toolCalls.has(scenario.toolName) === true
-              : true;
-            const problems = [...shutdownProblems, ...scenario.check(reply)];
-            if (scenario.input) problems.push(...checkInput(scenario.input, evidence));
+            const problems = [
+              ...shutdownProblems,
+              ...scenario.check(reply),
+              ...checkToolInvocations(scenario, bot?.toolCalls),
+            ];
+            if (scenario.input) {
+              problems.push(...checkInput(scenario.input, evidence));
+              const observed = selectInput(evidence);
+              if (observed && scenario.checkObservedInput)
+                problems.push(...scenario.checkObservedInput(observed));
+            }
             if (scenario.verify && channelId) {
               problems.push(
                 ...(await scenario.verify(
@@ -487,19 +522,12 @@ async function main(): Promise<number> {
                 )),
               );
             }
-            return { reply, problems, toolWasInvoked };
+            return { reply, problems };
           } finally {
             cleanupProblems.push(...(await cleanup()));
           }
         })();
         problems.push(...cleanupProblems);
-        if (scenario.toolName && !spawn) {
-          problems.push(
-            `cannot verify ${scenario.toolName} invocation without --spawn: bot log is unavailable under --no-spawn`,
-          );
-        } else if (scenario.toolName && !toolWasInvoked) {
-          problems.push(`the bot log has no ${scenario.toolName} invocation`);
-        }
         bot?.toolCalls.clear();
         const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
         const cost = costOf(reply);

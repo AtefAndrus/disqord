@@ -15,6 +15,25 @@ function service(): {
 }
 
 describe("reply record cleanup handlers", () => {
+  test("deletes boundaries for deleted messages, channels and threads, departed guilds, and startup reconciliation", async () => {
+    const boundaries = {
+      deleteByGuild: mock((_id: string) => 1),
+      deleteByChannel: mock((_id: string) => 1),
+      deleteGuildsNotIn: mock((_ids: readonly string[]) => 1),
+      deleteByMessage: mock((_id: string) => 1),
+    };
+    const handlers = createReplyRecordCleanupHandlers(service(), undefined, undefined, boundaries);
+    await handlers.guildDelete({ id: "left" });
+    await handlers.channelDelete({ id: "channel" });
+    await handlers.threadDelete({ id: "thread" });
+    await handlers.reconcileGuilds(["kept"]);
+    handlers.messageDelete({ id: "boundary" });
+
+    expect(boundaries.deleteByGuild.mock.calls).toEqual([["left"]]);
+    expect(boundaries.deleteByChannel.mock.calls).toEqual([["channel"], ["thread"]]);
+    expect(boundaries.deleteGuildsNotIn.mock.calls).toEqual([[["kept"]]]);
+    expect(boundaries.deleteByMessage.mock.calls).toEqual([["boundary"]]);
+  });
   test("deletes departed guild keys even if reply cleanup fails and never deletes user keys for a channel", async () => {
     const records = service();
     const apiKeys = {
