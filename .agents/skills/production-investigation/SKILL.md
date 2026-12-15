@@ -26,7 +26,7 @@ Every `scripts/admin.ts` command contacts the admin API as soon as it starts, so
 
 - When `.ops/README.md` can be read and names the deployment's origin, stop and tell the user if the printed origin differs.
 - When it cannot be read, treat the origin as the deployment the user means, and say in the report that the deployment's procedures could not be read.
-- Either way, stop and ask when the user names a different bot or deployment.
+- Either way, stop and ask when the user names a different bot or deployment, or when the command prints `ADMIN_API_BASE_URL is not a URL` instead of an origin.
 
 ### 1. Read the conversation
 
