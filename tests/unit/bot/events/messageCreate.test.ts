@@ -1614,23 +1614,37 @@ describe("createMessageCreateHandler", () => {
     expect(mockSend).not.toHaveBeenCalled();
   });
 
-  test.each(["parent", "channel-123"])("スレッドは %s の許可で応答する", async (allowed) => {
-    const settings = await mockSettingsService.getGuildSettings("guild-123");
-    mockSettingsService.getGuildSettings = mock(async () => ({
-      ...settings,
-      allowedChannels: [allowed],
-      autoReplyChannels: ["parent"],
-    }));
-    Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
-    mockMessage.mentions.has.mockReturnValue(false);
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    )(mockMessage as never);
-    expect(mockChatService.generateChatResponse).toHaveBeenCalledTimes(1);
-  });
+  test.each([
+    ["parent", false],
+    ["channel-123", false],
+    ["parent", true],
+  ] as const)(
+    "スレッドは %s の許可で応答し親 ID を渡す (mention: %p)",
+    async (allowed, mention) => {
+      const settings = await mockSettingsService.getGuildSettings("guild-123");
+      mockSettingsService.getGuildSettings = mock(async () => ({
+        ...settings,
+        allowedChannels: [allowed],
+        autoReplyChannels: ["parent"],
+      }));
+      Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
+      mockMessage.mentions.has.mockReturnValue(mention);
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+      )(mockMessage as never);
+      expect(mockChatService.generateChatResponse).toHaveBeenCalledTimes(1);
+      expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
+        "guild-123",
+        expect.anything(),
+        mockMessage.id,
+        expect.anything(),
+        expect.objectContaining({ channelId: "channel-123", parentChannelId: "parent" }),
+      );
+    },
+  );
 
   test("長文応答は複数メッセージに分割される", async () => {
     const longResponse = "a".repeat(10000);
