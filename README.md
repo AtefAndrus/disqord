@@ -66,7 +66,7 @@ docker run -d \
 ### コンテナイメージ (GHCR)
 
 GitHub Release を正式版として公開すると（prerelease を正式版に変えたときを含む）、`.github/workflows/publish-image.yml` がイメージをビルドして `ghcr.io/atefandrus/disqord` へ push する。
-本番はこのイメージを取りに行って動く（下の「本番へのデプロイ」）。
+デプロイ先はこのイメージを取りに行って動く（下の「本番へのデプロイ」）。
 
 - イメージは GitHub-hosted runner の x64 上でビルドするので、`linux/amd64` だけである。
 - タグは Release のタグ名（`v1.10.0` など）とコミットの完全な SHA の 2 つで、`latest` は自動では付けない。workflow を手動実行したときは完全な SHA だけを付ける。
@@ -118,22 +118,20 @@ Bot に届くパスは `/auth/callback` とし、必要ならプロキシで書�
 
 ### 本番へのデプロイ
 
-本番は talos2 の Kubernetes クラスタの個人テナント（namespace `personal`）で、レプリカ 1 つの StatefulSet `disqord` として動く。
-マニフェストは private リポジトリ `AtefAndrus/k8s-tenant-personal` の `apps/disqord/` にあり、データは PVC `disqord-data` の `/app/data` に置く。
-
 このリポジトリから本番へ届く workflow はない。
-本番側の Flux が GHCR のタグから `v<major>.<minor>.<patch>` の形のものを選び、semver で最も新しいバージョンのタグと digest を `statefulset.yaml` の image 行へ書き戻して、Pod を新しいイメージで起動し直す。
-そのため、Release を正式版として公開すれば、`publish-image.yml` が push したイメージがそのまま本番に入る。
-GHCR のタグの確認と書き戻しはそれぞれ 30 分間隔で動くので、イメージの公開から起動し直すまでに数十分かかることがある。
-workflow の手動実行で付くのは完全な SHA のタグだけで、Flux が選ぶタグの形に合わないので、本番には入らない。
+デプロイ先では、Release のタグとその digest にイメージを替えて起動し直す。
+手で替えるほか、Kubernetes では GitOps の image automation に、GHCR のタグのうち `v<major>.<minor>.<patch>` の形で semver が最も新しいものと、その digest を定義へ書き戻させることもできる。
+この形にすると、Release を正式版として公開すれば、`publish-image.yml` が push したイメージがそのまま本番に入る。公開から起動し直すまでの時間は、image automation とデプロイ先の適用の設定で決まる。
+workflow の手動実行で付くのは完全な SHA のタグだけで、この形に合わないので、本番には入らない。
 
-StatefulSet は古い Pod を止めてから新しい Pod を起動するので、同じ Discord の token で 2 つのプロセスが同時に接続することはない。
-停止の猶予は Kubernetes の既定の 30 秒である。
-bot は SIGTERM を受けると応答中の返答を打ち切り、`🛑 Stopped by restart` を付けて閉じ終わるのを最大 8 秒待ってから終了する（`src/index.ts` の `CHAT_SHUTDOWN_TIMEOUT_MS`）。
-新しいバージョンが動き始めたかは、管理 API の `/health` が HTTP 200 と新しい `version` を返すかで確認する。
+同じ Discord の token で 2 つのプロセスを同時に接続させないよう、古いプロセスを止めてから新しいプロセスを起動する（Kubernetes ではレプリカ 1 つの StatefulSet がこの順序で入れ替える）。
+SQLite のデータベースは `/app/data` に置き、永続ボリュームをここへマウントする。
+bot は SIGTERM を受けると応答中の返答を打ち切り、`🛑 Stopped by restart` を付けて閉じ終わるのを最大 8 秒待ってから終了する（`src/index.ts` の `CHAT_SHUTDOWN_TIMEOUT_MS`）ので、停止の猶予はそれより長くする（Kubernetes の既定は 30 秒）。
+新しいバージョンが Discord に接続して動き始めたかは、管理 API の `/health` が HTTP 200 と新しい `version` を返すかで確認する。
 それ以外の応答や応答がないときは、切り替わったとはみなさない。
-bot は Discord との接続が切れている間 `/health` に 503 を返し、readinessProbe が同じ `/health` を見るので、起動の途中の Pod にも接続が切れた Pod にも Service から届かないことがある。
-管理 API は tailnet 上の `disqord` に HTTPS で届く（[docs/admin-api.md](docs/admin-api.md)）。
+`version` は `package.json` の値なので、公開したイメージで動いていることまでは示さない。それは、動いているコンテナのイメージの digest が公開したタグの digest と一致することで確認する。
+bot は Discord との接続が切れている間 `/health` に 503 を返すので、readiness probe に `/health` を使うと、起動の途中のプロセスと、接続が切れて probe が失敗し続けたプロセスは Service から外れる。
+管理 API の公開の仕方は [docs/admin-api.md](docs/admin-api.md) にある。
 
 ## 環境変数
 

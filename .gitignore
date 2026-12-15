@@ -10,3 +10,6 @@ data
 .preview
 .e2e-failures
 scripts/preview/fonts
+
+# Deployment-specific procedures, linked in by the operator (AGENTS.md, Release)
+/.ops

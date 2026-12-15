@@ -19,7 +19,7 @@ FROM oven/bun:1.4.5-distroless@sha256:3a210956422ad81cf7532e1fc1f2eb9275d6ef4c23
 WORKDIR /app
 
 # distroless の /etc/passwd に bun ユーザは無いので、slim の bun ユーザと同じ uid / gid を数値で指定する。
-# 本番の StatefulSet も runAsUser: 1000 / fsGroup: 1000 で動き、既存の PVC のファイルもこの uid が持つ
+# Kubernetes で動かすときは runAsUser / fsGroup に 1000 を指定し、既存の永続ボリュームのファイルもこの uid に持たせる
 COPY --from=install --chown=1000:1000 /temp/prod/node_modules node_modules
 COPY --chown=1000:1000 src ./src
 COPY --chown=1000:1000 package.json CHANGELOG.md ./

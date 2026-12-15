@@ -7,6 +7,10 @@ description: Run the DisQord release process. Use when cutting a new version (e.
 
 Create a new release for DisQord version v<version>.
 
+Procedures specific to the deployment live in `.ops/README.md` at the repository root, which the operator links in and git ignores (AGENTS.md, Release).
+Read it before starting; when it can be read, follow its steps before publishing (before Step 6) and its rollout check (Step 7.3).
+When it cannot be read, follow this file alone, including the preparation at the start of Step 6, and say in the final report that the deployment's procedures could not be read.
+
 ## Pre-flight Checks
 
 1. Confirm the working tree is clean: `git status`
@@ -84,7 +88,12 @@ git push && git push --tags
 
 Create the GitHub Release from the pushed tag, using this version's CHANGELOG section as its notes.
 `--strip header` keeps the footer, whose link definition makes the version heading link to the compare view.
-Publishing triggers the production deploy, so the commands are chained: if git-cliff fails or the notes lack this version's heading, nothing is published.
+Publishing can start the production rollout at once (README's 本番へのデプロイ section), so the commands are chained: if git-cliff fails or the notes lack this version's heading, nothing is published.
+
+Work the new version needs before it starts (a new or changed environment variable or default in `src/config/envVars.ts`, a change to the volume or the deployment's definition) is done before publishing.
+When `.ops/README.md` was read, its steps before publishing say how.
+Otherwise ask the user which version the deployment runs, collect such work from `git log v<running version>..HEAD` and the pull requests it lists, show it to the user, and do not publish until the user answers that it is done.
+This skill does not know the deployment's settings, so the list is a set of candidates, not a complete one.
 
 ```bash
 notes=$(mktemp) &&
@@ -98,6 +107,6 @@ notes=$(mktemp) &&
 ## Step 7: Verify
 
 1. Confirm the release is published: `gh release view v<version>`
-2. Confirm that the image publish run for this release succeeded. Find the run for the release commit with `gh run list --workflow publish-image.yml --commit "$(git rev-parse "v<version>^{commit}")" --json databaseId,status,conclusion` (it can take a few seconds to appear after publishing; an empty list means it has not started yet, not that it succeeded), then wait for it with `gh run watch <databaseId> --exit-status`. If only the `attest` job failed, re-run the failed jobs; the image is already pushed. If `publish` failed, check whether `ghcr.io/atefandrus/disqord:v<version>` exists before acting, because a run can fail after an earlier run already pushed it (a full re-run stops at the existing-tag check): `docker manifest inspect ghcr.io/atefandrus/disqord:v<version>`. If the tag exists, Flux will deploy it; do not publish again. If it does not, production stays on the previous version, because Flux only picks up tags in the registry; fix the cause and re-run the workflow.
-3. Production picks the image up through Flux (README's 本番へのデプロイ section): the image automation in `AtefAndrus/k8s-tenant-personal` writes the new tag and digest into `apps/disqord/statefulset.yaml` and the StatefulSet restarts `disqord-0`. The registry scan and the write-back each run every 30 minutes, so the restart can come tens of minutes after the run finishes. Do not wait for it inside this skill. Read `/health` at `ADMIN_API_BASE_URL` from `.env` once. The rollout is confirmed when it answers HTTP 200 with `version` `<version>`; Anything else, no response included, leaves the rollout unconfirmed: the new Pod may still be starting, or a Pod may have lost its Discord connection, in which case `/health` answers 503 and the readiness probe on the same path takes the Pod out of the Service. Then tell the user the rollout is unconfirmed and that HTTP 200 with `version` `<version>` confirms it.
+2. Confirm that the image publish run for this release succeeded. Find the release-triggered run for the release commit (a manual run of the same commit adds only the SHA tag) with `gh run list --workflow publish-image.yml --event release --commit "$(git rev-parse "v<version>^{commit}")" --json databaseId,status,conclusion` (it can take a few seconds to appear after publishing; an empty list means it has not started yet, not that it succeeded), then wait for it with `gh run watch <databaseId> --exit-status`. If only the `attest` job failed, re-run the failed jobs; the image is already pushed. If `publish` failed, check whether `ghcr.io/atefandrus/disqord:v<version>` exists before acting, because a run can fail after an earlier run already pushed it (a full re-run stops at the existing-tag check): `docker manifest inspect ghcr.io/atefandrus/disqord:v<version>`. If the tag exists, the deployment can pick it up; do not publish again. If it does not, production stays on the previous version, because there is no image to switch to; fix the cause and re-run the workflow.
+3. The rollout. When `.ops/README.md` was read, follow its check after publishing. Otherwise do not check it, and report "イメージは公開した。デプロイ先での切り替わりは確認していない": without the deployment's procedure the agent cannot tell whether `ADMIN_API_BASE_URL` in `.env` names that deployment, and `/health`'s `version` is the value in `package.json`, so it alone does not show which image is running.
 4. Report the release URL to the user

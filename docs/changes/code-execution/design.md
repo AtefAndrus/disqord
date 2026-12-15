@@ -16,7 +16,7 @@ OpenRouter の `openrouter:shell` server tool を使い、モデルが必要と�
 実行環境は OpenRouter が管理する隔離コンテナなので、Bot のホストに仮想化基盤を持つ必要が無い。
 
 自前の microVM サンドボックス（microsandbox）は採らない。
-Bot は Proxmox LXC 上の Docker コンテナで動いており、microVM には `/dev/kvm` を LXC、Docker、Bot コンテナの 3 層に通す必要がある。
+Bot はコンテナで動くので、microVM にはホストの `/dev/kvm` を、仮想化とコンテナの層をすべて通して Bot のコンテナまで渡す必要がある。
 加えて、イメージの事前取得、同時実行の制限、クラッシュ時の孤児サンドボックスの回収、ディスク上限の強制を Bot 側で実装し保守することになる。
 shell server tool はこれらをすべて OpenRouter 側に持つ。
 引き換えに、実行したコードと出力が OpenRouter のサンドボックスを通ること、実行時間が課金されること、beta であることを受け入れる（後述）。

@@ -110,7 +110,7 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 
 - What only a human can do (clicking a button in a real client, judging how something looks) never blocks a merge. Record it in the design's Tasks as `- [ ] 手動確認: ...`, keep the design's `status` at `in-progress`, and carry on.
 - A change with no design folder that still leaves a manual check gets a new `docs/changes/<kebab-name>/design.md` whose Tasks hold that check (`status: in-progress`). `/release` finds manual checks only under `docs/changes/`, so a check written only in a PR body is never listed.
-- Manual checks gate the release instead: `/release` lists every open `手動確認` task in an `in-progress` design and stops until the user has done them. Production picks up the image that `publish-image.yml` pushes for a published Release (README's 本番へのデプロイ section), so a merge alone never reaches production. Publishing a Release by hand, outside `/release`, deploys it too; whoever does so owns checking the open `手動確認` tasks first.
+- Manual checks gate the release instead: `/release` lists every open `手動確認` task in an `in-progress` design and stops until the user has done them. Production runs the image that `publish-image.yml` pushes for a published Release (README's 本番へのデプロイ section), so a merge alone never reaches production. Publishing a Release by hand, outside `/release`, can deploy it too; whoever does so owns checking the open `手動確認` tasks first.
 - Make the check one action for the user. `bun run e2e stop` posts a long request and waits up to ten minutes for someone to press 停止, then verifies the stopped state itself.
 
 ## Git
@@ -132,6 +132,10 @@ Run the `/release` skill with the target version, for example `/release 1.5.0`.
 It owns the whole procedure, including the one intentional `LEFTHOOK=0` commit on `main`.
 A GitHub Release's notes are that version's CHANGELOG section from git-cliff, so the notes and CHANGELOG.md say the same thing, grouped by the `[type]` prefix. They therefore carry CHANGELOG's filtering: only the types listed under Git appear, and there is no contributor attribution. GitHub's generated notes, as this repository had them (no labels, no `.github/release.yml`), listed every merged PR in merge order with no grouping. The workflow does not curate notes by hand. The bot shows the same sections in Discord itself: `/release-note` reads them from the bundled CHANGELOG.md, and after an upgrade the first startup posts every newer section to each guild's リリース通知先 channel set in the `/config` panel.
 The group order in `cliff.toml` comes from the `<!-- n -->` prefix on each group name, which the template strips.
+
+Procedures specific to a deployment (steps before publishing, the rollout check after it, matching restarts against the host's records) are not kept in this repository.
+The operator puts them in `.ops` at the checkout root, which `.gitignore` and `.dockerignore` exclude, with `.ops/README.md` as the entry point; the release and production-investigation skills follow it when it can be read and otherwise follow their general steps and say so in the report.
+This repository is public: in Issues, PRs, commits, release notes, and every other public text, do not name the operator's environment or its layout (cluster, namespace, private repository, network, host), and do not write values measured in operation (counts, ratios, sizes, durations). Write a design's reasons without the values. Chat replies are exempt until they are copied somewhere public. CHANGELOG lines built from past commit subjects and the git history are not rewritten.
 
 ## Gotchas
 

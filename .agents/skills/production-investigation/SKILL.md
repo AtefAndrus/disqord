@@ -18,6 +18,16 @@ Copy this checklist and work through it:
 - [ ] 4. Report verified facts, inferences, and the remaining gaps
 ```
 
+### Before you start
+
+Procedures specific to the deployment live in `.ops/README.md` at the repository root, which the operator links in and git ignores (AGENTS.md, Release). Read it before the first command.
+
+Every `scripts/admin.ts` command contacts the admin API as soon as it starts, so check its target first. From the repository root, `bun -e 'try { console.log(new URL(process.env.ADMIN_API_BASE_URL ?? "").origin) } catch { console.log("ADMIN_API_BASE_URL is not a URL") }'` prints the origin the commands will use, without contacting it (Bun resolves the variable the same way for both commands).
+
+- When `.ops/README.md` can be read and names the deployment's origin, stop and tell the user if the printed origin differs.
+- When it cannot be read, treat the origin as the deployment the user means, and say in the report that the deployment's procedures could not be read.
+- Either way, stop and ask when the user names a different bot or deployment, or when the command prints `ADMIN_API_BASE_URL is not a URL` instead of an origin.
+
 ### 1. Read the conversation
 
 Run from the repository root:
@@ -44,10 +54,10 @@ bun scripts/admin.ts logs --level warn --lines 500
 bun scripts/admin.ts logs --since 2026-10-15T04:00:00Z --lines 2000
 ```
 
-Every command first prints `admin API: <host>` on stderr, taken from `ADMIN_API_BASE_URL` in `.env`. Treat it as the deployment the user means and name the host in the report; stop and ask only when the user names a different bot or deployment.
+Every command first prints `admin API: <host>` on stderr, taken from `ADMIN_API_BASE_URL` (Before you start, above, says how the target is checked). Name the host in the report.
 
 - `logBytes: 0` in metrics means the deployment stores no logs: it has no `LOG_DIR`, or the directory is not writable by the container's `bun` user. `message` then prints `logs: none stored`, and `logs` prints nothing but a stderr note. Neither is evidence that nothing happened.
-- Without stored logs, the container's stdout log (`kubectl logs disqord-0 -n personal` on the talos2 cluster) is the fallback. It has every logger line plus lines the file never gets: `console.error` output such as `[logFile] Failed to open log file`.
+- Without stored logs, the container's stdout log is the fallback; how to read it in the deployment is in `.ops/README.md`, and without that file ask the user for it. It has every logger line plus lines the file never gets: `console.error` output such as `[logFile] Failed to open log file`.
 - A `Tool call` line records each client tool call, including calls refused or stopped without running: `messageId` (the message the reply answers, as in `Reply gate`), `name`, `status`, `elapsed`, `args` (clipped), and `result`. For a successful call `result` is the result's shape (array counts, numbers, booleans, and status fields such as `has_more`, `stop_reason`, and `error`), never the messages or other text the tool read; for a failed one it is the error text.
 - An `エラーID` shown in Discord is the `errorId` field of a `Failed to generate response` line (`src/bot/events/messageCreate.ts`), which records the error class, the guild and channel, `messageId` (the message the reply answers), and `model` (the guild's model setting read when the message arrived).
   A change through `/model <model>` before the request is built makes the requested model differ.
@@ -70,7 +80,7 @@ Decide what the model actually received before blaming the model. The request is
 
 Read the current code instead of trusting this list; the names are where to start, not a specification.
 
-Production is meant to run the latest release, not necessarily `HEAD`. `message` prints the version sources for the linked message: the `health:` line (`/health`'s running version and whether the message is after its start) and the `last start before it:` line (the last `Configuration loaded` line, whose `version` is absent in lines written before the field existed). Production runs the image of a release tag, which Flux pins by tag and digest, but it restarts on a new release tens of minutes after the release is published, so a message from around a release may have been answered by the previous version. Report the version as an inference, and say so when the sources disagree or when neither names one.
+Production is meant to run the latest release, not necessarily `HEAD`. `message` prints the version sources for the linked message: the `health:` line (`/health`'s running version and whether the message is after its start) and the `last start before it:` line (the last `Configuration loaded` line, whose `version` is absent in lines written before the field existed). Production runs the image of a release tag, but it can switch to a new release some time after the release is published, so a message from around a release may have been answered by the previous version. Report the version as an inference, and say so when the sources disagree or when neither names one.
 
 Cite code from the tag of that version. Before citing a line, check that the file is the same in the tag and `HEAD`: `git fetch --tags`, then `git diff v<version> HEAD -- <files>`. Empty output means the lines in `HEAD` can be cited as they are; if it differs, cite the tagged version. Such a citation shows the release's code, which the deployment probably ran; present it that way, not as the code that ran.
 
