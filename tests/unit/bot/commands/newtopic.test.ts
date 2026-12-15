@@ -92,7 +92,7 @@ test.each([
   ],
 ])("does not post without %s", async (_label, options) => {
   using db = new Database(":memory:");
-  const { boundaries, settings, interaction, send, has } = fixture(db, options);
+  const { boundaries, settings, interaction, send, has, editReply } = fixture(db, options);
   await placeConversationBoundary(
     interaction as unknown as ChatInputCommandInteraction,
     settings,
@@ -104,7 +104,52 @@ test.each([
   );
   expect(send).not.toHaveBeenCalled();
   expect(boundaries.findByMessage("100")).toBeNull();
+  expect(editReply).toHaveBeenCalledWith(
+    options.history
+      ? "会話に区切りを置くには、このチャンネルで発言できる必要があります。"
+      : "このサーバーでは会話履歴が無効です。区切りを使うには会話履歴を有効にしてください。",
+  );
 });
+
+test.each(["deleted", "marked as failed"])(
+  "leaves the setup message %s when the database insert fails",
+  async (outcome) => {
+    using db = new Database(":memory:");
+    const { boundaries, settings, interaction, message, send, editReply } = fixture(db);
+    const insert = spyOn(boundaries, "create").mockImplementation(() => {
+      throw new Error("insert failed");
+    });
+    const loggedError = spyOn(logger, "error").mockImplementation(() => {});
+    const loggedWarning = spyOn(logger, "warn").mockImplementation(() => {});
+    if (outcome === "marked as failed")
+      message.delete.mockRejectedValueOnce(new Error("delete failed"));
+    try {
+      await placeConversationBoundary(
+        interaction as unknown as ChatInputCommandInteraction,
+        settings,
+        boundaries,
+      );
+      expect(insert).toHaveBeenCalledWith(expect.objectContaining({ messageId: message.id }));
+    } finally {
+      insert.mockRestore();
+      loggedWarning.mockRestore();
+      loggedError.mockRestore();
+    }
+
+    expect(send).toHaveBeenCalledWith("会話の区切りを設定中です。");
+    expect(boundaries.findByMessage(message.id)).toBeNull();
+    expect(message.delete).toHaveBeenCalledTimes(1);
+    if (outcome === "deleted") {
+      expect(message.edit).not.toHaveBeenCalled();
+    } else {
+      expect(message.edit).toHaveBeenCalledWith({
+        content: "会話に区切りを置けませんでした。",
+        components: [],
+      });
+    }
+    expect(editReply).toHaveBeenCalledWith("会話に区切りを置けませんでした。");
+  },
+);
 
 test("rolls back the database and reports an error when editing the posted boundary fails", async () => {
   using db = new Database(":memory:");
@@ -136,7 +181,7 @@ test.each([
   "checks the right to remove the boundary for %s",
   async (_label, { owner, permission, removes }) => {
     using db = new Database(":memory:");
-    const { boundaries, interaction, message } = fixture(db, { permission });
+    const { boundaries, interaction, message, editReply } = fixture(db, { permission });
     boundaries.create({
       messageId: message.id,
       guildId: interaction.guildId,
@@ -158,6 +203,11 @@ test.each([
 
     expect(message.delete).toHaveBeenCalledTimes(removes ? 1 : 0);
     expect(boundaries.findByMessage(message.id) === null).toBe(removes);
+    expect(editReply).toHaveBeenCalledWith(
+      removes
+        ? "会話の区切りを解除しました。"
+        : "区切りを置いた本人か、メッセージの管理権限を持つ人が解除できます。",
+    );
   },
 );
 
@@ -165,7 +215,7 @@ test.each([404, 403])(
   "removes the DB row only for a missing Discord message (HTTP %i)",
   async (status) => {
     using db = new Database(":memory:");
-    const { boundaries, interaction, message } = fixture(db);
+    const { boundaries, interaction, message, editReply } = fixture(db);
     boundaries.create({
       messageId: message.id,
       guildId: interaction.guildId,
@@ -188,5 +238,8 @@ test.each([404, 403])(
       logged.mockRestore();
     }
     expect(boundaries.findByMessage(message.id) === null).toBe(status === 404);
+    expect(editReply).toHaveBeenCalledWith(
+      status === 404 ? "会話の区切りを解除しました。" : "会話の区切りを解除できませんでした。",
+    );
   },
 );

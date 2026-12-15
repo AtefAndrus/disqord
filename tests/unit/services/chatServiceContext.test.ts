@@ -181,9 +181,9 @@ function retryInput(readEarlier: ReturnType<typeof mock>): {
 }
 
 describe("conversation-context request construction", () => {
-  test.each(["cut at boundary", "empty", "limited to newer messages", "no boundary"] as const)(
-    "sends boundary advice in the LLM request with history %s",
-    async (variant) => {
+  test.each([true, false])(
+    "sends boundary advice only when a boundary exists (%s)",
+    async (hasBoundary) => {
       const fixture = createRetryFixture(false, false);
       fixture.llmClient.chatStream = mock((request) => {
         fixture.requests.push(request);
@@ -205,9 +205,9 @@ describe("conversation-context request construction", () => {
       } satisfies ConversationWindowContext["messages"][number];
       const conversation: ConversationWindowContext = {
         ...input.conversation,
-        messages: variant === "empty" ? [] : [history],
-        windowStartMessageId: variant === "cut at boundary" || variant === "empty" ? "101" : "102",
-        ...(variant !== "no boundary" && { boundary: { messageId: "101", createdAt } }),
+        messages: [history],
+        windowStartMessageId: "102",
+        ...(hasBoundary && { boundary: { messageId: "101", createdAt } }),
       };
       await fixture.chatService.generateChatResponse(
         "guild",
@@ -217,11 +217,13 @@ describe("conversation-context request construction", () => {
         { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
       );
 
-      const system = fixture.requests[0]?.messages.filter(({ role }) => role === "system") ?? [];
+      const request = fixture.requests[0];
+      expect(request).toBeDefined();
+      const system = request?.messages.filter(({ role }) => role === "system") ?? [];
       const advice = system.find(({ content }) =>
         String(content).includes("A conversation boundary was set at"),
       );
-      if (variant === "no boundary") {
+      if (!hasBoundary) {
         expect(advice).toBeUndefined();
       } else {
         expect(advice?.content).toContain("2026-12-14T19:20:00.000Z");

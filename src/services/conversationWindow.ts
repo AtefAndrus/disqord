@@ -42,7 +42,6 @@ import {
   type MessageEligibilityFetchedMessages,
   type MessageEligibilityResult,
   MessageEligibilityService,
-  type VerifiedReply,
 } from "./messageEligibility";
 
 export const WINDOW_RAW_TOKEN_LIMIT = 8_000;
@@ -128,12 +127,11 @@ interface ResponseState {
   toolBudget: DiscordRestBudget;
   /** Oldest message ID whose page has been fully checked. Moves only a whole page at a time. */
   cursor: string;
-  windowStartMessageId: string;
   boundaryId?: string;
   boundaryLookupAfter?: string;
   boundaries: Map<string, ConversationBoundary>;
   checkedBoundaries: Map<string, ToolBoundary | null>;
-  recoveredReplies: Map<string, NormalizedMessage>;
+  relatedEntries: Map<string, NormalizedMessage[]>;
   replyTarget?: NormalizedMessage;
   buffer: NormalizedMessage[];
   shown: Map<string, NormalizedMessage>;
@@ -283,6 +281,10 @@ function entryPositionId(message: NormalizedMessage): string {
   return message.kind === "assistant" ? (message.pageIds?.[0] ?? message.id) : message.id;
 }
 
+function requestPrecedesBoundary(requestId: string, boundaryId: string | undefined): boolean {
+  return boundaryId !== undefined && compareMessageIds(requestId, boundaryId) <= 0;
+}
+
 function selectEntries(
   messages: readonly NormalizedMessage[],
   startMessageId: string,
@@ -338,7 +340,7 @@ function asToolResult(
   reason: ConversationStopReason,
   references: readonly ToolReference[] = [],
   boundaryFor: ReadonlyMap<string, ToolBoundary> = new Map(),
-  replies: readonly NormalizedMessage[] = [],
+  related: readonly NormalizedMessage[] = [],
 ): string {
   // 既に見せた reply 先は本文を重ねず参照だけを返すが、並びは本文と同じ古い順に保つ。
   const entries = [
@@ -356,7 +358,7 @@ function asToolResult(
     if (left.timestampMs !== right.timestampMs) return left.timestampMs - right.timestampMs;
     return compareMessageIds(left.id, right.id);
   });
-  const repliesByTrigger = new Map(replies.map((reply) => [reply.triggerMsgId, reply]));
+  const relatedByRequest = Map.groupBy(related, (entry) => entry.exchangeId);
   const boundaries = new Map<string, ToolBoundary>();
   const withBoundary = (
     value: ReadEarlierToolMessage,
@@ -368,11 +370,12 @@ function asToolResult(
     return { ...value, boundary_ref: boundary.ref };
   };
   const value: ReadEarlierMessageResult = {
-    messages: entries.flatMap((entry) => {
-      const value = withBoundary(entry.value, entry.id);
-      const reply = repliesByTrigger.get(entry.id);
-      return reply ? [value, withBoundary(formatMessageForTool(reply), entry.id)] : [value];
-    }),
+    messages: entries.flatMap((entry) => [
+      withBoundary(entry.value, entry.id),
+      ...(relatedByRequest.get(entry.id) ?? []).map((message) =>
+        withBoundary(formatMessageForTool(message), entry.id),
+      ),
+    ]),
     has_more: hasMore,
     stop_reason: reason,
     ...(boundaries.size > 0 && { boundaries: [...boundaries.values()] }),
@@ -528,12 +531,11 @@ export class ConversationWindowService {
           : checkToolAccess,
         toolBudget,
         cursor: minMessageId(staleCursor ?? result.startMessageId, input.current.id),
-        windowStartMessageId: result.startMessageId,
         boundaryId: boundary?.messageId,
         boundaryLookupAfter: boundary?.messageId,
         boundaries: new Map(boundary ? [[boundary.messageId, boundary]] : []),
         checkedBoundaries: new Map(),
-        recoveredReplies: new Map(),
+        relatedEntries: Map.groupBy(result.relatedEntries, (entry) => entry.exchangeId),
         replyTarget: result.replyTarget,
         buffer: [],
         shown: new Map(),
@@ -733,7 +735,7 @@ export class ConversationWindowService {
         break;
       }
       if (budget.used >= budget.limit) break;
-      const eligible = await this.eligibleEntries(
+      const { messages } = await this.eligibleEntries(
         uniqueMessages(collected),
         input,
         currentTime,
@@ -747,11 +749,11 @@ export class ConversationWindowService {
         { boundaryId },
       );
       if (signal.aborted) return null;
-      if (reachesShrunkBoundary(eligible, now) || budget.used >= budget.limit) break;
+      if (reachesShrunkBoundary(messages, now) || budget.used >= budget.limit) break;
       before = oldest.id;
     }
     const rawMessages = uniqueMessages(collected);
-    const messages = await this.eligibleEntries(
+    const { messages, relatedEntries } = await this.eligibleEntries(
       rawMessages,
       input,
       currentTime,
@@ -789,7 +791,14 @@ export class ConversationWindowService {
         generation,
       );
     }
-    return { messages: selected, rawMessages, startMessageId, sessionId, replyTarget };
+    return {
+      messages: selected,
+      relatedEntries,
+      rawMessages,
+      startMessageId,
+      sessionId,
+      replyTarget,
+    };
   }
 
   private async extend(
@@ -841,7 +850,7 @@ export class ConversationWindowService {
       after = last.id;
     }
     const rawMessages = uniqueMessages(fetched);
-    const messages = await this.eligibleEntries(
+    const { messages, relatedEntries } = await this.eligibleEntries(
       rawMessages,
       input,
       currentTime,
@@ -881,7 +890,14 @@ export class ConversationWindowService {
       { startMessageId, boundaryId: state.boundaryId, sessionId, lastUsedAt: now },
       generation,
     );
-    return { messages: selected, rawMessages, startMessageId, sessionId, replyTarget };
+    return {
+      messages: selected,
+      relatedEntries,
+      rawMessages,
+      startMessageId,
+      sessionId,
+      replyTarget,
+    };
   }
 
   private async eligibleEntries(
@@ -889,7 +905,7 @@ export class ConversationWindowService {
     input: BuildConversationWindowInput,
     currentTime: number,
     budget: DiscordRestBudget,
-    requireCompleteExchange: boolean,
+    forWindow: boolean,
     verificationCache: MessageEligibilityCache,
     externalDeletions: MessageEligibilityExternalDeletionSet,
     signal?: AbortSignal,
@@ -897,24 +913,21 @@ export class ConversationWindowService {
     minTimestampMs?: number,
     options?: {
       boundaryId?: string;
-      recoverReply?: (reply: VerifiedReply) => void;
-      isLateReply?: (reply: VerifiedReply) => boolean;
       boundaryMarkers?: ReadonlyMap<string, ConversationBoundary>;
     },
-  ): Promise<NormalizedMessage[]> {
+  ): Promise<{ messages: NormalizedMessage[]; relatedEntries: NormalizedMessage[] }> {
     const sorted = sortedMessages(rawMessages);
     const known = new Map(sorted.map((message) => [message.id, message]));
     const entries: NormalizedMessage[] = [];
+    const relatedEntries: NormalizedMessage[] = [];
     const seenReplies = new Set<string>();
     const boundaryId = options?.boundaryId;
     for (const message of sorted) {
       if (options?.boundaryMarkers?.has(message.id)) continue;
-      if (boundaryId !== undefined) {
-        if (compareMessageIds(message.id, boundaryId) <= 0) continue;
-        if (message.author.id === input.botUserId) {
-          const record = this.records.findByPage(message.id);
-          if (record && compareMessageIds(record.triggerMsgId, boundaryId) <= 0) continue;
-        }
+      if (forWindow && requestPrecedesBoundary(message.id, boundaryId)) continue;
+      if (boundaryId !== undefined && message.author.id === input.botUserId) {
+        const record = this.records.findByPage(message.id);
+        if (record && requestPrecedesBoundary(record.triggerMsgId, boundaryId)) continue;
       }
       // 窓外の返答検証で期限を消費しないが、古い trigger/pages は known に残して検証に使う。
       if (minTimestampMs !== undefined && messageTime(message) < minTimestampMs) continue;
@@ -934,15 +947,16 @@ export class ConversationWindowService {
         signal,
         fetchedMessages,
       );
-      if (signal?.aborted) return [];
+      if (signal?.aborted) return { messages: [], relatedEntries: [] };
       if (!result.eligible) continue;
       const pollEntry = this.normalizePollEntry(message, result, input.botUserId);
       if (pollEntry) {
         if (
-          boundaryId === undefined ||
-          pollEntry.kind !== "assistant" ||
-          compareMessageIds(pollEntry.exchangeId, boundaryId) > 0
+          pollEntry.kind === "assistant" &&
+          requestPrecedesBoundary(pollEntry.exchangeId, boundaryId)
         ) {
+          relatedEntries.push(pollEntry);
+        } else {
           entries.push(pollEntry);
         }
         continue;
@@ -951,32 +965,30 @@ export class ConversationWindowService {
         const normalized = normalizeHumanMessage(message, this.now());
         if (result.reply) {
           normalized.exchangeId = result.reply.record.triggerMsgId;
-          options?.recoverReply?.(result.reply);
+          if (requestPrecedesBoundary(normalized.exchangeId, boundaryId)) {
+            relatedEntries.push(normalizeBotReply(normalized.exchangeId, result.reply.pages));
+          }
         }
         entries.push(normalized);
         continue;
       }
       const reply = result.reply;
       if (!reply || seenReplies.has(reply.record.triggerMsgId)) continue;
-      if (options?.isLateReply?.(reply)) continue;
-      if (
-        boundaryId !== undefined &&
-        reply.pages.some((page) => compareMessageIds(page.id, boundaryId) <= 0)
-      )
-        continue;
-      if (requireCompleteExchange) {
-        const complete = reply.pages.every((page) => known.has(page.id));
+      if (forWindow) {
+        const complete = reply.pages.every(
+          (page) => known.has(page.id) && !requestPrecedesBoundary(page.id, boundaryId),
+        );
         if (!complete) continue;
       }
       seenReplies.add(reply.record.triggerMsgId);
       entries.push(normalizeBotReply(reply.record.triggerMsgId, reply.pages));
     }
-    return entries
-      .filter((entry) => !externalDeletions.has(entry.exchangeId))
-      .sort((left, right) => {
-        if (left.timestampMs !== right.timestampMs) return left.timestampMs - right.timestampMs;
-        return compareMessageIds(left.id, right.id);
-      });
+    return {
+      messages: entries
+        .filter((entry) => !externalDeletions.has(entry.exchangeId))
+        .sort(byChronology),
+      relatedEntries: relatedEntries.filter((entry) => !externalDeletions.has(entry.exchangeId)),
+    };
   }
 
   private async findReplyTarget(
@@ -1313,13 +1325,8 @@ export class ConversationWindowService {
       shown: new Map(state.shown),
       pinShown: new Map(state.pinShown),
       seenReplies: new Set(state.seenReplies),
-      recoveredReplies: new Map(state.recoveredReplies),
+      relatedEntries: new Map(state.relatedEntries),
     };
-    const activeBoundaryId = state.boundaryId;
-    const isLateReply = (reply: VerifiedReply): boolean =>
-      activeBoundaryId !== undefined &&
-      compareMessageIds(reply.record.triggerMsgId, activeBoundaryId) < 0 &&
-      reply.pages.some((page) => compareMessageIds(page.id, state.windowStartMessageId) >= 0);
     let stoppedReason: ConversationStopReason = null;
     // A page is committed (cursor, buffer, reply-target reference) only after
     // every message on it has been checked. A page cut short by the deadline
@@ -1364,8 +1371,7 @@ export class ConversationWindowService {
         break;
       }
       this.loadEarlierBoundaries(draft, oldest.id);
-      const recovered: NormalizedMessage[] = [];
-      const entries = await this.eligibleEntries(
+      const { messages: entries, relatedEntries } = await this.eligibleEntries(
         beforeCurrent,
         {
           current: draft.current,
@@ -1387,12 +1393,8 @@ export class ConversationWindowService {
         draft.fetchedMessages,
         undefined,
         {
+          boundaryId: draft.boundaryId,
           boundaryMarkers: draft.boundaries,
-          isLateReply,
-          recoverReply: (reply) => {
-            if (isLateReply(reply))
-              recovered.push(normalizeBotReply(reply.record.triggerMsgId, reply.pages));
-          },
         },
       );
       if (signal.aborted) return aborted();
@@ -1407,9 +1409,12 @@ export class ConversationWindowService {
         stoppedReason = "rest_budget_exhausted";
         break;
       }
-      for (const reply of recovered) {
-        if (reply.triggerMsgId && !draft.seenReplies.has(reply.triggerMsgId))
-          draft.recoveredReplies.set(reply.triggerMsgId, reply);
+      for (const entry of relatedEntries) {
+        const group = draft.relatedEntries.get(entry.exchangeId) ?? [];
+        draft.relatedEntries.set(entry.exchangeId, [
+          ...group.filter((related) => related.id !== entry.id),
+          entry,
+        ]);
       }
       draft.cursor = oldest.id;
       draft.buffer = draft.buffer.filter(
@@ -1464,7 +1469,7 @@ export class ConversationWindowService {
       .filter((message) => !draft.shown.has(message.id));
     if (draft.replyTarget && draft.externalDeletions.has(draft.replyTarget.exchangeId))
       draft.pendingReplyTarget = undefined;
-    const { fitted, fittedReferences, boundaryFor, replies, stopReason } = await this.fitToBudget(
+    const { fitted, fittedReferences, boundaryFor, related, stopReason } = await this.fitToBudget(
       draft,
       candidates,
       draft.pendingReplyTarget,
@@ -1472,26 +1477,27 @@ export class ConversationWindowService {
       fetchSignal,
     );
     stoppedReason = stopReason ?? stoppedReason;
-    const fittedIds = new Set([...fitted, ...replies].map((message) => message.id));
+    const fittedIds = new Set(fitted.map((message) => message.id));
     draft.buffer = draft.buffer.filter((message) => !fittedIds.has(message.id));
-    const pairByTrigger = new Map(replies.map((reply) => [reply.triggerMsgId, reply]));
-    const shownReplies: NormalizedMessage[] = [];
-    const showRecoveredReply = (triggerId: string): void => {
-      const reply = pairByTrigger.get(triggerId);
-      if (reply) shownReplies.push(this.addShown(draft, reply));
-      draft.recoveredReplies.delete(triggerId);
+    const relatedByRequest = Map.groupBy(related, (entry) => entry.exchangeId);
+    const shownRelated: NormalizedMessage[] = [];
+    const showRelated = (requestId: string): void => {
+      for (const entry of relatedByRequest.get(requestId) ?? []) {
+        shownRelated.push(this.addShown(draft, entry));
+      }
+      draft.relatedEntries.delete(requestId);
     };
     const shown = fitted.map((message) => {
       const entry = this.addShown(draft, message);
-      showRecoveredReply(message.id);
+      showRelated(message.id);
       return entry;
     });
-    for (const reference of fittedReferences) showRecoveredReply(reference.id);
+    for (const reference of fittedReferences) showRelated(reference.id);
     if (signal.aborted) return aborted();
 
     state.cursor = draft.cursor;
     state.boundaryLookupAfter = draft.boundaryLookupAfter;
-    state.recoveredReplies = draft.recoveredReplies;
+    state.relatedEntries = draft.relatedEntries;
     state.buffer = draft.buffer;
     state.shown = draft.shown;
     state.pinShown = draft.pinShown;
@@ -1505,7 +1511,7 @@ export class ConversationWindowService {
     }
     const hasMore =
       draft.buffer.length > 0 || !draft.exhausted || state.pendingReplyTarget !== undefined;
-    return asToolResult(shown, hasMore, stoppedReason, fittedReferences, boundaryFor, shownReplies);
+    return asToolResult(shown, hasMore, stoppedReason, fittedReferences, boundaryFor, shownRelated);
   }
 
   private loadEarlierBoundaries(state: ResponseState, oldestId: string): void {
@@ -1571,22 +1577,34 @@ export class ConversationWindowService {
     fitted: NormalizedMessage[];
     fittedReferences: ToolReference[];
     boundaryFor: Map<string, ToolBoundary>;
-    replies: NormalizedMessage[];
+    related: NormalizedMessage[];
     stopReason: ConversationStopReason;
   }> {
     const result = {
       fitted: [] as NormalizedMessage[],
       fittedReferences: [] as ToolReference[],
       boundaryFor: new Map<string, ToolBoundary>(),
-      replies: [] as NormalizedMessage[],
+      related: [] as NormalizedMessage[],
       stopReason: null as ConversationStopReason,
     };
-    // A later reply belongs with its trigger and must fit in the same result.
-    const longestRef = `m${state.refCounter + candidates.length * 2 + (reference ? 1 : 0)}`;
+    // Reserve space for every ref a complete exchange could add to the result.
+    const relatedTo = (requestId: string): NormalizedMessage[] =>
+      (state.relatedEntries.get(requestId) ?? [])
+        .filter(
+          (entry) =>
+            !state.shown.has(entry.id) &&
+            !state.externalDeletions.has(entry.id) &&
+            !(entry.triggerMsgId && state.seenReplies.has(entry.triggerMsgId)),
+        )
+        .sort(byChronology);
+    const relatedCount =
+      candidates.reduce((count, message) => count + relatedTo(message.id).length, 0) +
+      (reference ? relatedTo(reference.id).length : 0);
+    const longestRef = `m${state.refCounter + candidates.length + relatedCount}`;
     const estimate = (
       messages: readonly NormalizedMessage[],
       refs: readonly ToolReference[],
-      replies: readonly NormalizedMessage[],
+      related: readonly NormalizedMessage[],
     ): number =>
       estimateToolResultTokens(
         asToolResult(
@@ -1595,7 +1613,7 @@ export class ConversationWindowService {
           LONGEST_STOP_REASON,
           refs,
           result.boundaryFor,
-          replies.map((message) => ({ ...message, ref: longestRef })),
+          related.map((message) => ({ ...message, ref: longestRef })),
         ),
       );
     const addBoundary = async (id: string, position: string): Promise<boolean> => {
@@ -1607,28 +1625,27 @@ export class ConversationWindowService {
     };
     if (reference) {
       if (!(await addBoundary(reference.id, reference.positionId))) return result;
-      const reply = state.recoveredReplies.get(reference.id);
-      const replies = reply ? [...result.replies, reply] : result.replies;
+      const related = relatedTo(reference.id);
       const refs = [...result.fittedReferences, reference];
-      if (estimate(result.fitted, refs, replies) > budgetTokens) {
+      if (estimate(result.fitted, refs, related) > budgetTokens) {
         result.stopReason = "result_budget_exhausted";
         return result;
       }
       result.fittedReferences = refs;
-      result.replies = replies;
+      result.related = related;
     }
     for (const message of [...candidates].reverse()) {
       if (!(await addBoundary(message.id, entryPositionId(message)))) break;
-      const reply = state.recoveredReplies.get(message.id);
-      const replies = reply ? [...result.replies, reply] : result.replies;
+      const relatedToMessage = relatedTo(message.id);
+      const related = [...result.related, ...relatedToMessage];
       const tokens = (entry: NormalizedMessage): number =>
-        estimate([entry, ...result.fitted], result.fittedReferences, replies);
+        estimate([entry, ...result.fitted], result.fittedReferences, related);
       if (tokens(message) <= budgetTokens) {
         result.fitted.unshift(message);
-        result.replies = replies;
+        result.related = related;
         continue;
       }
-      if (result.fitted.length === 0 && !reply) {
+      if (result.fitted.length === 0 && relatedToMessage.length === 0) {
         const truncated = this.truncateToFit(message, longestRef, budgetTokens, tokens);
         if (truncated) {
           result.fitted.push(truncated);
@@ -1957,6 +1974,7 @@ export class ConversationWindowService {
 
 interface WindowBuildResult {
   messages: NormalizedMessage[];
+  relatedEntries: NormalizedMessage[];
   rawMessages: RawDiscordMessage[];
   startMessageId: string;
   sessionId: string;
