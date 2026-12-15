@@ -43,5 +43,5 @@ summary: "モデルが返答に書いた [current] を、[m<N>] と同じく今�
 ## Tasks
 
 - [x] `[current]` を今回の発言へのリンクに書き換える
-- [ ] `bun run e2e message-ref` を通す
+- [x] `bun run e2e message-ref` を通す
 - [ ] `docs/changes/current-ref-link/` 削除（リリース完了時、git 履歴がアーカイブ）
