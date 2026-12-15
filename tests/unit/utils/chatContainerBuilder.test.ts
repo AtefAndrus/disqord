@@ -42,6 +42,15 @@ import {
 
 const textEncoder = new TextEncoder();
 
+test.each(["<:okay:123456789012345678>", "<a:dance:123456789012345678>"])(
+  "keeps an emoji intact at a page boundary: %s",
+  (emoji) => {
+    const text = `${"あ".repeat(12)} ${emoji} end`;
+    const pages = splitMarkdownByCharsAndBytes(text, 50, 59);
+    expect(pages).toEqual([`${"あ".repeat(12)} `, `${emoji} end`]);
+  },
+);
+
 describe("link boundaries", () => {
   const url = "https://discord.com/channels/1/2/3";
   const link = `[Alice の発言](${url})`;

@@ -18,10 +18,16 @@ import {
   formatMessageForTool,
   normalizeBotPoll,
   normalizeBotReply,
+  normalizeExpressions,
   normalizeExternalBotMessage,
   normalizeHumanMessage,
   normalizePollResultNotice,
 } from "../utils/discordMessageNormalizer";
+import {
+  downloadDiscordAttachment,
+  MAX_DISCORD_IMAGE_BYTES,
+  MAX_PDF_BYTES,
+} from "./attachmentParser";
 import type {
   DiscordMessageFetchResult,
   DiscordRestBudget,
@@ -1738,7 +1744,10 @@ export class ConversationWindowService {
     if (!attachment) {
       return '{"error":"attachment_unavailable"}';
     }
-    const cacheKey = `${state.current.id}:${attachment.id}`;
+    const expression = attachment.expression;
+    const cacheKey = expression
+      ? `${expression.messageId}:${expression.label}:${attachment.id}`
+      : `${state.current.id}:${attachment.id}`;
     const cached = state.attachmentResults.get(cacheKey);
     if (cached) return Array.isArray(cached) ? '{"status":"already_loaded"}' : cached;
     // Checked before anything is marked, so a later call with more room could
@@ -1774,7 +1783,7 @@ export class ConversationWindowService {
     }
     const fetched = await this.fetchMessage(
       state.current.channel_id,
-      message.id,
+      expression?.messageId ?? message.id,
       state.toolBudget,
       state.externalDeletions,
       signal,
@@ -1785,168 +1794,70 @@ export class ConversationWindowService {
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
-    const fresh = fetched.message.attachments?.find((candidate) => candidate.id === attachment.id);
+    const pageIndex = message.pageIds?.indexOf(fetched.message.id) ?? -1;
+    const freshExpression =
+      expression &&
+      (pageIndex >= 0
+        ? normalizeExpressions([
+            {
+              ...fetched.message,
+              content: extractComponentsV2ReplyBody(fetched.message, pageIndex === 0),
+            },
+          ]).attachments
+        : (fetched.message.author.bot
+            ? normalizeExternalBotMessage(fetched.message)
+            : normalizeHumanMessage(fetched.message)
+          ).attachments
+      ).find(
+        (candidate) =>
+          candidate.expression?.label === expression.label && candidate.id === attachment.id,
+      );
+    const fresh = expression
+      ? freshExpression && {
+          url: freshExpression.url,
+          size: freshExpression.sizeBytes,
+          filename: freshExpression.filename,
+        }
+      : fetched.message.attachments?.find((candidate) => candidate.id === attachment.id);
     if (!fresh) {
       const result = '{"error":"attachment_unavailable"}';
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
-    const maxBytes = attachment.kind === "image" ? 8 * 1024 * 1024 : 20 * 1024 * 1024;
+    const maxBytes = attachment.kind === "image" ? MAX_DISCORD_IMAGE_BYTES : MAX_PDF_BYTES;
     if (fresh.size > maxBytes) {
       const result = '{"error":"attachment_too_large"}';
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
-    let url: URL;
-    try {
-      url = new URL(fresh.url);
-    } catch {
-      const result = '{"error":"attachment_unavailable"}';
-      state.attachmentResults.set(cacheKey, result);
-      return result;
-    }
-    if (!this.isDiscordCdnHost(url.hostname)) {
-      const result = '{"error":"attachment_unavailable"}';
-      state.attachmentResults.set(cacheKey, result);
-      return result;
-    }
-    try {
-      const fetched = await this.fetchAttachment(url, signal);
-      if (!fetched) {
-        const result = '{"error":"attachment_unavailable"}';
-        state.attachmentResults.set(cacheKey, result);
-        return result;
-      }
-      const finalUrl = new URL(fetched.response.url || fetched.url.href);
-      if (
-        !this.isDiscordCdnHost(finalUrl.hostname) ||
-        finalUrl.protocol !== "https:" ||
-        !fetched.response.ok
-      ) {
-        const result = '{"error":"attachment_unavailable"}';
-        state.attachmentResults.set(cacheKey, result);
-        return result;
-      }
-      const bytesResult = await this.readAttachmentBody(fetched.response, maxBytes, signal);
-      if (bytesResult === "too-large") {
-        const result = '{"error":"attachment_too_large"}';
-        state.attachmentResults.set(cacheKey, result);
-        return result;
-      }
-      if (!bytesResult) {
-        const result = '{"error":"attachment_unavailable"}';
-        state.attachmentResults.set(cacheKey, result);
-        return result;
-      }
-      const bytes = bytesResult;
-      const mime = fetched.response.headers.get("content-type")?.split(";", 1)[0]?.toLowerCase();
-      const expected = attachment.mimeType?.toLowerCase() ?? mime;
-      if (
-        !this.acceptedMime(expected, attachment.kind) ||
-        !this.acceptedMime(mime, attachment.kind)
-      ) {
-        const result = '{"error":"attachment_unavailable"}';
-        state.attachmentResults.set(cacheKey, result);
-        return result;
-      }
-      const data = Buffer.from(bytes).toString("base64");
-      const result =
-        attachment.kind === "image"
-          ? [
-              {
-                type: "input_image" as const,
-                detail: "auto" as const,
-                image_url: `data:${expected};base64,${data}`,
-              },
-            ]
-          : [
-              {
-                type: "input_file" as const,
-                filename: fresh.filename,
-                file_data: `data:application/pdf;base64,${data}`,
-              },
-            ];
-      state.attachmentResults.set(cacheKey, result);
-      return result;
-    } catch {
-      const result = '{"error":"attachment_unavailable"}';
-      state.attachmentResults.set(cacheKey, result);
-      return result;
-    }
-  }
-
-  private isDiscordCdnHost(hostname: string): boolean {
-    return hostname === "cdn.discordapp.com" || hostname === "media.discordapp.net";
-  }
-
-  private async fetchAttachment(
-    url: URL,
-    signal: AbortSignal,
-  ): Promise<{ response: Response; url: URL } | null> {
-    let current = url;
-    for (let redirects = 0; redirects <= 5; redirects++) {
-      if (current.protocol !== "https:" || !this.isDiscordCdnHost(current.hostname)) return null;
-      const response = await fetch(current, { redirect: "manual", signal });
-      if (response.status < 300 || response.status >= 400) {
-        return { response, url: current };
-      }
-      const location = response.headers.get("location");
-      if (!location) return null;
-      try {
-        current = new URL(location, current);
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-
-  private async readAttachmentBody(
-    response: Response,
-    maxBytes: number,
-    signal: AbortSignal,
-  ): Promise<Uint8Array | "too-large" | null> {
-    if (!response.body) return null;
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        if (signal.aborted) {
-          await reader.cancel();
-          return null;
-        }
-        const next = await reader.read();
-        if (next.done) break;
-        const chunk = new Uint8Array(next.value);
-        total += chunk.byteLength;
-        if (total > maxBytes) {
-          try {
-            await reader.cancel();
-          } catch {
-            // The size decision is already conclusive even if stream cancellation fails.
-          }
-          return "too-large";
-        }
-        chunks.push(chunk);
-      }
-    } catch {
-      return null;
-    }
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return bytes;
-  }
-
-  private acceptedMime(mime: string | null | undefined, kind: "image" | "pdf"): boolean {
-    if (kind === "pdf") return mime === "application/pdf";
-    return (
-      mime === "image/png" || mime === "image/jpeg" || mime === "image/gif" || mime === "image/webp"
+    const downloaded = await downloadDiscordAttachment(
+      { url: fresh.url, mimeType: attachment.mimeType },
+      attachment.kind,
+      signal,
+      expression !== undefined,
     );
+    const result =
+      downloaded === "too-large"
+        ? '{"error":"attachment_too_large"}'
+        : !downloaded
+          ? '{"error":"attachment_unavailable"}'
+          : attachment.kind === "image"
+            ? [
+                {
+                  type: "input_image" as const,
+                  detail: "auto" as const,
+                  image_url: downloaded.dataUrl,
+                },
+              ]
+            : [
+                {
+                  type: "input_file" as const,
+                  filename: fresh.filename,
+                  file_data: downloaded.dataUrl,
+                },
+              ];
+    state.attachmentResults.set(cacheKey, result);
+    return result;
   }
 
   private async withTimeout<T>(

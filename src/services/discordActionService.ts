@@ -7,6 +7,7 @@ import {
   parseEmoji,
 } from "discord.js";
 import type { CreateEventArgs, DiscordToolContext } from "../llm/tools/registry";
+import { findCustomEmoji } from "../utils/customEmoji";
 import { DiscordRestBudget } from "./discordMessageReader";
 import { type AuthorizationChannelLike, checkConversationAccess } from "./messageAuthorization";
 
@@ -343,7 +344,7 @@ export class DiscordActionService implements DiscordToolContext {
         let reaction: string = emoji;
         if (/^[a-zA-Z0-9_]{2,32}$/u.test(emoji)) {
           const emojis = await this.trigger.guild.emojis.fetch();
-          const match = emojis.find((item) => item.name === emoji);
+          const match = findCustomEmoji(emojis, emoji);
           if (!match) throw failure("emoji_unavailable");
           // roles.cache omits restriction IDs whose roles are absent from the guild cache.
           const roleIds = (match as unknown as { _roles?: string[] })._roles;

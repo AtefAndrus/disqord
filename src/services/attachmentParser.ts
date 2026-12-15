@@ -1,5 +1,6 @@
 import type { Attachment, Collection } from "discord.js";
 import type { ChatMessageContent, ChatPlugin } from "../types";
+import { isDiscordMediaUrl, type NormalizedAttachment } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 
 export type AttachmentRejectReason =
@@ -40,6 +41,108 @@ export const MAX_TOTAL_PDF_BYTES = 40 * 1024 * 1024;
 
 // fetch のタイムアウト。Discord CDN がハングしてもユーザを長く待たせない。
 const PDF_FETCH_TIMEOUT_MS = 30_000;
+const EXPRESSION_FETCH_TIMEOUT_MS = 5_000;
+export const MAX_DISCORD_IMAGE_BYTES = 8 * 1024 * 1024;
+
+export async function downloadDiscordAttachment(
+  attachment: { url: string; mimeType?: string | null },
+  kind: "image" | "pdf",
+  signal: AbortSignal,
+  allowMediaProxy = false,
+): Promise<{ dataUrl: string } | "too-large" | null> {
+  let url = URL.parse(attachment.url);
+  const maxBytes = kind === "image" ? MAX_DISCORD_IMAGE_BYTES : MAX_PDF_BYTES;
+  try {
+    for (let redirects = 0; url && redirects <= 5; redirects++) {
+      if (signal.aborted || !isDiscordMediaUrl(url, allowMediaProxy)) return null;
+      const response = await fetch(url, { redirect: "manual", signal });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        await response.body?.cancel();
+        url = location ? URL.parse(location, url) : null;
+        continue;
+      }
+      const finalUrl = URL.parse(response.url || url.href);
+      const mimeHeader = response.headers.get("content-type")?.split(";", 1)[0]?.toLowerCase();
+      const mime = allowMediaProxy && mimeHeader === "image/apng" ? "image/png" : mimeHeader;
+      const expected = attachment.mimeType?.toLowerCase() ?? mime;
+      const accepted = kind === "image" ? SUPPORTED_IMAGE_MIME : SUPPORTED_FILE_MIME;
+      if (
+        !response.ok ||
+        !finalUrl ||
+        !isDiscordMediaUrl(finalUrl, allowMediaProxy) ||
+        !mime ||
+        !expected ||
+        !accepted.has(mime) ||
+        !accepted.has(expected)
+      ) {
+        await response.body?.cancel();
+        return null;
+      }
+      const bytes = await readDiscordAttachmentBody(response, maxBytes, signal);
+      if (!bytes || bytes === "too-large") return bytes;
+      return { dataUrl: `data:${expected};base64,${Buffer.from(bytes).toString("base64")}` };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function readDiscordAttachmentBody(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Uint8Array | "too-large" | null> {
+  if (!response.body) return null;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (!signal.aborted) {
+      const next = await reader.read();
+      if (next.done) {
+        const bytes = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return bytes;
+      }
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return "too-large";
+      }
+      chunks.push(next.value);
+    }
+    await reader.cancel();
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function parseExpressionImages(
+  attachments: readonly NormalizedAttachment[],
+): Promise<ChatMessageContent[]> {
+  let emojiCount = 0;
+  const images = attachments.filter(
+    ({ expression, kind }) =>
+      expression && kind === "image" && (expression.label !== "絵文字" || ++emojiCount <= 5),
+  );
+  if (images.length === 0) return [];
+  const signal = AbortSignal.timeout(EXPRESSION_FETCH_TIMEOUT_MS);
+  const downloaded = await Promise.all(
+    images.map((image) => downloadDiscordAttachment(image, "image", signal, true)),
+  );
+  return downloaded.flatMap((image) =>
+    !image || image === "too-large"
+      ? []
+      : [{ type: "image_url", image_url: { url: image.dataUrl } }],
+  );
+}
 
 async function buildPdfDataUrl(url: string): Promise<string> {
   const response = await fetch(url, { signal: AbortSignal.timeout(PDF_FETCH_TIMEOUT_MS) });
