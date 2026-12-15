@@ -11,7 +11,7 @@
 | ---- | ------ | ---------- | ---- |
 | [定期実行の結論だけの投稿、\[SILENT\] 判定、実行ログ](changes/cron-silent-and-logs/design.md) | 高 | implemented | 定期実行では検索の前置きを除いた結論だけを投稿し、前置きの後に \[SILENT\] を書いた回を投稿せず、成功と失敗をジョブ ID 付きでログに残す |
 | [自動応答の返答判定の再調整](changes/reply-gate-retuning/design.md) | 高 | investigating | v1.16.0 の調整後も残る、人どうしの会話への割り込みと、調べれば答えの出る疑問の取りこぼしを、判定の問いの基準で直す |
-| [Bot に自分の機能を知らせる](changes/bot-self-knowledge/design.md) | 中 | planned | バージョン、呼び出し方、このサーバーで有効な機能、コマンドを system メッセージで渡し、Bot が自分について古い Web 検索の結果から答えないようにする |
+| [Bot に自分の機能を知らせる](changes/bot-self-knowledge/design.md) | 中 | in-progress | バージョン、呼び出し方、このサーバーで有効な機能、コマンドを system メッセージで渡し、Bot が自分について古い Web 検索の結果から答えないようにする |
 | [ChatGPT プランでの応答](changes/chatgpt-plan-provider/design.md) | 中 | investigating | ホスティング者本人の発言に、Sign in with ChatGPT で接続した本人の ChatGPT プランで答え、OpenRouter の従量課金を減らす |
 | [コード実行（OpenRouter shell server tool）](changes/code-execution/design.md) | 中 | investigating | OpenRouter の shell server tool による hosted サンドボックスでのコード実行と、その結果の Discord 表示 |
 | [コマンド体系の作り直し](changes/command-redesign/design.md) | 中 | planned | 自分のこと（/account）、サーバーの設定（/config）、状態の閲覧（/status）に入口を分け、同じ情報や操作の入口を 1 つにする |

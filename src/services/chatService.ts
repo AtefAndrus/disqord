@@ -1,7 +1,10 @@
+import packageJson from "../../package.json";
+import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
 import type { ReplyGeneration } from "../db/repositories/replyRecord";
 import {
   ApiKeyRequiredError,
+  ApiKeyUnreadableError,
   AppError,
   BadRequestError,
   CronRunError,
@@ -29,12 +32,15 @@ import type {
   ChatMessage,
   ChatMessageContent,
   GuildId,
+  GuildSettings,
   MessageId,
   ResolvedApiKey,
   ResponsesInputContentPart,
   ServerTool,
   WebSearchTrace,
 } from "../types";
+import { isAutoReplyChannel } from "../utils/autoReplyChannel";
+import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
 import { messageBody } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
@@ -47,6 +53,8 @@ import {
   type ITweetService,
   type TweetExpansionResult,
 } from "./tweetService";
+
+const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
 
 export interface ChatUserInput {
   text: string;
@@ -62,6 +70,7 @@ export interface ChatUserInput {
 
 export interface ChatRequestContext {
   channelId: string;
+  parentChannelId?: string;
   userId: string;
   payer: ResolvedApiKey;
 }
@@ -497,9 +506,21 @@ export class ChatService implements IChatService {
             )
           : undefined;
       const tweetParts = expansion?.parts ?? [];
-      const leadingSystemMessages: ChatMessage[] = [
+      const commonSystemMessages: ChatMessage[] = [
         DISCORD_FORMAT_SYSTEM_MESSAGE,
+        {
+          role: "system",
+          content: buildBotSelfDescription(
+            settings,
+            { autoReply: this.getAutoReplyAvailability(settings, ctx), supportsTools },
+            packageJson.version,
+            COMMAND_DEFINITIONS,
+          ),
+        },
         ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
+      ];
+      const leadingSystemMessages: ChatMessage[] = [
+        ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
         ...(tweets ? [buildTweetSystemMessage()] : []),
       ];
@@ -512,8 +533,7 @@ export class ChatService implements IChatService {
       ];
       const buildWithoutHistory = (): ChatCompletionRequest =>
         buildChatRequest(settings.defaultModel, input, tweetParts, [
-          DISCORD_FORMAT_SYSTEM_MESSAGE,
-          ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
+          ...commonSystemMessages,
           ...volatileSystemMessages,
           ...buildChatMessages(input, tweetParts),
         ]);
@@ -696,6 +716,22 @@ export class ChatService implements IChatService {
       return { status: "error", error, history: initialMessages, generations };
     } finally {
       this.activeRequests.delete(requestId);
+    }
+  }
+
+  private getAutoReplyAvailability(
+    settings: GuildSettings,
+    ctx: ChatRequestContext,
+  ): AutoReplyAvailability {
+    if (!isAutoReplyChannel(settings.autoReplyChannels, ctx.channelId, ctx.parentChannelId)) {
+      return "off";
+    }
+    if (ctx.payer.source !== "user") return "available";
+    try {
+      return this.apiKeyService.resolveForGuild(settings.guildId) ? "available" : "missing-payer";
+    } catch (error) {
+      if (!(error instanceof ApiKeyUnreadableError)) throw error;
+      return "missing-payer";
     }
   }
 
