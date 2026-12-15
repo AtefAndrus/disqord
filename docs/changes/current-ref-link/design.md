@@ -1,6 +1,6 @@
 ---
 title: "返答に出る [current] を発言へのリンクにする"
-status: planned
+status: implemented
 priority: low
 summary: "モデルが返答に書いた [current] を、[m<N>] と同じく今回の発言へのリンクに書き換える"
 ---
@@ -40,6 +40,6 @@ summary: "モデルが返答に書いた [current] を、[m<N>] と同じく今�
 
 ## Tasks
 
-- [ ] `[current]` を今回の発言へのリンクに書き換える
+- [x] `[current]` を今回の発言へのリンクに書き換える
 - [ ] `bun run e2e message-ref` を通す
 - [ ] `docs/changes/current-ref-link/` 削除（リリース完了時、git 履歴がアーカイブ）
