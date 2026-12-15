@@ -407,7 +407,7 @@ export async function handleExplainCommand(
     if (!payer) {
       await destination.edit(
         ORIGINAL_REPLY,
-        buildErrorContainer("`/connect user` で OpenRouter アカウントを接続してください。"),
+        buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
       );
       return;
     }

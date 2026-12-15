@@ -686,7 +686,7 @@ describe("解説する", () => {
     const noKey = fixture();
     spyOn(noKey.apiKeyService, "resolveForMention").mockReturnValue(null);
     await noKey.run();
-    expect(noKey.visible.get("@original")).toContain("/connect user");
+    expect(noKey.visible.get("@original")).toContain("/account");
     expect(noKey.generate).not.toHaveBeenCalled();
   });
 
