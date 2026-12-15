@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
   type AutocompleteInteraction,
   type ChatInputCommandInteraction,
@@ -19,7 +19,6 @@ import { ApiKeyUnreadableError } from "../../../../src/errors";
 import { ModelService } from "../../../../src/services/modelService";
 import { SettingsService } from "../../../../src/services/settingsService";
 import type { OpenRouterModel } from "../../../../src/types";
-import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -246,47 +245,28 @@ describe("/model", () => {
     expect(repliedText(c.editReply)).toContain("https://openrouter.ai/models");
   });
 
-  test("rejects a non-manager privately without fetching a list", async () => {
+  test("rejects a non-manager in the channel without fetching a list", async () => {
     const client = createMockLLMClient();
     const settings = createMockSettingsService();
     settings.getGuildSettings = mock(async () => createMockGuildSettings({ adminRoleId: "admin" }));
     const handlers = createCommandHandlers(settings, new ModelService(client));
     const c = command("model-1", "other", false);
     await handlers.model(c.interaction);
-    expect(c.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(c.deferReply).toHaveBeenCalledWith();
     expect(client.listModelsWithPricing).not.toHaveBeenCalled();
     expect(repliedText(c.editReply)).toContain("<@&admin>");
     expect(settings.setGuildModel).not.toHaveBeenCalled();
     expect(c.followUp).not.toHaveBeenCalled();
   });
 
-  test("a current admin role can change the model and announces only success publicly", async () => {
+  test("a current admin role changes the model and announces it in one public message", async () => {
     const settings = createMockSettingsService();
     settings.getGuildSettings = mock(async () => createMockGuildSettings({ adminRoleId: "admin" }));
     const client = createMockLLMClient();
     const handlers = createCommandHandlers(settings, new ModelService(client));
     const c = command("model-1", "admin", false);
-    let deferralCompleted = false;
-    c.editReply.mockImplementation(async () => {
-      await Bun.sleep(1);
-      deferralCompleted = true;
-    });
-    // A follow-up sent before the deferral is completed edits the private reply instead of posting.
-    let announcedAfterDeferral: boolean | undefined;
-    let announced = false;
-    c.followUp.mockImplementation(async () => {
-      announcedAfterDeferral = deferralCompleted;
-      await Bun.sleep(1);
-      announced = true;
-    });
-    let announcedBeforeRemoval: boolean | undefined;
-    c.deleteReply.mockImplementation(async () => {
-      announcedBeforeRemoval = announced;
-    });
     await handlers.model(c.interaction);
-    expect(announcedAfterDeferral).toBe(true);
-    expect(announcedBeforeRemoval).toBe(true);
-    expect(c.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(c.deferReply).toHaveBeenCalledWith();
     expect(client.listModelsWithPricing).toHaveBeenCalledWith({ throwOnFailure: true });
     expect(settings.setGuildModel).toHaveBeenCalledWith(
       "guild-1",
@@ -298,30 +278,11 @@ describe("/model", () => {
       },
     );
     expect(c.fetchMember).toHaveBeenCalledWith({ user: "actor-1", force: true, cache: false });
+    expect(c.editReply).toHaveBeenCalledTimes(1);
+    expect(repliedText(c.editReply)).toContain("## [モデル変更](https://openrouter.ai/model-1)");
     expect(repliedText(c.editReply)).toContain("変更しました");
-    expect(c.deleteReply).toHaveBeenCalledTimes(1);
-    expect(payload(c.followUp).flags).toBe(MessageFlags.IsComponentsV2);
-    expect(repliedText(c.followUp)).toContain("## [モデル変更](https://openrouter.ai/model-1)");
-  });
-
-  test("a model change that failed to remove the private notice still succeeds", async () => {
-    const settings = createMockSettingsService();
-    const handlers = createCommandHandlers(settings, new ModelService(createMockLLMClient()));
-    const c = command("model-1");
-    c.deleteReply.mockImplementation(async () => {
-      throw new Error("Unknown Message");
-    });
-    const warn = spyOn(logger, "warn").mockImplementation(() => {});
-    try {
-      await handlers.model(c.interaction);
-      expect(warn).toHaveBeenCalledWith("Failed to remove the private model change notice", {
-        error: expect.any(Error),
-      });
-    } finally {
-      warn.mockRestore();
-    }
-    expect(settings.setGuildModel).toHaveBeenCalled();
-    expect(c.followUp).toHaveBeenCalledTimes(1);
+    expect(c.followUp).not.toHaveBeenCalled();
+    expect(c.deleteReply).not.toHaveBeenCalled();
   });
 
   test.each(["missing", "empty", "offline"] as const)(
