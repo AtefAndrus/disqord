@@ -20,6 +20,7 @@ import {
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import type { StatsService } from "../../services/statsService";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
@@ -35,6 +36,7 @@ import {
 import { buildStatusMessage } from "../../utils/statusMessage";
 import { guildBalanceText } from "../events/connectHandler";
 import type { CommandHandlers } from "../events/interactionCreate";
+import { createStatsHandler } from "./stats";
 
 function successNotice(message: string, title?: string): InteractionReplyOptions {
   return toNoticePayload(buildSuccessNoticeContainer(message, title));
@@ -53,8 +55,10 @@ export function createCommandHandlers(
   /** Undefined when CHANGELOG.md could not be read at startup. */
   releaseNotes?: ReleaseNotes,
   apiKeyService?: IApiKeyService,
+  statsService?: StatsService,
 ): CommandHandlers {
   return {
+    stats: statsService && createStatsHandler(settingsService, statsService),
     async help(interaction: ChatInputCommandInteraction): Promise<void> {
       const helpText = `**使い方:**
 - Botにメンションして話しかけると、LLMが応答します

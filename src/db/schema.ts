@@ -9,6 +9,33 @@ export function assertEncryptionKeyConfigured(
 }
 
 export function applyMigrations(db: Database): void {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS usage_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      source TEXT NOT NULL CHECK (source IN ('chat', 'cron')),
+      model TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'stopped', 'failed')),
+      usage_complete INTEGER NOT NULL CHECK (usage_complete IN (0, 1)),
+      prompt_tokens INTEGER,
+      completion_tokens INTEGER,
+      total_tokens INTEGER,
+      cached_tokens INTEGER,
+      reasoning_tokens INTEGER,
+      web_search_requests INTEGER,
+      cost REAL,
+      server_tool_cost REAL,
+      key_source TEXT NOT NULL DEFAULT 'default' CHECK (key_source IN ('user', 'guild', 'default')),
+      latency_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS idx_usage_guild ON usage_logs(guild_id, created_at)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_logs(user_id, created_at)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_logs(model, created_at)");
+
   db.run(`CREATE TABLE IF NOT EXISTS api_keys (
     owner_id TEXT NOT NULL, scope TEXT NOT NULL CHECK (scope IN ('user', 'guild')),
     encrypted_key TEXT NOT NULL, iv TEXT NOT NULL, auth_tag TEXT NOT NULL,

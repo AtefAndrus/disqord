@@ -207,6 +207,9 @@ Discord上で既にLLMへ送られた内容は、後から発言や添付ファ�
 | `/cron` | 定期実行のパネルを開く |
 | `/newtopic` | このチャンネルの会話に区切りを置く |
 | `/release-note` | リリースノート（変更点）を表示 |
+| `/stats user [user] [period]` | 自分または指定したメンバーの使用統計を表示する |
+| `/stats server [period]` | サーバー全体の使用統計を表示する |
+| `/stats model [model] [period]` | モデル別の使用統計を表示する |
 <!-- AUTO:COMMANDS:END -->
 
 返答を右クリック → アプリ → **LLM 入力を見る**: 管理者向けに、その返答の入出力ログと生成情報を JSON ファイルで本人だけに返す。

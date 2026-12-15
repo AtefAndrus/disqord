@@ -7,6 +7,7 @@
  */
 
 import type { ContainerBuilder } from "discord.js";
+import { buildStatsContainers } from "../../src/bot/commands/stats";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
@@ -356,6 +357,35 @@ export function buildFixtures(): IFixture[] {
     title: "/help",
     note: "成功通知用 Components V2 Container: 見出し、太字、インラインコード",
     messages: packContainers([buildSuccessNoticeContainer(HELP_TEXT, "DisQord ヘルプ")]),
+  });
+
+  fixtures.push({
+    id: "stats-server",
+    title: "/stats server",
+    note: "サーバーの使用統計と、コストが不明な応答の件数を表示",
+    messages: packContainers(
+      buildStatsContainers(
+        {
+          totals: {
+            requests: 24,
+            stopped: 1,
+            failed: 1,
+            incompleteCompleted: 1,
+            promptTokens: 45_791,
+            completionTokens: 6_452,
+            totalTokens: 52_243,
+            cost: 0.0942,
+            unknownCost: 3,
+            averageLatencyMs: 2_988,
+          },
+          topModels: [{ id: DEMO_MODEL, requests: 24 }],
+          topUsers: [{ id: "200000000000000000", requests: 12 }],
+          models: [],
+        },
+        { type: "server" },
+        "month",
+      ),
+    ),
   });
 
   // /release-note（長い節が複数ページに分かれる）
