@@ -242,7 +242,7 @@ export function createInteractionCreateHandler(
         await reply(
           toNoticePayload(
             container,
-            ["config", "cron", "newtopic"].includes(interaction.commandName),
+            ["config", "cron", "newtopic", "stats"].includes(interaction.commandName),
           ),
         );
       } catch (replyError) {
