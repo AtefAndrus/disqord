@@ -1,0 +1,57 @@
+import type { RESTPostAPIApplicationCommandsJSONBody } from "discord.js";
+import { flattenCommandDefinitions } from "../bot/commands/commandRows";
+import type { GuildSettings } from "../types";
+import { CONFIG_SWITCHES } from "./configPanel";
+
+export type AutoReplyAvailability = "off" | "available" | "missing-payer";
+
+const AUTO_REPLY_INSTRUCTIONS: Record<AutoReplyAvailability, string> = {
+  off: "このチャンネルでの呼び出しにはメンションが必要である。",
+  available:
+    "このチャンネルは自動応答の対象で、メンションの無い発言にも返答する。返答するかの判定は設定に従う。",
+  "missing-payer":
+    "このチャンネルは自動応答の対象である。支払い先が無いため、今はメンションの無い発言には返答しない。",
+};
+
+export function buildBotSelfDescription(
+  settings: GuildSettings,
+  { autoReply, supportsTools }: { autoReply: AutoReplyAvailability; supportsTools: boolean },
+  version: string,
+  commands: readonly RESTPostAPIApplicationCommandsJSONBody[],
+): string {
+  const enabled: string[] = [];
+  const disabled: string[] = [];
+  const unavailable: string[] = [];
+  for (const { field, label, description } of Object.values(CONFIG_SWITCHES)) {
+    const feature = `${label}（${description}）`;
+    if (!settings[field]) {
+      disabled.push(feature);
+    } else if (!supportsTools && field === "discordToolsEnabled") {
+      unavailable.push(feature);
+    } else if (!supportsTools && field === "cronEnabled") {
+      unavailable.push(`${label}の提案（権限のある利用者は /cron から登録できる。）`);
+    } else {
+      enabled.push(feature);
+    }
+  }
+
+  return [
+    `あなたは Discord の Bot「DisQord」v${version} である。`,
+    `OpenRouter 経由で、このサーバーで使うモデル（${settings.defaultModel}）が返答を書いている。`,
+    "メンションされた発言に返答する。",
+    AUTO_REPLY_INSTRUCTIONS[autoReply],
+    `このサーバーで有効な機能は ${enabled.join("、") || "なし"}。`,
+    `このサーバーで無効な機能は ${disabled.join("、") || "なし"}。`,
+    ...(unavailable.length > 0
+      ? [`今のモデルがツールに対応しないため使えない機能は ${unavailable.join("、")}。`]
+      : []),
+    "コマンド一覧",
+    ...flattenCommandDefinitions(commands).map(
+      ({ command, description }) => `- ${command} — ${description}`,
+    ),
+    "自分の機能や設定について問われたら、このメッセージを根拠に答えること。",
+    "Web 検索の結果や記憶から自分の機能や設定を推測しないこと。",
+    "ここに無いことは分からないと答え、/help を案内すること。",
+    "設定を変えられるのは管理者だけで、/config と /model を使う。",
+  ].join("\n");
+}

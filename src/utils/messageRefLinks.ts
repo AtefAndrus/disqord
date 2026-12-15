@@ -1,4 +1,4 @@
-import type { ConversationToolContext } from "../llm/tools/registry";
+import type { ConversationToolContext, MessageRefTarget } from "../llm/tools/registry";
 
 /** Share CommonMark fence handling with thematic breaks; keep original line endings. */
 export function transformOutsideCodeFences(
@@ -159,7 +159,7 @@ function namesAuthor(prose: string, start: number, end: number, name: string): b
     name.length > 0 &&
     plain(
       sentenceAround(prose, start, end)
-        .replace(/\[m\d+\]/gu, "")
+        .replace(/\[(?:m\d+|current)\]/gu, "")
         .replace(/\\(.)/gu, "$1"),
     ).includes(plain(name))
   );
@@ -216,7 +216,7 @@ function rewriteMessageRefs(
       for (let index = 0; index < segment.text.length; ) {
         const cursor = offset + index;
         if (outside[cursor] === "[" && !isEscaped(outside, cursor)) {
-          const ref = /^\[(m\d+)\]/u.exec(segment.text.slice(index));
+          const ref = /^\[(m\d+|current)\]/u.exec(segment.text.slice(index));
           const target = ref?.[1] ? resolve(ref[1]) : undefined;
           if (ref && target) {
             const outputStart = result.length;
@@ -251,10 +251,11 @@ export function createMessageRefResolver(
   guildId: string,
   context: ConversationToolContext,
   botName: string,
+  current?: MessageRefTarget,
 ): (ref: string) => MessageRefLink | undefined {
   return (ref) => {
-    const target = context.describeMessageRef(ref);
-    if (!target) return undefined;
+    const target = ref === "current" ? current : context.describeMessageRef(ref);
+    if (!target?.messageId) return undefined;
     const name = target.kind === "assistant" ? botName : target.author;
     return {
       name,

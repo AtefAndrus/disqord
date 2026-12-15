@@ -1,10 +1,4 @@
-import {
-  AttachmentBuilder,
-  type Message,
-  MessageType,
-  type Poll,
-  type ThreadChannel,
-} from "discord.js";
+import { AttachmentBuilder, type Message, MessageType, type Poll } from "discord.js";
 import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
@@ -40,6 +34,7 @@ import {
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import type { ISettingsService } from "../../services/settingsService";
 import type { ResolvedApiKey } from "../../types";
+import { isAutoReplyChannel } from "../../utils/autoReplyChannel";
 import {
   badgeText,
   buildErrorContainer,
@@ -90,33 +85,13 @@ function shouldRespond(
   message: Message,
   botId: string,
   autoReplyChannels: string[],
+  parentChannelId: string | null,
 ): { respond: boolean; isMention: boolean } {
-  // メンションがある場合は応答（@everyone/@here は discord.js 仕様で has() が true を返してしまうため除外）
-  if (message.mentions.has(botId, { ignoreEveryone: true })) {
-    return { respond: true, isMention: true };
-  }
-
-  // 自動応答チャンネルが設定されていない場合は応答しない
-  if (autoReplyChannels.length === 0) {
-    return { respond: false, isMention: false };
-  }
-
-  const channelId = message.channel.id;
-
-  // 現在のチャンネルが自動応答チャンネルに含まれている場合
-  if (autoReplyChannels.includes(channelId)) {
-    return { respond: true, isMention: false };
-  }
-
-  // スレッドの場合、親チャンネルが自動応答チャンネルに含まれているかチェック
-  if (message.channel.isThread()) {
-    const parentId = (message.channel as ThreadChannel).parentId;
-    if (parentId && autoReplyChannels.includes(parentId)) {
-      return { respond: true, isMention: false };
-    }
-  }
-
-  return { respond: false, isMention: false };
+  // discord.js の has() は @everyone と @here にも true を返すため、対象から外す。
+  const isMention = message.mentions.has(botId, { ignoreEveryone: true });
+  const respond =
+    isMention || isAutoReplyChannel(autoReplyChannels, message.channel.id, parentChannelId);
+  return { respond, isMention };
 }
 
 /**
@@ -313,14 +288,20 @@ export function createMessageCreateHandler(
 
     // Guild設定を取得して応答判定
     const settings = await settingsService.getGuildSettings(message.guild.id);
+    const parentChannelId = message.channel.isThread() ? message.channel.parentId : null;
     if (
       settings.allowedChannels !== null &&
-      !settings.allowedChannels.includes(message.channel.id)
+      !settings.allowedChannels.includes(message.channel.id) &&
+      (!parentChannelId || !settings.allowedChannels.includes(parentChannelId))
     ) {
-      const parentId = message.channel.isThread() ? message.channel.parentId : null;
-      if (!parentId || !settings.allowedChannels.includes(parentId)) return;
+      return;
     }
-    const { respond, isMention } = shouldRespond(message, botId, settings.autoReplyChannels);
+    const { respond, isMention } = shouldRespond(
+      message,
+      botId,
+      settings.autoReplyChannels,
+      parentChannelId,
+    );
 
     if (!respond) {
       return;
@@ -562,7 +543,12 @@ export function createMessageCreateHandler(
     const { attachmentResult, modelName, color } = prepared;
 
     const resolveRef = conversation
-      ? createMessageRefResolver(guildId, conversation.toolContext, botName)
+      ? createMessageRefResolver(guildId, conversation.toolContext, botName, {
+          messageId: rawMessage.id,
+          channelId: rawMessage.channel_id,
+          author: authorNames(rawMessage.author).displayName,
+          kind: "user",
+        })
       : undefined;
     const transformText = resolveRef
       ? (text: string): string => linkMessageRefs(text, resolveRef)
@@ -731,7 +717,12 @@ export function createMessageCreateHandler(
         },
         message.id,
         updater,
-        { channelId: message.channel.id, userId: message.author.id, payer },
+        {
+          channelId: message.channel.id,
+          ...(parentChannelId && { parentChannelId }),
+          userId: message.author.id,
+          payer,
+        },
       );
       generations = result.generations;
 

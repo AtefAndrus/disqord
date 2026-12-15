@@ -79,7 +79,7 @@ updater は、固定したページごとに、原文上の終わりの位置と
 ## Tasks
 
 - [x] 実装とユニットテスト
-- [ ] `bun run preview` と `bun run e2e long` で見た目と分割結果を確認する
+- [x] `bun run preview` と `bun run e2e long` で見た目と分割結果を確認する
 - [ ] `docs/changes/streaming-split-ux/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
