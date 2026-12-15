@@ -4,18 +4,33 @@ import type { ToolRenderPayload } from "../../llm/tools/registry";
 import {
   badgeText,
   buildStreamingContainer,
+  type MessageSourcePosition,
+  type MessageSplitPosition,
   measureTextBudget,
+  prepareStreamingText,
   STREAMING_LABEL,
-  splitTextIntoMessages,
+  splitPreparedTextIntoMessages,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
 } from "../../utils/chatContainerBuilder";
 import { logger } from "../../utils/logger";
+import type { LinkedMessageText } from "../../utils/messageRefLinks";
 
 export type DeleteOwnMessage = (message: Message) => Promise<void>;
 export type OnBotMessageSent = (message: Message) => Promise<void>;
 
 const STREAM_UPDATE_INTERVAL = 2000; // 2秒
+const STREAM_NEXT_PAGE_MIN_CHARS = 200;
+
+interface FixedStreamingPage {
+  end: MessageSourcePosition;
+  fence: MessageSplitPosition["fence"];
+}
+
+interface StreamingPageState {
+  fixed: FixedStreamingPage[];
+  visibleEnd?: MessageSourcePosition;
+}
 
 /**
  * message の Section（停止ボタン）を isLast: true で再 edit し、復元を試みる。
@@ -60,9 +75,7 @@ async function restoreStreamingSection(
  * 長文の場合は複数メッセージに分割し、停止ボタン（Section）は最新メッセージのみに配置する。
  * edit/send の失敗（429 等）は throw させず、当該サイクルの残り処理を break で打ち切って次サイクルへ
  * 委ねる（discord.js 内蔵の rate limit queue に基本委ねる）。失敗した message より後ろを触らずに
- * 打ち切ることで「停止ボタンは常に高々 1 個」の不変条件を守る（例: message[0] の Section 除去 edit が
- * 失敗した状態で message[1] の send だけ成功すると停止ボタンが 2 個になってしまう）。次サイクルで全
- * message が再 edit されるため自己修復する。
+ * 打ち切ることで「停止ボタンは常に高々 1 個」の不変条件を守る。
  *
  * message 増加遷移（1→2 等）では、旧末尾 message から Section を先に外してから新 message を send する
  * ため、その send が失敗すると停止ボタンがどこにも無い状態になり、次 chunk 到着まで（ストールすれば
@@ -80,41 +93,48 @@ async function restoreStreamingSection(
  * その場合は botMessages に加えず（最終描画側の管理対象にしない）、停止ボタン付きメッセージが
  * 残置されないよう best-effort で削除する。
  *
- * 戻り値は `fullText` を実際に描画し終えたかどうかを表す（呼び出し元が「描画済み」を判定する材料に
- * するため）。途中の edit/send が失敗して break した場合や、finalized/送信後 finalized 検知で
- * 早期 return した場合は `false` を返す（一部の message だけ成功した部分的成功も安全側で `false`
- * 扱いにする）。全 chunk の edit/send が完了しきった場合のみ `true` を返す。
+ * 受信済みの本文をすべて表示できたときに `true` を返す。
  */
 async function updateStreamingMessages(
   botMessages: Message[],
-  fullText: string,
+  pageState: StreamingPageState,
+  fullText: LinkedMessageText,
   modelName: string,
   color: number,
   originalMessage: Message,
   isFinalized: () => boolean,
   deleteOwnMessage: DeleteOwnMessage,
   onBotMessageSent: OnBotMessageSent,
+  minOverflowChars: number,
 ): Promise<boolean> {
   if (isFinalized()) return false;
 
-  const chunks = splitTextIntoMessages(
-    fullText,
+  const prepared = prepareStreamingText(fullText);
+  const lastFixed = pageState.fixed.at(-1);
+  const pages = splitPreparedTextIntoMessages(
+    prepared.text,
     measureTextBudget(badgeText(modelName)),
     measureTextBudget(STREAMING_LABEL),
+    lastFixed
+      ? { offset: prepared.preparedOffset(lastFixed.end), fence: lastFixed.fence }
+      : undefined,
+    { minEnd: pageState.visibleEnd && prepared.preparedOffset(pageState.visibleEnd) },
   );
 
-  // 前サイクルまで Section（停止ボタン）を保持していた message の index
-  const oldLastIndex = botMessages.length - 1;
+  const firstIndex = pageState.fixed.length;
+  let remainingChars = pages.reduce((total, page) => total + page.rawChars, 0);
   // 旧末尾以降で Section を失ったまま留まっている最新の message index（未発生なら null）
   let sectionLostAtIndex: number | null = null;
 
-  for (let i = 0; i < chunks.length; i++) {
+  for (const [offset, page] of pages.entries()) {
     if (isFinalized()) return false;
 
+    const i = firstIndex + offset;
     const isFirst = i === 0;
-    const isLast = i === chunks.length - 1;
+    remainingChars -= page.rawChars;
+    const isLast = offset === pages.length - 1 || remainingChars < minOverflowChars;
     const container = buildStreamingContainer({
-      text: chunks[i],
+      text: page.text,
       modelName,
       color,
       isFirst,
@@ -123,11 +143,12 @@ async function updateStreamingMessages(
     });
 
     try {
+      let newMessage: Message | undefined;
       if (i < botMessages.length) {
         await botMessages[i].edit(toComponentsV2EditPayload(container));
         if (isFinalized()) return false;
       } else if ("send" in originalMessage.channel) {
-        const newMessage = await originalMessage.channel.send(toComponentsV2Payload(container));
+        newMessage = await originalMessage.channel.send(toComponentsV2Payload(container));
         if (isFinalized()) {
           // send() 解決を待つ間に最終描画へ遷移した: このメッセージは botMessages に加えず
           // （最終描画側の管理下に置かない）、Discord 上にも停止ボタン付きメッセージとして
@@ -143,12 +164,17 @@ async function updateStreamingMessages(
           return false;
         }
         botMessages.push(newMessage);
-        await onBotMessageSent(newMessage);
+        const previous = pages[offset - 1];
+        pageState.fixed.push({
+          end: prepared.sourcePosition(previous.end.offset),
+          fence: previous.end.fence,
+        });
+      } else {
+        return false;
       }
-
-      if (i >= oldLastIndex) {
-        sectionLostAtIndex = isLast ? null : i;
-      }
+      pageState.visibleEnd = prepared.sourcePosition(page.end.offset);
+      sectionLostAtIndex = isLast ? null : i;
+      if (newMessage) await onBotMessageSent(newMessage);
     } catch (error) {
       logger.warn("Failed to update streaming message, aborting this cycle to retry next cycle", {
         error,
@@ -162,7 +188,7 @@ async function updateStreamingMessages(
       ) {
         await restoreStreamingSection(
           botMessages[sectionLostAtIndex],
-          chunks[sectionLostAtIndex],
+          pages[sectionLostAtIndex - firstIndex].text,
           sectionLostAtIndex === 0,
           modelName,
           color,
@@ -174,6 +200,7 @@ async function updateStreamingMessages(
       // 失敗した）、`fullText` 全体は描画し終えていないため安全側で false を返す。
       return false;
     }
+    if (isLast) return offset === pages.length - 1;
   }
   return true;
 }
@@ -211,27 +238,20 @@ async function updateStreamingMessages(
  * reconciliation 完了直後に 1 回だけスロットルを無視した trailing reconciliation を挟むことで、
  * 「最後に staged された内容が必ずいずれ描画される」を保証する。
  *
- * `lastRenderedText`: 直近の reconciliation が実際に送信/編集を完了した時点の `this.text`
- * スナップショット。`updateStreamingMessages()` が edit/send の失敗で `false`（未完了）を返した
- * パスでは更新しない — 更新してしまうと、実際には古い表示のまま Discord 上に残っているのに
- * 「描画済み」と誤認され、後述の `commitTurn("tool_calls")` の再描画判定がスキップされてしまう。
- * スロットルで stageContent の描画がスキップされたまま `commitTurn("tool_calls")`（tool 実行への
- * 遷移）が来ると、`dirty` も次の stageContent もこの先しばらく来ない（tool 実行中は何も staged
- * されない）ため、未描画の preamble が tool 実行が終わるまで Discord 上に残ってしまう。
- * `commitTurn("tool_calls")` はこのフィールドと `this.text` を比較し、未描画分があればスロットルを
- * 無視して 1 回 reconciliation を実行する（updateInFlight 中なら `dirty` を立てて既存の trailing
- * 機構に委ねる — 2 本の reconciliation を同時に走らせない直列化を崩さないため）。
+ * `lastRenderedText` は全ページを表示できた時点の本文を保持する。
+ * ツール実行に移ると次の更新まで時間が空くため、`commitTurn("tool_calls")` は未表示の本文をしきい値と更新間隔を適用せず表示する。
  */
 export class DiscordStreamingUpdater implements IToolLoopUpdater {
   private readonly startTime = Date.now();
   private readonly botMessages: Message[];
+  private readonly pageState: StreamingPageState = { fixed: [] };
   private committedText = "";
   private currentTurnText = "";
   private lastUpdate = Date.now();
   private finalized = false;
-  private updateInFlight = false;
+  private updateInFlight?: Promise<void>;
   private dirty = false;
-  /** `this.text` snapshot as of the most recent reconciliation attempt (see class doc). */
+  private flushPending = false;
   private lastRenderedText = "";
 
   constructor(
@@ -243,7 +263,7 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
       await message.delete();
     },
     private readonly onBotMessageSent: OnBotMessageSent = async () => {},
-    private readonly transformText?: (text: string) => string,
+    private readonly transformText?: (text: string) => LinkedMessageText,
   ) {
     this.botMessages = [initialBotMessage];
   }
@@ -296,8 +316,13 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
     // スロットルが機能せず、後続の stageContent が updateInFlight だけを頼りに際限なく
     // 再入判定することになる。開始時点で打てば、ハング中でも次の呼び出しは
     // updateInFlight で弾かれるため二重の防御になる。
+    await this.startReconciliation(now);
+  }
+
+  private startReconciliation(now: number): Promise<void> {
     this.lastUpdate = now;
-    await this.reconcile();
+    this.updateInFlight = Promise.resolve().then(() => this.reconcile());
+    return this.updateInFlight;
   }
 
   /**
@@ -312,49 +337,46 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
    */
   private async reconcile(): Promise<void> {
     let bypassedThrottleOnce = false;
-    while (true) {
-      // 各パス開始直前にスナップショットとしてクリアする: `this.text` は常にその時点の最新
-      // 累積テキストを返すため、これから始まるパスは（まだ何も stage されていなくても）現時点の
-      // 最新内容を描画する。以前のパス（今回とは別の reconcile() 呼び出しかもしれない）で
-      // updateInFlight 中に立った dirty をここまで持ち越すと、その古い dirty が「今回のパス実行中に
-      // 変更が来た」と誤認されて、実際には変更のない内容へ同一内容の throttle-bypass edit を
-      // もう1回発生させてしまう。dirty はこのパスの実行中に到着した変更だけを表すようにする。
-      this.dirty = false;
-      this.updateInFlight = true;
-      const snapshotText = this.text;
-      try {
+    try {
+      while (!this.finalized) {
+        // 各パス開始直前にスナップショットとしてクリアする: `this.text` は常にその時点の最新
+        // 累積テキストを返すため、これから始まるパスは（まだ何も stage されていなくても）現時点の
+        // 最新内容を描画する。以前のパス（今回とは別の reconcile() 呼び出しかもしれない）で
+        // updateInFlight 中に立った dirty をここまで持ち越すと、その古い dirty が「今回のパス実行中に
+        // 変更が来た」と誤認されて、実際には変更のない内容へ同一内容の throttle-bypass edit を
+        // もう1回発生させてしまう。dirty はこのパスの実行中に到着した変更だけを表すようにする。
+        this.dirty = false;
+        const minOverflowChars = this.flushPending ? 0 : STREAM_NEXT_PAGE_MIN_CHARS;
+        this.flushPending = false;
+        const snapshotText = this.text;
         const rendered = await updateStreamingMessages(
           this.botMessages,
-          this.transformText ? this.transformText(snapshotText) : snapshotText,
+          this.pageState,
+          this.transformText?.(snapshotText) ?? { text: snapshotText, replacements: [] },
           this.modelName,
           this.color,
           this.originalMessage,
           () => this.finalized,
           this.deleteOwnMessage,
           this.onBotMessageSent,
+          minOverflowChars,
         );
-        // Only recorded when `updateStreamingMessages()` actually finished
-        // rendering `snapshotText` (see its own doc comment): a failed/partial
-        // pass must leave `lastRenderedText` stale so `commitTurn("tool_calls")`'s
-        // comparison against `this.text` still detects the unrendered content
-        // and retries, instead of mistaking the failure for "already drawn".
-        if (rendered) {
-          this.lastRenderedText = snapshotText;
+        if (rendered) this.lastRenderedText = snapshotText;
+
+        if (this.finalized) return;
+        if (this.flushPending) {
+          this.lastUpdate = Date.now();
+          continue;
         }
-      } finally {
-        this.updateInFlight = false;
-      }
+        if (!this.dirty) return;
 
-      if (this.finalized || !this.dirty) return;
-
-      if (bypassedThrottleOnce) {
         const now = Date.now();
-        if (now - this.lastUpdate < STREAM_UPDATE_INTERVAL) return; // dirty を残したまま抜ける
-        this.lastUpdate = now;
-      } else {
+        if (bypassedThrottleOnce && now - this.lastUpdate < STREAM_UPDATE_INTERVAL) return;
         bypassedThrottleOnce = true;
-        this.lastUpdate = Date.now();
+        this.lastUpdate = now;
       }
+    } finally {
+      this.updateInFlight = undefined;
     }
   }
 
@@ -367,21 +389,15 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
       if (this.finalized) return;
 
       if (this.updateInFlight) {
-        // 実行中の reconciliation が読んだスナップショットには、今 committed した preamble が
-        // 反映されていないかもしれない。ここで2本目の reconciliation を起動すると
-        // botMessages への同時書き込みで直列化が崩れるため、既存の trailing 機構（dirty）に委ねる。
-        this.dirty = true;
-        return;
+        this.flushPending = true;
+        return this.updateInFlight;
       }
 
       if (this.text === this.lastRenderedText) return; // 既に描画済み: 何もしない
       if (this.text.trim().length === 0) return; // 空白だけの preamble で「生成中...」を消さない
 
-      // スロットルで描画がスキップされたまま tool 実行フェーズへ入ると、preamble が
-      // tool 実行の間ずっと古い表示のまま残ってしまう。ここではスロットルを無視して
-      // 1 回だけ reconciliation を実行し、確実に反映する。
-      this.lastUpdate = Date.now();
-      return this.reconcile();
+      this.flushPending = true;
+      return this.startReconciliation(Date.now());
     }
     // "final": 最終描画は messageCreate 側が ToolLoopResult (status: "final") を見て行う。
     // ここで追加の Discord 書き込みをすると二重描画になるため何もしない。

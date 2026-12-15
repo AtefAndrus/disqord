@@ -20,15 +20,18 @@ import {
   MAX_TOTAL_CHARS_PER_MESSAGE,
   markThematicBreaks,
   measureTextBudget,
+  prepareStreamingText,
   REASONING_COMPONENT_ID,
   REASONING_HEADING,
   reasoningReserve,
   STREAMING_LABEL,
   splitAtThematicBreaks,
   splitMarkdownByCharsAndBytes,
+  splitPreparedTextIntoMessages,
   splitTextByCharsAndBytes,
   splitTextIntoMessages,
   type TextBudget,
+  THEMATIC_BREAK_MARK,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
   toComponentsV2ReplyPayload,
@@ -276,6 +279,41 @@ describe("chatContainerBuilder", () => {
 
       expect(chunks).toEqual([`${text}\n\`\`\``]);
       expect(chunks[0].match(/```/g)?.length).toBe(2);
+    });
+
+    test("分割位置から再開するとコードブロックの言語を引き継ぐ", () => {
+      const code = `\`\`\`ts\n${"x".repeat(20)}`;
+      const text = `${code + "y".repeat(20)}\n\`\`\`\n---\n続き`;
+      const prepared = markThematicBreaks(text);
+      const pageBudget = 31;
+      const footer = budget(
+        MAX_TOTAL_CHARS_PER_MESSAGE - pageBudget,
+        MAX_TOTAL_BYTES_PER_MESSAGE - pageBudget,
+      );
+      const [first, ...rest] = splitPreparedTextIntoMessages(prepared, ZERO_TEXT_BUDGET, footer);
+      const resumed = splitPreparedTextIntoMessages(prepared, ZERO_TEXT_BUDGET, footer, first.end);
+
+      expect(first.end.offset).toBe(code.length + 1);
+      expect(first.text).toBe(`${code}y\n\`\`\``);
+      expect(resumed).toEqual(rest);
+      expect(resumed[0].text).toStartWith("```ts\ny");
+      expect([first, ...resumed].map((page) => page.text)).toEqual(
+        splitTextIntoMessages(text, ZERO_TEXT_BUDGET, footer),
+      );
+    });
+
+    test("区切り線と CRLF を変換しても、本文の原文位置と区切り線の途中の位置を復元する", () => {
+      const text = "上\r\n * * * \r\n本文";
+      const prepared = prepareStreamingText({ text, replacements: [] });
+      expect(prepared.text).toBe(`上\n${THEMATIC_BREAK_MARK}\n本文`);
+      const body = prepared.sourcePosition(prepared.text.indexOf("本文"));
+      expect(body.offset).toBe(text.indexOf("本文"));
+      expect(prepared.preparedOffset(body)).toBe(prepared.text.indexOf("本文"));
+
+      const middleOfBreak = prepared.text.indexOf(THEMATIC_BREAK_MARK) + 1;
+      const atBreak = prepared.sourcePosition(middleOfBreak);
+      expect(atBreak.offset).toBe(text.indexOf(" * * * "));
+      expect(prepared.preparedOffset(atBreak)).toBe(middleOfBreak);
     });
 
     test("複数のcode blockと通常文を分割しても各chunkのfenceが閉じている", () => {

@@ -2211,20 +2211,66 @@ describe("createMessageCreateHandler", () => {
     },
   );
 
+  test("continues a streaming page when later prose shortens a link on a fixed page", async () => {
+    const raw = `[m12] ${"0123456789".repeat(430)}`;
+    const fullText = `${raw} Alice`;
+    let fixedPage: string[] = [];
+    let originalTail: string | undefined;
+    let updatedTail: string | undefined;
+    let stageText: string | undefined;
+    let fixedPageEditCount = 0;
+    (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopResult> => {
+        setSystemTime(Date.now() + 2100);
+        await updater.stageContent(raw);
+        fixedPage = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit)));
+        originalTail = extractTextContents(toContainerJSON(lastCallArg(mockSend)))[0];
+
+        setSystemTime(Date.now() + 2100);
+        await updater.stageContent(fullText);
+        updatedTail = extractTextContents(
+          toContainerJSON(lastCallArg(extraBotMessages[0].edit)),
+        )[0];
+        stageText = (updater as IToolLoopUpdater & { text: string }).text;
+        fixedPageEditCount = mockBotMessage.edit.mock.calls.length;
+        return { status: "final", text: fullText, finishReason: "stop", history: [] };
+      },
+    );
+    await createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      {
+        conversationWindow: messageRefWindow(),
+      },
+    )(mockMessage as never);
+    expect(fixedPage.join("\n")).toContain(
+      "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)",
+    );
+    expect(fixedPageEditCount).toBe(1);
+    expect(originalTail).toBeDefined();
+    expect(updatedTail).toBe(`${originalTail} Alice`);
+    expect(stageText).toBe(fullText);
+    expect(
+      extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n"),
+    ).toContain("[発言](https://discord.com/channels/guild-123/earlier-channel/100)");
+  });
+
   test("threads the transform into streaming and leaves the staged model output raw", async () => {
     const raw = "[m12] [current]";
     mockMessage.author.globalName = "Bob";
     let streaming: string | undefined;
     let stagedText: string | undefined;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
-      async (_guild, _input, _id, updater: IToolLoopUpdater) => {
+      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopResult> => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent(raw);
         streaming = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join(
           "\n",
         );
         stagedText = (updater as IToolLoopUpdater & { text: string }).text;
-        return { status: "final", text: raw, history: [] };
+        return { status: "final", text: raw, finishReason: "stop", history: [] };
       },
     );
     await createMessageCreateHandler(

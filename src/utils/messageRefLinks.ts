@@ -3,17 +3,17 @@ import type { ConversationToolContext, MessageRefTarget } from "../llm/tools/reg
 /** Share CommonMark fence handling with thematic breaks; keep original line endings. */
 export function transformOutsideCodeFences(
   text: string,
-  transform: (text: string) => string,
+  transform: (text: string, offset: number) => string,
 ): string {
   let fence: { char: string; length: number } | undefined;
   let pending = "";
   let result = "";
-  for (const line of text.match(/[^\n]*\n|[^\n]+$/gu) ?? []) {
+  for (const { 0: line, index } of text.matchAll(/[^\n]*\n|[^\n]+$/gu)) {
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line.replace(/\r?\n$/u, ""));
     if (marker) {
       const [, run = "", rest = ""] = marker;
       if (!fence && !(run[0] === "`" && rest.includes("`"))) {
-        result += transform(pending);
+        result += transform(pending, index - pending.length);
         pending = "";
         fence = { char: run[0] ?? "", length: run.length };
         result += line;
@@ -28,7 +28,7 @@ export function transformOutsideCodeFences(
     if (fence) result += line;
     else pending += line;
   }
-  return result + transform(pending);
+  return result + transform(pending, text.length - pending.length);
 }
 
 function isEscaped(text: string, cursor: number): boolean {
@@ -169,7 +169,35 @@ export function linkMessageRefs(
   text: string,
   resolve: (ref: string) => MessageRefLink | undefined,
 ): string {
-  return transformOutsideCodeFences(text, (outside) => {
+  return rewriteMessageRefs(text, resolve);
+}
+
+export interface TextReplacement {
+  start: number;
+  end: number;
+  outputLength: number;
+}
+
+export interface LinkedMessageText {
+  text: string;
+  replacements: TextReplacement[];
+}
+
+export function linkMessageRefsWithPositions(
+  text: string,
+  resolve: (ref: string) => MessageRefLink | undefined,
+): LinkedMessageText {
+  const replacements: TextReplacement[] = [];
+  const linked = rewriteMessageRefs(text, resolve, replacements);
+  return { text: linked, replacements };
+}
+
+function rewriteMessageRefs(
+  text: string,
+  resolve: (ref: string) => MessageRefLink | undefined,
+  replacements?: TextReplacement[],
+): string {
+  return transformOutsideCodeFences(text, (outside, outsideStart) => {
     const segments = segmentsOf(outside);
     const prose = segments
       .map((segment) =>
@@ -191,6 +219,7 @@ export function linkMessageRefs(
           const ref = /^\[(m\d+|current)\]/u.exec(segment.text.slice(index));
           const target = ref?.[1] ? resolve(ref[1]) : undefined;
           if (ref && target) {
+            const outputStart = result.length;
             // `[m12][m13]` would otherwise render as one run of link text.
             if (replacedEnd === cursor) result += "、";
             const end = cursor + ref[0].length;
@@ -198,6 +227,11 @@ export function linkMessageRefs(
               ? UNNAMED_REF_LABEL
               : target.label;
             result += `[${label}](${target.url})`;
+            replacements?.push({
+              start: outsideStart + cursor,
+              end: outsideStart + end,
+              outputLength: result.length - outputStart,
+            });
             index += ref[0].length;
             replacedEnd = end;
             continue;

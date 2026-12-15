@@ -3,6 +3,7 @@ import type { ConversationToolContext, MessageRefTarget } from "../../../src/llm
 import {
   createMessageRefResolver,
   linkMessageRefs,
+  linkMessageRefsWithPositions,
   type MessageRefLink,
 } from "../../../src/utils/messageRefLinks";
 
@@ -13,6 +14,28 @@ const resolve = (ref: string): MessageRefLink | undefined =>
   ref === "m12" ? { name: "Alice", label: "Alice の発言", url } : undefined;
 
 describe("linkMessageRefs", () => {
+  test("tracks the source intervals of adjacent links across code fences", () => {
+    const prefix = "[m12]\r\n```\r\n[m12]\r\n```\r\n";
+    const source = `${prefix}[m12][m12] Alice`;
+    const result = linkMessageRefsWithPositions(source, resolve);
+    expect(result.text).toBe(
+      "[Alice の発言](https://discord.com/channels/guild/channel/message)\r\n```\r\n[m12]\r\n```\r\n[発言](https://discord.com/channels/guild/channel/message)、[発言](https://discord.com/channels/guild/channel/message) Alice",
+    );
+    expect(result.replacements).toEqual([
+      { start: 0, end: 5, outputLength: linked.length },
+      { start: prefix.length, end: prefix.length + 5, outputLength: unnamed.length },
+      { start: prefix.length + 5, end: prefix.length + 10, outputLength: unnamed.length + 1 },
+    ]);
+  });
+
+  test("tracks a ref after an escaped bracket and an inline code span", () => {
+    const result = linkMessageRefsWithPositions("\\[m12] `[m12]` [m12]", resolve);
+    expect(result.text).toBe(
+      "\\[m12] `[m12]` [Alice の発言](https://discord.com/channels/guild/channel/message)",
+    );
+    expect(result.replacements).toEqual([{ start: 15, end: 20, outputLength: linked.length }]);
+  });
+
   test("links current alongside a numbered ref and uses the same author labels", () => {
     const currentUrl = `${url}-current`;
     const resolveBoth = (ref: string): MessageRefLink | undefined =>

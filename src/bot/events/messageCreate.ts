@@ -63,7 +63,12 @@ import {
 } from "../../utils/discordMessageNormalizer";
 import { getColorForModel } from "../../utils/embedBuilder";
 import { logger } from "../../utils/logger";
-import { createMessageRefResolver, linkMessageRefs } from "../../utils/messageRefLinks";
+import {
+  createMessageRefResolver,
+  type LinkedMessageText,
+  linkMessageRefs,
+  linkMessageRefsWithPositions,
+} from "../../utils/messageRefLinks";
 import { type DeleteOwnMessage, DiscordStreamingUpdater } from "./streamingUpdater";
 
 function operationError(error: unknown): string {
@@ -672,7 +677,9 @@ export function createMessageCreateHandler(
         color,
         deleteMessage,
         botMessageCreated,
-        transformText,
+        resolveRef
+          ? (text: string): LinkedMessageText => linkMessageRefsWithPositions(text, resolveRef)
+          : undefined,
       );
       await botMessageCreated(initialBotMessage);
 
