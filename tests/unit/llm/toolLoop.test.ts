@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DiscordAPIError, HTTPError } from "discord.js";
 import { StreamProtocolError, ToolProtocolError } from "../../../src/errors";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import { MAX_TOOL_CALL_INDEX, OpenRouterClient } from "../../../src/llm/openrouter";
@@ -25,7 +29,8 @@ import type {
   StreamReasoningItemChunk,
   StreamToolCallChunk,
 } from "../../../src/types";
-import { logger } from "../../../src/utils/logger";
+import { createLogFileWriter } from "../../../src/utils/logFile";
+import { logger, setLogFileWriter } from "../../../src/utils/logger";
 
 type StreamYield =
   | StreamChunk
@@ -1829,6 +1834,54 @@ describe("runToolLoop: cancellation", () => {
 // ---------------------------------------------------------------------------
 
 describe("runToolLoop: updater robustness", () => {
+  test("logs synchronous and asynchronous Discord updater failures without tokens", async () => {
+    const body = { body: undefined, files: undefined };
+    const updater: IToolLoopUpdater = new RecordedUpdater();
+    updater.beginTurn = () => {
+      throw new DiscordAPIError(
+        { message: "Callback rejected", code: 10062 },
+        10062,
+        404,
+        "POST",
+        "https://discord.com/api/v10/interactions/123/callback-secret/callback",
+        body,
+      );
+    };
+    updater.stageContent = async () => {
+      throw new HTTPError(
+        503,
+        "Webhook unavailable",
+        "PATCH",
+        "https://discord.com/api/v10/webhooks/456/webhook-secret/messages/@original",
+        body,
+      );
+    };
+    const dir = mkdtempSync(join(tmpdir(), "disqord-updater-"));
+    const writer = createLogFileWriter({ dir });
+    const stderr = spyOn(console, "error").mockImplementation(() => {});
+    setLogFileWriter(writer);
+    try {
+      const result = await runToolLoop(baseParams({ updater }));
+      expectFinal(result);
+      writer.flush();
+      const logged = readFileSync(join(dir, "disqord.log"), "utf8");
+      const consoleCalls = stderr.mock.calls
+        .flatMap((args) => args.map((value) => Bun.inspect(value)))
+        .join("\n");
+      for (const output of [logged, consoleCalls]) {
+        expect(output).toContain("Callback rejected");
+        expect(output).toContain("Webhook unavailable");
+        expect(output).not.toContain("callback-secret");
+        expect(output).not.toContain("webhook-secret");
+      }
+    } finally {
+      setLogFileWriter(null);
+      stderr.mockRestore();
+      writer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a throwing updater does not break protocol progression or the returned history", async () => {
     const registry = new ToolRegistry();
     registry.register(makeEchoTool({ name: "t" }));

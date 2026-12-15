@@ -19,8 +19,10 @@ import {
   toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
+import type { IInFlightTracker } from "../../utils/inFlight";
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
+import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import {
@@ -31,6 +33,7 @@ import {
 import { handleConfigPanelInteraction } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
+import { handleExplainCommand } from "./explainCommand";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
 
 /**
@@ -65,6 +68,7 @@ export function createInteractionCreateHandler(
   inspectInput?: (interaction: InspectInputInteraction) => Promise<void>,
   apiKeyService?: IApiKeyService,
   boundaries?: IConversationBoundaryRepository,
+  tracker?: IInFlightTracker,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
@@ -136,6 +140,33 @@ export function createInteractionCreateHandler(
     }
 
     if (interaction.isMessageContextMenuCommand()) {
+      if (interaction.commandName === EXPLAIN_COMMAND_NAME && apiKeyService) {
+        if (chatService.isClosing) {
+          try {
+            await interaction.reply(
+              toNoticePayload(buildErrorContainer(EXPLAIN_RESTARTING_MESSAGE), true),
+            );
+          } catch (error) {
+            logger.warn("Failed to show the explanation restart notice", {
+              error,
+              requestId: interaction.id,
+            });
+          }
+          return;
+        }
+        metrics.increment(`command.${interaction.commandName}`);
+        const explanation = handleExplainCommand(
+          interaction,
+          settingsService,
+          modelService,
+          chatService,
+          apiKeyService,
+          webSearchEngine,
+        );
+        tracker?.track(explanation);
+        await explanation;
+        return;
+      }
       if (interaction.commandName === INSPECT_INPUT_COMMAND_NAME && inspectInput) {
         metrics.increment(`command.${interaction.commandName}`);
         try {

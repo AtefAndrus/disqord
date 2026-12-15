@@ -1,4 +1,4 @@
-import { AttachmentBuilder, type Message, MessageType, type Poll } from "discord.js";
+import { type Message, MessageType, type Poll } from "discord.js";
 import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
@@ -36,24 +36,14 @@ import type { ISettingsService } from "../../services/settingsService";
 import type { ResolvedApiKey } from "../../types";
 import { getChannelResponseMode } from "../../utils/autoReplyChannel";
 import {
-  badgeText,
+  appendReplyNotes,
   buildErrorContainer,
   buildFinalContainer,
-  buildStoppedContainer,
-  buildStoppedFooterText,
   buildStreamingContainer,
-  estimateFinalFooterBudget,
   type FinalMetadata,
-  fitReasoning,
-  measureTextBudget,
-  reasoningReserve,
-  remainingPageBudget,
-  type StopReason,
-  splitTextIntoMessages,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
   toComponentsV2ReplyPayload,
-  ZERO_TEXT_BUDGET,
 } from "../../utils/chatContainerBuilder";
 import {
   authorNames,
@@ -69,7 +59,15 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
-import { type DeleteOwnMessage, DiscordStreamingUpdater } from "./streamingUpdater";
+import {
+  buildFinishReasonNote,
+  ChannelReplyDestination,
+  cleanupBotMessagesOnFatalError,
+  type DeleteOwnMessage,
+  DiscordStreamingUpdater,
+  updateFinalMessages,
+  updateStoppedMessages,
+} from "./streamingUpdater";
 
 function operationError(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
@@ -80,23 +78,6 @@ const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 /** The permission checks behind a reaction take over a second; past this the message gets text instead. */
 const REACTION_TIMEOUT_MS = 10_000;
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
-
-/**
- * finishReason が "stop" 以外（打ち切り/モデレーション）で終わった最終応答に付ける短い注記。
- * 履歴に積む raw content 自体は変えず、UI 表示にだけ付加する（設計「終了判定マトリクス」）。
- */
-function buildFinishReasonNote(
-  finishReason: "stop" | "length" | "content_filter",
-): string | undefined {
-  switch (finishReason) {
-    case "length":
-      return "応答が最大出力長に達したため途中で打ち切られました";
-    case "content_filter":
-      return "プロバイダのコンテンツフィルタにより応答が制限されました";
-    default:
-      return undefined;
-  }
-}
 
 function messageCreatedAt(message: Message): number {
   return Number.isFinite(message.createdTimestamp) ? message.createdTimestamp : Date.now();
@@ -398,10 +379,8 @@ export function createMessageCreateHandler(
     let prepared = gated ? undefined : await prepareInput();
     if (!gated && !prepared) return;
 
-    // 致命的エラー時のクリーンアップで参照するため、外側 catch と共有できるようにホイストする
-    // （初期メッセージ送信前に例外が起きた場合は undefined のまま — cleanupBotMessagesOnFatalError は
-    // 空配列を渡されると何もしない）
-    let updater: DiscordStreamingUpdater | undefined;
+    let updater: DiscordStreamingUpdater<Message> | undefined;
+    let destination: ChannelReplyDestination | undefined;
     const guildId = message.guild.id;
     const rawMessage = toRawDiscordMessage(message);
     let replyRecordCreated = false;
@@ -645,13 +624,16 @@ export function createMessageCreateHandler(
         triggerMessageId: message.id,
       });
       const initialBotMessage = await message.channel.send(toComponentsV2Payload(initialContainer));
-      updater = new DiscordStreamingUpdater(
+      destination = new ChannelReplyDestination(
         message,
         initialBotMessage,
-        modelName,
-        color,
         deleteMessage,
         botMessageCreated,
+      );
+      updater = new DiscordStreamingUpdater(
+        destination,
+        modelName,
+        color,
         resolveRef
           ? (text: string): LinkedMessageText => linkMessageRefsWithPositions(text, resolveRef)
           : undefined,
@@ -712,7 +694,7 @@ export function createMessageCreateHandler(
         // コードポイント数（UTF-16 コードユニット数だと絵文字等が 2 字以上に数えられる）
         const receivedChars = Array.from(updater.text).length;
         const renderedPageCount = await updateStoppedMessages(
-          updater.messages,
+          destination,
           transformText
             ? transformText(updater.text || "（応答なし）")
             : updater.text || "（応答なし）",
@@ -721,9 +703,6 @@ export function createMessageCreateHandler(
           elapsedSeconds,
           receivedChars,
           reason,
-          message,
-          botMessageCreated,
-          deleteMessage,
         );
         if (replyRecordCreated) {
           await options.replyRecordService?.finalize(message.id, "stopped", renderedPageCount);
@@ -780,82 +759,28 @@ export function createMessageCreateHandler(
       // OpenRouter が空文字列で完了した場合、setContent("") の同期 throw を避けるためフォールバックする
       // 検索結果のリンクは本文の後ろに足してから分割し、長い回答では最終ページに載るようにする
       const answerText = updater.text || "（応答なし）";
-      // 出力長の上限で code block の途中で終わった回答は、閉じてから付けないとリンクまでコードになる
-      const openFence = (answerText.match(/```/g)?.length ?? 0) % 2 === 1;
-      const finalText = resultLinks
-        ? `${answerText}${openFence ? "\n```" : ""}\n\n${resultLinks}`
-        : answerText;
-      const footerBudget = estimateFinalFooterBudget(metadata);
+      const finalText = appendReplyNotes(answerText, resultLinks);
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
           ? transformText
             ? transformText(result.reasoningText)
             : result.reasoningText
           : undefined;
-      const chunks = splitTextIntoMessages(
-        transformText ? transformText(finalText) : finalText,
-        measureTextBudget(badgeText(answeredModelName)),
-        footerBudget,
-        reasoningText ? reasoningReserve(reasoningText) : undefined,
-      );
-
-      const botMessages = updater.messages;
-
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、
       // これから送る確定表示を停止ボタン付きの stale な内容で上書きさせない。
       updater.markFinalized();
 
-      // 既存メッセージを更新し、必要に応じて新しいメッセージを追加
-      for (let i = 0; i < chunks.length; i++) {
-        const isFirst = i === 0;
-        const isLast = i === chunks.length - 1;
-        // Reasoning reads before the answer, so it goes between the badge and
-        // the first page's answer and shares that page's budget. `footerBudget`
-        // is the last page's footer estimate, which also covers an earlier
-        // page's page-number footer.
-        const reasoning =
-          isFirst && reasoningText
-            ? fitReasoning(
-                reasoningText,
-                remainingPageBudget(chunks[i], answeredModelName, footerBudget),
-              )
-            : undefined;
-        const container = buildFinalContainer({
-          text: chunks[i],
-          modelName: answeredModelName,
-          color,
-          isFirst,
-          isLast,
-          metadata,
-          pageInfo: { page: i + 1, total: chunks.length },
-          ...(reasoning && { reasoning }),
-        });
-        const files = reasoning?.needsFile
-          ? [
-              new AttachmentBuilder(
-                Buffer.from(`${result.model ?? settings.defaultModel}\n\n${reasoningText}`, "utf8"),
-                { name: "reasoning.md" },
-              ),
-            ]
-          : undefined;
-
-        if (i < botMessages.length) {
-          await botMessages[i].edit(toComponentsV2EditPayload(container, files));
-        } else {
-          // 致命的エラー時のクリーンアップが送信済みmessageを再取得できるよう、streaming/stopped経路と
-          // 同様にbotMessagesへ追跡する（追跡しないと後続chunkのsend失敗時に既送信分が重複送信されうる）
-          const newMessage = await message.channel.send(toComponentsV2Payload(container, files));
-          botMessages.push(newMessage);
-          await botMessageCreated(newMessage);
-        }
-      }
-
-      // 余分なメッセージを削除（生成途中で複数メッセージになったが、最終的に少なくなった場合）
-      for (let i = chunks.length; i < botMessages.length; i++) {
-        await deleteOrNeutralize(botMessages[i], modelName, color, deleteMessage);
-      }
+      const renderedPageCount = await updateFinalMessages(
+        destination,
+        transformText ? transformText(finalText) : finalText,
+        answeredModelName,
+        color,
+        metadata,
+        reasoningText,
+        result.model ?? settings.defaultModel,
+      );
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "completed", chunks.length);
+        await options.replyRecordService?.finalize(message.id, "completed", renderedPageCount);
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
@@ -877,15 +802,15 @@ export function createMessageCreateHandler(
       updater?.markFinalized();
 
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
-      const renderedPageCount = await cleanupBotMessagesOnFatalError(
-        updater?.messages ?? [],
-        transformText ? transformText(updater?.text ?? "") : (updater?.text ?? ""),
-        modelName,
-        color,
-        message,
-        botMessageCreated,
-        deleteMessage,
-      );
+      const renderedPageCount =
+        destination && updater
+          ? await cleanupBotMessagesOnFatalError(
+              destination,
+              transformText ? transformText(updater.text) : updater.text,
+              modelName,
+              color,
+            )
+          : 0;
       if (replyRecordCreated) {
         await options.replyRecordService?.finalize(message.id, "failed", renderedPageCount);
         if (generations?.length)
@@ -909,145 +834,4 @@ export function createMessageCreateHandler(
       }
     }
   };
-}
-
-/**
- * message の delete を試み、失敗したら「Section なしの中立プレースホルダー」への edit にフォールバックする。
- * Section 付き stale メッセージ（「生成中...」+ 死んだ停止ボタン等）が恒久残置しないための best-effort 処理。
- * どちらも失敗した場合は warn ログのみで諦める。
- */
-async function deleteOrNeutralize(
-  botMessage: Message,
-  _modelName: string,
-  _color: number,
-  deleteMessage: DeleteOwnMessage,
-): Promise<void> {
-  await deleteMessage(botMessage);
-}
-
-/**
- * ストリーミング中に AbortError 以外の致命的エラーが発生した場合、
- * 「生成中...」プレースホルダー + 停止ボタン（Section）が残置されないよう best-effort でクリーンアップする。
- * 部分テキストは splitTextIntoMessages で再分割した chunks 全体を Section なしの Container として保持し
- * （footer なし）、既存 message は edit、不足分は新規 send する。chunks より botMessages が多い場合の
- * 余剰は delete（失敗時は中立プレースホルダーへ edit）。fullText が空なら全 message を削除する。
- * クリーンアップ自体の失敗は warn ログのみで無視する（エラー reply は呼び出し元が別途送る）。
- */
-async function cleanupBotMessagesOnFatalError(
-  botMessages: Message[],
-  fullText: string,
-  modelName: string,
-  color: number,
-  originalMessage: Message,
-  botMessageCreated: (message: Message) => Promise<void>,
-  deleteMessage: DeleteOwnMessage,
-): Promise<number> {
-  if (botMessages.length === 0) {
-    return 0;
-  }
-
-  if (!fullText) {
-    for (const botMessage of botMessages) {
-      try {
-        await deleteOrNeutralize(botMessage, modelName, color, deleteMessage);
-      } catch (error) {
-        logger.warn("Failed to clean up a bot message after a fatal error", {
-          error: operationError(error),
-        });
-      }
-    }
-    return 0;
-  }
-
-  const metadata: FinalMetadata = { showDetails: false };
-  const chunks = splitTextIntoMessages(
-    fullText,
-    measureTextBudget(badgeText(modelName)),
-    ZERO_TEXT_BUDGET,
-  );
-  const messageCount = Math.max(chunks.length, botMessages.length);
-
-  for (let i = 0; i < messageCount; i++) {
-    if (i < chunks.length) {
-      const isFirst = i === 0;
-      const isLast = i === chunks.length - 1;
-      const container = buildFinalContainer({
-        text: chunks[i],
-        modelName,
-        color,
-        isFirst,
-        isLast,
-        metadata,
-      });
-      try {
-        if (i < botMessages.length) {
-          await botMessages[i].edit(toComponentsV2EditPayload(container));
-        } else if ("send" in originalMessage.channel) {
-          const newMessage = await originalMessage.channel.send(toComponentsV2Payload(container));
-          botMessages.push(newMessage);
-          await botMessageCreated(newMessage);
-        }
-      } catch (error) {
-        logger.warn("Failed to clean up a bot message", { error: operationError(error) });
-      }
-    } else {
-      try {
-        await deleteOrNeutralize(botMessages[i], modelName, color, deleteMessage);
-      } catch (error) {
-        logger.warn("Failed to delete an excess bot message", { error: operationError(error) });
-      }
-    }
-  }
-  return chunks.length;
-}
-
-/**
- * 停止（キャンセル）時のメッセージを更新する。
- * Section を持たず、経過秒数 + 受信済み文字数の footer TextDisplay のみを末尾メッセージに表示する。
- */
-async function updateStoppedMessages(
-  botMessages: Message[],
-  fullText: string,
-  modelName: string,
-  color: number,
-  elapsedSeconds: number,
-  receivedChars: number,
-  reason: StopReason,
-  originalMessage: Message,
-  botMessageCreated: (message: Message) => Promise<void>,
-  deleteMessage: DeleteOwnMessage,
-): Promise<number> {
-  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason);
-  const chunks = splitTextIntoMessages(
-    fullText,
-    measureTextBudget(badgeText(modelName)),
-    measureTextBudget(footerText),
-  );
-
-  for (let i = 0; i < chunks.length; i++) {
-    const isFirst = i === 0;
-    const isLast = i === chunks.length - 1;
-    const container = buildStoppedContainer({
-      text: chunks[i],
-      modelName,
-      color,
-      isFirst,
-      isLast,
-      elapsedSeconds,
-      receivedChars,
-      reason,
-    });
-
-    if (i < botMessages.length) {
-      await botMessages[i].edit(toComponentsV2EditPayload(container));
-    } else if ("send" in originalMessage.channel) {
-      const newMessage = await originalMessage.channel.send(toComponentsV2Payload(container));
-      botMessages.push(newMessage);
-      await botMessageCreated(newMessage);
-    }
-  }
-  for (let i = chunks.length; i < botMessages.length; i++) {
-    await deleteOrNeutralize(botMessages[i], modelName, color, deleteMessage);
-  }
-  return chunks.length;
 }

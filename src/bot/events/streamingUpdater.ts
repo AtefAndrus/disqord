@@ -1,23 +1,117 @@
-import type { Message } from "discord.js";
+import {
+  AttachmentBuilder,
+  type ContainerBuilder,
+  type Message,
+  type MessageCreateOptions,
+} from "discord.js";
 import type { IToolLoopUpdater } from "../../llm/toolLoop";
 import type { ToolRenderPayload } from "../../llm/tools/registry";
 import {
   badgeText,
+  buildFinalContainer,
+  buildStoppedContainer,
+  buildStoppedFooterText,
   buildStreamingContainer,
+  estimateFinalFooterBudget,
+  type FinalMetadata,
+  fitReasoning,
   type MessageSourcePosition,
   type MessageSplitPosition,
   measureTextBudget,
   prepareStreamingText,
+  reasoningReserve,
+  remainingPageBudget,
   STREAMING_LABEL,
+  type StopReason,
   splitPreparedTextIntoMessages,
+  splitTextIntoMessages,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
+  ZERO_TEXT_BUDGET,
 } from "../../utils/chatContainerBuilder";
 import { logger } from "../../utils/logger";
 import type { LinkedMessageText } from "../../utils/messageRefLinks";
 
 export type DeleteOwnMessage = (message: Message) => Promise<void>;
 export type OnBotMessageSent = (message: Message) => Promise<void>;
+
+type ReplyFiles = MessageCreateOptions["files"];
+
+export interface IStreamingPageSend {
+  shouldDiscard(): boolean;
+  onAdded(): void;
+}
+
+export interface IReplyDestination<Page> {
+  readonly requestId: string;
+  readonly messages: readonly Page[];
+  edit(page: Page, container: ContainerBuilder, files?: ReplyFiles): Promise<unknown>;
+  send(
+    container: ContainerBuilder,
+    files?: ReplyFiles,
+    streaming?: IStreamingPageSend,
+  ): Promise<boolean>;
+  delete(page: Page): Promise<void>;
+}
+
+export class ChannelReplyDestination implements IReplyDestination<Message> {
+  private readonly pages: Message[];
+
+  constructor(
+    private readonly originalMessage: Message,
+    initialMessage: Message,
+    private readonly deleteOwnMessage: DeleteOwnMessage = async (message) => {
+      await message.delete();
+    },
+    private readonly onBotMessageSent: OnBotMessageSent = async () => {},
+  ) {
+    this.pages = [initialMessage];
+  }
+
+  get requestId(): string {
+    return this.originalMessage.id;
+  }
+
+  get messages(): readonly Message[] {
+    return this.pages;
+  }
+
+  edit(page: Message, container: ContainerBuilder, files?: ReplyFiles): Promise<Message> {
+    return page.edit(toComponentsV2EditPayload(container, files));
+  }
+
+  async send(
+    container: ContainerBuilder,
+    files?: ReplyFiles,
+    streaming?: IStreamingPageSend,
+  ): Promise<boolean> {
+    const channel = this.originalMessage.channel;
+    if (!("send" in channel)) return false;
+    const page = await channel.send(toComponentsV2Payload(container, files));
+    if (streaming?.shouldDiscard()) {
+      try {
+        await this.deleteOwnMessage(page);
+      } catch (deleteError) {
+        logger.warn("Failed to delete a message sent after finalize", {
+          deleteError,
+          messageId: page.id,
+        });
+      }
+      return false;
+    }
+    this.pages.push(page);
+    streaming?.onAdded();
+    await this.onBotMessageSent(page);
+    return true;
+  }
+
+  async delete(page: Message): Promise<void> {
+    const index = this.pages.indexOf(page);
+    if (index === -1) return;
+    this.pages.splice(index, 1);
+    await this.deleteOwnMessage(page);
+  }
+}
 
 const STREAM_UPDATE_INTERVAL = 2000; // 2秒
 const STREAM_NEXT_PAGE_MIN_CHARS = 200;
@@ -42,13 +136,13 @@ interface StreamingPageState {
  * 場合に true を返す。ここでの edit は最終描画確定後には無意味（かつ停止ボタン付きメッセージを
  * 蘇らせてしまう）ため、実行前に再チェックして no-op にする。
  */
-async function restoreStreamingSection(
-  botMessage: Message,
+async function restoreStreamingSection<Page>(
+  destination: IReplyDestination<Page>,
+  page: Page,
   text: string,
   isFirst: boolean,
   modelName: string,
   color: number,
-  triggerMessageId: string,
   isFinalized: () => boolean,
 ): Promise<void> {
   if (isFinalized()) return;
@@ -59,13 +153,13 @@ async function restoreStreamingSection(
       color,
       isFirst,
       isLast: true,
-      triggerMessageId,
+      triggerMessageId: destination.requestId,
     });
-    await botMessage.edit(toComponentsV2EditPayload(container));
+    await destination.edit(page, container);
   } catch (restoreError) {
     logger.warn("Failed to restore stop button section on stripped message", {
       restoreError,
-      messageId: botMessage.id,
+      requestId: destination.requestId,
     });
   }
 }
@@ -84,27 +178,18 @@ async function restoreStreamingSection(
  * その message へ Section を復元する。edit 自体の失敗による break（旧末尾 message にまだ触れていない
  * ケース）は対象外とする — 実末尾 message には前サイクルの Section が残っており、ボタンは可用のまま。
  *
- * `isFinalized` は、この呼び出しの実行中に最終描画（final/cancelled/error）へ遷移したかを返す。
- * 放棄された（timeout/cancel で await が打ち切られた）呼び出しがそのまま生き続け、最終描画確定後に
- * 遅れて edit/send を行うと、確定済み表示を stale な内容や停止ボタン付きメッセージで上書きしてしまう
- * ため、await を挟むたびに再チェックし、finalized 後は以降の send/edit を一切行わない。
- * 特に send() は「開始済みの呼び出しは取り消せない」ため、解決を待っている間に finalized へ
- * 遷移すると、この関数が isFinalized() を見る前に Discord 上へ新規メッセージが実在してしまう。
- * その場合は botMessages に加えず（最終描画側の管理対象にしない）、停止ボタン付きメッセージが
- * 残置されないよう best-effort で削除する。
+ * タイムアウトやキャンセルで待ちを打ち切った処理が遅れて再開しても、最終描画を上書きしないようにする。
+ * 開始済みの追加送信は取り消せないため、遅れて届いたページは送信先で削除する。
  *
  * 受信済みの本文をすべて表示できたときに `true` を返す。
  */
-async function updateStreamingMessages(
-  botMessages: Message[],
+async function updateStreamingMessages<Page>(
+  destination: IReplyDestination<Page>,
   pageState: StreamingPageState,
   fullText: LinkedMessageText,
   modelName: string,
   color: number,
-  originalMessage: Message,
   isFinalized: () => boolean,
-  deleteOwnMessage: DeleteOwnMessage,
-  onBotMessageSent: OnBotMessageSent,
   minOverflowChars: number,
 ): Promise<boolean> {
   if (isFinalized()) return false;
@@ -122,6 +207,7 @@ async function updateStreamingMessages(
   );
 
   const firstIndex = pageState.fixed.length;
+  const botMessages = destination.messages;
   let remainingChars = pages.reduce((total, page) => total + page.rawChars, 0);
   // 旧末尾以降で Section を失ったまま留まっている最新の message index（未発生なら null）
   let sectionLostAtIndex: number | null = null;
@@ -139,42 +225,32 @@ async function updateStreamingMessages(
       color,
       isFirst,
       isLast,
-      triggerMessageId: originalMessage.id,
+      triggerMessageId: destination.requestId,
     });
 
-    try {
-      let newMessage: Message | undefined;
-      if (i < botMessages.length) {
-        await botMessages[i].edit(toComponentsV2EditPayload(container));
-        if (isFinalized()) return false;
-      } else if ("send" in originalMessage.channel) {
-        newMessage = await originalMessage.channel.send(toComponentsV2Payload(container));
-        if (isFinalized()) {
-          // send() 解決を待つ間に最終描画へ遷移した: このメッセージは botMessages に加えず
-          // （最終描画側の管理下に置かない）、Discord 上にも停止ボタン付きメッセージとして
-          // 残らないよう best-effort で削除する。削除失敗はここでは復旧不能なため warn のみ。
-          try {
-            await deleteOwnMessage(newMessage);
-          } catch (deleteError) {
-            logger.warn("Failed to delete a message sent after finalize", {
-              deleteError,
-              messageId: newMessage.id,
-            });
-          }
-          return false;
-        }
-        botMessages.push(newMessage);
-        const previous = pages[offset - 1];
-        pageState.fixed.push({
-          end: prepared.sourcePosition(previous.end.offset),
-          fence: previous.end.fence,
-        });
-      } else {
-        return false;
-      }
+    const rememberVisiblePage = (): void => {
       pageState.visibleEnd = prepared.sourcePosition(page.end.offset);
       sectionLostAtIndex = isLast ? null : i;
-      if (newMessage) await onBotMessageSent(newMessage);
+    };
+    try {
+      if (i < botMessages.length) {
+        await destination.edit(botMessages[i], container);
+        if (isFinalized()) return false;
+        rememberVisiblePage();
+      } else {
+        const added = await destination.send(container, undefined, {
+          shouldDiscard: isFinalized,
+          onAdded: () => {
+            const previous = pages[offset - 1];
+            pageState.fixed.push({
+              end: prepared.sourcePosition(previous.end.offset),
+              fence: previous.end.fence,
+            });
+            rememberVisiblePage();
+          },
+        });
+        if (!added || isFinalized()) return false;
+      }
     } catch (error) {
       logger.warn("Failed to update streaming message, aborting this cycle to retry next cycle", {
         error,
@@ -187,12 +263,12 @@ async function updateStreamingMessages(
         sectionLostAtIndex < botMessages.length
       ) {
         await restoreStreamingSection(
+          destination,
           botMessages[sectionLostAtIndex],
           pages[sectionLostAtIndex - firstIndex].text,
           sectionLostAtIndex === 0,
           modelName,
           color,
-          originalMessage.id,
           isFinalized,
         );
       }
@@ -211,18 +287,8 @@ async function updateStreamingMessages(
  * 状態:
  * - `committedText`: 確定済み過去ターン（`commitTurn("tool_calls")` された preamble）のテキスト。
  * - `currentTurnText`: 進行中ターンの暫定テキスト（`stageContent` が渡す累積値をそのまま保持）。
- * - `botMessages`: 現在このリクエストが所有する bot message 群（1→N に増減しうる）。
  *
- * `messages` / `text` / `elapsedSeconds` は最終描画・停止表示・致命的エラー時のクリーンアップを
- * messageCreate 側が組み立てるために公開している（`ToolLoopResult` の状態分岐後、Discord への
- * 実際の書き込みは基本的に messageCreate 側の責務）。
- *
- * `markFinalized()`: `runToolLoop()` の updater 呼び出しは timeout/cancel で await を打ち切りうるが
- * （`invokeUpdater` 参照）、打ち切られても呼び出し自体は継続して実行中であり、放棄後に stageContent の
- * edit/send が遅れて解決することがある。何もしなければ、最終描画（final/cancelled/error）を
- * messageCreate 側が確定させた後に、この遅延した呼び出しが停止ボタン付きの stale な内容で Discord を
- * 上書きしうる。`markFinalized()` はその最終描画の直前に呼ばれ、以降 stageContent とその内部の
- * 非同期送信/編集ループを恒久的に no-op 化する。
+ * 確定した表示に停止ボタンが戻らないよう、呼び出し元は最終描画の前に `markFinalized()` を呼ぶ。
  *
  * `updateInFlight`: reconciliation（`updateStreamingMessages` の実行）は直列化する。edit/send が
  * ハングした状態のまま次の stageContent 呼び出しがスロットル間隔を超えると、2 本の reconciliation が
@@ -241,9 +307,8 @@ async function updateStreamingMessages(
  * `lastRenderedText` は全ページを表示できた時点の本文を保持する。
  * ツール実行に移ると次の更新まで時間が空くため、`commitTurn("tool_calls")` は未表示の本文をしきい値と更新間隔を適用せず表示する。
  */
-export class DiscordStreamingUpdater implements IToolLoopUpdater {
+export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
   private readonly startTime = Date.now();
-  private readonly botMessages: Message[];
   private readonly pageState: StreamingPageState = { fixed: [] };
   private committedText = "";
   private currentTurnText = "";
@@ -255,23 +320,11 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
   private lastRenderedText = "";
 
   constructor(
-    private readonly originalMessage: Message,
-    initialBotMessage: Message,
+    private readonly destination: IReplyDestination<Page>,
     private readonly modelName: string,
     private readonly color: number,
-    private readonly deleteOwnMessage: DeleteOwnMessage = async (message) => {
-      await message.delete();
-    },
-    private readonly onBotMessageSent: OnBotMessageSent = async () => {},
     private readonly transformText?: (text: string) => LinkedMessageText,
-  ) {
-    this.botMessages = [initialBotMessage];
-  }
-
-  /** 現在の bot message 群（最終描画・停止表示・エラークリーンアップのため messageCreate へ公開）。 */
-  get messages(): Message[] {
-    return this.botMessages;
-  }
+  ) {}
 
   /** これまでに受信した全テキスト（確定済み過去ターン + 現ターンの暫定分）。 */
   get text(): string {
@@ -350,15 +403,12 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
         this.flushPending = false;
         const snapshotText = this.text;
         const rendered = await updateStreamingMessages(
-          this.botMessages,
+          this.destination,
           this.pageState,
           this.transformText?.(snapshotText) ?? { text: snapshotText, replacements: [] },
           this.modelName,
           this.color,
-          this.originalMessage,
           () => this.finalized,
-          this.deleteOwnMessage,
-          this.onBotMessageSent,
           minOverflowChars,
         );
         if (rendered) this.lastRenderedText = snapshotText;
@@ -416,4 +466,155 @@ export class DiscordStreamingUpdater implements IToolLoopUpdater {
   endToolBlock(_name: string, _render?: ToolRenderPayload): void {
     // 同上。
   }
+}
+
+export function buildFinishReasonNote(
+  finishReason: "stop" | "length" | "content_filter",
+): string | undefined {
+  switch (finishReason) {
+    case "length":
+      return "応答が最大出力長に達したため途中で打ち切られました";
+    case "content_filter":
+      return "プロバイダのコンテンツフィルタにより応答が制限されました";
+    default:
+      return undefined;
+  }
+}
+
+async function writePage<Page>(
+  destination: IReplyDestination<Page>,
+  index: number,
+  container: ContainerBuilder,
+  files?: ReplyFiles,
+): Promise<boolean> {
+  if (index < destination.messages.length) {
+    await destination.edit(destination.messages[index], container, files);
+    return true;
+  }
+  return destination.send(container, files);
+}
+
+export async function updateFinalMessages<Page>(
+  destination: IReplyDestination<Page>,
+  fullText: string,
+  modelName: string,
+  color: number,
+  metadata: FinalMetadata,
+  reasoningText?: string,
+  reasoningModel?: string,
+): Promise<number> {
+  const footerBudget = estimateFinalFooterBudget(metadata);
+  const chunks = splitTextIntoMessages(
+    fullText,
+    measureTextBudget(badgeText(modelName)),
+    footerBudget,
+    reasoningText ? reasoningReserve(reasoningText) : undefined,
+  );
+
+  for (const [i, text] of chunks.entries()) {
+    const isFirst = i === 0;
+    const reasoning =
+      isFirst && reasoningText
+        ? fitReasoning(reasoningText, remainingPageBudget(text, modelName, footerBudget))
+        : undefined;
+    const container = buildFinalContainer({
+      text,
+      modelName,
+      color,
+      isFirst,
+      isLast: i === chunks.length - 1,
+      metadata,
+      pageInfo: { page: i + 1, total: chunks.length },
+      ...(reasoning && { reasoning }),
+    });
+    const files = reasoning?.needsFile
+      ? [
+          new AttachmentBuilder(
+            Buffer.from(`${reasoningModel ?? modelName}\n\n${reasoningText}`, "utf8"),
+            {
+              name: "reasoning.md",
+            },
+          ),
+        ]
+      : undefined;
+    if (!(await writePage(destination, i, container, files))) return i;
+  }
+
+  for (const excess of destination.messages.slice(chunks.length)) {
+    await destination.delete(excess);
+  }
+  return chunks.length;
+}
+
+export async function updateStoppedMessages<Page>(
+  destination: IReplyDestination<Page>,
+  fullText: string,
+  modelName: string,
+  color: number,
+  elapsedSeconds: number,
+  receivedChars: number,
+  reason: StopReason,
+): Promise<number> {
+  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason);
+  const chunks = splitTextIntoMessages(
+    fullText,
+    measureTextBudget(badgeText(modelName)),
+    measureTextBudget(footerText),
+  );
+
+  for (const [i, text] of chunks.entries()) {
+    const container = buildStoppedContainer({
+      text,
+      modelName,
+      color,
+      isFirst: i === 0,
+      isLast: i === chunks.length - 1,
+      elapsedSeconds,
+      receivedChars,
+      reason,
+    });
+    if (!(await writePage(destination, i, container))) return i;
+  }
+
+  for (const excess of destination.messages.slice(chunks.length)) {
+    await destination.delete(excess);
+  }
+  return chunks.length;
+}
+
+export async function cleanupBotMessagesOnFatalError<Page>(
+  destination: IReplyDestination<Page>,
+  fullText: string,
+  modelName: string,
+  color: number,
+): Promise<number> {
+  const chunks = fullText
+    ? splitTextIntoMessages(fullText, measureTextBudget(badgeText(modelName)), ZERO_TEXT_BUDGET)
+    : [];
+
+  for (const [i, text] of chunks.entries()) {
+    const container = buildFinalContainer({
+      text,
+      modelName,
+      color,
+      isFirst: i === 0,
+      isLast: i === chunks.length - 1,
+      metadata: { showDetails: false },
+    });
+    try {
+      if (!(await writePage(destination, i, container))) return i;
+    } catch (error) {
+      logger.warn("Failed to clean up a bot message", { error });
+    }
+  }
+
+  for (const excess of destination.messages.slice(chunks.length)) {
+    try {
+      await destination.delete(excess);
+    } catch (error) {
+      logger.warn("Failed to delete a bot message after a fatal error", { error });
+    }
+  }
+
+  return chunks.length;
 }

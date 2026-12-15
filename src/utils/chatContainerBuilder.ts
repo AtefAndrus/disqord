@@ -493,7 +493,15 @@ export function buildFinalFooterText(
   return parts.length > 0 ? parts.join(" | ") : undefined;
 }
 
-export type StopReason = "user" | "shutdown";
+export function appendReplyNotes(text: string, ...notes: Array<string | undefined>): string {
+  const suffix = notes.filter(Boolean).join("\n\n");
+  if (!suffix) return text;
+  // An answer cut off inside a code block would otherwise render the notes as code.
+  const openFence = (text.match(/```/g)?.length ?? 0) % 2 === 1;
+  return `${text}${openFence ? "\n```" : ""}\n\n${suffix}`;
+}
+
+export type StopReason = "user" | "shutdown" | "deadline";
 
 /**
  * 停止時の footer 文字列（"🛑 Stopped | xx.xs | NNN字"）。
@@ -505,7 +513,11 @@ export function buildStoppedFooterText(
   receivedChars: number,
   reason: StopReason = "user",
 ): string {
-  const label = reason === "shutdown" ? "Stopped by restart" : "Stopped";
+  const label = {
+    user: "Stopped",
+    shutdown: "Stopped by restart",
+    deadline: "Stopped (time limit)",
+  }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
   return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
 }
