@@ -162,6 +162,9 @@ export function createCommandHandlers(
           }),
         ),
       );
+      // The deferral stays private so a refusal is seen only by the requester; once the change is
+      // announced to the channel the private copy repeats the same news, so it is removed.
+      await interaction.deleteReply();
     },
 
     async status(interaction: ChatInputCommandInteraction): Promise<void> {

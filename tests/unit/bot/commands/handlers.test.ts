@@ -36,6 +36,7 @@ function command(model: string | null = null, roleId?: string, manager = true) {
   const deferReply = mock(async (_data?: unknown) => {});
   const editReply = mock(async (_data: unknown) => {});
   const followUp = mock(async (_data: unknown) => {});
+  const deleteReply = mock(async () => {});
   const member = {
     permissions: new PermissionsBitField(manager ? PermissionFlagsBits.ManageGuild : 0n),
     roles: { cache: new Map(roleId ? [[roleId, {}]] : []) },
@@ -59,8 +60,19 @@ function command(model: string | null = null, roleId?: string, manager = true) {
     deferReply,
     editReply,
     followUp,
+    deleteReply,
   } as unknown as ChatInputCommandInteraction;
-  return { interaction, reply, deferReply, editReply, followUp, fetchMember, fetchChannel, member };
+  return {
+    interaction,
+    reply,
+    deferReply,
+    editReply,
+    followUp,
+    deleteReply,
+    fetchMember,
+    fetchChannel,
+    member,
+  };
 }
 
 function payload(call: ReturnType<typeof mock>) {
@@ -267,6 +279,10 @@ describe("/model", () => {
     );
     expect(c.fetchMember).toHaveBeenCalledWith({ user: "actor-1", force: true, cache: false });
     expect(repliedText(c.editReply)).toContain("変更しました");
+    expect(c.deleteReply).toHaveBeenCalledTimes(1);
+    expect(c.deleteReply.mock.invocationCallOrder[0]).toBeGreaterThan(
+      c.followUp.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
     expect(payload(c.followUp).flags).toBe(MessageFlags.IsComponentsV2);
     expect(repliedText(c.followUp)).toContain("## [モデル変更](https://openrouter.ai/model-1)");
   });
