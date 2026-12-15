@@ -275,7 +275,7 @@ function splitMarkdownPages(
   start: MessageSplitPosition,
   maxChars: number,
   maxBytes: number,
-  firstChunk?: { maxChars: number; maxBytes: number },
+  firstChunk?: { maxChars: number; maxBytes: number; minEnd?: number },
 ): MessageSplitPage[] {
   const chunks: MessageSplitPage[] = [];
   let { offset: position, fence: state } = start;
@@ -289,8 +289,9 @@ function splitMarkdownPages(
       continue;
     }
 
-    const limitChars = chunks.length === 0 && firstChunk ? firstChunk.maxChars : maxChars;
-    const limitBytes = chunks.length === 0 && firstChunk ? firstChunk.maxBytes : maxBytes;
+    const first = chunks.length === 0 ? firstChunk : undefined;
+    const limitChars = first?.maxChars ?? maxChars;
+    const limitBytes = first?.maxBytes ?? maxBytes;
     const prefix = reopenedFence(state);
     const prefixChars = prefix.length;
     const prefixBytes = byteLength(prefix);
@@ -341,6 +342,7 @@ function splitMarkdownPages(
       textRemains &&
       lastFit &&
       lastNewlineFit &&
+      lastNewlineFit.end >= (first?.minEnd ?? 0) &&
       lastNewlineFit.rawChars > lastFit.rawChars * 0.8
     ) {
       chosen = lastNewlineFit;
@@ -401,7 +403,7 @@ export function splitTextIntoMessages(
     badge,
     footer,
     MESSAGE_SPLIT_START,
-    firstPageReserve,
+    { reserve: firstPageReserve },
   ).map((page) => page.text);
 }
 
@@ -411,13 +413,15 @@ export function splitPreparedTextIntoMessages(
   badge: TextBudget,
   footer: TextBudget,
   start: MessageSplitPosition = MESSAGE_SPLIT_START,
-  firstPageReserve: TextBudget = ZERO_TEXT_BUDGET,
+  firstPage: { reserve?: TextBudget; minEnd?: number } = {},
 ): MessageSplitPage[] {
   const bodyBudgetChars = Math.max(1, MAX_TOTAL_CHARS_PER_MESSAGE - badge.chars - footer.chars);
   const bodyBudgetBytes = Math.max(1, MAX_TOTAL_BYTES_PER_MESSAGE - badge.bytes - footer.bytes);
+  const reserve = firstPage.reserve ?? ZERO_TEXT_BUDGET;
   const chunks = splitMarkdownPages(text, start, bodyBudgetChars, bodyBudgetBytes, {
-    maxChars: Math.max(1, bodyBudgetChars - firstPageReserve.chars),
-    maxBytes: Math.max(1, bodyBudgetBytes - firstPageReserve.bytes),
+    maxChars: Math.max(1, bodyBudgetChars - reserve.chars),
+    maxBytes: Math.max(1, bodyBudgetBytes - reserve.bytes),
+    minEnd: firstPage.minEnd,
   });
   return chunks.length > 0 ? chunks : [{ text: "", end: start, rawChars: 0 }];
 }
