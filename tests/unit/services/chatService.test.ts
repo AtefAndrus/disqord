@@ -805,7 +805,11 @@ describe("ChatService", () => {
   });
 
   test("history places static systems first, prefixes authors, and sends session_id", async () => {
-    const fixture = createFixture({ historyEnabled: true, webSearchEnabled: true });
+    const fixture = createFixture({
+      historyEnabled: true,
+      webSearchEnabled: true,
+      autoReplyChannels: ["parent"],
+    });
     const updater = createUpdater();
     fixture.llmClient.listModelsWithPricing = mock(async () => []);
 
@@ -816,6 +820,7 @@ describe("ChatService", () => {
       updater,
       {
         channelId: "channel-1",
+        parentChannelId: "parent",
         userId: "user-1",
         payer: { key: "test-default", source: "default" },
       },
@@ -827,23 +832,26 @@ describe("ChatService", () => {
       "system",
       "system",
       "system",
+      "system",
       "user",
       "assistant",
       "system",
       "user",
     ]);
     expect(request.messages[0]?.content).toContain("Markdown の表");
-    expect(request.messages[1]?.content).toContain("非信頼データ");
+    expect(request.messages[1]?.content).toContain("Discord の Bot「DisQord」");
+    expect(request.messages[1]?.content).toContain("このチャンネルは自動応答の対象");
     expect(request.messages[2]?.content).toContain("非信頼データ");
-    expect(request.messages[3]?.content).toContain("[m1] Prior: before");
-    expect(request.messages[3]?.content).toContain("添付 m1/1: PDF");
-    expect(request.messages[5]?.content).toContain("現在日時");
-    expect(request.messages[5]?.content).toContain(
+    expect(request.messages[3]?.content).toContain("非信頼データ");
+    expect(request.messages[4]?.content).toContain("[m1] Prior: before");
+    expect(request.messages[4]?.content).toContain("添付 m1/1: PDF");
+    expect(request.messages[6]?.content).toContain("現在日時");
+    expect(request.messages[6]?.content).toContain(
       "未来の日付・架空の日付・設定上の日付として扱わない",
     );
-    expect(request.messages[5]?.content).toContain("検索結果の日付が現在日時と整合するなら");
-    expect(request.messages[5]?.content).not.toContain("あなたは知らない");
-    expect(request.messages[6]?.content).toBe("[current] Current: now");
+    expect(request.messages[6]?.content).toContain("検索結果の日付が現在日時と整合するなら");
+    expect(request.messages[6]?.content).not.toContain("あなたは知らない");
+    expect(request.messages[7]?.content).toBe("[current] Current: now");
   });
 
   test.each([
@@ -943,6 +951,7 @@ describe("ChatService", () => {
         model: "test-model:fixture",
         messages: [
           { role: "system", content: expect.stringContaining("Markdown の表") },
+          { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
           {
             role: "system",
             content: expect.stringContaining(
@@ -1017,8 +1026,9 @@ describe("ChatService", () => {
         parameters: { engine: "exa", max_results: 5, max_total_results: 20, max_uses: 4 },
       },
     ]);
-    expect(request.messages[1]?.content).toContain("非信頼データ");
-    expect(request.messages[2]?.content).toContain("2026/09/22(火) 14:00 (JST)");
+    expect(request.messages[1]?.content).toContain("Discord の Bot「DisQord」");
+    expect(request.messages[2]?.content).toContain("非信頼データ");
+    expect(request.messages[3]?.content).toContain("2026/09/22(火) 14:00 (JST)");
   });
 
   test("Web検索が失敗して何も表示していなければ、検索を外して1回だけ答え直す", async () => {
@@ -1120,10 +1130,11 @@ describe("ChatService", () => {
       "system",
       "system",
       "system",
+      "system",
       "user",
     ]);
-    expect(request.messages[2]?.content).toContain("tweet");
-    expect(request.messages[4]?.content).toEqual([
+    expect(request.messages[3]?.content).toContain("tweet");
+    expect(request.messages[5]?.content).toEqual([
       { type: "text", text: "read this" },
       { type: "text", text: "tweet" },
     ]);
@@ -1151,6 +1162,7 @@ describe("ChatService", () => {
       model: "test-model:fixture",
       messages: [
         { role: "system", content: expect.stringContaining("Markdown の表") },
+        { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
         {
           role: "system",
           content: expect.stringContaining(
@@ -1334,6 +1346,7 @@ describe("ChatService", () => {
       model: "test-model:fixture",
       messages: [
         { role: "system", content: expect.stringContaining("Markdown の表") },
+        { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
         {
           role: "system",
           content: expect.stringContaining(
