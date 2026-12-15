@@ -85,7 +85,7 @@ URL の引用（`url_citation`）は今どおり全 `message` から集める。
 - [x] 定期実行の投稿を結論の本文だけにし、結論だけを書く指示を足す
 - [x] 黙る回の判定を末尾一致にし、途中の `[SILENT]` を取り除く
 - [x] `Cron run` と定期実行の `Web search` をログに残す
-- [ ] `bun run e2e cron` と `bun run e2e cron-search` を通す
+- [x] `bun run e2e cron` と `bun run e2e cron-search` を通す
 - [ ] `docs/changes/cron-silent-and-logs/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
