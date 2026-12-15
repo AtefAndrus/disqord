@@ -1,6 +1,6 @@
 ---
 title: "返答に出る [current] を発言へのリンクにする"
-status: planned
+status: implemented
 priority: low
 summary: "モデルが返答に書いた [current] を、[m<N>] と同じく今回の発言へのリンクに書き換える"
 ---
@@ -37,9 +37,11 @@ summary: "モデルが返答に書いた [current] を、[m<N>] と同じく今�
 - 修正: `src/utils/messageRefLinks.ts` — `[current]` を書き換えの対象に足す
 - 修正: `src/bot/events/messageCreate.ts` — 解決関数に今回の発言の ID と発言者を渡す
 - 修正: `tests/unit/utils/messageRefLinks.test.ts` — `[current]` の書き換え、コードブロックの中の `[current]` を残すこと
+- 修正: `tests/unit/bot/events/messageCreate.test.ts` — ストリーミング中の表示で `[current]` がリンクになること
+- 修正: `scripts/e2e/scenarios.ts` — `message-ref` の返答に `[current]` が残っていたら失敗にする
 
 ## Tasks
 
-- [ ] `[current]` を今回の発言へのリンクに書き換える
-- [ ] `bun run e2e message-ref` を通す
+- [x] `[current]` を今回の発言へのリンクに書き換える
+- [x] `bun run e2e message-ref` を通す
 - [ ] `docs/changes/current-ref-link/` 削除（リリース完了時、git 履歴がアーカイブ）

@@ -2175,7 +2175,9 @@ describe("createMessageCreateHandler", () => {
   test.each(["final", "stopped", "error"] as const)(
     "links refs before splitting a %s reply and preserves raw received counts",
     async (status) => {
-      const raw = `${"あ".repeat(2900)} [m12] trailing`;
+      const raw = `${"あ".repeat(2900)} [m12] [current] trailing`;
+      mockMessage.author.username = "bob";
+      mockMessage.author.globalName = "Bob";
       const response =
         status === "final"
           ? createMockChatResponseFn(raw)
@@ -2200,24 +2202,28 @@ describe("createMessageCreateHandler", () => {
       expect(pages.join("\n")).toContain(
         "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)",
       );
+      expect(pages.join("\n")).toContain(
+        "[Bob の発言](https://discord.com/channels/guild-123/channel-123/msg-123)",
+      );
       expect(pages.join("\n")).not.toContain("[m12]");
+      expect(pages.join("\n")).not.toContain("[current]");
       if (status === "stopped") expect(pages.at(-1)).toContain(`${raw.length}字`);
     },
   );
 
   test("threads the transform into streaming and leaves the staged model output raw", async () => {
-    const raw = "[m12]";
+    const raw = "[m12] [current]";
+    mockMessage.author.globalName = "Bob";
+    let streaming: string | undefined;
+    let stagedText: string | undefined;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       async (_guild, _input, _id, updater: IToolLoopUpdater) => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent(raw);
-        const streaming = extractTextContents(
-          toContainerJSON(lastCallArg(mockBotMessage.edit)),
-        ).join("\n");
-        expect(streaming).toContain(
-          "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)",
+        streaming = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join(
+          "\n",
         );
-        expect((updater as IToolLoopUpdater & { text: string }).text).toBe(raw);
+        stagedText = (updater as IToolLoopUpdater & { text: string }).text;
         return { status: "final", text: raw, history: [] };
       },
     );
@@ -2231,13 +2237,20 @@ describe("createMessageCreateHandler", () => {
       },
     )(mockMessage as never);
     expect(mockChatService.generateChatResponse).toHaveBeenCalledTimes(1);
+    expect(streaming).toContain(
+      "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)",
+    );
+    expect(streaming).toContain(
+      "[Bob の発言](https://discord.com/channels/guild-123/channel-123/msg-123)",
+    );
+    expect(stagedText).toBe(raw);
   });
 
   test("history disabled leaves refs as written even when a window service is available", async () => {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     settings.historyEnabled = false;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
-      createMockChatResponseFn("[m12]"),
+      createMockChatResponseFn("[m12] [current]"),
     );
     const window = messageRefWindow();
     await createMessageCreateHandler(
@@ -2252,7 +2265,7 @@ describe("createMessageCreateHandler", () => {
     expect(window.build).not.toHaveBeenCalled();
     expect(
       extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n"),
-    ).toContain("[m12]");
+    ).toContain("[m12] [current]");
   });
 
   test.each([false, true])("links reasoning text and its full file (long=%s)", async (long) => {

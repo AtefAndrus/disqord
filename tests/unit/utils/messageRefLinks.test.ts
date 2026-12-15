@@ -13,6 +13,31 @@ const resolve = (ref: string): MessageRefLink | undefined =>
   ref === "m12" ? { name: "Alice", label: "Alice の発言", url } : undefined;
 
 describe("linkMessageRefs", () => {
+  test("links current alongside a numbered ref and uses the same author labels", () => {
+    const currentUrl = `${url}-current`;
+    const resolveBoth = (ref: string): MessageRefLink | undefined =>
+      ref === "current"
+        ? { name: "current", label: "current の発言", url: currentUrl }
+        : resolve(ref);
+    expect(linkMessageRefs("[m12][current]", resolveBoth)).toBe(
+      `${linked}、[current の発言](${currentUrl})`,
+    );
+    expect(linkMessageRefs("current さんの質問 [current]", resolveBoth)).toBe(
+      `current さんの質問 [発言](${currentUrl})`,
+    );
+    expect(linkMessageRefs("current [current]", resolve)).toBe("current [current]");
+  });
+
+  test("preserves current inside code and existing links", () => {
+    const resolveCurrent = (ref: string): MessageRefLink | undefined =>
+      ref === "current" ? resolve("m12") : undefined;
+    const protectedText =
+      "```txt\n[current]\n```\n`[current]` [current](https://example.com) [資料 [current]](https://example.com)";
+    expect(linkMessageRefs(`${protectedText}\n[current]`, resolveCurrent)).toBe(
+      `${protectedText}\n${linked}`,
+    );
+  });
+
   test("links known bracketed refs, leaving bare, unknown, and incomplete refs alone", () => {
     expect(linkMessageRefs("[m12] m12 m3.medium [m13] [m1", resolve)).toBe(
       `${linked} m12 m3.medium [m13] [m1`,
@@ -194,6 +219,14 @@ test("resolver reads current targets, uses each message's channel, and escapes a
   };
   const resolver = createMessageRefResolver("guild", context, "Dis*Qord");
   expect(linkMessageRefs("[m12]", resolver)).toBe("[m12]");
+  expect(linkMessageRefs("[current]", resolver)).toBe("[current]");
+  const noCurrentId = createMessageRefResolver("guild", context, "Dis*Qord", {
+    messageId: "",
+    channelId: "channel",
+    author: "Alice",
+    kind: "user",
+  });
+  expect(linkMessageRefs("[current]", noCurrentId)).toBe("[current]");
   targets.set("m12", {
     messageId: "message",
     channelId: "older-channel",
