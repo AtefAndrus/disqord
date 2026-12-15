@@ -24,7 +24,6 @@ summary: "自分のこと（/account）、サーバーの設定（/config）、�
 
 - 連携: [設定階層化](../settings-hierarchy/design.md) — モデルの設定を `/model set <model> [scope]` とし、`scope` ごとに認可する（サーバーとチャンネルは管理者、本人の値は本人）。本 change は `/model <model>` に変えるので、同 change のスコープの指定は `/model <model> [scope]` になり、認可は同 change の表のとおりにする。同 change の「自分の設定」のパネルは、本 change の `/account` に載せる
 - 連携: [使用量の統計](../usage-stats/design.md) — `/stats` は本 change の分け方では「閲覧」にあたり、トップレベルのコマンドとして残す
-- 連携: [会話の区切り](../conversation-boundary/design.md) — `/newtopic` は頻繁に使う操作なので、トップレベルのコマンドとして残す
 - 連携: [Bot に自分の機能を知らせる](../bot-self-knowledge/design.md) — コマンドの一覧を `commandDefinitions` から作るので、本 change のコマンドに追従する。設定を変える入口は、同 change でも `/config` と `/model` としている
 
 ## Goals / Non-Goals

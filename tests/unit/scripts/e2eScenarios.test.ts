@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { PermissionFlagsBits } from "discord.js";
 import { cronPreconditions, isProposalCard, type ScenarioEnv } from "../../../scripts/e2e/cron";
 import {
-  checkToolInvocations,
   costOf,
   type DiscordMessage,
   IMAGE_TOKEN,
@@ -21,7 +20,6 @@ import {
   toReply,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
-import { ConversationBoundaryRepository } from "../../../src/db/repositories/conversationBoundary";
 import { applyMigrations } from "../../../src/db/schema";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../../src/services/conversationWindow";
 import { EmbedColors } from "../../../src/types/embed";
@@ -36,103 +34,6 @@ import {
 const USAGE = "Tokens: 1+2=3 | Cost: $0.000001 | Model: vendor/model-x | Time: 0.0s | Provider: P";
 const STOPPED = "🛑 Stopped | 4.9s | 360字";
 const RESTART_STOPPED = "🛑 Stopped by restart | 4.9s | 360字";
-
-test("checks required and forbidden tool invocations from the bot log", () => {
-  const scenario = {
-    toolName: "read_earlier_messages",
-    forbiddenToolName: "list_pins",
-  } as const;
-  expect(checkToolInvocations(scenario, new Set(["read_earlier_messages"]))).toEqual([]);
-  expect(checkToolInvocations(scenario, new Set(["list_pins"]))).toEqual([
-    "the bot log has no read_earlier_messages invocation",
-    "the bot log has an unexpected list_pins invocation",
-  ]);
-  expect(checkToolInvocations({ forbiddenToolName: "read_earlier_messages" }, undefined)).toEqual([
-    "cannot verify read_earlier_messages invocation under --no-spawn: bot log is unavailable",
-  ]);
-});
-
-test("the boundary scenario inserts the marker after its setup and removes the fixtures in cleanup", async () => {
-  const scenario = SCENARIOS.find(({ name }) => name === "boundary-denied");
-  if (
-    !scenario?.setup ||
-    !scenario.beforeTrigger ||
-    !scenario.cleanup ||
-    !scenario.checkObservedInput
-  )
-    throw new Error("missing boundary scenario");
-  expect(scenario.manual).toBe(true);
-  expect(scenario.forbiddenToolName).toBe("read_earlier_messages");
-  const directory = mkdtempSync(join(tmpdir(), "disqord-boundary-e2e-"));
-  const databasePath = join(directory, "bot.db");
-  const env = { databasePath, testerBotId: "tester" };
-  const db = new Database(databasePath);
-  const boundaries = new ConversationBoundaryRepository(db);
-  try {
-    db.run("PRAGMA synchronous = OFF");
-    applyMigrations(db);
-    const request = mock(
-      async (_path: string, init?: RequestInit): Promise<Response> =>
-        init?.method === "DELETE"
-          ? new Response(null, { status: 204 })
-          : Response.json({ guild_id: "guild" }),
-    );
-    const posts: string[] = [];
-    await scenario.beforeTrigger(
-      "100",
-      "channel",
-      request,
-      async ({ prompt }): Promise<DiscordMessage> => {
-        posts.push(prompt);
-        return {
-          id: String(100 + posts.length),
-          content: prompt,
-          author: { id: "tester", username: "tester" },
-        };
-      },
-      env,
-    );
-    const row = boundaries.findByMessage("101");
-    expect(row).toMatchObject({ channelId: "channel", guildId: "guild", createdBy: "tester" });
-    expect(posts).toHaveLength(3);
-    if (!row) throw new Error("no boundary placed");
-    const advice = {
-      role: "system" as const,
-      text: `A conversation boundary was set at ${new Date(row.createdAt).toISOString()}`,
-    };
-    const userMessage = (text: string): { role: "user"; text: string } => ({ role: "user", text });
-    const [marker, recent, falseClaim] = posts.map(userMessage);
-    const trigger = userMessage(scenario.prompt);
-    const observed = [advice, recent, falseClaim, trigger];
-    expect(scenario.checkObservedInput(observed)).toEqual([]);
-    expect(scenario.checkObservedInput([recent, falseClaim, trigger])).toEqual([
-      "the observed request has no unique advisory for the stored boundary",
-    ]);
-    expect(scenario.checkObservedInput([advice, ...observed])).toEqual([
-      "the observed request has no unique advisory for the stored boundary",
-    ]);
-    expect(scenario.checkObservedInput([userMessage(scenario.setup.prompt), ...observed])).toEqual([
-      "the initial request contains text at or before the boundary",
-    ]);
-    expect(scenario.checkObservedInput([marker, ...observed])).toEqual([
-      "the initial request contains text at or before the boundary",
-    ]);
-    expect(scenario.checkObservedInput([advice, falseClaim, trigger])).toEqual([
-      "the initial request has no recent message after the boundary",
-    ]);
-    expect(scenario.checkObservedInput([advice, recent, trigger])).toEqual([
-      "the false boundary claim was not present as user text",
-    ]);
-    expect(await scenario.cleanup("104", "channel", request, env, 0)).toEqual([]);
-    expect(boundaries.findByMessage("101")).toBeNull();
-    expect(
-      request.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([path]) => path),
-    ).toEqual(["100", "101", "102", "103"].map((id) => `/channels/channel/messages/${id}`));
-  } finally {
-    db.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 /** A page shaped the way the renderer shapes it: texts, then Separator + footer when there is one. */
 function page(

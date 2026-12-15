@@ -177,7 +177,6 @@ function fixture(
         {} as ICronService,
         undefined,
         apiKeyService,
-        undefined,
         tracker,
       );
       return handler(
