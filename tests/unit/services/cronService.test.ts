@@ -1,6 +1,13 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { PermissionFlagsBits, PermissionsBitField, RESTJSONErrorCodes } from "discord.js";
+import {
+  ChannelType,
+  DiscordAPIError,
+  type Guild,
+  PermissionFlagsBits,
+  PermissionsBitField,
+  RESTJSONErrorCodes,
+} from "discord.js";
 import { type CronJob, CronRepository } from "../../../src/db/repositories/cronRepository";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
@@ -15,6 +22,7 @@ import {
   startCronService,
 } from "../../../src/services/cronService";
 import { ModelService } from "../../../src/services/modelService";
+import { resolveMessageChannel } from "../../../src/services/releaseAnnouncer";
 import { SettingsService } from "../../../src/services/settingsService";
 import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
@@ -602,6 +610,68 @@ describe("cron service", () => {
       expect.stringContaining(`"error":"discord:${RESTJSONErrorCodes.UnknownChannel}"`),
     );
   });
+  test("a Discord send failure logs the JSON error code without its error text", async () => {
+    const job = await add();
+    const code = RESTJSONErrorCodes.MissingPermissions;
+    send.mockRejectedValueOnce(
+      new DiscordAPIError(
+        { code, message: "private Discord response" },
+        code,
+        403,
+        "POST",
+        "https://discord.com/api/v10/channels/123/messages",
+        { body: { content: "private scheduled response" }, files: undefined },
+      ),
+    );
+    now += 5 * 60_000;
+    await service.tick();
+
+    expect(repo.getJob(job.id)?.failCount).toBe(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0]?.[0]);
+    expect(line).toContain('"error":"discord:50013"');
+    expect(line).not.toContain("private Discord response");
+    expect(line).not.toContain("private scheduled response");
+  });
+  test.each([
+    [
+      ChannelType.GuildVoice,
+      "invalid_destination",
+      "このサーバーの投稿可能なチャンネルを選択してください。",
+    ],
+    [
+      ChannelType.GuildText,
+      "missing_destination_permissions",
+      "配信先で bot に投稿権限が必要です。",
+    ],
+  ])(
+    "a destination check failure logs its cause for channel type %s",
+    async (type, code, reason) => {
+      const job = await add();
+      const channel = {
+        type,
+        guildId: job.guildId,
+        permissionsFor: () => new PermissionsBitField(PermissionFlagsBits.ViewChannel),
+      };
+      const guild = {
+        id: job.guildId,
+        channels: { fetch: mock(async () => channel) },
+        members: { fetchMe: mock(async () => ({})) },
+      } as unknown as Guild;
+      resolve.mockImplementation(async (_guildId: string, channelId: string) => {
+        const destination = await resolveMessageChannel(guild, channelId, true);
+        return { parentId: destination.parentId, send, notifyPaused: notify };
+      });
+      now += 5 * 60_000;
+      await service.tick();
+
+      expect(generate).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(repo.getJob(job.id)).toMatchObject({ failCount: 1, lastError: reason });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`"error":"${code}"`));
+    },
+  );
   test("a schedule conversion cannot save a proposal after the guild is disabled", async () => {
     service = new CronService(
       repo,

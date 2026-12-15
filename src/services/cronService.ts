@@ -1,5 +1,5 @@
 import type { ContainerBuilder, MessageCreateOptions } from "discord.js";
-import { RESTJSONErrorCodes } from "discord.js";
+import { DiscordAPIError, RESTJSONErrorCodes } from "discord.js";
 import {
   type CronJob,
   type CronProposal,
@@ -7,7 +7,7 @@ import {
   type ICronRepository,
   isChannelAllowed,
 } from "../db/repositories/cronRepository";
-import { AppError, CronRunError } from "../errors";
+import { AppError, CronRunError, MessageChannelError } from "../errors";
 import { formatSearchResultLinks } from "../llm/tools/webSearch";
 import type { ChatCompletionResponse, GuildSettings, WebSearchTrace } from "../types";
 import { EmbedColors } from "../types/embed";
@@ -160,6 +160,15 @@ function errorText(error: unknown): string {
     : error instanceof Error
       ? error.message
       : String(error);
+}
+function runErrorCode(error: unknown): string {
+  if (error instanceof CronRunError) return error.code;
+  if (error instanceof MessageChannelError) return error.reason;
+  if (error instanceof DiscordAPIError && typeof error.code === "number")
+    return `discord:${error.code}`;
+  if (error instanceof AppError && error.statusCode !== undefined)
+    return `http:${error.statusCode}`;
+  return error instanceof Error ? error.name : typeof error;
 }
 function isUnknownChannel(error: unknown): boolean {
   return (
@@ -806,14 +815,7 @@ export class CronService implements ICronService {
       }
       logRun({
         outcome: "failed",
-        error:
-          error instanceof CronRunError
-            ? error.code
-            : error instanceof AppError && error.statusCode !== undefined
-              ? `http:${error.statusCode}`
-              : error instanceof Error
-                ? error.name
-                : typeof error,
+        error: runErrorCode(error),
         failCount: updated?.failCount ?? null,
       });
       return failure(reason);
