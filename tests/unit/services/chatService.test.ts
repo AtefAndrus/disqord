@@ -1,14 +1,17 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import type { CronJob } from "../../../src/db/repositories/cronRepository";
-import type { UsageLog } from "../../../src/db/repositories/usageRepository";
+import { type UsageLog, UsageRepository } from "../../../src/db/repositories/usageRepository";
+import { applyMigrations } from "../../../src/db/schema";
 import {
   ApiKeyUnreadableError,
   AppError,
   BadRequestError,
+  RateLimitError,
   WebSearchFailedError,
 } from "../../../src/errors";
-import type { ILLMClient } from "../../../src/llm/openrouter";
+import { type ChatResponse, type ILLMClient, OpenRouterClient } from "../../../src/llm/openrouter";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createAddReactionTool } from "../../../src/llm/tools/discord/addReaction";
 import { createCreateEventTool } from "../../../src/llm/tools/discord/createEvent";
@@ -124,6 +127,93 @@ function scheduledJob(webSearch: boolean): CronJob {
   };
 }
 
+function respondWith(response: ChatResponse): ILLMClient["chat"] {
+  return async (_request, _signal, _onGenerationId, onResponse) => {
+    onResponse?.();
+    return response;
+  };
+}
+
+test.each(["chat", "cron"] as const)(
+  "%s records the upstream 429 but skips later requests blocked by the local rate limit",
+  async (source) => {
+    const fixture = createFixture();
+    const payerClient = new OpenRouterClient("test-default");
+    fixture.apiKeyService.clientFor = mock(() => payerClient);
+    const db = new Database(":memory:");
+    applyMigrations(db);
+    const repository = new UsageRepository(db);
+    fixture.recordUsage.mockImplementation((log) => repository.insert(log));
+    const fetchMock = spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("unexpected fetch during local cooldown"))
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { message: "Rate limited" } },
+          {
+            status: 429,
+            headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) },
+          },
+        ),
+      );
+    const generate = async (): Promise<void> => {
+      if (source === "cron") {
+        await expect(
+          fixture.chatService.generateScheduledResponse(
+            scheduledJob(false),
+            new AbortController().signal,
+          ),
+        ).rejects.toBeInstanceOf(RateLimitError);
+      } else {
+        const reply = await fixture.chatService.generateChatResponse(
+          "guild",
+          { text: "Hi" },
+          "rate-limited",
+          createUpdater(),
+          {
+            channelId: "channel",
+            userId: "user",
+            payer: { key: "test-default", source: "default" },
+          },
+        );
+        expect(reply).toMatchObject({ status: "error", error: expect.any(RateLimitError) });
+      }
+    };
+    try {
+      await generate();
+      expect(fixture.recordUsage).toHaveBeenCalledTimes(1);
+      expect(fixture.recordUsage.mock.calls[0]?.[0]).toMatchObject({
+        source,
+        outcome: "failed",
+        usageComplete: false,
+      });
+      expect(repository.totals({ guildId: "guild" }).requests).toBe(1);
+      await generate();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(repository.totals({ guildId: "guild" }).requests).toBe(1);
+    } finally {
+      fetchMock.mockRestore();
+      db.close();
+    }
+  },
+);
+
+test("cron with an already aborted signal stops before fetch and leaves no usage record", async () => {
+  const fixture = createFixture();
+  const payerClient = new OpenRouterClient("test-default");
+  fixture.apiKeyService.clientFor = mock(() => payerClient);
+  const signal = AbortSignal.abort();
+  const fetchMock = spyOn(globalThis, "fetch").mockRejectedValue(signal.reason);
+  try {
+    await expect(
+      fixture.chatService.generateScheduledResponse(scheduledJob(false), signal),
+    ).rejects.toBe(signal.reason);
+    expect(fixture.recordUsage).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
 test.each([
   [false, false],
   [false, true],
@@ -147,11 +237,13 @@ test.each([
 test("scheduled search failure retries without tool and with no-search date message", async () => {
   const { chatService, llmClient, recordUsage } = createFixture({ webSearchEnabled: true });
   llmClient.chat.mockRejectedValueOnce(new WebSearchFailedError("search failed"));
-  llmClient.chat.mockResolvedValueOnce({
-    model: "actual-model",
-    choices: [],
-    usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.25 },
-  });
+  llmClient.chat.mockImplementationOnce(
+    respondWith({
+      model: "actual-model",
+      choices: [],
+      usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.25 },
+    }),
+  );
   const result = await chatService.generateScheduledResponse(
     scheduledJob(true),
     new AbortController().signal,
@@ -183,11 +275,13 @@ test("scheduled search failure retries without tool and with no-search date mess
 
 test("records a silent scheduled response with the job owner and its zero cost", async () => {
   const { chatService, llmClient, recordUsage } = createFixture();
-  llmClient.chat.mockResolvedValueOnce({
-    model: "actual-model",
-    choices: [{ message: { role: "assistant", content: "[SILENT]" } }],
-    usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0 },
-  });
+  llmClient.chat.mockImplementationOnce(
+    respondWith({
+      model: "actual-model",
+      choices: [{ message: { role: "assistant", content: "[SILENT]" } }],
+      usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0 },
+    }),
+  );
   const job = { ...scheduledJob(false), silent: true };
   await chatService.generateScheduledResponse(job, new AbortController().signal);
   expect(recordUsage).toHaveBeenCalledTimes(1);
@@ -513,7 +607,9 @@ describe("ChatService", () => {
         _request: ChatCompletionRequest,
         _signal?: AbortSignal,
         onGenerationId?: (id: string) => void,
+        onResponse?: () => void,
       ) {
+        onResponse?.();
         turn += 1;
         if (turn === 1) {
           if (!search) throw new BadRequestError("image rejected");
@@ -1104,6 +1200,7 @@ describe("ChatService", () => {
       },
       expect.any(AbortSignal),
       expect.any(Function),
+      expect.any(Function),
     );
   });
 
@@ -1550,7 +1647,13 @@ describe("ChatService", () => {
 
   test("結果は status: final で text/usage/model/provider を含む", async () => {
     const fixture = createFixture();
-    fixture.llmClient.chatStream = mock(async function* () {
+    fixture.llmClient.chatStream = mock(async function* (
+      _request: ChatCompletionRequest,
+      _signal?: AbortSignal,
+      _onGenerationId?: (id: string) => void,
+      onResponse?: () => void,
+    ) {
+      onResponse?.();
       yield { content: "Hi", done: false as const };
       yield {
         done: true as const,
@@ -1593,7 +1696,13 @@ describe("ChatService", () => {
 
   test("records the model and partial cost on a failed terminal turn", async () => {
     const fixture = createFixture();
-    fixture.llmClient.chatStream = mock(async function* () {
+    fixture.llmClient.chatStream = mock(async function* (
+      _request: ChatCompletionRequest,
+      _signal?: AbortSignal,
+      _onGenerationId?: (id: string) => void,
+      onResponse?: () => void,
+    ) {
+      onResponse?.();
       yield {
         done: true,
         fullText: "",
@@ -1634,8 +1743,11 @@ describe("ChatService", () => {
     fixture.llmClient.chatStream = mock(async function* (
       _request: ChatCompletionRequest,
       signal?: AbortSignal,
+      _onGenerationId?: (id: string) => void,
+      onResponse?: () => void,
     ) {
       streamSignal = signal;
+      onResponse?.();
       yield {
         heartbeat: true,
         done: false,
@@ -1683,8 +1795,11 @@ describe("ChatService", () => {
     fixture.llmClient.chatStream = mock(async function* (
       _request: ChatCompletionRequest,
       signal?: AbortSignal,
+      _onGenerationId?: (id: string) => void,
+      onResponse?: () => void,
     ) {
       if (!signal) throw new Error("missing signal");
+      onResponse?.();
       signals.push(signal);
       if (signals.length === 2) started.resolve();
       yield { content: "partial", done: false as const };

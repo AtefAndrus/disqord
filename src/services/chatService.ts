@@ -375,25 +375,31 @@ export class ChatService implements IChatService {
     });
     let response: ChatResponse | undefined;
     let webSearchSkipped: true | undefined;
+    let responseReceived = false;
+    const onResponse = (): void => {
+      responseReceived = true;
+    };
     try {
-      response = await client.chat(request(search), signal);
+      response = await client.chat(request(search), signal, undefined, onResponse);
     } catch (error) {
       if (!search || !(error instanceof WebSearchFailedError)) throw error;
       webSearchSkipped = true;
-      response = await client.chat(request(false), signal);
+      response = await client.chat(request(false), signal, undefined, onResponse);
     } finally {
-      this.recordUsage({
-        guildId: job.guildId,
-        userId: job.userId,
-        channelId: job.channelId,
-        source: "cron",
-        model: response?.model ?? model,
-        outcome: response ? "completed" : "failed",
-        usageComplete: !webSearchSkipped && Number.isFinite(response?.usage?.cost),
-        usage: response?.usage,
-        keySource: payer.source,
-        latencyMs: Math.round(performance.now() - startedAt),
-      });
+      if (responseReceived) {
+        this.recordUsage({
+          guildId: job.guildId,
+          userId: job.userId,
+          channelId: job.channelId,
+          source: "cron",
+          model: response?.model ?? model,
+          outcome: response ? "completed" : "failed",
+          usageComplete: !webSearchSkipped && Number.isFinite(response?.usage?.cost),
+          usage: response?.usage,
+          keySource: payer.source,
+          latencyMs: Math.round(performance.now() - startedAt),
+        });
+      }
     }
     if (response.webSearch) {
       logger.info("Web search", {
@@ -424,6 +430,9 @@ export class ChatService implements IChatService {
     const generations: ReplyGeneration[] = [];
     const seenGenerationIds = new Set<string>();
     let requestedModel: string | undefined;
+    const onResponse = (request: ChatCompletionRequest) => (): void => {
+      requestedModel = request.model;
+    };
     const onGenerationId =
       (request: ChatCompletionRequest) =>
       (id: string): void => {
@@ -436,14 +445,10 @@ export class ChatService implements IChatService {
         });
       };
     const llmClient: ILLMClient = {
-      chat: (request, signal) => {
-        requestedModel = request.model;
-        return payerClient.chat(request, signal, onGenerationId(request));
-      },
-      chatStream: (request, signal) => {
-        requestedModel = request.model;
-        return payerClient.chatStream(request, signal, onGenerationId(request));
-      },
+      chat: (request, signal) =>
+        payerClient.chat(request, signal, onGenerationId(request), onResponse(request)),
+      chatStream: (request, signal) =>
+        payerClient.chatStream(request, signal, onGenerationId(request), onResponse(request)),
       listModels: () => this.llmClient.listModels(),
       listModelsWithPricing: () => this.llmClient.listModelsWithPricing(),
       getCredits: () => this.llmClient.getCredits(),
@@ -461,8 +466,7 @@ export class ChatService implements IChatService {
     const finish = (
       result: ToolLoopOutcome,
     ): ToolLoopOutcome & { generations: ReplyGeneration[] } => {
-      const recordedModel = model ?? requestedModel;
-      if (recordedModel !== undefined) {
+      if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
             ? "completed"
@@ -474,7 +478,7 @@ export class ChatService implements IChatService {
           userId: ctx.userId,
           channelId: ctx.channelId,
           source: "chat",
-          model: recordedModel,
+          model: model ?? requestedModel,
           outcome,
           usageComplete:
             outcome === "completed" && turnCount > 0 && turnCount === costReportedTurnCount,
