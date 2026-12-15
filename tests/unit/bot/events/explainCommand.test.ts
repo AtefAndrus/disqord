@@ -37,7 +37,6 @@ import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
-  createMockLLMClient,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -173,7 +172,6 @@ function fixture(
         {} as CommandHandlers,
         settingsService,
         modelService,
-        createMockLLMClient(),
         chatService,
         "perplexity",
         {} as ICronService,

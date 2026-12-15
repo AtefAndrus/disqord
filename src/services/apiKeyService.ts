@@ -12,25 +12,34 @@ export type ConnectionTarget =
   | { scope: "guild"; guildId: string };
 export interface ConnectionHooks {
   authorize(): Promise<boolean>;
-  report(result: "connected" | "failed"): Promise<void>;
+  report(result: ConnectionOutcome): Promise<void>;
 }
-export type CallbackOutcome = "connected" | "invalid" | "already_used" | "failed";
+export type ConnectionOutcome = "connected" | "failed" | "not_saved";
+export type CallbackOutcome = ConnectionOutcome | "invalid" | "already_used";
+export class ConnectionSaveError extends OAuthError {}
+export class StaleConnectionError extends OAuthError {}
 export type ConnectionStatus =
-  | { status: "disconnected" }
-  | { status: "unreadable" }
-  | { status: "connected"; keyHash: string };
+  | { status: "disconnected"; revision: null }
+  | { status: "unreadable"; revision: string }
+  | { status: "connected"; revision: string; keyHash: string };
 export interface IApiKeyService {
   readonly enabled: boolean;
   readonly connectionMode: "paste" | "callback";
   resolveForMention(userId: string, guildId: string): ResolvedApiKey | null;
   resolveForGuild(guildId: string): ResolvedApiKey | null;
   clientFor(resolved: ResolvedApiKey): OpenRouterClient;
-  startConnection(actorId: string, target: ConnectionTarget, hooks: ConnectionHooks): string;
-  hasPendingConnection(actorId: string, target: ConnectionTarget): boolean;
+  startConnection(
+    actorId: string,
+    target: ConnectionTarget,
+    hooks: ConnectionHooks,
+    revision: string | null,
+  ): { url: string; requestId: string };
+  hasPendingConnection(actorId: string, target: ConnectionTarget, requestId?: string): boolean;
   completeConnection(
     actorId: string,
     target: ConnectionTarget,
     code: string,
+    requestId: string,
   ): Promise<"connected" | "processing">;
   completeCallback(state: string | null, code: string | null): Promise<CallbackOutcome>;
   disconnect(target: ConnectionTarget): { removed: boolean; keyHash: string | null };
@@ -42,6 +51,8 @@ interface PendingConnection {
   actorId: string;
   target: ConnectionTarget;
   verifier: string;
+  requestId: string;
+  revision: string | null;
   state?: string;
   expiresAt: number;
   processing: boolean;
@@ -112,39 +123,66 @@ export class ApiKeyService implements IApiKeyService {
     for (const [state, expiresAt] of this.usedStates)
       if (expiresAt <= this.now()) this.usedStates.delete(state);
   }
-  startConnection(actorId: string, target: ConnectionTarget, hooks: ConnectionHooks): string {
+  private revision(target: ConnectionTarget): string | null {
+    return this.repository.find(owner(target), target.scope)?.iv ?? null;
+  }
+  startConnection(
+    actorId: string,
+    target: ConnectionTarget,
+    hooks: ConnectionHooks,
+    revision: string | null,
+  ): { url: string; requestId: string } {
     if (!this.enabled) throw new OAuthError();
+    if (this.revision(target) !== revision) throw new StaleConnectionError();
     this.prune();
     const verifier = randomBytes(32).toString("base64url");
+    const requestId = randomBytes(16).toString("base64url");
     const state = this.callbackUrl ? randomBytes(32).toString("base64url") : undefined;
     this.pending.set(targetId(target), {
       actorId,
       target,
       verifier,
+      requestId,
+      revision,
       state,
       expiresAt: this.now() + 15 * 60_000,
       processing: false,
       hooks,
     });
-    return buildAuthorizationUrl(
-      createHash("sha256").update(verifier).digest("base64url"),
-      this.callbackUrl,
-      state,
-    );
+    return {
+      url: buildAuthorizationUrl(
+        createHash("sha256").update(verifier).digest("base64url"),
+        this.callbackUrl,
+        state,
+      ),
+      requestId,
+    };
   }
-  hasPendingConnection(actorId: string, target: ConnectionTarget): boolean {
+  hasPendingConnection(actorId: string, target: ConnectionTarget, requestId?: string): boolean {
     this.prune();
     const pending = this.pending.get(targetId(target));
-    return pending?.actorId === actorId && !pending.processing;
+    return (
+      pending?.actorId === actorId &&
+      (requestId === undefined || pending.requestId === requestId) &&
+      !pending.processing &&
+      this.revision(target) === pending.revision
+    );
   }
   async completeConnection(
     actorId: string,
     target: ConnectionTarget,
     code: string,
+    requestId: string,
   ): Promise<"connected" | "processing"> {
     this.prune();
     const pending = this.pending.get(targetId(target));
-    if (!pending || pending.actorId !== actorId || this.connectionMode !== "paste" || !code.trim())
+    if (
+      !pending ||
+      pending.actorId !== actorId ||
+      pending.requestId !== requestId ||
+      this.connectionMode !== "paste" ||
+      !code.trim()
+    )
       throw new OAuthError();
     if (pending.processing) return "processing";
     pending.processing = true;
@@ -155,14 +193,18 @@ export class ApiKeyService implements IApiKeyService {
     const id = targetId(pending.target);
     let stage = "exchange";
     try {
+      this.assertPending(pending);
       const key = await exchangeCode(code, pending.verifier);
       stage = "verify";
       await getKeyInfo(key);
-      stage = "validate_pending";
-      if (this.pending.get(id) !== pending || pending.expiresAt <= this.now() || !this.crypto)
-        throw new OAuthError();
       stage = "encrypt";
+      if (!this.crypto) throw new OAuthError();
       const encrypted = this.crypto.encrypt(key, id);
+      stage = "authorize_save";
+      if (pending.target.scope === "guild" && !(await this.authorize(pending)))
+        throw new OAuthError();
+      stage = "validate_pending";
+      this.assertPending(pending);
       stage = "save";
       this.repository.upsert({
         ownerId: owner(pending.target),
@@ -183,9 +225,31 @@ export class ApiKeyService implements IApiKeyService {
               ? "Error"
               : typeof error,
       });
-      if (this.pending.get(id) === pending) pending.processing = false;
-      throw new OAuthError();
+      if (this.pending.get(id) === pending) {
+        if (stage === "exchange" && !(error instanceof StaleConnectionError))
+          pending.processing = false;
+        else this.pending.delete(id);
+      }
+      if (stage !== "exchange") throw new ConnectionSaveError();
+      throw error instanceof OAuthError ? error : new OAuthError();
     }
+  }
+  private assertPending(pending: PendingConnection): void {
+    if (
+      this.pending.get(targetId(pending.target)) !== pending ||
+      pending.expiresAt <= this.now() ||
+      this.revision(pending.target) !== pending.revision
+    )
+      throw new StaleConnectionError();
+  }
+  private authorize(pending: PendingConnection): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new OAuthError()), 5_000);
+      Promise.resolve()
+        .then(() => pending.hooks.authorize())
+        .then(resolve, reject)
+        .finally(() => clearTimeout(timer));
+    });
   }
   async completeCallback(state: string | null, code: string | null): Promise<CallbackOutcome> {
     this.prune();
@@ -196,25 +260,16 @@ export class ApiKeyService implements IApiKeyService {
     if (pending.processing) return "already_used";
     pending.processing = true;
     this.usedStates.set(state, pending.expiresAt);
-    let outcome: "connected" | "failed" = "failed";
+    let outcome: ConnectionOutcome = "failed";
     let stage = "authorize";
     try {
-      if (pending.target.scope === "guild") {
-        const authorized = await new Promise<boolean>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new OAuthError()), 5_000);
-          Promise.resolve()
-            .then(() => pending.hooks.authorize())
-            .then(resolve, reject)
-            .finally(() => clearTimeout(timer));
-        });
-        if (!authorized) throw new OAuthError();
-      }
-      stage = "validate_pending";
-      if (this.pending.get(targetId(pending.target)) !== pending) throw new OAuthError();
+      if (pending.target.scope === "guild" && !(await this.authorize(pending)))
+        throw new OAuthError();
       stage = "complete";
       await this.complete(pending, code);
       outcome = "connected";
     } catch (error) {
+      if (error instanceof ConnectionSaveError) outcome = "not_saved";
       if (stage !== "complete")
         logger.warn("OAuth connection failed", {
           stage,
@@ -249,11 +304,11 @@ export class ApiKeyService implements IApiKeyService {
   }
   getConnection(target: ConnectionTarget): ConnectionStatus {
     const record = this.repository.find(owner(target), target.scope);
-    if (!record) return { status: "disconnected" };
+    if (!record) return { status: "disconnected", revision: null };
     try {
-      return { status: "connected", keyHash: hash(this.decrypt(record).key) };
+      return { status: "connected", revision: record.iv, keyHash: hash(this.decrypt(record).key) };
     } catch {
-      return { status: "unreadable" };
+      return { status: "unreadable", revision: record.iv };
     }
   }
   removeGuild(guildId: string): void {

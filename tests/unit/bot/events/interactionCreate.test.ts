@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import {
   ComponentType,
   type ContainerBuilder,
@@ -9,7 +9,6 @@ import type { InspectInputInteraction } from "../../../../src/bot/events/inspect
 import type { CommandHandlers } from "../../../../src/bot/events/interactionCreate";
 import { createInteractionCreateHandler } from "../../../../src/bot/events/interactionCreate";
 import { SettingsConflictError, SettingsRuleError } from "../../../../src/errors";
-import type { ILLMClient } from "../../../../src/llm/openrouter";
 import type { IApiKeyService } from "../../../../src/services/apiKeyService";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
@@ -21,11 +20,6 @@ import {
   createMockGuildSettings,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
-
-const originalFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
 
 interface ButtonInteractionFixture {
   customId: string;
@@ -89,24 +83,19 @@ function createStatusHarness(
   );
   const modelService = {
     isFreeModel: mock(() => Promise.resolve(isFree)),
-    getCacheStatus: mock(() => ({ lastUpdatedAt: null, modelCount: 0 })),
     refreshCache: mock(() => Promise.resolve()),
   } as unknown as IModelService;
-  const llmClient = {
-    getCredits: mock(() => Promise.resolve({ remaining: 1 })),
-  } as unknown as ILLMClient;
   const handler = createInteractionCreateHandler(
     {} as CommandHandlers,
     settingsService,
     modelService,
-    llmClient,
     { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
     "perplexity",
     { countJobs: mock(() => 2) } as unknown as ICronService,
     inspectInput,
     apiKeyService,
   );
-  return { handler, settingsService, modelService, llmClient };
+  return { handler, settingsService, modelService };
 }
 
 function payloadOf(callable: ReturnType<typeof mock>): {
@@ -237,56 +226,30 @@ describe("interactionCreate: 停止ボタン", () => {
     expect(inspect).toHaveBeenCalledWith(interaction);
     expect(modelService.refreshCache).not.toHaveBeenCalled();
   });
-  test("status refresh defers and redraws without changing settings", async () => {
-    const { handler, modelService, settingsService } = createStatusHarness();
-    const interaction = buttonInteraction("status_model_refresh");
-    await handler(interaction as never);
-    expect(interaction.deferUpdate).toHaveBeenCalledTimes(1);
-    expect(modelService.refreshCache).toHaveBeenCalledTimes(1);
-    expectComponentsV2(interaction.editReply);
-    expect(JSON.stringify(interaction.editReply.mock.calls[0]?.[0])).toContain(
-      "定期実行の登録数**\\n2 件",
-    );
-    expect(settingsService.setShowLlmDetails).not.toHaveBeenCalled();
-  });
-  test("status button redraw shows guild key balance without querying default credits", async () => {
-    const keys = createMockApiKeyService();
-    keys.getConnection = mock(() => ({ status: "connected" as const, keyHash: "guild-hash" }));
-    keys.resolveForGuild = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
-    const fetch = mock(async (_input: unknown, init?: RequestInit) => {
-      expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
-        "Bearer guild-fixture",
-      );
-      return Response.json({ data: { limit_remaining: 23.75 } });
-    });
-    globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
-    const { handler, llmClient } = createStatusHarness("free/model:free", true, undefined, keys);
-    const interaction = buttonInteraction("status_model_refresh");
-    await handler(interaction as never);
-    const text = responseText(interaction.editReply);
-    expect(text).toContain("サーバーの OpenRouter キー");
-    expect(text).toContain("キーの上限までの残額 $23.75");
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(keys.resolveForGuild).toHaveBeenCalledWith("guild-1");
-    expect(llmClient.getCredits).not.toHaveBeenCalled();
-  });
-  test("old auto-reply list button still returns the list", async () => {
-    const { handler, settingsService } = createStatusHarness();
-    settingsService.getGuildSettings = mock(async () =>
-      createMockGuildSettings({ autoReplyChannels: ["channel"] }),
-    );
-    const interaction = buttonInteraction("status_auto_reply_list");
-    await handler(interaction as never);
-    expect(responseText(interaction.reply)).toContain("<#channel>");
-    expectComponentsV2(interaction.reply);
-  });
+  test.each([
+    ["status_model_refresh", "/model", "モデルの確認と変更"],
+    ["status_auto_reply_list", "「チャンネル」ページ", "設定パネル"],
+  ])(
+    "old %s button redirects privately without redrawing the panel",
+    async (id, guidance, title) => {
+      const { handler, modelService, settingsService } = createStatusHarness();
+      const interaction = buttonInteraction(id);
+      await handler(interaction as never);
+      expectComponentsV2(interaction.reply, true);
+      expect(responseText(interaction.reply)).toContain(guidance);
+      expect(responseText(interaction.reply)).toStartWith(`## ${title}\n`);
+      expect(interaction.deferUpdate).not.toHaveBeenCalled();
+      expect(interaction.editReply).not.toHaveBeenCalled();
+      expect(modelService.refreshCache).not.toHaveBeenCalled();
+      expect(settingsService.getGuildSettings).not.toHaveBeenCalled();
+    },
+  );
   test("停止対象があれば deferUpdate する", async () => {
     const cancelRequest = mock(() => true);
     const handler = createInteractionCreateHandler(
       {} as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelRequest, cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -306,7 +269,6 @@ describe("interactionCreate: 停止ボタン", () => {
       {} as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelRequest, cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -328,7 +290,6 @@ describe("interactionCreate: 停止ボタン", () => {
       {} as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelRequest, cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -349,7 +310,6 @@ describe("interactionCreate: コマンドのエラー表示", () => {
       { config } as unknown as CommandHandlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -371,23 +331,27 @@ describe("interactionCreate: コマンドのエラー表示", () => {
     expect(config).toHaveBeenCalledTimes(1);
   });
 
-  async function run(error: Error): Promise<ReturnType<typeof mock>> {
+  async function run(
+    error: Error,
+    commandName: "config" | "stats" = "config",
+    replied = false,
+  ): Promise<ReturnType<typeof mock>> {
     spyOn(console, "error").mockImplementation(() => {});
     const handlers = {
-      config: mock(() => Promise.reject(error)),
+      [commandName]: mock(() => Promise.reject(error)),
     } as unknown as CommandHandlers;
     const handler = createInteractionCreateHandler(
       handlers,
       {} as ISettingsService,
       {} as IModelService,
-      {} as ILLMClient,
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
     );
     const reply = mock(() => Promise.resolve());
+    const followUp = mock(() => Promise.resolve());
     await handler({
-      commandName: "config",
+      commandName,
       isAutocomplete: () => false,
       isButton: () => false,
       isStringSelectMenu: () => false,
@@ -397,11 +361,13 @@ describe("interactionCreate: コマンドのエラー表示", () => {
       isChatInputCommand: () => true,
       isMessageContextMenuCommand: () => false,
       options: { getSubcommandGroup: () => null, getSubcommand: () => "free-only" },
-      replied: false,
+      replied,
       deferred: false,
       reply,
+      followUp,
     } as never);
-    return reply;
+    expect(replied ? reply : followUp).not.toHaveBeenCalled();
+    return replied ? followUp : reply;
   }
 
   test("設定の競合と規則違反はephemeralの設定エラーContainerで案内する", async () => {
@@ -415,44 +381,20 @@ describe("interactionCreate: コマンドのエラー表示", () => {
     expect(responseText(rule)).toContain("先に無料モデルに変更してください。");
   });
 
-  test("それ以外の失敗は汎用エラーをComponents V2で返す", async () => {
-    const reply = await run(new Error("boom"));
-    expectComponentsV2(reply, true);
-    expect(responseText(reply)).toContain("コマンドの実行中にエラーが発生しました。");
-  });
+  test.each(["config", "stats"] as const)(
+    "%s の失敗は汎用エラーを Components V2 で本人にだけ返す",
+    async (commandName) => {
+      const reply = await run(new Error("boom"), commandName);
+      expectComponentsV2(reply, true);
+      expect(responseText(reply)).toContain("コマンドの実行中にエラーが発生しました。");
+    },
+  );
 
-  test("既にacknowledge済みのコマンドエラーはComponents V2 followUpで返す", async () => {
-    spyOn(console, "error").mockImplementation(() => {});
-    const handler = createInteractionCreateHandler(
-      {
-        config: mock(() => Promise.reject(new Error("boom"))),
-      } as unknown as CommandHandlers,
-      {} as ISettingsService,
-      {} as IModelService,
-      {} as ILLMClient,
-      { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
-      "perplexity",
-      {} as ICronService,
-    );
-    const followUp = mock(() => Promise.resolve());
-
-    await handler({
-      commandName: "config",
-      isAutocomplete: () => false,
-      isButton: () => false,
-      isStringSelectMenu: () => false,
-      isModalSubmit: () => false,
-      isChannelSelectMenu: () => false,
-      isRoleSelectMenu: () => false,
-      isChatInputCommand: () => true,
-      isMessageContextMenuCommand: () => false,
-      options: { getSubcommandGroup: () => null, getSubcommand: () => "free-only" },
-      replied: true,
-      deferred: false,
-      followUp,
-      reply: mock(() => Promise.resolve()),
-    } as never);
-
-    expectComponentsV2(followUp, true);
-  });
+  test.each(["config", "stats"] as const)(
+    "%s の返信後のエラーも本人にだけ返す",
+    async (commandName) => {
+      const followUp = await run(new Error("boom"), commandName, true);
+      expectComponentsV2(followUp, true);
+    },
+  );
 });

@@ -4,133 +4,187 @@ import {
   type ButtonInteraction,
   ButtonStyle,
   type ChatInputCommandInteraction,
+  ContainerBuilder,
   MessageFlags,
   ModalBuilder,
   type ModalSubmitInteraction,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
-import { AppError } from "../../errors";
 import { formatKeyBalance, getKeyInfo } from "../../llm/openrouterAuth";
-import type {
-  ConnectionStatus,
-  ConnectionTarget,
-  IApiKeyService,
+import {
+  type ConnectionOutcome,
+  ConnectionSaveError,
+  type ConnectionTarget,
+  type IApiKeyService,
+  StaleConnectionError,
 } from "../../services/apiKeyService";
 import { REPLY_GATE_MODEL } from "../../services/replyGateService";
 import {
   canManageGuildSettings,
+  fetchSettingsActor,
   settingsActorFromInteraction,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import { EmbedColors } from "../../types/embed";
 import {
-  buildErrorContainer,
   buildSuccessNoticeContainer,
   toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
+import { buildAccountPanel } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
-import { metrics } from "../../utils/metrics";
 
-export type ConnectInteraction =
-  | ChatInputCommandInteraction
-  | ButtonInteraction
-  | ModalSubmitInteraction;
-function statusText(status: ConnectionStatus, includeLinks = true): string {
-  if (status.status === "disconnected") return "未接続";
-  if (status.status === "unreadable")
-    return includeLinks ? "取得できません（接続し直してください）" : "取得できません";
-  if (!includeLinks) return "接続済み";
-  return `接続済み / [キー設定](https://openrouter.ai/keys/${status.keyHash}) / [利用ログ](https://openrouter.ai/logs?api_key_hash=${status.keyHash})`;
+const KEYS_LINK = "[キー設定](https://openrouter.ai/keys)";
+const PERMISSION_DENIED = "この操作には「サーバーの管理」権限か管理ロールが必要です。";
+
+export function buildConnectionNotice(text: string, failed: boolean): ContainerBuilder {
+  const title = failed ? "OpenRouter 接続エラー" : "OpenRouter 接続";
+  return new ContainerBuilder()
+    .setAccentColor(failed ? EmbedColors.RED : EmbedColors.BLURPLE)
+    .addTextDisplayComponents((display) => display.setContent(`### ${title}\n${text}`));
 }
-export async function guildBalanceText(
-  service: IApiKeyService,
-  guildId: string | null,
-): Promise<string | undefined> {
-  if (!guildId || service.getConnection({ scope: "guild", guildId }).status === "disconnected")
-    return undefined;
+
+async function connectionBalance(
+  apiKeys: IApiKeyService,
+  target: ConnectionTarget,
+): Promise<string> {
   try {
-    const resolved = service.resolveForGuild(guildId);
-    return formatKeyBalance(resolved?.source === "guild" ? await getKeyInfo(resolved.key) : null);
+    const payer =
+      target.scope === "guild"
+        ? apiKeys.resolveForGuild(target.guildId)
+        : apiKeys.resolveForMention(target.userId, "");
+    return formatKeyBalance(payer?.source === target.scope ? await getKeyInfo(payer.key) : null);
   } catch {
     return formatKeyBalance(null);
   }
 }
+
+export async function openAccountPanel(
+  interaction: ChatInputCommandInteraction,
+  apiKeys?: IApiKeyService,
+): Promise<void> {
+  const target: ConnectionTarget = { scope: "user", userId: interaction.user.id };
+  const connection = apiKeys?.enabled ? apiKeys.getConnection(target) : undefined;
+  if (!apiKeys || connection?.status !== "connected") {
+    await interaction.reply(toNoticePayload(buildAccountPanel(connection), true));
+    return;
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const balance = await connectionBalance(apiKeys, target);
+  const latest = apiKeys.getConnection(target);
+  await interaction.editReply(
+    toNoticeEditPayload(
+      buildAccountPanel(latest, latest.revision === connection.revision ? balance : undefined),
+    ),
+  );
+}
+
+function connectionPath(target: ConnectionTarget): string {
+  return target.scope === "user" ? "`/account`" : "`/config` の「管理」ページ";
+}
+
+function outcomeText(
+  outcome: ConnectionOutcome,
+  target: ConnectionTarget,
+  replacing = false,
+): string {
+  if (outcome === "connected") {
+    const cleanup = replacing
+      ? `\n-# 接続し直す前のキーは、不要なら OpenRouter の ${KEYS_LINK} から削除してください。`
+      : "";
+    return `**状態**: 接続済み${cleanup}\n-# 接続の状態は ${connectionPath(target)} を開き直すと確認できます。`;
+  }
+  if (outcome === "not_saved")
+    return `**状態**: Bot は新しい接続を保存しませんでした。\n-# OpenRouter で作られたキーは、承認したアカウントの ${KEYS_LINK} から削除できます。\n-# 使ったコードは再利用できません。${connectionPath(target)} から接続をやり直してください。`;
+  return `**状態**: 接続できませんでした。\n-# ${connectionPath(target)} からやり直してください。`;
+}
+
 export function createConnectHandler(
-  apiKeys: IApiKeyService,
+  apiKeys: IApiKeyService | undefined,
   settingsService: ISettingsService,
-): (interaction: ConnectInteraction) => Promise<void> {
+): (interaction: ButtonInteraction | ModalSubmitInteraction) => Promise<void> {
   return async (interaction): Promise<void> => {
-    const isCommand = interaction.isChatInputCommand();
-    let modalTarget: ConnectionTarget | undefined;
-    if (isCommand) metrics.increment(`command.${interaction.commandName}`);
+    const [namespace, action, scope, value] = interaction.customId.split(":");
+    const target: ConnectionTarget | undefined =
+      scope === "user"
+        ? { scope, userId: interaction.user.id }
+        : scope === "guild" && interaction.guildId
+          ? { scope, guildId: interaction.guildId }
+          : undefined;
     const notice = async (text: string, failed = false): Promise<void> => {
-      const container = (failed ? buildErrorContainer : buildSuccessNoticeContainer)(
-        text,
-        "OpenRouter 接続",
-      );
+      const container = buildConnectionNotice(text, failed);
       if (interaction.deferred || interaction.replied)
         await interaction.editReply(toNoticeEditPayload(container));
       else await interaction.reply(toNoticePayload(container, true));
     };
+    const defer = (): Promise<unknown> => interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
-      if (!apiKeys.enabled) {
-        await notice("この Bot では OpenRouter アカウントの接続機能が無効です。", true);
+      if (!apiKeys?.enabled) {
+        await notice("**状態**: この Bot では使えません。", true);
         return;
       }
-      const action = interaction.isChatInputCommand()
-        ? interaction.options.getSubcommand()
-        : interaction.customId.split(":")[2];
-      if (action === "status" && interaction.isChatInputCommand()) {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        const user = apiKeys.getConnection({ scope: "user", userId: interaction.user.id });
-        let balance = "取得できません";
-        if (user.status === "connected") {
-          try {
-            const payer = apiKeys.resolveForMention(interaction.user.id, interaction.guildId ?? "");
-            if (payer?.source === "user") balance = formatKeyBalance(await getKeyInfo(payer.key));
-          } catch {
-            /* A failed lookup must not display a fallback account's balance. */
-          }
+      if (namespace !== "connect" || !target) {
+        await notice("**状態**: 接続の操作を確認できません。", true);
+        return;
+      }
+      const freshAuthorization = async (): Promise<boolean> => {
+        if (target.scope === "user") return true;
+        try {
+          const actor = await fetchSettingsActor(
+            interaction.client,
+            target.guildId,
+            interaction.user.id,
+          );
+          const settings = await settingsService.getGuildSettings(target.guildId);
+          return canManageGuildSettings(actor, settings);
+        } catch (error) {
+          logger.warn("Failed to verify connection permissions", { error });
+          return false;
         }
+      };
+      if (
+        target.scope === "guild" &&
+        !canManageGuildSettings(
+          settingsActorFromInteraction(interaction),
+          await settingsService.getGuildSettings(target.guildId),
+        )
+      ) {
+        await notice(PERMISSION_DENIED, true);
+        return;
+      }
+
+      if (interaction.isModalSubmit() && action === "code" && value) {
+        await defer();
+        const replacing = apiKeys.getConnection(target).revision !== null;
+        const result = await apiKeys.completeConnection(
+          interaction.user.id,
+          target,
+          interaction.fields.getTextInputValue("code").trim(),
+          value,
+        );
         await notice(
-          `自分: ${statusText(user)}${user.status === "disconnected" ? "" : `\n${balance}`}\nサーバー: ${interaction.guildId ? statusText(apiKeys.getConnection({ scope: "guild", guildId: interaction.guildId }), false) : "サーバー外"}`,
+          result === "processing"
+            ? "**状態**: 処理中です。"
+            : outcomeText(result, target, replacing),
         );
         return;
       }
-      if (action !== "user" && action !== "guild") {
-        await notice("接続の操作を確認できません。", true);
+      if (!interaction.isButton()) {
+        await notice(outcomeText("failed", target), true);
         return;
       }
-      if (action === "guild" && !interaction.guildId) {
-        await notice("サーバーの接続はサーバー内でのみ操作できます。", true);
-        return;
-      }
-      const target: ConnectionTarget =
-        action === "user"
-          ? { scope: "user", userId: interaction.user.id }
-          : { scope: "guild", guildId: interaction.guildId as string };
-      if (target.scope === "guild") {
-        const settings = await settingsService.getGuildSettings(target.guildId);
-        if (!canManageGuildSettings(settingsActorFromInteraction(interaction), settings)) {
-          await notice("この操作には「サーバーの管理」権限か管理者ロールが必要です。", true);
-          return;
-        }
-      }
-      if (interaction.isButton()) {
+      if (action === "enter" && value) {
         if (
           apiKeys.connectionMode !== "paste" ||
-          !apiKeys.hasPendingConnection(interaction.user.id, target)
+          !apiKeys.hasPendingConnection(interaction.user.id, target, value)
         ) {
-          await notice(
-            "接続の要求が期限切れか更新されています。`/connect` からやり直してください。",
-            true,
-          );
+          await notice(outcomeText("failed", target), true);
           return;
         }
         await interaction.showModal(
           new ModalBuilder()
-            .setCustomId(`connect:code:${action}`)
+            .setCustomId(`connect:code:${scope}:${value}`)
             .setTitle("OpenRouter の認可コード")
             .addComponents(
               new ActionRowBuilder<TextInputBuilder>().addComponents(
@@ -144,97 +198,111 @@ export function createConnectHandler(
         );
         return;
       }
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      if (interaction.isModalSubmit()) {
-        modalTarget = target;
-        const result = await apiKeys.completeConnection(
-          interaction.user.id,
-          target,
-          interaction.fields.getTextInputValue("code").trim(),
-        );
-        if (result === "processing") {
-          await notice("処理中です。結果をお待ちください。");
+      if (action === "balance" && target.scope === "guild") {
+        await defer();
+        const connection = apiKeys.getConnection(target);
+        const balance =
+          connection.status === "connected"
+            ? await connectionBalance(apiKeys, target)
+            : formatKeyBalance(null);
+        if (!(await freshAuthorization())) {
+          await notice(PERMISSION_DENIED, true);
           return;
         }
+        const latest = apiKeys.getConnection(target);
         await notice(
-          "OpenRouter アカウントを接続しました。接続し直す前のキーは OpenRouter に残るので、不要なら [キー設定](https://openrouter.ai/keys) で削除してください。",
+          latest.status === "disconnected"
+            ? "**状態**: サーバーの接続はありません。"
+            : `**残額**: ${latest.revision === connection.revision ? balance : formatKeyBalance(null)}`,
         );
         return;
       }
-      if (interaction.commandName === "disconnect") {
+      if ((action !== "start" && action !== "remove") || !value) {
+        await notice(outcomeText("failed", target), true);
+        return;
+      }
+      const revision = value === "none" ? null : value;
+      if (apiKeys.getConnection(target).revision !== revision) throw new StaleConnectionError();
+      if (action === "remove") {
         const result = apiKeys.disconnect(target);
         await notice(
-          `${result.removed ? "Bot に保存した接続を削除しました。" : "接続はありません。"}OpenRouter 上のキーは残るので、不要なら [キー設定](https://openrouter.ai/keys${result.keyHash ? `/${result.keyHash}` : ""}) で削除してください。`,
+          `**状態**: 未接続\n-# Bot に保存した接続を解除しました。\n-# OpenRouter 上のキーは、不要なら [キー設定](https://openrouter.ai/keys${result.keyHash ? `/${result.keyHash}` : ""}) から削除してください。`,
         );
         return;
       }
-      const url = apiKeys.startConnection(interaction.user.id, target, {
-        authorize: async () => {
-          if (target.scope === "user") return true;
-          const guild = await interaction.client.guilds.fetch(target.guildId);
-          const member = await guild.members.fetch({
-            user: interaction.user.id,
-            force: true,
-            cache: false,
-          });
-          return canManageGuildSettings(
-            { permissions: member.permissions, roleIds: [...member.roles.cache.keys()] },
-            await settingsService.getGuildSettings(target.guildId),
-          );
+      await defer();
+      const { url, requestId } = apiKeys.startConnection(
+        interaction.user.id,
+        target,
+        {
+          authorize: freshAuthorization,
+          report: (outcome) =>
+            notice(outcomeText(outcome, target, revision !== null), outcome !== "connected"),
         },
-        report: async (result) => {
-          await notice(
-            result === "connected"
-              ? "OpenRouter アカウントを接続しました。古いキーは OpenRouter に残るので、不要なら [キー設定](https://openrouter.ai/keys) で削除してください。"
-              : "接続できませんでした。`/connect` からやり直してください。",
-            result !== "connected",
-          );
-        },
-      });
+        revision,
+      );
       const text = [
-        "認可ページを開いて OpenRouter アカウントを接続してください。認可ページのリンクを他人に渡さないでください。",
-        "キーは Bot の運営者のサーバーに暗号化して保存します。利用額は OpenRouter 側のキー上限で抑えられます。",
-        "OpenRouter の入出力ログを有効にしていると、そのアカウントの持ち主（組織の workspace では組織の管理者も）が入力と出力を読めます。",
-        action === "user"
-          ? "この接続はこの Bot がいるすべてのサーバーで使われます。メンションへの返答は、そのサーバーの管理者が選んだモデルで自分のクレジットから支払われます。自動応答と定期実行には使われません。"
-          : `自動応答の取捨選択を使う場合は ${REPLY_GATE_MODEL} も workspace で許可してください。`,
-        "接続し直すと古いキーは OpenRouter に残ります。不要なら OpenRouter のキー設定で削除してください。",
+        "### OpenRouter の認可",
+        "**操作**: 認可ページで接続を承認してください。",
         apiKeys.connectionMode === "paste"
           ? "認可後に表示されるコードを「コードを入力」から貼り付けてください。"
           : "承認すると自動的に接続が完了します。",
+        "-# ・認可ページのリンクを他人に渡さないでください。",
+        "-# ・キーは Bot 運営者のサーバーに暗号化して保存します。OpenRouter でキーの利用額に上限を設定できます。",
+        "-# ・OpenRouter の入出力ログを有効にすると、アカウントの持ち主や組織の管理者が入出力を読めます。",
+        target.scope === "user"
+          ? "-# ・自分の接続は、この Bot が参加しているすべてのサーバーで使われます。"
+          : `-# ・自動応答の取捨選択を使うには、OpenRouter の workspace で ${REPLY_GATE_MODEL} を許可してください。`,
+        ...(revision === null
+          ? []
+          : [
+              `-# ・古いキーは OpenRouter に残ります。不要なら ${KEYS_LINK} から削除してください。`,
+            ]),
       ].join("\n");
-      const container = buildSuccessNoticeContainer(text, "OpenRouter 接続");
+      const container = buildSuccessNoticeContainer(text);
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder().setLabel("認可ページを開く").setStyle(ButtonStyle.Link).setURL(url),
       );
       if (apiKeys.connectionMode === "paste")
         row.addComponents(
           new ButtonBuilder()
-            .setCustomId(`connect:enter:${action}`)
+            .setCustomId(`connect:enter:${scope}:${requestId}`)
             .setLabel("コードを入力")
             .setStyle(ButtonStyle.Primary),
         );
       container.addActionRowComponents(row);
       await interaction.editReply(toNoticeEditPayload(container));
     } catch (error) {
-      if (isCommand) metrics.increment("command.errors");
       logger.warn("OpenRouter connection operation failed", {
-        stage: "interaction",
-        errorType: error instanceof Error ? "Error" : typeof error,
+        errorType: error instanceof Error ? error.constructor.name : typeof error,
       });
       try {
-        await notice(
-          modalTarget && apiKeys.hasPendingConnection(interaction.user.id, modalTarget)
-            ? "接続できませんでした。コードを確認して同じメッセージの「コードを入力」から入力し直すか、`/connect` からやり直してください。"
-            : error instanceof AppError
-              ? error.userMessage
-              : "接続の操作に失敗しました。`/connect` からやり直してください。",
-          true,
-        );
+        if (target && error instanceof ConnectionSaveError) {
+          await notice(outcomeText("not_saved", target), true);
+        } else if (target && error instanceof StaleConnectionError) {
+          await notice(
+            `**状態**: パネルの表示後に接続が変わりました。${connectionPath(target)} を開き直してください。`,
+            true,
+          );
+        } else if (
+          target &&
+          action === "code" &&
+          value &&
+          apiKeys?.hasPendingConnection(interaction.user.id, target, value)
+        ) {
+          await notice(
+            `**状態**: 接続できませんでした。コードを確認して「コードを入力」から入力し直すか、${connectionPath(target)} からやり直してください。`,
+            true,
+          );
+        } else {
+          await notice(
+            target ? outcomeText("failed", target) : "**状態**: 接続の操作に失敗しました。",
+            true,
+          );
+        }
       } catch (replyError) {
         logger.warn("Failed to report the OpenRouter connection failure", {
-          stage: "report",
-          errorType: replyError instanceof Error ? "Error" : typeof replyError,
+          errorType: replyError instanceof Error ? replyError.constructor.name : typeof replyError,
         });
       }
     }

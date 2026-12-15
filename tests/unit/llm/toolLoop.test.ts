@@ -2656,6 +2656,7 @@ describe("runToolLoop: usage aggregation", () => {
     ]);
     const result = await runToolLoop(baseParams({ llmClient: client, registry }));
     expectFinal(result);
+    expect(result).toMatchObject({ turnCount: 2, costReportedTurnCount: 2 });
     expect(result.usage).toEqual({
       prompt_tokens: 30,
       completion_tokens: 13,
@@ -2695,6 +2696,7 @@ describe("runToolLoop: usage aggregation", () => {
           finishReason: "stop",
           usage: {
             ...usage1(2),
+            cost: 0,
             prompt_tokens_details: { cache_write_tokens: 1 },
             cost_details: { upstream_inference_cost: 0.25, server_tool_cost: 0.03 },
             server_tool_use_details: { tool_calls_requested: 1, web_search_requests: 0 },
@@ -2704,8 +2706,10 @@ describe("runToolLoop: usage aggregation", () => {
     ]);
     const result = await runToolLoop(baseParams({ llmClient: client, registry }));
     expectFinal(result);
+    expect(result).toMatchObject({ turnCount: 2, costReportedTurnCount: 1 });
     expect(result.usage).toEqual({
       ...usage1(3),
+      cost: 0,
       prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 7 },
       cost_details: {
         upstream_inference_cost: 0.75,

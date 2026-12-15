@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { beforeEach, describe, expect, mock, test } from "bun:test";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import { ModelService } from "../../../src/services/modelService";
 import type { OpenRouterModel } from "../../../src/types";
@@ -46,6 +46,7 @@ describe("ModelService", () => {
 
   let mockLLMClient: ILLMClient;
   let modelService: ModelService;
+  let now: number;
 
   beforeEach(() => {
     mockLLMClient = {
@@ -68,10 +69,38 @@ describe("ModelService", () => {
       getCredits: mock(() => Promise.resolve({ remaining: 100 })),
       isRateLimited: mock(() => false),
     };
-    modelService = new ModelService(mockLLMClient);
+    now = 1_000_000;
+    modelService = new ModelService(mockLLMClient, () => now);
+  });
+
+  test("autocomplete responds immediately with empty or stale results while refreshing once", async () => {
+    const initial = Promise.withResolvers<OpenRouterModel[]>();
+    mockLLMClient.listModelsWithPricing = mock(() => initial.promise);
+    expect(modelService.getAutocompleteModels(false)).toEqual([]);
+    expect(modelService.getAutocompleteModels(false)).toEqual([]);
+    expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+    initial.resolve(mockModels);
+    await modelService.getAllModels();
+    now += 3_600_000;
+    const refresh = Promise.withResolvers<OpenRouterModel[]>();
+    mockLLMClient.listModelsWithPricing = mock(() => refresh.promise);
+    expect(modelService.getAutocompleteModels(true)).toEqual(mockModels.slice(0, 2));
+    expect(modelService.getAutocompleteModels(false)).toEqual(mockModels);
+    expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+    refresh.resolve([mockModels[1]]);
+    await modelService.getAllModels();
+    expect(modelService.getAutocompleteModels(false)).toEqual([mockModels[1]]);
   });
 
   describe("getAllModels", () => {
+    test("an empty strict model list rejects and preserves cached suggestions", async () => {
+      await modelService.getAllModels();
+      mockLLMClient.listModelsWithPricing = mock(async () => []);
+      await expect(modelService.getFreshModelDetails("free-model-1")).rejects.toThrow();
+      expect(modelService.getAutocompleteModels(false)).toEqual(mockModels);
+      expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledWith({ throwOnFailure: true });
+      expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+    });
     test("returns all models from LLM client", async () => {
       const models = await modelService.getAllModels();
       expect(models).toHaveLength(4);
@@ -100,7 +129,7 @@ describe("ModelService", () => {
       const models = await modelService.getAllModels({ noCache: true });
 
       expect(models).toEqual(mockModels);
-      expect(modelService.getCacheStatus().modelCount).toBe(mockModels.length);
+      expect(await modelService.getAllModels()).toEqual(mockModels);
     });
 
     test("初回取得が空の場合はcacheせず次回に再取得する", async () => {
@@ -110,7 +139,6 @@ describe("ModelService", () => {
       expect(await modelService.getAllModels()).toEqual([]);
 
       expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(2);
-      expect(modelService.getCacheStatus().modelCount).toBe(0);
     });
   });
 
@@ -123,13 +151,8 @@ describe("ModelService", () => {
     test("expired fallback data cannot authorize scheduled paid requests", async () => {
       await modelService.getAllModels();
       mockLLMClient.listModelsWithPricing = mock(() => Promise.resolve([]));
-      const now = Date.now();
-      const clock = spyOn(Date, "now").mockReturnValue(now + 3_600_001);
-      try {
-        expect(await modelService.isFreeModelWithFreshData("free-model-1")).toBeNull();
-      } finally {
-        clock.mockRestore();
-      }
+      now += 3_600_001;
+      expect(await modelService.isFreeModelWithFreshData("free-model-1")).toBeNull();
     });
     test("returns only free models (pricing.prompt === '0' and pricing.completion === '0')", async () => {
       const freeModels = await modelService.getFreeModels();
@@ -173,28 +196,6 @@ describe("ModelService", () => {
     });
   });
 
-  describe("validateModelSelection", () => {
-    test("returns valid for existing model when freeModelsOnly is false", async () => {
-      const result = await modelService.validateModelSelection("paid-model-1", false);
-      expect(result).toEqual({ valid: true });
-    });
-
-    test("returns MODEL_NOT_FOUND for non-existing model", async () => {
-      const result = await modelService.validateModelSelection("non-existing-model", false);
-      expect(result).toEqual({ valid: false, error: "MODEL_NOT_FOUND" });
-    });
-
-    test("returns MODEL_NOT_FREE for paid model when freeModelsOnly is true", async () => {
-      const result = await modelService.validateModelSelection("paid-model-1", true);
-      expect(result).toEqual({ valid: false, error: "MODEL_NOT_FREE" });
-    });
-
-    test("returns valid for free model when freeModelsOnly is true", async () => {
-      const result = await modelService.validateModelSelection("free-model-1", true);
-      expect(result).toEqual({ valid: true });
-    });
-  });
-
   describe("refreshCache", () => {
     test("forces cache refresh", async () => {
       await modelService.getAllModels();
@@ -202,29 +203,6 @@ describe("ModelService", () => {
 
       await modelService.refreshCache();
       expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  describe("getCacheStatus", () => {
-    test("returns empty status when cache is not populated", () => {
-      const status = modelService.getCacheStatus();
-      expect(status.lastUpdatedAt).toBeNull();
-      expect(status.modelCount).toBe(0);
-      expect(status.isExpired).toBe(true);
-    });
-
-    test("returns populated status after getAllModels", async () => {
-      await modelService.getAllModels();
-      const status = modelService.getCacheStatus();
-      expect(status.lastUpdatedAt).toBeInstanceOf(Date);
-      expect(status.modelCount).toBe(4);
-      expect(status.isExpired).toBe(false);
-    });
-
-    test("returns correct model count for free models", async () => {
-      await modelService.getFreeModels();
-      const status = modelService.getCacheStatus();
-      expect(status.modelCount).toBe(4); // All models are cached, not just free ones
     });
   });
 

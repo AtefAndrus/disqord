@@ -2816,6 +2816,14 @@ describe("OpenRouterClient", () => {
   });
 
   describe("listModelsWithPricing", () => {
+    test("strict loading distinguishes HTTP errors from an empty model list", async () => {
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 503 });
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ data: [] }) });
+      await expect(client.listModelsWithPricing({ throwOnFailure: true })).rejects.toThrow(
+        "HTTP 503",
+      );
+      await expect(client.listModelsWithPricing({ throwOnFailure: true })).resolves.toEqual([]);
+    });
     test("pricing情報付きのモデル一覧を返す", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,

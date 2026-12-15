@@ -1,5 +1,6 @@
 import {
   type APIInteractionGuildMember,
+  type Client,
   type GuildMember,
   PermissionFlagsBits,
   type PermissionsBitField,
@@ -33,6 +34,16 @@ export function settingsActorFromInteraction(interaction: {
       : [...member.roles.cache.keys()];
 
   return { permissions: interaction.memberPermissions, roleIds };
+}
+
+export async function fetchSettingsActor(
+  client: Client,
+  guildId: string,
+  userId: string,
+): Promise<SettingsActor> {
+  const guild = await client.guilds.fetch({ guild: guildId, force: true });
+  const member = await guild.members.fetch({ user: userId, force: true, cache: false });
+  return { permissions: member.permissions, roleIds: [...member.roles.cache.keys()] };
 }
 
 export function settingsPermissionDeniedMessage(

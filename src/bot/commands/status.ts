@@ -1,5 +1,6 @@
-import { SlashCommandBuilder } from "discord.js";
+import { InteractionContextType, SlashCommandBuilder } from "discord.js";
 
 export const statusCommand = new SlashCommandBuilder()
   .setName("status")
-  .setDescription("Botのステータス（OpenRouter残高等）を表示");
+  .setDescription("このチャンネルでの Bot の動きを確認する")
+  .setContexts(InteractionContextType.Guild, InteractionContextType.BotDM);

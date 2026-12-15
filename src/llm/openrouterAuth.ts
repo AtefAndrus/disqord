@@ -6,12 +6,13 @@ export class OAuthError extends AppError {
   constructor(status?: number) {
     super(
       "OpenRouter connection failed",
-      "接続できませんでした。`/connect` からやり直してください。",
+      "接続できませんでした。`/account` または `/config` の「管理」ページからやり直してください。",
       status,
     );
   }
 }
 export interface KeyInfo {
+  limit?: number | null;
   limit_remaining: number | null;
   expires_at?: string | null;
 }
@@ -102,5 +103,5 @@ export function formatKeyBalance(info: KeyInfo | null): string {
   if (!info) return "取得できません";
   return info.limit_remaining === null
     ? "上限なし（アカウントのクレジットは OpenRouter で確認してください）"
-    : `キーの上限までの残額 $${info.limit_remaining.toFixed(2)}`;
+    : `$${info.limit_remaining.toFixed(2)}${typeof info.limit === "number" ? `（上限 $${info.limit.toFixed(2)}）` : "（キーの上限まで）"}`;
 }

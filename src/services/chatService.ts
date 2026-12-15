@@ -2,6 +2,7 @@ import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
 import type { ReplyGeneration } from "../db/repositories/replyRecord";
+import type { UsageLog, UsageRepository } from "../db/repositories/usageRepository";
 import {
   ApiKeyRequiredError,
   ApiKeyUnreadableError,
@@ -12,7 +13,7 @@ import {
 } from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
 import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
-import type { IToolLoopUpdater, ToolLoopResult } from "../llm/toolLoop";
+import type { IToolLoopUpdater, ToolLoopOutcome, ToolLoopResult } from "../llm/toolLoop";
 import { addUsage, runToolLoop } from "../llm/toolLoop";
 import type {
   CronToolContext,
@@ -55,6 +56,7 @@ import {
 } from "./tweetService";
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
+const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 export interface ChatUserInput {
   text: string;
@@ -83,7 +85,7 @@ export interface IChatService {
     requestId: MessageId,
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
-  ): Promise<ToolLoopResult & { generations: ReplyGeneration[] }>;
+  ): Promise<ToolLoopOutcome & { generations: ReplyGeneration[] }>;
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
@@ -272,6 +274,7 @@ export class ChatService implements IChatService {
     private readonly tweetService: ITweetService,
     private readonly modelService: IModelService,
     private readonly apiKeyService: IApiKeyService,
+    private readonly usageRepository?: Pick<UsageRepository, "insert">,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -352,6 +355,7 @@ export class ChatService implements IChatService {
     webSearch?: WebSearchTrace;
     webSearchSkipped?: true;
   }> {
+    const startedAt = performance.now();
     const model = await this.assertScheduledModel(job.guildId);
     const payer = this.apiKeyService.resolveForGuild(job.guildId);
     if (!payer) throw new ApiKeyRequiredError();
@@ -378,14 +382,33 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
     });
-    let response: ChatResponse;
+    let response: ChatResponse | undefined;
     let webSearchSkipped: true | undefined;
+    let responseReceived = false;
+    const onResponse = (): void => {
+      responseReceived = true;
+    };
     try {
-      response = await client.chat(request(search), signal);
+      response = await client.chat(request(search), signal, undefined, onResponse);
     } catch (error) {
       if (!search || !(error instanceof WebSearchFailedError)) throw error;
       webSearchSkipped = true;
-      response = await client.chat(request(false), signal);
+      response = await client.chat(request(false), signal, undefined, onResponse);
+    } finally {
+      if (responseReceived) {
+        this.recordUsage({
+          guildId: job.guildId,
+          userId: job.userId,
+          channelId: job.channelId,
+          source: "cron",
+          model: response?.model ?? model,
+          outcome: response ? "completed" : "failed",
+          usageComplete: !webSearchSkipped && Number.isFinite(response?.usage?.cost),
+          usage: response?.usage,
+          keySource: payer.source,
+          latencyMs: Math.round(performance.now() - startedAt),
+        });
+      }
     }
     if (response.webSearch) {
       logger.info("Web search", {
@@ -410,10 +433,15 @@ export class ChatService implements IChatService {
     requestId: MessageId,
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
-  ): Promise<ToolLoopResult & { generations: ReplyGeneration[] }> {
+  ): Promise<ToolLoopOutcome & { generations: ReplyGeneration[] }> {
+    const startedAt = performance.now();
     const payerClient = this.apiKeyService.clientFor(ctx.payer);
     const generations: ReplyGeneration[] = [];
     const seenGenerationIds = new Set<string>();
+    let requestedModel: string | undefined;
+    const onResponse = (request: ChatCompletionRequest) => (): void => {
+      requestedModel = request.model;
+    };
     const onGenerationId =
       (request: ChatCompletionRequest) =>
       (id: string): void => {
@@ -426,26 +454,57 @@ export class ChatService implements IChatService {
         });
       };
     const llmClient: ILLMClient = {
-      chat: (request, signal) => payerClient.chat(request, signal, onGenerationId(request)),
+      chat: (request, signal) =>
+        payerClient.chat(request, signal, onGenerationId(request), onResponse(request)),
       chatStream: (request, signal) =>
-        payerClient.chatStream(request, signal, onGenerationId(request)),
+        payerClient.chatStream(request, signal, onGenerationId(request), onResponse(request)),
       listModels: () => this.llmClient.listModels(),
       listModelsWithPricing: () => this.llmClient.listModelsWithPricing(),
       getCredits: () => this.llmClient.getCredits(),
       isRateLimited: () => payerClient.isRateLimited(),
     };
-    if (this.closing)
-      return { status: "cancelled", history: buildChatMessages(input), generations };
+    const initialMessages = buildChatMessages(input);
+    const cancelled = { status: "cancelled" as const, history: initialMessages };
+    if (this.closing) return { ...cancelled, generations };
     const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
-    const initialMessages = buildChatMessages(input);
+    let model: string | undefined;
+    let usage: ToolLoopResult["usage"];
+    let turnCount = 0;
+    let costReportedTurnCount = 0;
+    const finish = (
+      result: ToolLoopOutcome,
+    ): ToolLoopOutcome & { generations: ReplyGeneration[] } => {
+      if (requestedModel !== undefined) {
+        const outcome =
+          result.status === "final"
+            ? "completed"
+            : result.status === "cancelled" && controller.signal.reason === USER_STOP
+              ? "stopped"
+              : "failed";
+        this.recordUsage({
+          guildId,
+          userId: ctx.userId,
+          channelId: ctx.channelId,
+          source: "chat",
+          model: model ?? requestedModel,
+          outcome,
+          usageComplete:
+            outcome === "completed" && turnCount > 0 && turnCount === costReportedTurnCount,
+          usage,
+          keySource: ctx.payer.source,
+          latencyMs: Math.round(performance.now() - startedAt),
+        });
+      }
+      return { ...result, ...(usage && { usage }), generations };
+    };
 
     try {
       const settingsResult = await raceWithAbort(
         this.settingsService.getGuildSettings(guildId),
         controller.signal,
       );
-      if (!settingsResult.ok) return { status: "cancelled", history: initialMessages, generations };
+      if (!settingsResult.ok) return { ...cancelled, generations };
       const settings = settingsResult.value;
       const conversation = settings.historyEnabled ? input.conversation : undefined;
       const replyTarget =
@@ -471,16 +530,14 @@ export class ChatService implements IChatService {
             controller.signal,
           );
           if (!expansionResult.ok || expansionResult.value.status === "cancelled") {
-            return { status: "cancelled", history: initialMessages, generations };
+            return finish(cancelled);
           }
           expansion = expansionResult.value;
         } catch {
-          if (controller.signal.aborted)
-            return { status: "cancelled", history: initialMessages, generations };
+          if (controller.signal.aborted) return finish(cancelled);
         }
       }
-      if (controller.signal.aborted)
-        return { status: "cancelled", history: initialMessages, generations };
+      if (controller.signal.aborted) return finish(cancelled);
 
       const discord = settings.discordToolsEnabled ? input.discord : undefined;
       const cron = settings.cronEnabled ? input.cron : undefined;
@@ -503,8 +560,7 @@ export class ChatService implements IChatService {
             this.modelService.getModelDetails(settings.defaultModel),
             controller.signal,
           );
-          if (!detailsResult.ok)
-            return { status: "cancelled", history: initialMessages, generations };
+          if (!detailsResult.ok) return finish(cancelled);
           const details = detailsResult.value;
           if (conversation || settings.discordToolsEnabled || settings.cronEnabled)
             supportsTools = details?.supportsTools ?? false;
@@ -619,7 +675,6 @@ export class ChatService implements IChatService {
 
       let dropTweetImages = false;
       let dropWebSearch = false;
-      let usage: ToolLoopResult["usage"];
       while (true) {
         let clientToolInvoked = false;
         const toolContext: ConversationWindowContext["toolContext"] | undefined = conversation
@@ -704,7 +759,11 @@ export class ChatService implements IChatService {
               },
             }
           : undefined;
-        const result = await this.runChatLoop(
+        const {
+          turnCount: attemptTurns,
+          costReportedTurnCount: attemptCostReportedTurns,
+          ...result
+        } = await this.runChatLoop(
           requestWithout(dropTweetImages, dropWebSearch),
           settings.webSearchEnabled && !dropWebSearch,
           guildId,
@@ -725,6 +784,9 @@ export class ChatService implements IChatService {
           llmClient,
         );
         usage = addUsage(usage, result.usage);
+        model = result.model ?? model;
+        turnCount += attemptTurns;
+        costReportedTurnCount += attemptCostReportedTurns;
         const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
         if (result.status === "error" && untouched) {
           if (
@@ -746,16 +808,29 @@ export class ChatService implements IChatService {
             continue;
           }
         }
-        const withUsage = { ...result, ...(usage && { usage }), generations };
-        return withUsage.status === "final" && dropWebSearch
-          ? { ...withUsage, webSearchSkipped: true }
-          : withUsage;
+        return finish(
+          result.status === "final" && dropWebSearch
+            ? { ...result, webSearchSkipped: true }
+            : result,
+        );
       }
     } catch (error) {
       // Returned rather than rethrown so the generations already started still reach the reply record.
-      return { status: "error", error, history: initialMessages, generations };
+      return finish({ status: "error", error, history: initialMessages });
     } finally {
       this.activeRequests.delete(requestId);
+    }
+  }
+
+  private recordUsage(log: UsageLog): void {
+    try {
+      this.usageRepository?.insert(log);
+    } catch (error) {
+      logger.error("Failed to record reply usage", {
+        error,
+        guildId: log.guildId,
+        source: log.source,
+      });
     }
   }
 
@@ -880,7 +955,7 @@ export class ChatService implements IChatService {
   cancelRequest(requestId: MessageId): boolean {
     const controller = this.activeRequests.get(requestId);
     if (!controller) return false;
-    controller.abort();
+    controller.abort(USER_STOP);
     this.activeRequests.delete(requestId);
     return true;
   }
