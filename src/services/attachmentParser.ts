@@ -128,20 +128,27 @@ export async function parseExpressionImages(
   attachments: readonly NormalizedAttachment[],
 ): Promise<ChatMessageContent[]> {
   let emojiCount = 0;
-  const images = attachments.filter(
-    ({ expression, kind }) =>
-      expression && kind === "image" && (expression.label !== "絵文字" || ++emojiCount <= 5),
-  );
+  const images = attachments.flatMap((attachment) => {
+    const { expression, kind, filename } = attachment;
+    if (!expression || kind !== "image" || (expression.label === "絵文字" && ++emojiCount > 5)) {
+      return [];
+    }
+    const name = expression.label === "絵文字" ? `:${filename}:` : `"${filename}"`;
+    return [{ attachment, text: `[${expression.label} ${name} の画像]` }];
+  });
   if (images.length === 0) return [];
   const signal = AbortSignal.timeout(EXPRESSION_FETCH_TIMEOUT_MS);
   const downloaded = await Promise.all(
-    images.map((image) => downloadDiscordAttachment(image, "image", signal, true)),
+    images.map(async ({ attachment, text }): Promise<ChatMessageContent[]> => {
+      const image = await downloadDiscordAttachment(attachment, "image", signal, true);
+      if (!image || image === "too-large") return [];
+      return [
+        { type: "text", text },
+        { type: "image_url", image_url: { url: image.dataUrl } },
+      ];
+    }),
   );
-  return downloaded.flatMap((image) =>
-    !image || image === "too-large"
-      ? []
-      : [{ type: "image_url", image_url: { url: image.dataUrl } }],
-  );
+  return downloaded.flat();
 }
 
 async function buildPdfDataUrl(url: string): Promise<string> {

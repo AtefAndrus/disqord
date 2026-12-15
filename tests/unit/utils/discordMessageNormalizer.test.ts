@@ -94,6 +94,14 @@ describe("Discord message normalization", () => {
     );
   });
 
+  test("omits expression numbers in tool output without a message reference", () => {
+    const normalized = normalizeHumanMessage({
+      ...botPage("1", "", ""),
+      sticker_items: [{ id: "40", name: "波", format_type: StickerFormatType.PNG }],
+    });
+    expect(formatMessageForTool(normalized).text).toBe('[スタンプ "波"]');
+  });
+
   test("normalizes an emoji in the second bot reply page and records its source page", () => {
     const reply = normalizeBotReply("trigger", [
       botPage("1", "one", "<:other:11>"),

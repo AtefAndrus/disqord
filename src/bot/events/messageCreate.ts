@@ -379,19 +379,20 @@ export function createMessageCreateHandler(
     if (gated && options.replyGate?.wasSilenced(message.id)) return;
 
     // メンションの場合のみメンション部分を除去
-    const content = isMention ? message.content.replace(/<@!?\d+>/g, "").trim() : message.content;
     const rawMessage = toRawDiscordMessage(message);
     if (isMention) await refreshGifEmbeds(message, rawMessage);
-    const expressions = normalizeExpressions([{ ...rawMessage, content }]);
+    const expressions = normalizeExpressions([rawMessage]);
+    const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
+    const embeddedExpressions = expressions.attachments.filter(
+      ({ expression }) => expression?.label !== "絵文字",
+    );
     const pollText = message.poll
       ? formatPoll(toRawDiscordPoll(message.poll), Date.now(), false)
       : "";
     const inputText = [
-      expressions.text,
+      content,
       pollText,
-      ...expressions.attachments
-        .filter(({ expression }) => expression?.label !== "絵文字")
-        .map((attachment) => formatExpression(attachment)),
+      ...embeddedExpressions.map((attachment) => formatExpression(attachment)),
     ]
       .filter(Boolean)
       .join("\n");
@@ -620,7 +621,7 @@ export function createMessageCreateHandler(
     // ends the exchange there.
     // The mention stays in the text: it is how the judgment sees the message is for the bot. The state
     // cuts the text after naming the mention, so that is the length that has to fit.
-    const judgedText = isMention ? message.content : inputText;
+    const judgedText = isMention ? expressions.text : inputText;
     if (
       options.reactionGate &&
       judgedConversation &&
@@ -628,7 +629,7 @@ export function createMessageCreateHandler(
       settings.discordToolsEnabled &&
       !settings.freeModelsOnly &&
       message.attachments.size === 0 &&
-      expressions.attachments.length === 0 &&
+      embeddedExpressions.length === 0 &&
       !message.poll &&
       Array.from(nameMentions(judgedText, botName, botId)).length <= MAX_REACTION_GATE_CHARS
     ) {

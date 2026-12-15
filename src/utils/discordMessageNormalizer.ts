@@ -662,7 +662,7 @@ export function formatMessageForTool(message: NormalizedMessage): {
       message.text,
       ...message.attachments
         .filter(({ expression }) => expression)
-        .map((attachment) => formatExpression(attachment, message.ref ?? "")),
+        .map((attachment) => formatExpression(attachment, message.ref)),
     ]
       .filter(Boolean)
       .join("\n"),

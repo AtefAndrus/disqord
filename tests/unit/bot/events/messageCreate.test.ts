@@ -1764,14 +1764,15 @@ describe("createMessageCreateHandler", () => {
   });
 
   describe("マルチモーダル入力", () => {
-    test("downloads at most five different emoji images while retaining every shortcode", async () => {
+    test("pairs each downloaded emoji image with its name and omits the label when download fails", async () => {
       mockMessage.content =
         "<@123456789> <:one:1> <a:one:1> <:two:2> <:three:3> <:four:4> <:five:5> <:six:6>";
       mockModelService.isMultimodalCapable = mock(async () => true);
-      mockFetch.mockImplementation(
-        async () =>
-          new Response(new Uint8Array([1]), { headers: { "content-type": "image/webp" } }),
-      );
+      mockFetch.mockImplementation(async (url: URL) => {
+        const id = Number(url.pathname.split("/").at(-1)?.split(".")[0]);
+        if (id === 2) return new Response(null, { status: 404 });
+        return new Response(new Uint8Array([id]), { headers: { "content-type": "image/webp" } });
+      });
       await createMessageCreateHandler(
         mockChatService,
         mockSettingsService,
@@ -1781,7 +1782,16 @@ describe("createMessageCreateHandler", () => {
       const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
         .calls[0]?.[1];
       expect(input.text).toBe(":one: :one: :two: :three: :four: :five: :six:");
-      expect(input.parts).toHaveLength(5);
+      expect(input.parts).toEqual([
+        { type: "text", text: "[絵文字 :one: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,AQ==" } },
+        { type: "text", text: "[絵文字 :three: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,Aw==" } },
+        { type: "text", text: "[絵文字 :four: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,BA==" } },
+        { type: "text", text: "[絵文字 :five: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,BQ==" } },
+      ]);
       expect(mockFetch.mock.calls.map(([url]) => String(url))).toEqual(
         [1, 2, 3, 4, 5].map((id) => `https://cdn.discordapp.com/emojis/${id}.webp`),
       );
@@ -1810,7 +1820,10 @@ describe("createMessageCreateHandler", () => {
           expect.objectContaining({
             text: '[スタンプ "手を振る"]',
             parts: capable
-              ? [{ type: "image_url", image_url: { url: "data:image/png;base64,AQ==" } }]
+              ? [
+                  { type: "text", text: '[スタンプ "手を振る" の画像]' },
+                  { type: "image_url", image_url: { url: "data:image/png;base64,AQ==" } },
+                ]
               : [],
           }),
           "msg-123",
@@ -1859,7 +1872,13 @@ describe("createMessageCreateHandler", () => {
         expect(String(mockFetch.mock.calls[0]?.[0])).toBe(proxy);
         expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
           "guild-123",
-          expect.objectContaining({ text: expect.stringContaining('[GIF "Tenor"]') }),
+          expect.objectContaining({
+            text: expect.stringContaining('[GIF "Tenor"]'),
+            parts: [
+              { type: "text", text: '[GIF "Tenor" の画像]' },
+              { type: "image_url", image_url: { url: "data:image/gif;base64,AQ==" } },
+            ],
+          }),
           "msg-123",
           expect.anything(),
           expect.anything(),

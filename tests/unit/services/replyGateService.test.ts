@@ -8,6 +8,7 @@ import {
   ReplyGateService,
 } from "../../../src/services/replyGateService";
 import type { NormalizedMessage } from "../../../src/utils/discordMessageNormalizer";
+import { normalizeHumanMessage } from "../../../src/utils/discordMessageNormalizer";
 import { logger } from "../../../src/utils/logger";
 import { estimateTextTokens } from "../../../src/utils/tokenEstimate";
 
@@ -28,6 +29,34 @@ function message(id: number, text = `text ${id}`): NormalizedMessage {
 const current = { author: "new author", text: "new text", attachments: [] };
 
 describe("buildReplyGateState", () => {
+  test("describes a historical custom emoji as an expression in reply judgments", () => {
+    const entry = normalizeHumanMessage({
+      id: "1",
+      channel_id: "channel",
+      content: "これ <:pray:123>",
+      author: { id: "user", username: "user" },
+      timestamp: "2026-12-01T00:00:00Z",
+      attachments: [
+        {
+          id: "2",
+          filename: "photo.png",
+          url: "https://cdn.discordapp.com/photo.png",
+          content_type: "image/png",
+          size: 1,
+        },
+      ],
+    });
+    const state = buildReplyGateState({
+      botName: "bot",
+      botUserId: "100",
+      current,
+      isReplyToBot: false,
+      conversation: { messages: [entry] },
+    });
+    expect(state.recent_messages).toEqual([
+      'user (@user): これ :pray: [画像 photo.png] [絵文字 "pray"]',
+    ]);
+  });
   test("keeps mandatory messages and untruncated filenames when they alone exceed the budget", () => {
     const filename = "名".repeat(3200);
     const state = buildReplyGateState({

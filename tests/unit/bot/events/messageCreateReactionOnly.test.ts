@@ -1,5 +1,5 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
-import { type Message, MessageType } from "discord.js";
+import { Collection, type Message, MessageType, StickerFormatType } from "discord.js";
 import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ConversationWindowService } from "../../../../src/services/conversationWindow";
@@ -7,6 +7,7 @@ import type { IModelService } from "../../../../src/services/modelService";
 import type { IReactionGateService } from "../../../../src/services/reactionGateService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
 import type { ISettingsService } from "../../../../src/services/settingsService";
+import { normalizeHumanMessage } from "../../../../src/utils/discordMessageNormalizer";
 import { createMockApiKeyService, createMockGuildSettings } from "../../../helpers/mockFactories";
 
 function records(): IReplyRecordService {
@@ -40,6 +41,7 @@ function setup(
   options: {
     emoji?: string | null;
     settings?: Record<string, unknown>;
+    imageCapable?: boolean;
     message?: Record<string, unknown>;
     closing?: () => boolean;
     addReaction?: () => Promise<string>;
@@ -123,7 +125,7 @@ function setup(
     } as unknown as ISettingsService,
     {
       getModelName: mock(async () => "model"),
-      isMultimodalCapable: mock(async () => true),
+      isMultimodalCapable: mock(async () => options.imageCapable ?? true),
     } as unknown as IModelService,
     createMockApiKeyService(),
     {
@@ -170,6 +172,37 @@ describe("a message the reaction gate answers with an emoji", () => {
     const [input] = fixture.judge.mock.calls[0] as Parameters<IReactionGateService["judge"]>;
     expect(JSON.stringify(input.state)).toContain("@bot ありがとう");
     expect(input.customEmoji).toEqual(["kusa"]);
+  });
+
+  test("considers a reaction-only reply to thanks with an inline custom emoji", async () => {
+    const fixture = setup({
+      imageCapable: false,
+      message: { content: "<@123> ありがとう <:pray:123>" },
+    });
+    await withReaction(fixture.react, () => fixture.handler(fixture.message));
+    expect(fixture.judge).toHaveBeenCalledTimes(1);
+    expect(fixture.judge.mock.calls[0]?.[0].state.new_message).toBe(
+      "user (@user): @bot ありがとう :pray:",
+    );
+    expect(fixture.react).toHaveBeenCalledTimes(1);
+    expect(fixture.generateChatResponse).not.toHaveBeenCalled();
+  });
+
+  test("describes earlier expressions in the reaction judgment state", async () => {
+    const replyTarget = normalizeHumanMessage({
+      id: "2",
+      channel_id: "channel",
+      author: { id: "user", username: "user" },
+      timestamp: "2026-12-01T00:00:00Z",
+      content: "<:pray:123>",
+      sticker_items: [{ id: "4", name: "wave", format_type: StickerFormatType.Lottie }],
+      embeds: [{ type: "gifv", provider: { name: "Klipy" } }],
+    });
+    const fixture = setup({ emoji: null, window: { replyTarget } });
+    await fixture.handler(fixture.message);
+    expect(fixture.judge.mock.calls[0]?.[0].state.reply_target).toBe(
+      'user (@user): :pray: [スタンプ "wave"] [GIF "Klipy"] [絵文字 "pray"]',
+    );
   });
 
   test("hands over the end of a long bot message, which the judgment state would cut off", async () => {
@@ -283,6 +316,20 @@ describe("messages the gate is not asked about", () => {
   test.each([
     ["Discord tools off", { settings: { discordToolsEnabled: false } }],
     ["a free-only guild", { settings: { freeModelsOnly: true } }],
+    [
+      "a sticker",
+      {
+        message: {
+          stickers: new Collection([
+            ["4", { id: "4", name: "wave", format: StickerFormatType.Lottie }],
+          ]),
+        },
+      },
+    ],
+    [
+      "a GIF embed",
+      { message: { embeds: [{ toJSON: () => ({ type: "gifv", provider: { name: "Klipy" } }) }] } },
+    ],
     [
       "a poll",
       {
