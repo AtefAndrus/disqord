@@ -26,6 +26,7 @@
 | [返答に出る \[current\] を発言へのリンクにする](changes/current-ref-link/design.md) | 低 | implemented | モデルが返答に書いた \[current\] を、\[m<N>\] と同じく今回の発言へのリンクに書き換える |
 | [会話の分岐 (fork)](changes/fork/design.md) | 低 | investigating | 指定した発言からスレッドを作り、そのスレッドの会話が親チャンネルの発言以前まで遡って読めるようにする |
 | [サーバーツール付きの返答の LLM 入力を見る](changes/llm-input-server-tools/design.md) | 低 | investigating | Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない。見られるようにする方法を決める |
+| [Web 検索の前後の文章の区切り](changes/search-text-break/design.md) | 低 | investigating | モデルが Web 検索の前に書いた文と検索の後の本文が改行なしでつながり、本文の先頭の Markdown が崩れるのを防ぐ |
 | [ストリーミング中の分割表示の改善](changes/streaming-split-ux/design.md) | 低 | implemented | 複数メッセージに分かれる返信で、数文字だけのメッセージが現れたり文章が移動して見えたりする表示を直す |
 | [使用統計](changes/usage-stats/design.md) | 低 | implemented | サーバー/ユーザー/モデル別の使用量とコストを記録し /stats で表示する |
 <!-- AUTO:PROGRESS:END -->

@@ -1,9 +1,8 @@
-import {
-  type AutocompleteInteraction,
-  type ChatInputCommandInteraction,
-  type ContainerBuilder,
-  type InteractionReplyOptions,
-  MessageFlags,
+import type {
+  AutocompleteInteraction,
+  ChatInputCommandInteraction,
+  ContainerBuilder,
+  InteractionReplyOptions,
 } from "discord.js";
 import packageJson from "../../../package.json";
 import { ApiKeyUnreadableError, isSettingsRejection } from "../../errors";
@@ -105,7 +104,10 @@ export function createCommandHandlers(
         return;
       }
 
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      // Public from the start: Discord fixes the visibility with the first response, and a private
+      // start would need a separate public announcement whose private confirmation flashes before
+      // removal. A refusal is therefore visible to the channel too.
+      await interaction.deferReply();
       const rejectChange = async (message: string): Promise<void> => {
         await interaction.editReply(
           toNoticeEditPayload(buildErrorContainer(message, "モデル設定エラー")),
@@ -152,22 +154,14 @@ export function createCommandHandlers(
         await rejectChange(error.userMessage);
         return;
       }
-      const changed = `モデルを \`${model}\` に変更しました。`;
-      await interaction.editReply(toNoticeEditPayload(buildSuccessNoticeContainer(changed)));
-      await interaction.followUp(
-        toNoticePayload(
+      await interaction.editReply(
+        toNoticeEditPayload(
           buildModelDetailsContainer(details, {
             title: "モデル変更",
-            description: changed,
+            description: `モデルを \`${model}\` に変更しました。`,
           }),
         ),
       );
-      // The deferral stays private so a refusal is seen only by the requester; once the change is
-      // announced to the channel the private copy repeats the same news, so it is removed. The change
-      // has already succeeded, so a failed removal is not reported to the requester as an error.
-      await interaction.deleteReply().catch((error: unknown) => {
-        logger.warn("Failed to remove the private model change notice", { error });
-      });
     },
 
     async status(interaction: ChatInputCommandInteraction): Promise<void> {
