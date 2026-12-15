@@ -139,13 +139,11 @@ LOG_DIR=data/logs
 ### 本番
 
 デプロイ先の環境変数に `ADMIN_API_SECRET` と `LOG_DIR=/app/data/logs` を設定する。
-本番では `AtefAndrus/k8s-tenant-personal` の `apps/disqord/` にある Secret `disqord-env` が環境変数になる。
 コンテナは `bun` ユーザーで動き、書き込めるのは DB と同じ永続ボリュームの `/app/data` の下だけである（Dockerfile）。
 `LOG_DIR` が未設定のときも、書き込めないディレクトリのときも、ログは保存されず `/admin/logs` は空を返す。
 
-本番の HTTP サーバー（ポート 3000）は、talos2 の Tailscale Ingress を通して tailnet 上の `disqord` に HTTPS で公開している。
-インターネットには公開していないので、管理 API を呼ぶ端末は同じ tailnet に参加している必要がある。
-上の curl 例の `BASE` を `https://disqord.<tailnet の名前>.ts.net` に変えて応答を確認する。
+HTTP サーバー（ポート 3000）はインターネットに公開せず、VPN などの閉じたネットワークの中から HTTPS で届くようにする。
+上の curl 例の `BASE` をその宛先に変えて応答を確認する。
 
 ### Claude Code から呼ぶ
 
