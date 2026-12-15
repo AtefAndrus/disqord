@@ -557,7 +557,12 @@ export function createMessageCreateHandler(
     const { attachmentResult, modelName, color } = prepared;
 
     const resolveRef = conversation
-      ? createMessageRefResolver(guildId, conversation.toolContext, botName)
+      ? createMessageRefResolver(guildId, conversation.toolContext, botName, {
+          messageId: rawMessage.id,
+          channelId: rawMessage.channel_id,
+          author: authorNames(rawMessage.author).displayName,
+          kind: "user",
+        })
       : undefined;
     const transformText = resolveRef
       ? (text: string): string => linkMessageRefs(text, resolveRef)
