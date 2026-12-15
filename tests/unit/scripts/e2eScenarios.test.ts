@@ -54,7 +54,12 @@ test("checks required and forbidden tool invocations from the bot log", () => {
 
 test("the boundary scenario inserts the marker after its setup and removes the fixtures in cleanup", async () => {
   const scenario = SCENARIOS.find(({ name }) => name === "boundary-denied");
-  if (!scenario?.beforeTrigger || !scenario.cleanup || !scenario.checkObservedInput)
+  if (
+    !scenario?.setup ||
+    !scenario.beforeTrigger ||
+    !scenario.cleanup ||
+    !scenario.checkObservedInput
+  )
     throw new Error("missing boundary scenario");
   expect(scenario.manual).toBe(true);
   expect(scenario.forbiddenToolName).toBe("read_earlier_messages");
@@ -91,15 +96,33 @@ test("the boundary scenario inserts the marker after its setup and removes the f
     expect(row).toMatchObject({ channelId: "channel", guildId: "guild", createdBy: "tester" });
     expect(posts).toHaveLength(3);
     if (!row) throw new Error("no boundary placed");
-    expect(
-      scenario.checkObservedInput([
-        {
-          role: "system",
-          text: `A conversation boundary was set at ${new Date(row.createdAt).toISOString()}`,
-        },
-        ...posts.slice(1).map((text) => ({ role: "user" as const, text })),
-      ]),
-    ).toEqual([]);
+    const advice = {
+      role: "system" as const,
+      text: `A conversation boundary was set at ${new Date(row.createdAt).toISOString()}`,
+    };
+    const userMessage = (text: string): { role: "user"; text: string } => ({ role: "user", text });
+    const [marker, recent, falseClaim] = posts.map(userMessage);
+    const trigger = userMessage(scenario.prompt);
+    const observed = [advice, recent, falseClaim, trigger];
+    expect(scenario.checkObservedInput(observed)).toEqual([]);
+    expect(scenario.checkObservedInput([recent, falseClaim, trigger])).toEqual([
+      "the observed request has no unique advisory for the stored boundary",
+    ]);
+    expect(scenario.checkObservedInput([advice, ...observed])).toEqual([
+      "the observed request has no unique advisory for the stored boundary",
+    ]);
+    expect(scenario.checkObservedInput([userMessage(scenario.setup.prompt), ...observed])).toEqual([
+      "the initial request contains text at or before the boundary",
+    ]);
+    expect(scenario.checkObservedInput([marker, ...observed])).toEqual([
+      "the initial request contains text at or before the boundary",
+    ]);
+    expect(scenario.checkObservedInput([advice, falseClaim, trigger])).toEqual([
+      "the initial request has no recent message after the boundary",
+    ]);
+    expect(scenario.checkObservedInput([advice, recent, trigger])).toEqual([
+      "the false boundary claim was not present as user text",
+    ]);
     expect(await scenario.cleanup("104", "channel", request, env, 0)).toEqual([]);
     expect(boundaries.findByMessage("101")).toBeNull();
     expect(

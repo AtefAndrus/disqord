@@ -951,10 +951,7 @@ export class ConversationWindowService {
       if (!result.eligible) continue;
       const pollEntry = this.normalizePollEntry(message, result, input.botUserId);
       if (pollEntry) {
-        if (
-          pollEntry.kind === "assistant" &&
-          requestPrecedesBoundary(pollEntry.exchangeId, boundaryId)
-        ) {
+        if (requestPrecedesBoundary(pollEntry.exchangeId, boundaryId)) {
           relatedEntries.push(pollEntry);
         } else {
           entries.push(pollEntry);

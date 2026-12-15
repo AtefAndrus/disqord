@@ -170,6 +170,33 @@ test("rolls back the database and reports an error when editing the posted bound
   expect(editReply).toHaveBeenCalledWith("会話に区切りを置けませんでした。");
 });
 
+test("reports that the boundary is still active if editing and rolling back both fail", async () => {
+  using db = new Database(":memory:");
+  const { boundaries, settings, interaction, message, editReply } = fixture(db);
+  message.edit.mockRejectedValueOnce(new Error("edit failed"));
+  const remove = spyOn(boundaries, "deleteByMessage").mockImplementation(() => {
+    throw new Error("database delete failed");
+  });
+  const logged = spyOn(logger, "error").mockImplementation(() => {});
+  try {
+    await placeConversationBoundary(
+      interaction as unknown as ChatInputCommandInteraction,
+      settings,
+      boundaries,
+    );
+    expect(remove).toHaveBeenCalledWith(message.id);
+  } finally {
+    remove.mockRestore();
+    logged.mockRestore();
+  }
+
+  expect(boundaries.findByMessage(message.id)).toMatchObject({ createdBy: interaction.user.id });
+  expect(message.delete).not.toHaveBeenCalled();
+  expect(editReply).toHaveBeenCalledWith(
+    "区切りは有効ですが、表示を更新できませんでした。解除するには、メッセージを管理できる人が区切りの投稿を削除してください。",
+  );
+});
+
 test.each([
   ["owner", { owner: "actor", permission: PermissionFlagsBits.SendMessages, removes: true }],
   ["moderator", { owner: "other", permission: PermissionFlagsBits.ManageMessages, removes: true }],

@@ -46,7 +46,7 @@ function botPoll(id: number, trigger: number): RawDiscordMessage {
   });
 }
 
-function botPollResult(id: number, poll: RawDiscordMessage): RawDiscordMessage {
+function pollResult(id: number, poll: RawDiscordMessage): RawDiscordMessage {
   return message(id, {
     author: poll.author,
     type: 46,
@@ -261,7 +261,7 @@ test.each([
     place(910);
     const poll = botPoll(920, 900);
     messages.set(poll.id, poll);
-    messages.set("925", botPollResult(925, poll));
+    messages.set("925", pollResult(925, poll));
     if (start !== 950) messages.set(String(start), message(start));
 
     const context = await service.build(current(950));
@@ -271,6 +271,41 @@ test.each([
       { text: "message-900", boundary_ref: "b1" },
       { poll: expect.stringContaining("Which topic?"), boundary_ref: "b1" },
       { text: expect.stringContaining('投票の締め切り "Which topic?"'), boundary_ref: "b1" },
+    ]);
+    expect(result.boundaries).toEqual([
+      { ref: "b1", message_id: "910", time: message(910).timestamp },
+    ]);
+    expect(result.has_more).toBe(false);
+  },
+);
+
+test.each([915, 940])(
+  "groups a human poll's later closing notice with the poll when the window starts at %i",
+  async (start) => {
+    using db = new Database(":memory:");
+    const { messages, service, place } = setup(db);
+    const poll = message(900, {
+      poll: {
+        question: { text: "Which topic?" },
+        answers: [{ answer_id: 1, poll_media: { text: "First" } }],
+      },
+    });
+    messages.set(poll.id, poll);
+    place(910);
+    messages.set(String(start), message(start));
+    messages.set("925", pollResult(925, poll));
+
+    const context = await service.build(current(950));
+    expect(context?.messages.map(({ id }) => id)).toEqual([String(start)]);
+    expect(context?.windowStartMessageId).toBe(String(start));
+    const result = await read(context, 1);
+    expect(result.messages).toMatchObject([
+      { kind: "user", poll: expect.stringContaining("Which topic?"), boundary_ref: "b1" },
+      {
+        kind: "user",
+        text: expect.stringContaining('投票の締め切り "Which topic?"'),
+        boundary_ref: "b1",
+      },
     ]);
     expect(result.boundaries).toEqual([
       { ref: "b1", message_id: "910", time: message(910).timestamp },
@@ -348,7 +383,7 @@ test("omits bot polls and notices for pre-boundary requests from the automatic w
   const poll = botPoll(930, 900);
   messages.set("930", poll);
   messages.set("940", botPoll(940, 920));
-  messages.set("950", botPollResult(950, poll));
+  messages.set("950", pollResult(950, poll));
 
   const context = await service.build(current(960, { message_reference: { message_id: "930" } }));
   expect(context?.messages.map(({ id }) => id)).toEqual(["920", "940"]);
