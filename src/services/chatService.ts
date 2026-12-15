@@ -1,8 +1,14 @@
 import type { CronJob } from "../db/repositories/cronRepository";
 import type { ReplyGeneration } from "../db/repositories/replyRecord";
-import { ApiKeyRequiredError, AppError, BadRequestError, WebSearchFailedError } from "../errors";
+import {
+  ApiKeyRequiredError,
+  AppError,
+  BadRequestError,
+  CronRunError,
+  WebSearchFailedError,
+} from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
-import { type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
+import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
 import type { IToolLoopUpdater, ToolLoopResult } from "../llm/toolLoop";
 import { addUsage, runToolLoop } from "../llm/toolLoop";
 import type {
@@ -236,11 +242,15 @@ export class ChatService implements IChatService {
       const free = await this.modelService.isFreeModelWithFreshData(settings.defaultModel);
       // Two messages so that last_error tells a paid model from a models list that could not be read.
       if (free === false)
-        throw new Error(
+        throw new CronRunError(
+          "paid_model",
           `無料モデル限定のため、有料の既定モデル \`${settings.defaultModel}\` では実行しません。`,
         );
       if (free !== true)
-        throw new Error("無料モデル限定のため、既定モデルの無料状態を確認できません。");
+        throw new CronRunError(
+          "model_price_unknown",
+          "無料モデル限定のため、既定モデルの無料状態を確認できません。",
+        );
     }
     return settings.defaultModel;
   }
@@ -330,7 +340,7 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
     });
-    let response: Awaited<ReturnType<ILLMClient["chat"]>>;
+    let response: ChatResponse;
     let webSearchSkipped: true | undefined;
     try {
       response = await client.chat(request(search), signal);

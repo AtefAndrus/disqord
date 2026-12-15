@@ -7,7 +7,7 @@ import {
   type ICronRepository,
   isChannelAllowed,
 } from "../db/repositories/cronRepository";
-import { AppError } from "../errors";
+import { AppError, CronRunError } from "../errors";
 import { formatSearchResultLinks } from "../llm/tools/webSearch";
 import type { ChatCompletionResponse, GuildSettings, WebSearchTrace } from "../types";
 import { EmbedColors } from "../types/embed";
@@ -183,7 +183,12 @@ async function withTimeout<T>(
     const interrupted = new Promise<T>((_, reject) => {
       controller.signal.addEventListener(
         "abort",
-        () => reject(new Error(parent.aborted ? "中断されました。" : "タイムアウトしました。")),
+        () =>
+          reject(
+            parent.aborted
+              ? new Error("中断されました。")
+              : new CronRunError("timeout", "タイムアウトしました。"),
+          ),
         { once: true },
       );
     });
@@ -697,7 +702,7 @@ export class CronService implements ICronService {
     const logRun = (
       result:
         | { outcome: "posted" | "silent" | "interrupted" }
-        | { outcome: "failed"; error: string | number; failCount: number | null },
+        | { outcome: "failed"; error: string; failCount: number | null },
     ): void => {
       const log = result.outcome === "failed" ? logger.warn : logger.info;
       log("Cron run", {
@@ -731,10 +736,11 @@ export class CronService implements ICronService {
       );
       model = response.model;
       if (this.closing || signal.aborted || !this.current(job)) return interrupt();
-      const text = response.text.replaceAll(SILENT_MARKER, "");
+      const withoutMarker = response.text.replaceAll(SILENT_MARKER, "");
+      const text = withoutMarker.trim();
       if (
         (job.silent && response.text.trimEnd().endsWith(SILENT_MARKER)) ||
-        (!text.trim() && (job.silent || text !== response.text))
+        (!text && (job.silent || withoutMarker !== response.text))
       ) {
         if (scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
         logRun({ outcome: "silent" });
@@ -753,7 +759,10 @@ export class CronService implements ICronService {
           links: formatSearchResultLinks(response.webSearch),
         }),
       }).entries()) {
-        if (this.closing || signal.aborted || !this.current(job)) return interrupt();
+        if (this.closing || signal.aborted || !this.current(job)) {
+          logRun({ outcome: index === 0 ? "interrupted" : "posted" });
+          return failure("中断されました。");
+        }
         try {
           await withTimeout(
             () => channel.send(toComponentsV2Payload(container)),
@@ -774,7 +783,11 @@ export class CronService implements ICronService {
       if (this.closing || signal.aborted || !this.current(job)) return interrupt();
       if (isUnknownChannel(error)) {
         this.repo.deleteByChannel(job.channelId);
-        logRun({ outcome: "failed", error: RESTJSONErrorCodes.UnknownChannel, failCount: null });
+        logRun({
+          outcome: "failed",
+          error: `discord:${RESTJSONErrorCodes.UnknownChannel}`,
+          failCount: null,
+        });
         return failure("配信先が削除されました。");
       }
       const reason = errorText(error);
@@ -794,11 +807,13 @@ export class CronService implements ICronService {
       logRun({
         outcome: "failed",
         error:
-          error instanceof AppError
-            ? (error.statusCode ?? error.name)
-            : error instanceof Error
-              ? error.name
-              : typeof error,
+          error instanceof CronRunError
+            ? error.code
+            : error instanceof AppError && error.statusCode !== undefined
+              ? `http:${error.statusCode}`
+              : error instanceof Error
+                ? error.name
+                : typeof error,
         failCount: updated?.failCount ?? null,
       });
       return failure(reason);
@@ -821,9 +836,9 @@ export class CronService implements ICronService {
     const settings = await this.settings.getGuildSettings(job.guildId);
     if (!settings.cronEnabled) return null;
     if (actor && !canManageGuildSettings(actor, settings))
-      throw new Error("操作権限がありません。");
+      throw new CronRunError("missing_permissions", "操作権限がありません。");
     if (!isChannelAllowed(settings.allowedChannels, job.channelId, destination.parentId))
-      throw new Error("許可チャンネル外です。");
+      throw new CronRunError("channel_not_allowed", "許可チャンネル外です。");
     return settings;
   }
   private current(job: CronJob): boolean {

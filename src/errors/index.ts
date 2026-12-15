@@ -18,6 +18,15 @@ export class AppError extends Error {
   }
 }
 
+export class CronRunError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export class RateLimitError extends AppError {
   constructor(message: string, retryAfterSeconds?: number) {
     const userMessage =

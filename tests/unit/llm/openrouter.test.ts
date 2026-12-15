@@ -14,6 +14,7 @@ import {
   WebSearchFailedError,
 } from "../../../src/errors";
 import {
+  type ChatResponse,
   MAX_SSE_FRAME_BYTES,
   MAX_TOOL_CALL_INDEX,
   OpenRouterClient,
@@ -403,7 +404,7 @@ describe("OpenRouterClient", () => {
         choices: [{ message: { role: "assistant", content: "Hello!" } }],
         finalText: "Hello!",
         usage: MAPPED_USAGE,
-      } satisfies Awaited<ReturnType<OpenRouterClient["chat"]>>);
+      } satisfies ChatResponse);
     });
 
     test("HTTP 200 でも status:'failed' の結果は API エラーとして throw する", async () => {

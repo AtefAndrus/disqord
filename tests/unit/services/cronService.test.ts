@@ -264,8 +264,8 @@ describe("cron service", () => {
     expect(warn).not.toHaveBeenCalled();
   });
   test.each([
-    [true, "[SILENT] Finding: [SILENT] new data", "Finding:  new data"],
-    [false, "New data [SILENT]", "New data"],
+    [true, "[SILENT] Findings:\n  - [SILENT] new data   ", "Findings:\n  -  new data"],
+    [false, "  New data [SILENT]", "New data"],
   ] as const)(
     "a job with silent=%s posts the remaining text from %j",
     async (silent, text, expected) => {
@@ -275,7 +275,7 @@ describe("cron service", () => {
       await service.tick();
       expect(send).toHaveBeenCalledTimes(1);
       const payload = JSON.stringify(send.mock.calls[0]?.[0]);
-      expect(payload).toContain(expected);
+      expect(payload).toContain(JSON.stringify(`-# 定期実行「name」\n${expected}`));
       expect(payload).not.toContain("[SILENT]");
     },
   );
@@ -327,6 +327,8 @@ describe("cron service", () => {
     now += 5 * 60_000;
     await service.tick();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 1, lastError: "retry failed" });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"error":"Error"'));
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("retry failed"));
   });
   test("a scheduled model error logs its status and the updated failure count", async () => {
     const job = await add();
@@ -346,10 +348,44 @@ describe("cron service", () => {
       outcome: "failed",
       model: "free/model",
       elapsed: 0,
-      error: 429,
+      error: "http:429",
       failCount: 2,
     });
     expect(line).not.toContain("private provider error");
+  });
+  test.each([
+    ["model-2", "paid_model"],
+    ["free/model", "model_price_unknown"],
+  ])("a free-only guild logs why its model %s was rejected", async (defaultModel, error) => {
+    const job = await add();
+    const llm = createMockLLMClient();
+    const guildSettings = await settings.getGuildSettings(job.guildId);
+    const getGuildSettings = spyOn(settings, "getGuildSettings").mockResolvedValue({
+      ...guildSettings,
+      freeModelsOnly: true,
+      defaultModel,
+    });
+    const chat = new ChatService(
+      llm,
+      settings,
+      new ToolRegistry(),
+      "perplexity",
+      createMockTweetService(),
+      new ModelService(llm),
+      createMockApiKeyService(llm),
+    );
+    service = new CronService(repo, settings, chat, { resolve }, () => now);
+
+    try {
+      now += 5 * 60_000;
+      await service.tick();
+      expect(llm.chat).not.toHaveBeenCalled();
+      expect(repo.getJob(job.id)?.lastError).toContain("無料モデル限定");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`"error":"${error}"`));
+    } finally {
+      getGuildSettings.mockRestore();
+    }
   });
   test("a manual run posts only the final text and logs the run and searches", async () => {
     const job = await add();
@@ -561,6 +597,10 @@ describe("cron service", () => {
     await service.tick();
     expect(repo.getJob(job.id)).toBeNull();
     expect(repo.getProposal(pending.value.proposal.id)).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(`"error":"discord:${RESTJSONErrorCodes.UnknownChannel}"`),
+    );
   });
   test("a schedule conversion cannot save a proposal after the guild is disabled", async () => {
     service = new CronService(
@@ -887,11 +927,15 @@ describe("cron service", () => {
     await service.tick();
     expect(send).toHaveBeenCalledTimes(2);
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null });
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"posted"'));
+    expect(warn).not.toHaveBeenCalled();
   });
   test("a stop, pause, edit, or deletion between the first and second page posts nothing more", async () => {
     for (const operation of ["pause", "edit", "delete", "stop"] as const) {
       const job = await add();
       send.mockClear();
+      info.mockClear();
       generate.mockImplementation(async () => ({ text: "long text ".repeat(900), model: "m" }));
       send.mockImplementation(async () => {
         if (send.mock.calls.length !== 1) return;
@@ -917,8 +961,12 @@ describe("cron service", () => {
           await service.approveProposal(edit.value.proposal.id, "guild", "user", actor);
         }
       });
-      await service.runNow(job.id, "guild", actor, job.version);
+      const result = await service.runNow(job.id, "guild", actor, job.version);
       expect(send).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"posted"'));
+      expect(warn).not.toHaveBeenCalled();
+      expect(result).toEqual({ ok: false, reason: "中断されました。" });
     }
   });
   test("posts at most five pages, headed by the job name, with a note on the last", async () => {
@@ -1028,6 +1076,8 @@ describe("cron service", () => {
     expect(send).not.toHaveBeenCalled();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 1 });
     expect(repo.getJob(job.id)?.lastError).toContain("許可チャンネル外");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"error":"channel_not_allowed"'));
   });
   test("a guild disabled while the destination is resolved does not run and is not a failure", async () => {
     const job = await add();
@@ -1081,6 +1131,8 @@ describe("cron service", () => {
     expect(generate).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"error":"missing_permissions"'));
   });
   test("a scheduled run does not depend on the admin role", async () => {
     await add();
@@ -1276,6 +1328,8 @@ describe("cron service", () => {
       await service.tick();
       expect(repo.getJob(job.id)?.failCount).toBe(1);
       expect(repo.getJob(job.id)?.lastError).toContain("タイムアウト");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"error":"timeout"'));
     } finally {
       globalThis.setTimeout = original;
     }

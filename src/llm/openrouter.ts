@@ -255,7 +255,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface ChatResponse extends ChatCompletionResponse {
+export interface ChatResponse extends ChatCompletionResponse {
   finalText?: string;
 }
 
