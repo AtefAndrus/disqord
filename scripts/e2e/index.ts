@@ -355,6 +355,14 @@ async function main(): Promise<number> {
       const shutdownProblems: string[] = [];
       const deadline = startedAt + (scenario.timeoutMs ?? REPLY_TIMEOUT_MS);
       try {
+        if (scenario.toolName && !bot) {
+          failures++;
+          costs.push({ name: scenario.name, cost: undefined });
+          console.log(
+            `FAIL ${scenario.name}: cannot verify ${scenario.toolName} invocation under --no-spawn: bot log is unavailable`,
+          );
+          continue;
+        }
         if (scenario.input && !bot) {
           failures++;
           costs.push({ name: scenario.name, cost: undefined });
@@ -422,10 +430,15 @@ async function main(): Promise<number> {
           try {
             // Inside the cleanup's reach: Discord can accept the post and the
             // bot can answer it even when reading the response fails.
+            // Tool calls logged while the setup was answered belong to another request.
+            if (!scenario.setup) bot?.toolCalls.clear();
             const sent = await sendScenario(
               scenario,
               (message, replyTo) => post(message, deadline, replyTo),
-              () => Bun.sleep(250),
+              async () => {
+                await Bun.sleep(250);
+                bot?.toolCalls.clear();
+              },
             );
             const messageId = sent.triggerId;
             evidence.marker = sent.marker;
@@ -493,11 +506,7 @@ async function main(): Promise<number> {
           }
         })();
         problems.push(...cleanupProblems);
-        if (scenario.toolName && !spawn) {
-          problems.push(
-            `cannot verify ${scenario.toolName} invocation without --spawn: bot log is unavailable under --no-spawn`,
-          );
-        } else if (scenario.toolName && !toolWasInvoked) {
+        if (scenario.toolName && !toolWasInvoked) {
           problems.push(`the bot log has no ${scenario.toolName} invocation`);
         }
         bot?.toolCalls.clear();
