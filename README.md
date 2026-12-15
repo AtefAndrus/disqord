@@ -130,7 +130,7 @@ bot は SIGTERM を受けると応答中の返答を打ち切り、`🛑 Stopped
 新しいバージョンが Discord に接続して動き始めたかは、管理 API の `/health` が HTTP 200 と新しい `version` を返すかで確認する。
 それ以外の応答や応答がないときは、切り替わったとはみなさない。
 `version` は `package.json` の値なので、公開したイメージで動いていることまでは示さない。それは、動いているコンテナのイメージの digest が公開したタグの digest と一致することで確認する。
-bot は Discord との接続が切れている間 `/health` に 503 を返すので、readiness probe に `/health` を使うと、起動の途中のプロセスにも接続が切れたプロセスにも Service から届かない。
+bot は Discord との接続が切れている間 `/health` に 503 を返すので、readiness probe に `/health` を使うと、起動の途中のプロセスと、接続が切れて probe が失敗し続けたプロセスは Service から外れる。
 管理 API の公開の仕方は [docs/admin-api.md](docs/admin-api.md) にある。
 
 ## 環境変数
