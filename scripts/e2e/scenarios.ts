@@ -8,6 +8,7 @@ import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow"
 import { CryptoService } from "../../src/services/cryptoService";
 import { EmbedColors } from "../../src/types/embed";
 import { REASONING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
+import { GUILD_EMOJI_LIST_LIMIT } from "../../src/utils/customEmoji";
 import {
   extractComponentsV2Footer,
   type RawDiscordMessage,
@@ -55,6 +56,7 @@ export interface ScenarioPost {
   embeds?: { title?: string; description?: string; fields?: { name: string; value: string }[] }[];
   components?: unknown[];
   flags?: number;
+  stickerIds?: string[];
 }
 
 export interface Scenario extends ScenarioPost {
@@ -571,7 +573,61 @@ function boundaryScenario(name: string, recall: boolean, falseClaim?: string): S
   };
 }
 
+function expressionScenario(kind: "sticker" | "custom-emoji"): Scenario {
+  let expected = "";
+  const scenario: Scenario = {
+    name: kind,
+    manual: true,
+    prompt: "",
+    before: async (channelId, request) => {
+      const channel = await request(`/channels/${channelId}`);
+      if (!channel.ok) return [`cannot read the scenario channel: HTTP ${channel.status}`];
+      const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
+      if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
+      const resource = kind === "sticker" ? "stickers" : "emojis";
+      const response = await request(`/guilds/${guildId}/${resource}`);
+      if (!response.ok) return [`cannot list guild ${resource}: HTTP ${response.status}`];
+      const expressions = (await response.json()) as Array<{
+        id: string;
+        name: string;
+        available?: boolean;
+        roles?: string[];
+        animated?: boolean;
+      }>;
+      const available = expressions.filter((expression) => expression.available !== false);
+      const firstNamed = new Map<string, (typeof available)[number]>();
+      for (const expression of available) {
+        if (/^\w{2,32}$/u.test(expression.name) && !firstNamed.has(expression.name)) {
+          firstNamed.set(expression.name, expression);
+        }
+        if (firstNamed.size === GUILD_EMOJI_LIST_LIMIT) break;
+      }
+      const item =
+        kind === "sticker"
+          ? available[0]
+          : [...firstNamed.values()].find(({ roles, animated }) => !animated && !roles?.length);
+      if (!item)
+        return [
+          `guild ${guildId} needs an available ${kind === "sticker" ? "sticker" : "static, unrestricted custom emoji"}`,
+        ];
+      if (kind === "sticker") {
+        scenario.stickerIds = [item.id];
+        scenario.prompt = "このメッセージに付いているスタンプの名前をそのまま答えてください。";
+        expected = item.name;
+      } else {
+        scenario.prompt = `このサーバーのカスタム絵文字 :${item.name}: を返信本文に使ってください。`;
+        expected = `<:${item.name}:${item.id}>`;
+      }
+      return [];
+    },
+    check: (reply) => (reply.body.includes(expected) ? [] : [`reply did not include ${expected}`]),
+  };
+  return scenario;
+}
+
 export const SCENARIOS: Scenario[] = [
+  expressionScenario("sticker"),
+  expressionScenario("custom-emoji"),
   {
     name: "byok-invalid-key",
     manual: true,

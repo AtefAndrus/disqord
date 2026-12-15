@@ -213,6 +213,13 @@ function temporaryFenceClose(state: CodeFenceState | null, endsWithNewline: bool
   return `${endsWithNewline ? "" : "\n"}\`\`\``;
 }
 
+function readUnsplitMarkupAt(text: string, cursor: number): string | undefined {
+  return (
+    readLinkAt(text, cursor) ??
+    (text[cursor] === "<" ? /^<a?:\w{2,32}:\d{1,20}>/u.exec(text.slice(cursor))?.[0] : undefined)
+  );
+}
+
 /** opening fence は info string と改行までを1単位にし、言語指定の途中で分割しない。 */
 function readMarkdownUnit(
   text: string,
@@ -221,9 +228,9 @@ function readMarkdownUnit(
   maxChars: number,
   maxBytes: number,
 ): MarkdownUnit {
-  const link = !state ? readLinkAt(text, cursor) : undefined;
-  if (link && link.length <= maxChars && byteLength(link) <= maxBytes) {
-    return { text: link, nextState: state, opensFence: false };
+  const markup = !state ? readUnsplitMarkupAt(text, cursor) : undefined;
+  if (markup && markup.length <= maxChars && byteLength(markup) <= maxBytes) {
+    return { text: markup, nextState: state, opensFence: false };
   }
   if (!text.startsWith("```", cursor)) {
     const codePoint = text.codePointAt(cursor);
@@ -352,12 +359,12 @@ function splitMarkdownPages(
     if (!chosen) {
       const markdownUnit = readMarkdownUnit(text, position, state, maxChars, maxBytes);
       const unit = markdownUnit.text;
-      // A link may fit a normal page but not the first page's reasoning reserve.
+      // A link or emoji can fit a normal page but exceed the first page's reasoning reserve.
       if (
         chunks.length === 0 &&
         firstChunk &&
         (unit.length > limitChars || byteLength(unit) > limitBytes) &&
-        readLinkAt(text, position) === unit
+        readUnsplitMarkupAt(text, position) === unit
       ) {
         chunks.push({ text: "", end: { offset: position, fence: state }, rawChars: 0 });
         continue;

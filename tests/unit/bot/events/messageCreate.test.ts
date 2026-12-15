@@ -8,7 +8,14 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { type Attachment, ChannelType, Collection, MessageFlags, MessageType } from "discord.js";
+import {
+  type Attachment,
+  ChannelType,
+  Collection,
+  MessageFlags,
+  MessageType,
+  StickerFormatType,
+} from "discord.js";
 import {
   createMessageCreateHandler,
   toRawDiscordMessage,
@@ -126,7 +133,11 @@ interface MockMessage {
   id: string;
   type: MessageType;
   author: { bot: boolean; id: string; username?: string; globalName?: string | null };
-  guild: { id: string; members?: { me: { displayName: string } | null } } | null;
+  guild: {
+    id: string;
+    members?: { me: { displayName: string; roles?: { cache: Set<string> } } | null };
+    emojis?: { fetch: ReturnType<typeof mock> };
+  } | null;
   client: { user: { id: string; username?: string } | null };
   mentions: { has: ReturnType<typeof mock>; repliedUser?: { id: string } };
   content: string;
@@ -137,9 +148,12 @@ interface MockMessage {
     type: ChannelType;
     send: ReturnType<typeof mock>;
     isThread: () => boolean;
+    messages?: { fetch: ReturnType<typeof mock> };
   };
   reply: ReturnType<typeof mock>;
   poll?: unknown;
+  stickers?: Collection<string, { id: string; name: string; format: StickerFormatType }>;
+  embeds?: Array<{ toJSON: () => NonNullable<RawDiscordMessage["embeds"]>[number] }>;
 }
 
 type AttachmentFixture = {
@@ -756,7 +770,7 @@ describe("createMessageCreateHandler", () => {
     expect(mockSend).not.toHaveBeenCalled();
   });
 
-  test("sticker-only messages skip judging and pending records", async () => {
+  test("empty messages skip judging and pending records", async () => {
     await enableGate();
     mockMessage.content = "";
     const replyGate = {
@@ -1749,6 +1763,147 @@ describe("createMessageCreateHandler", () => {
   });
 
   describe("マルチモーダル入力", () => {
+    test("pairs each downloaded emoji image with its name and omits the label when download fails", async () => {
+      mockMessage.content =
+        "<@123456789> <:one:1> <a:one:1> <:two:2> <:three:3> <:four:4> <:five:5> <:six:6>";
+      mockModelService.isMultimodalCapable = mock(async () => true);
+      mockFetch.mockImplementation(async (url: URL) => {
+        const id = Number(url.pathname.split("/").at(-1)?.split(".")[0]);
+        if (id === 2) return new Response(null, { status: 404 });
+        return new Response(new Uint8Array([id]), { headers: { "content-type": "image/webp" } });
+      });
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+      )(mockMessage as never);
+      const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+        .calls[0]?.[1];
+      expect(input.text).toBe(":one: :one: :two: :three: :four: :five: :six:");
+      expect(input.parts).toEqual([
+        { type: "text", text: "[絵文字 :one: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,AQ==" } },
+        { type: "text", text: "[絵文字 :three: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,Aw==" } },
+        { type: "text", text: "[絵文字 :four: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,BA==" } },
+        { type: "text", text: "[絵文字 :five: の画像]" },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,BQ==" } },
+      ]);
+      expect(mockFetch.mock.calls.map(([url]) => String(url))).toEqual(
+        [1, 2, 3, 4, 5].map((id) => `https://cdn.discordapp.com/emojis/${id}.webp`),
+      );
+    });
+    test.each([true, false, null])(
+      "accepts a sticker-only mention and sends an image only for known support (%s)",
+      async (capable) => {
+        mockMessage.content = "<@123456789>";
+        mockMessage.stickers = new Collection([
+          ["100", { id: "100", name: "手を振る", format: StickerFormatType.PNG }],
+        ]);
+        mockModelService.isMultimodalCapable = mock(async () => capable);
+        mockFetch.mockImplementation(
+          async () =>
+            new Response(new Uint8Array([1]), { headers: { "content-type": "image/png" } }),
+        );
+        await createMessageCreateHandler(
+          mockChatService,
+          mockSettingsService,
+          mockModelService,
+          createMockApiKeyService(),
+        )(mockMessage as never);
+        expect(mockReply).not.toHaveBeenCalled();
+        expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
+          "guild-123",
+          expect.objectContaining({
+            text: '[スタンプ "手を振る"]',
+            parts: capable
+              ? [
+                  { type: "text", text: '[スタンプ "手を振る" の画像]' },
+                  { type: "image_url", image_url: { url: "data:image/png;base64,AQ==" } },
+                ]
+              : [],
+          }),
+          "msg-123",
+          expect.anything(),
+          expect.anything(),
+        );
+        expect(mockFetch).toHaveBeenCalledTimes(capable ? 1 : 0);
+      },
+    );
+
+    test("refetches a delayed GIF embed once and sends the proxy thumbnail", async () => {
+      const wait = spyOn(Bun, "sleep").mockResolvedValueOnce(undefined);
+      try {
+        mockMessage.content = "<@123456789> https://media.tenor.com/gif";
+        const proxy = "https://images-ext-1.discordapp.net/thumbnail.gif";
+        const fetchMessage = mock(async () => ({
+          embeds: [
+            {
+              toJSON: () => ({
+                type: "gifv",
+                provider: { name: "Tenor" },
+                thumbnail: { proxy_url: proxy },
+              }),
+            },
+          ],
+        }));
+        mockMessage.channel.messages = { fetch: fetchMessage };
+        mockModelService.isMultimodalCapable = mock(async () => true);
+        mockFetch.mockImplementation(
+          async () =>
+            new Response(new Uint8Array([1]), { headers: { "content-type": "image/gif" } }),
+        );
+        await createMessageCreateHandler(
+          mockChatService,
+          mockSettingsService,
+          mockModelService,
+          createMockApiKeyService(),
+        )(mockMessage as never);
+        expect(wait).toHaveBeenCalledWith(1_500);
+        expect(fetchMessage).toHaveBeenCalledTimes(1);
+        expect(fetchMessage).toHaveBeenCalledWith({
+          message: "msg-123",
+          force: true,
+          cache: false,
+        });
+        expect(String(mockFetch.mock.calls[0]?.[0])).toBe(proxy);
+        expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
+          "guild-123",
+          expect.objectContaining({
+            text: expect.stringContaining('[GIF "Tenor"]'),
+            parts: [
+              { type: "text", text: '[GIF "Tenor" の画像]' },
+              { type: "image_url", image_url: { url: "data:image/gif;base64,AQ==" } },
+            ],
+          }),
+          "msg-123",
+          expect.anything(),
+          expect.anything(),
+        );
+      } finally {
+        wait.mockRestore();
+      }
+    });
+
+    test.each(["https://tenor.com.example.invalid/gif", "https://example.org/gif"])(
+      "does not wait for an embed on an unrelated host: %s",
+      async (url) => {
+        const fetchMessage = mock(async () => ({ embeds: [] }));
+        mockMessage.content = `<@123456789> ${url}`;
+        mockMessage.channel.messages = { fetch: fetchMessage };
+        await createMessageCreateHandler(
+          mockChatService,
+          mockSettingsService,
+          mockModelService,
+          createMockApiKeyService(),
+        )(mockMessage as never);
+        expect(fetchMessage).not.toHaveBeenCalled();
+        expect(mockChatService.generateChatResponse).toHaveBeenCalled();
+      },
+    );
+
     test("画像添付 + マルチモーダル対応モデル → parts に image_url を含めて chatService を呼ぶ", async () => {
       mockMessage.attachments = makeAttachments([
         {
@@ -2290,6 +2445,49 @@ describe("createMessageCreateHandler", () => {
       "[Bob の発言](https://discord.com/channels/guild-123/channel-123/msg-123)",
     );
     expect(stagedText).toBe(raw);
+  });
+
+  test("converts a completed shortcode in streaming and final output using the supplied emoji names", async () => {
+    if (!mockMessage.guild?.members?.me) throw new Error("guild member missing");
+    mockMessage.guild.members.me.roles = { cache: new Set() };
+    mockMessage.guild.emojis = {
+      fetch: mock(async () => [{ id: "101", name: "okay", _roles: [] }]),
+    };
+    let partial = "";
+    let completed = "";
+    (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+      async (
+        _guild,
+        _input: ChatUserInput,
+        _id,
+        updater: IToolLoopUpdater,
+      ): Promise<ToolLoopOutcome> => {
+        setSystemTime(Date.now() + 2100);
+        await updater.stageContent("Great :okay");
+        partial = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n");
+        setSystemTime(Date.now() + 2100);
+        await updater.stageContent("Great :okay:");
+        completed = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join(
+          "\n",
+        );
+        return { status: "final", text: "Great :okay:", finishReason: "stop", history: [] };
+      },
+    );
+    await createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+    )(mockMessage as never);
+    expect(
+      (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock.calls[0]?.[1],
+    ).toMatchObject({ customEmojiNames: ["okay"] });
+    expect(partial).toContain("Great :okay");
+    expect(partial).not.toContain("<:okay:101>");
+    expect(completed).toContain("Great <:okay:101>");
+    expect(
+      extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n"),
+    ).toContain("Great <:okay:101>");
   });
 
   test("history disabled leaves refs as written even when a window service is available", async () => {

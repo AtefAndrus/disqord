@@ -20,6 +20,26 @@ function scenario(name: string): Scenario {
   return found;
 }
 
+test("the sticker scenario sends a real sticker ID and asks for its name", async () => {
+  const selected = scenario("sticker");
+  const request = mock(async (path: string) => {
+    if (path === "/channels/channel") return Response.json({ guild_id: "guild" });
+    expect(path).toBe("/guilds/guild/stickers");
+    return Response.json([
+      { id: "100", name: "Unavailable", available: false },
+      { id: "101", name: "Greeting" },
+    ]);
+  });
+  expect(
+    await selected.before?.("channel", request, { databasePath: "", testerBotId: "tester" }),
+  ).toEqual([]);
+  expect(messagePayload(selected, "bot")).toMatchObject({
+    content: expect.stringContaining("<@bot>"),
+    sticker_ids: ["101"],
+  });
+  expect(selected.prompt).not.toContain("Greeting");
+});
+
 describe("actual Bot reply fixtures", () => {
   for (const name of ["bot-reply-embed", "bot-reply-v2", "bot-reply-tweet"]) {
     test(`${name} posts nonmention Bot fixtures and replies to the selected id after decoys`, async () => {

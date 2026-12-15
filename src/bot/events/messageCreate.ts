@@ -3,7 +3,7 @@ import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
-import { parseAttachments } from "../../services/attachmentParser";
+import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
 import {
   type ConversationWindowContext,
@@ -45,9 +45,12 @@ import {
   toComponentsV2Payload,
   toComponentsV2ReplyPayload,
 } from "../../utils/chatContainerBuilder";
+import { createGuildEmojiCache, readEmojiShortcode } from "../../utils/customEmoji";
 import {
   authorNames,
+  formatExpression,
   formatPoll,
+  normalizeExpressions,
   type RawDiscordMessage,
   type RawDiscordPoll,
 } from "../../utils/discordMessageNormalizer";
@@ -68,6 +71,37 @@ import {
   updateFinalMessages,
   updateStoppedMessages,
 } from "./streamingUpdater";
+
+const GIF_SERVICE_HOSTS = ["klipy.com", "tenor.com", "giphy.com"];
+const GIF_EMBED_WAIT_MS = 1_500;
+
+function hasGifServiceUrl(content: string): boolean {
+  return [...content.matchAll(/https?:\/\/[^\s<>]+/giu)].some(([value]) => {
+    const url = URL.parse(value);
+    return (
+      url &&
+      GIF_SERVICE_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))
+    );
+  });
+}
+
+async function refreshGifEmbeds(message: Message, raw: RawDiscordMessage): Promise<void> {
+  if (raw.embeds?.some(({ type }) => type === "gifv") || !hasGifServiceUrl(raw.content)) return;
+  await Bun.sleep(GIF_EMBED_WAIT_MS);
+  try {
+    const refreshed = await message.channel.messages.fetch({
+      message: message.id,
+      force: true,
+      cache: false,
+    });
+    raw.embeds = refreshed.embeds.map((embed) => embed.toJSON());
+  } catch (error) {
+    logger.warn("Failed to refresh a GIF embed", {
+      messageId: message.id,
+      error: operationError(error),
+    });
+  }
+}
 
 function operationError(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
@@ -146,6 +180,12 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
       ? message.components.map((component) => asJson(component))
       : [],
     attachments,
+    embeds: message.embeds?.map((embed) => embed.toJSON()),
+    sticker_items: [...(message.stickers?.values() ?? [])].map((sticker) => ({
+      id: sticker.id,
+      name: sticker.name,
+      format_type: sticker.format,
+    })),
     message_reference: reference,
     poll: message.poll ? toRawDiscordPoll(message.poll) : null,
     // A pinned message read through discord.js (list_pins) carries its reactions here.
@@ -226,6 +266,7 @@ export function createMessageCreateHandler(
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
   // a repeated event; these take its place.
   const answeredWithReaction = new Set<string>();
+  const getGuildEmojis = createGuildEmojiCache();
 
   return async function onMessageCreate(message: Message): Promise<void> {
     // Bots are ignored, with one exception: the e2e tester bot, so that
@@ -294,18 +335,30 @@ export function createMessageCreateHandler(
     if (gated && options.replyGate?.wasSilenced(message.id)) return;
 
     // メンションの場合のみメンション部分を除去
-    const content = isMention ? message.content.replace(/<@!?\d+>/g, "").trim() : message.content;
+    const rawMessage = toRawDiscordMessage(message);
+    if (isMention) await refreshGifEmbeds(message, rawMessage);
+    const expressions = normalizeExpressions([rawMessage]);
+    const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
+    const embeddedExpressions = expressions.attachments.filter(
+      ({ expression }) => expression?.label !== "絵文字",
+    );
     const pollText = message.poll
       ? formatPoll(toRawDiscordPoll(message.poll), Date.now(), false)
       : "";
-    const inputText = [content, pollText].filter((part) => part.length > 0).join("\n");
+    const inputText = [
+      content,
+      pollText,
+      ...embeddedExpressions.map((attachment) => formatExpression(attachment)),
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     // The tester bot must mention this bot and say something. Without this,
     // two development instances that name each other as tester in an
     // auto-reply channel answer each other forever: their replies are
     // Components V2 messages with empty `content`, which each side would
     // take as a new (empty) request.
-    if (isE2eTester && (!isMention || content.length === 0)) {
+    if (isE2eTester && (!isMention || inputText.length === 0)) {
       return;
     }
 
@@ -313,7 +366,7 @@ export function createMessageCreateHandler(
 
     const prepareInput = async (): Promise<
       | {
-          attachmentResult: Awaited<ReturnType<typeof parseAttachments>>;
+          parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
           modelName: string;
           color: number;
         }
@@ -362,9 +415,12 @@ export function createMessageCreateHandler(
 
       // 画像添付がある場合、モデルが画像入力に対応するかを事前判定
       // null（メタ取得不可 / architecture 欠落）は判定不能のため透過し OpenRouter 側に委ねる
-      if (attachmentResult.hasImage) {
+      const hasExpressionImages =
+        isMention && expressions.attachments.some(({ kind }) => kind === "image");
+      const parts = [...attachmentResult.parts];
+      if (attachmentResult.hasImage || hasExpressionImages) {
         const capable = await modelService.isMultimodalCapable(settings.defaultModel, "image");
-        if (capable === false) {
+        if (attachmentResult.hasImage && capable === false) {
           const errorContainer = buildErrorContainer(
             `現在のモデル \`${settings.defaultModel}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
@@ -372,8 +428,11 @@ export function createMessageCreateHandler(
           await message.reply(toComponentsV2ReplyPayload(errorContainer));
           return;
         }
+        if (capable === true && hasExpressionImages) {
+          parts.push(...(await parseExpressionImages(expressions.attachments)));
+        }
       }
-      return { attachmentResult, modelName, color };
+      return { parts, modelName, color };
     };
 
     let prepared = gated ? undefined : await prepareInput();
@@ -382,7 +441,6 @@ export function createMessageCreateHandler(
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
     const guildId = message.guild.id;
-    const rawMessage = toRawDiscordMessage(message);
     let replyRecordCreated = false;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
     // when the first one ends and deletes its record, and that can also land while this awaits, after
@@ -494,7 +552,7 @@ export function createMessageCreateHandler(
       if (!prepared) return;
     }
     if (!prepared || !("send" in message.channel)) return;
-    const { attachmentResult, modelName, color } = prepared;
+    const { parts, modelName, color } = prepared;
 
     const resolveRef = conversation
       ? createMessageRefResolver(guildId, conversation.toolContext, botName, {
@@ -504,10 +562,6 @@ export function createMessageCreateHandler(
           kind: "user",
         })
       : undefined;
-    const transformText = resolveRef
-      ? (text: string): string => linkMessageRefs(text, resolveRef)
-      : undefined;
-
     // 終了処理が始まっていたら初期メッセージを送らない: 送った直後に停止表示へ書き換えるだけで、
     // 限られた待機時間の中で書き換えが間に合わなければ「生成中...」が残る。pending の記録は次の起動で failed になる。
     if (chatService.isClosing) return;
@@ -521,7 +575,7 @@ export function createMessageCreateHandler(
     // ends the exchange there.
     // The mention stays in the text: it is how the judgment sees the message is for the bot. The state
     // cuts the text after naming the mention, so that is the length that has to fit.
-    const judgedText = isMention ? message.content : inputText;
+    const judgedText = isMention ? expressions.text : inputText;
     if (
       options.reactionGate &&
       judgedConversation &&
@@ -529,6 +583,7 @@ export function createMessageCreateHandler(
       settings.discordToolsEnabled &&
       !settings.freeModelsOnly &&
       message.attachments.size === 0 &&
+      embeddedExpressions.length === 0 &&
       !message.poll &&
       Array.from(nameMentions(judgedText, botName, botId)).length <= MAX_REACTION_GATE_CHARS
     ) {
@@ -599,6 +654,23 @@ export function createMessageCreateHandler(
       if (chatService.isClosing) return;
     }
 
+    const customEmojis = await getGuildEmojis(message.guild);
+    if (chatService.isClosing) return;
+    const transformWithPositions =
+      resolveRef || customEmojis.length > 0
+        ? (text: string): LinkedMessageText =>
+            linkMessageRefsWithPositions(
+              text,
+              resolveRef ?? (() => undefined),
+              customEmojis.length > 0
+                ? (source, cursor) => readEmojiShortcode(source, cursor, customEmojis)
+                : undefined,
+            )
+        : undefined;
+    const transformText = transformWithPositions
+      ? (text: string): string => transformWithPositions(text).text
+      : undefined;
+
     // Keep all reply-page writes behind this callback so sends from the initial,
     // streaming, final, stopped, and fatal-cleanup paths have identical ordering.
     const deleteMessage = createDeleteOwnMessage(
@@ -630,14 +702,7 @@ export function createMessageCreateHandler(
         deleteMessage,
         botMessageCreated,
       );
-      updater = new DiscordStreamingUpdater(
-        destination,
-        modelName,
-        color,
-        resolveRef
-          ? (text: string): LinkedMessageText => linkMessageRefsWithPositions(text, resolveRef)
-          : undefined,
-      );
+      updater = new DiscordStreamingUpdater(destination, modelName, color, transformWithPositions);
       await botMessageCreated(initialBotMessage);
 
       const startTime = Date.now();
@@ -645,7 +710,10 @@ export function createMessageCreateHandler(
         message.guild.id,
         {
           text: inputText,
-          parts: attachmentResult.parts,
+          parts,
+          ...(customEmojis.length > 0 && {
+            customEmojiNames: customEmojis.map(({ name }) => name),
+          }),
           authorLabel: authorNames(rawMessage.author).label,
           // Also when the judgment failed and fell back to replying: the message still did not call the bot.
           ...(gated && { autoReply: true }),
@@ -762,8 +830,8 @@ export function createMessageCreateHandler(
       const finalText = appendReplyNotes(answerText, resultLinks);
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
-          ? transformText
-            ? transformText(result.reasoningText)
+          ? resolveRef
+            ? linkMessageRefs(result.reasoningText, resolveRef)
             : result.reasoningText
           : undefined;
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、

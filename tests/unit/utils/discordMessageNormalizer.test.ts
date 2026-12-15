@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { StickerFormatType } from "discord.js";
 import { REASONING_COMPONENT_ID } from "../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 import {
@@ -35,6 +36,82 @@ function botPage(id: string, body: string, footer: string): RawDiscordMessage {
 }
 
 describe("Discord message normalization", () => {
+  test("numbers expressions after attachments and uses only Discord GIF thumbnail proxies", () => {
+    const page = botPage("1", "", "");
+    const normalized = normalizeHumanMessage({
+      ...page,
+      content: "<:first:10> <a:second:20> <:first:10>",
+      attachments: [
+        {
+          id: "30",
+          filename: "one.png",
+          size: 5,
+          url: "https://cdn.discordapp.com/one.png",
+          content_type: "image/png",
+        },
+      ],
+      sticker_items: [
+        { id: "40", name: "波", format_type: StickerFormatType.GIF },
+        { id: "41", name: "星", format_type: StickerFormatType.Lottie },
+      ],
+      embeds: [
+        {
+          type: "gifv",
+          provider: { name: "Klipy" },
+          thumbnail: { proxy_url: "https://images-ext-2.discordapp.net/external/gif" },
+        },
+        {
+          type: "gifv",
+          provider: { name: "Other" },
+          thumbnail: {
+            proxy_url: "https://images-ext-2.discordapp.net.example.org/evil",
+            url: "https://cdn.discordapp.com/never",
+          },
+        },
+      ],
+    });
+    expect(normalized.text).toBe(":first: :second: :first:");
+    expect(normalized.attachments.map(({ url }) => url)).toEqual([
+      "https://cdn.discordapp.com/one.png",
+      "https://media.discordapp.net/stickers/40.gif",
+      "",
+      "https://images-ext-2.discordapp.net/external/gif",
+      "",
+      "https://cdn.discordapp.com/emojis/10.webp",
+      "https://cdn.discordapp.com/emojis/20.webp",
+    ]);
+    expect(formatMessageForModel(normalized, "m7").split("\n").slice(1)).toEqual([
+      '[添付 m7/1: 画像 "one.png" 5 bytes]',
+      '[スタンプ m7/2: "波"]',
+      '[スタンプ m7/3: "星"]',
+      '[GIF m7/4: "Klipy"]',
+      '[GIF m7/5: "Other"]',
+      '[絵文字 m7/6: "first"]',
+      '[絵文字 m7/7: "second"]',
+    ]);
+    expect(formatMessageForTool({ ...normalized, ref: "m7" }).text).toContain(
+      '[絵文字 m7/7: "second"]',
+    );
+  });
+
+  test("omits expression numbers in tool output without a message reference", () => {
+    const normalized = normalizeHumanMessage({
+      ...botPage("1", "", ""),
+      sticker_items: [{ id: "40", name: "波", format_type: StickerFormatType.PNG }],
+    });
+    expect(formatMessageForTool(normalized).text).toBe('[スタンプ "波"]');
+  });
+
+  test("normalizes an emoji in the second bot reply page and records its source page", () => {
+    const reply = normalizeBotReply("trigger", [
+      botPage("1", "one", "<:other:11>"),
+      botPage("2", "<a:dance:20>", "footer"),
+    ]);
+    expect(reply.text).toContain(":dance:");
+    expect(reply.attachments).toMatchObject([
+      { index: 1, id: "20", expression: { messageId: "2", label: "絵文字" } },
+    ]);
+  });
   test("external bot quotes retain all TextDisplays, embed text, and attachments as user data", () => {
     const page = botPage("1", "body", "external footer");
     page.content = "plain text";

@@ -19,6 +19,7 @@ export function messagePayload(
     ...(message.embeds && { embeds: message.embeds }),
     ...(message.components && { components: message.components }),
     ...(message.flags !== undefined && { flags: message.flags }),
+    ...(message.stickerIds && { sticker_ids: message.stickerIds }),
     ...(replyTo && { message_reference: { message_id: replyTo, fail_if_not_exists: true } }),
   };
 }

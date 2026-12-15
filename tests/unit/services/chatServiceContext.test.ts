@@ -350,6 +350,32 @@ describe("conversation-context request construction", () => {
     ).toBe(true);
   });
 
+  test.each([true, false])(
+    "passes guild emoji names as a system message (history %s)",
+    async (withHistory) => {
+      const fixture = createRetryFixture();
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        return finalTurn("answer");
+      });
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        {
+          ...(withHistory && retryInput(fixture.readEarlier)),
+          text: "question",
+          customEmojiNames: ["okay", "dance"],
+        },
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+      expect(fixture.requests[0]?.messages).toContainEqual({
+        role: "system",
+        content: expect.stringContaining(":okay: :dance:"),
+      });
+    },
+  );
+
   test("history-off construction retains the no-history request shape", () => {
     expect(buildChatRequest("model", { text: "question" })).toEqual({
       model: "model",

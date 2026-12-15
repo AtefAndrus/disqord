@@ -37,8 +37,10 @@ function isEscaped(text: string, cursor: number): boolean {
   return backslashes % 2 === 1;
 }
 
-/** A complete masked link (nested/escaped brackets allowed), URL, or autolink. */
-export function readLinkAt(text: string, cursor: number): string | undefined {
+function readMaskedLinkAt(
+  text: string,
+  cursor: number,
+): { text: string; labelEnd: number } | undefined {
   if (text[cursor] === "[" && !isEscaped(text, cursor)) {
     let depth = 1;
     let end = cursor + 1;
@@ -51,14 +53,23 @@ export function readLinkAt(text: string, cursor: number): string | undefined {
     // in `<>` as search results write it, and a URL holds no whitespace: a
     // missing `)` must not swallow a following code fence.
     if (depth === 0 && text[end] === "(" && /^<?https?:\/\//iu.test(text.slice(end + 1))) {
+      const labelEnd = end - 1;
       depth = 1;
       for (end++; end < text.length && !/\s/u.test(text[end] ?? ""); end++) {
         if (text[end] === "\\") end++;
         else if (text[end] === "(") depth++;
-        else if (text[end] === ")" && --depth === 0) return text.slice(cursor, end + 1);
+        else if (text[end] === ")" && --depth === 0)
+          return { text: text.slice(cursor, end + 1), labelEnd };
       }
     }
   }
+  return undefined;
+}
+
+/** A complete masked link (nested/escaped brackets allowed), URL, or autolink. */
+export function readLinkAt(text: string, cursor: number): string | undefined {
+  const masked = readMaskedLinkAt(text, cursor);
+  if (masked) return masked.text;
   if (text[cursor] === "<") {
     const end = text.indexOf(">", cursor + 1);
     const target = text.slice(cursor + 1, end);
@@ -89,12 +100,12 @@ export interface MessageRefLink {
 export const UNNAMED_REF_LABEL = "発言";
 
 interface Segment {
-  kind: "link" | "code" | "text";
+  kind: "link" | "code" | "text" | "discord";
   text: string;
 }
 
 /** Splits text outside code fences into links, code spans, and the text between them. */
-function segmentsOf(outside: string): Segment[] {
+function segmentsOf(outside: string, protectDiscord = false): Segment[] {
   const segments: Segment[] = [];
   let text = "";
   const push = (kind: Segment["kind"], value: string): void => {
@@ -108,6 +119,16 @@ function segmentsOf(outside: string): Segment[] {
       push("link", link);
       cursor += link.length;
       continue;
+    }
+    if (protectDiscord && outside[cursor] === "<") {
+      const markup = /^<(?:a?:\w{2,32}:\d{1,20}|[@#][!&]?\d+|t:\d+(?::[\w])?|\/[\w -]+:\d+)>/u.exec(
+        outside.slice(cursor),
+      );
+      if (markup) {
+        push("discord", markup[0]);
+        cursor += markup[0].length;
+        continue;
+      }
     }
     if (outside[cursor] === "`" && !isEscaped(outside, cursor)) {
       const run = /^`+/u.exec(outside.slice(cursor))?.[0] ?? "`";
@@ -186,9 +207,10 @@ export interface LinkedMessageText {
 export function linkMessageRefsWithPositions(
   text: string,
   resolve: (ref: string) => MessageRefLink | undefined,
+  replaceEmoji?: (text: string, cursor: number) => { length: number; markup: string } | undefined,
 ): LinkedMessageText {
   const replacements: TextReplacement[] = [];
-  const linked = rewriteMessageRefs(text, resolve, replacements);
+  const linked = rewriteMessageRefs(text, resolve, replacements, replaceEmoji);
   return { text: linked, replacements };
 }
 
@@ -196,9 +218,10 @@ function rewriteMessageRefs(
   text: string,
   resolve: (ref: string) => MessageRefLink | undefined,
   replacements?: TextReplacement[],
+  replaceEmoji?: (text: string, cursor: number) => { length: number; markup: string } | undefined,
 ): string {
   return transformOutsideCodeFences(text, (outside, outsideStart) => {
-    const segments = segmentsOf(outside);
+    const segments = segmentsOf(outside, replaceEmoji !== undefined);
     const prose = segments
       .map((segment) =>
         segment.kind === "text" ? segment.text : "\u0000".repeat(segment.text.length),
@@ -207,14 +230,52 @@ function rewriteMessageRefs(
     let result = "";
     let replacedEnd = -1;
     let offset = 0;
+    const appendEmoji = (cursor: number, limit: number): number => {
+      const emoji =
+        outside[cursor] === ":" && !isEscaped(outside, cursor) && replaceEmoji?.(outside, cursor);
+      if (!emoji || cursor + emoji.length > limit) return 0;
+      result += emoji.markup;
+      replacements?.push({
+        start: outsideStart + cursor,
+        end: outsideStart + cursor + emoji.length,
+        outputLength: emoji.markup.length,
+      });
+      return emoji.length;
+    };
     for (const segment of segments) {
       if (segment.kind !== "text") {
-        result += segment.text;
+        const masked = replaceEmoji && segment.kind === "link" && readMaskedLinkAt(outside, offset);
+        if (masked) {
+          const label = outside.slice(offset + 1, masked.labelEnd);
+          result += "[";
+          let labelOffset = offset + 1;
+          for (const part of segmentsOf(label, true)) {
+            const end = labelOffset + part.text.length;
+            if (part.kind === "text") {
+              while (labelOffset < end) {
+                const length = appendEmoji(labelOffset, end);
+                if (length) labelOffset += length;
+                else result += outside[labelOffset++];
+              }
+            } else {
+              result += part.text;
+              labelOffset = end;
+            }
+          }
+          result += outside.slice(masked.labelEnd, offset + segment.text.length);
+        } else {
+          result += segment.text;
+        }
         offset += segment.text.length;
         continue;
       }
       for (let index = 0; index < segment.text.length; ) {
         const cursor = offset + index;
+        const emojiLength = appendEmoji(cursor, offset + segment.text.length);
+        if (emojiLength) {
+          index += emojiLength;
+          continue;
+        }
         if (outside[cursor] === "[" && !isEscaped(outside, cursor)) {
           const ref = /^\[(m\d+|current)\]/u.exec(segment.text.slice(index));
           const target = ref?.[1] ? resolve(ref[1]) : undefined;

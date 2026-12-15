@@ -567,6 +567,18 @@ export function buildFixtures(): IFixture[] {
     ),
   });
 
+  fixtures.push({
+    id: "chat-final-custom-emoji",
+    title: "チャット返信のカスタム絵文字",
+    note: "カスタム絵文字とアニメーション絵文字の静止画を本文に表示する。",
+    messages: packContainers(
+      buildFinalMessages(
+        "ありがとうございます <:mmLol:216154654256398347> <a:b1nzy:392938283556143104>\nコードで書くと `:mmLol:`",
+        { showDetails: false },
+      ),
+    ),
+  });
+
   // 11. チャット返信・長文（複数メッセージへ分割 + ページ番号 + 詳細フッター）
   fixtures.push({
     id: "chat-final-long",

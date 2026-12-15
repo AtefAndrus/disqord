@@ -1,6 +1,10 @@
 import type { DecisionsNoulQuestion, IDecisionsClient } from "../llm/openrouter";
 import type { ApiKeySource } from "../types";
-import type { NormalizedMessage } from "../utils/discordMessageNormalizer";
+import {
+  formatExpression,
+  type NormalizedAttachment,
+  type NormalizedMessage,
+} from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 
@@ -25,7 +29,7 @@ interface ReplyGateMessage {
   author: string;
   text: string;
   poll?: string;
-  attachments: { kind: "image" | "pdf" | "other"; filename: string }[];
+  attachments: (Pick<NormalizedAttachment, "kind" | "filename"> | NormalizedAttachment)[];
 }
 
 /**
@@ -57,7 +61,12 @@ function formatMessage(message: ReplyGateMessage, botName: string, botUserId: st
   const body = [message.text, message.poll].filter(Boolean).join("\n");
   const text = Array.from(nameMentions(body, botName, botUserId));
   const labels = { image: "画像", pdf: "PDF", other: "ファイル" };
-  return `${author}: ${text.slice(0, 400).join("")}${text.length > 400 ? "…" : ""}${message.attachments.map((attachment) => ` [${labels[attachment.kind]} ${attachment.filename}]`).join("")}`;
+  const attachments = message.attachments.map((attachment) =>
+    "expression" in attachment && attachment.expression
+      ? formatExpression(attachment)
+      : `[${labels[attachment.kind]} ${attachment.filename}]`,
+  );
+  return `${author}: ${text.slice(0, 400).join("")}${text.length > 400 ? "…" : ""}${attachments.map((label) => ` ${label}`).join("")}`;
 }
 
 export const AUTO_REPLY_MARK = "（自動応答）";

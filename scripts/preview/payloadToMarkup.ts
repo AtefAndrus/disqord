@@ -185,6 +185,11 @@ function markdownToHtml(input: string, opts: { headings?: boolean } = {}): strin
   text = text.replace(/&lt;t:(\d+)(?::([tTdDfFR]))?&gt;/g, (_m, unix: string, style: string) =>
     hold(`<span class="dq-ts">${formatTimestamp(Number(unix), style)}</span>`),
   );
+  text = text.replace(/&lt;a?:(\w{2,32}):(\d{1,20})&gt;/gu, (_m, name: string, id: string) =>
+    hold(
+      `<img class="dq-emoji" src="https://cdn.discordapp.com/emojis/${id}.webp" alt=":${name}:">`,
+    ),
+  );
   text = text.replace(EMOJI_RE, (m) =>
     hold(`<img class="dq-emoji" src="${escapeAttr(twemojiUrl(m))}" alt="${escapeAttr(m)}">`),
   );

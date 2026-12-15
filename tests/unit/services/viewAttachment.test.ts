@@ -64,6 +64,70 @@ afterEach(() => {
 });
 
 describe("view_attachment", () => {
+  test("opens a numbered GIF proxy through an allowed redirect and rejects an off-CDN redirect", async () => {
+    const original: RawDiscordMessage = {
+      ...humanWithAttachments(),
+      embeds: [
+        {
+          type: "gifv",
+          provider: { name: "Klipy" },
+          thumbnail: { proxy_url: "https://images-ext-1.discordapp.net/gif" },
+        },
+        {
+          type: "gifv",
+          provider: { name: "Other" },
+          thumbnail: { proxy_url: "https://images-ext-2.discordapp.net/gif" },
+        },
+      ],
+    };
+    const reader: IDiscordMessageReader = {
+      list: mock(async () => ({ status: "ok" as const, messages: [original] })),
+      fetch: mock(async () => ({ status: "found" as const, message: original })),
+    };
+    const service = new ConversationWindowService(reader, records(), () => now);
+    const context = await service.build({
+      current: {
+        ...original,
+        id: "101",
+        content: "question",
+        timestamp: new Date(now + 1000).toISOString(),
+      },
+      guildId: "guild",
+      userId: "user",
+      botUserId: "bot",
+      botUser: {},
+      channel: {},
+      historyEnabled: true,
+      authorize: async () => true,
+    });
+    const download = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe("manual");
+      switch (String(input)) {
+        case "https://images-ext-1.discordapp.net/gif":
+          return Response.redirect("https://media.discordapp.net/gif");
+        case "https://media.discordapp.net/gif":
+          return new Response(new Uint8Array([1]), { headers: { "content-type": "image/gif" } });
+        case "https://images-ext-2.discordapp.net/gif":
+          return Response.redirect("https://outside.example/gif");
+        default:
+          throw new Error(`Unexpected fetch: ${input}`);
+      }
+    });
+    globalThis.fetch = download as unknown as typeof fetch;
+    if (!context) throw new Error("missing context");
+    const signal = new AbortController().signal;
+    expect(await context.toolContext.viewAttachment("m1", 3, "model", signal)).toEqual([
+      { type: "input_image", detail: "auto", image_url: "data:image/gif;base64,AQ==" },
+    ]);
+    expect(await context.toolContext.viewAttachment("m1", 4, "model", signal)).toBe(
+      '{"error":"attachment_unavailable"}',
+    );
+    expect(download.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://images-ext-1.discordapp.net/gif",
+      "https://media.discordapp.net/gif",
+      "https://images-ext-2.discordapp.net/gif",
+    ]);
+  });
   test.each(["response stopped", "tool timeout"])(
     "stops waiting for hanging reauthorization when aborted (%s)",
     async (cause) => {

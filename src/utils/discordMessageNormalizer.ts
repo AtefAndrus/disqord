@@ -1,5 +1,7 @@
+import { StickerFormatType } from "discord.js";
 import type { ReplyPage } from "../db/repositories/replyRecord";
 import { REASONING_COMPONENT_ID } from "./chatContainerBuilder";
+import { CUSTOM_EMOJI_MARKUP } from "./customEmoji";
 import { estimateTextTokens } from "./tokenEstimate";
 
 export interface RawDiscordAttachment {
@@ -35,6 +37,14 @@ export interface RawDiscordEmbed {
   author?: { name: string; url?: string };
   footer?: { text: string };
   fields?: Array<{ name: string; value: string }>;
+  provider?: { name?: string };
+  thumbnail?: { proxy_url?: string; url?: string };
+}
+
+interface RawDiscordSticker {
+  id: string;
+  name: string;
+  format_type: StickerFormatType;
 }
 
 /** MessageType.PollResult: the notice Discord posts when a poll closes. */
@@ -59,6 +69,7 @@ export interface RawDiscordMessage {
   message_reference?: { channel_id?: string; message_id?: string } | null;
   poll?: RawDiscordPoll | null;
   embeds?: RawDiscordEmbed[];
+  sticker_items?: RawDiscordSticker[];
   reactions?: RawDiscordReaction[];
 }
 
@@ -81,6 +92,7 @@ export interface NormalizedAttachment {
   sizeBytes: number;
   mimeType: string | null;
   url: string;
+  expression?: { label: "スタンプ" | "GIF" | "絵文字"; messageId: string };
 }
 
 export interface NormalizedMessage {
@@ -245,6 +257,117 @@ function attachmentsOf(message: RawDiscordMessage): NormalizedAttachment[] {
   }));
 }
 
+export function isDiscordMediaUrl(url: URL | null, allowMediaProxy: boolean): boolean {
+  return (
+    !!url &&
+    url.protocol === "https:" &&
+    !url.port &&
+    !url.username &&
+    !url.password &&
+    (url.hostname === "cdn.discordapp.com" ||
+      url.hostname === "media.discordapp.net" ||
+      (allowMediaProxy && /^images-ext-\d+\.discordapp\.net$/u.test(url.hostname)))
+  );
+}
+
+export function normalizeExpressions(
+  messages: readonly Pick<RawDiscordMessage, "id" | "content" | "sticker_items" | "embeds">[],
+  attachmentCount = 0,
+): Pick<NormalizedMessage, "text" | "attachments"> {
+  const expressions: NormalizedAttachment[] = [];
+  const append = (
+    label: NonNullable<NormalizedAttachment["expression"]>["label"],
+    messageId: string,
+    id: string,
+    name: string,
+    url = "",
+    mimeType: string | null = null,
+  ): void => {
+    expressions.push({
+      index: attachmentCount + expressions.length + 1,
+      id,
+      kind: url ? "image" : "other",
+      filename: normalizedFilename(name),
+      sizeBytes: 0,
+      mimeType,
+      url,
+      expression: { label, messageId },
+    });
+  };
+  for (const message of messages) {
+    for (const sticker of message.sticker_items ?? []) {
+      const gif = sticker.format_type === StickerFormatType.GIF;
+      const png =
+        sticker.format_type === StickerFormatType.PNG ||
+        sticker.format_type === StickerFormatType.APNG;
+      const id = /^\d{1,20}$/u.test(sticker.id) ? sticker.id : "";
+      const url =
+        id &&
+        (gif
+          ? `https://media.discordapp.net/stickers/${id}.gif`
+          : png
+            ? `https://cdn.discordapp.com/stickers/${id}.png`
+            : "");
+      append(
+        "スタンプ",
+        message.id,
+        sticker.id,
+        sticker.name,
+        url,
+        gif ? "image/gif" : "image/png",
+      );
+    }
+  }
+  for (const message of messages) {
+    for (const [index, embed] of (message.embeds ?? []).entries()) {
+      if (embed.type === "gifv") {
+        const proxy = embed.thumbnail?.proxy_url;
+        append(
+          "GIF",
+          message.id,
+          embed.url ?? proxy ?? String(index),
+          embed.provider?.name || "GIF",
+          proxy && isDiscordMediaUrl(URL.parse(proxy), true) ? proxy : undefined,
+        );
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const text = messages
+    .map((message) =>
+      message.content.replace(CUSTOM_EMOJI_MARKUP, (_markup: string, name: string, id: string) => {
+        if (!seen.has(id)) {
+          seen.add(id);
+          append(
+            "絵文字",
+            message.id,
+            id,
+            name,
+            `https://cdn.discordapp.com/emojis/${id}.webp`,
+            "image/webp",
+          );
+        }
+        return `:${name}:`;
+      }),
+    )
+    .filter(Boolean)
+    .join("\n");
+  return { text, attachments: expressions };
+}
+
+export function formatExpression(attachment: NormalizedAttachment, ref?: string): string {
+  const location = ref === undefined ? "" : ` ${ref}/${attachment.index}:`;
+  return `[${attachment.expression?.label}${location} "${attachment.filename}"]`;
+}
+
+function normalizeMessageContent(
+  message: RawDiscordMessage,
+): Pick<NormalizedMessage, "text" | "attachments"> {
+  const attachments = attachmentsOf(message);
+  const expressions = normalizeExpressions([message], attachments.length);
+  return { text: expressions.text, attachments: [...attachments, ...expressions.attachments] };
+}
+
 function oneLine(text: string): string {
   return text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
 }
@@ -373,10 +496,9 @@ export function normalizeHumanMessage(
     ...authorFields(message),
     time: message.timestamp,
     timestampMs: timestampMs(message),
-    text: message.content,
+    ...normalizeMessageContent(message),
     ...(message.poll && { poll: formatPoll(message.poll, nowMs) }),
     ...reactionsOf([message]),
-    attachments: attachmentsOf(message),
     exchangeId: message.id,
   };
 }
@@ -406,12 +528,15 @@ export function normalizeExternalBotMessage(
     ...(embed.fields ?? []).flatMap((field) => [field.name, field.value]),
     embed.footer?.text,
   ]);
-  return {
-    ...normalizeHumanMessage(message, nowMs),
-    text: [message.content, ...embedText, ...componentText(message.components ?? [])]
-      .filter((part) => typeof part === "string" && part.length > 0)
-      .join("\n"),
-  };
+  return normalizeHumanMessage(
+    {
+      ...message,
+      content: [message.content, ...embedText, ...componentText(message.components ?? [])]
+        .filter((part) => typeof part === "string" && part.length > 0)
+        .join("\n"),
+    },
+    nowMs,
+  );
 }
 
 /**
@@ -465,10 +590,12 @@ export function normalizeBotReply(
 ): NormalizedMessage {
   const ordered = [...pages].sort((left, right) => (left.page?.seq ?? 0) - (right.page?.seq ?? 0));
   const first = ordered[0];
-  const text = ordered
-    .map((page, index) => extractComponentsV2ReplyBody(page, index === 0))
-    .filter((pageText) => pageText.length > 0)
-    .join("\n");
+  const expressions = normalizeExpressions(
+    ordered.map((page, index) => ({
+      ...page,
+      content: extractComponentsV2ReplyBody(page, index === 0),
+    })),
+  );
   return {
     id: first?.id ?? triggerMsgId,
     channelId: first?.channel_id ?? "",
@@ -476,9 +603,9 @@ export function normalizeBotReply(
     author: "assistant",
     time: first?.timestamp ?? "",
     timestampMs: first ? timestampMs(first) : 0,
-    text,
+    text: expressions.text,
     ...reactionsOf(ordered),
-    attachments: [],
+    attachments: expressions.attachments,
     exchangeId: triggerMsgId,
     triggerMsgId,
     pageIds: ordered.map((page) => page.id),
@@ -486,6 +613,7 @@ export function normalizeBotReply(
 }
 
 function formatAttachment(attachment: NormalizedAttachment, ref: string): string {
+  if (attachment.expression) return formatExpression(attachment, ref);
   const kind = attachment.kind === "image" ? "画像" : attachment.kind === "pdf" ? "PDF" : "その他";
   return `[添付 ${ref}/${attachment.index}: ${kind} "${attachment.filename}" ${attachment.sizeBytes} bytes]`;
 }
@@ -493,6 +621,9 @@ function formatAttachment(attachment: NormalizedAttachment, ref: string): string
 /** The text and the poll, or a placeholder when the message has neither, then the reactions. */
 export function messageBody(message: NormalizedMessage): string {
   const parts = [message.text, message.poll ?? ""].filter((part) => part.length > 0);
+  if (parts.length === 0 && message.attachments.some(({ expression }) => expression)) {
+    return message.reactions ?? "";
+  }
   const body = parts.length > 0 ? parts.join("\n") : "（本文なし）";
   return message.reactions === undefined ? body : `${body}\n${message.reactions}`;
 }
@@ -503,7 +634,7 @@ export function formatMessageForModel(
 ): string {
   const body = messageBody(message);
   const attachments = message.attachments.map((attachment) => formatAttachment(attachment, ref));
-  return [`[${ref}] ${message.author}: ${body}`, ...attachments].join("\n");
+  return [`[${ref}] ${message.author}:${body ? ` ${body}` : ""}`, ...attachments].join("\n");
 }
 
 export function formatMessageForTool(message: NormalizedMessage): {
@@ -527,7 +658,14 @@ export function formatMessageForTool(message: NormalizedMessage): {
     author: message.author,
     kind: message.kind,
     time: message.time,
-    text: message.text,
+    text: [
+      message.text,
+      ...message.attachments
+        .filter(({ expression }) => expression)
+        .map((attachment) => formatExpression(attachment, message.ref)),
+    ]
+      .filter(Boolean)
+      .join("\n"),
     ...(message.poll !== undefined && { poll: message.poll }),
     ...(message.reactions !== undefined && { reactions: message.reactions }),
     attachments: message.attachments.map(({ index, kind, filename, sizeBytes }) => ({
