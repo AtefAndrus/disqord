@@ -779,7 +779,7 @@ export class ConversationWindowService {
     const filteredMessages = messages.filter(
       (message) => !externalDeletions.has(message.exchangeId),
     );
-    const shrunk = shrinkToLimits(filteredMessages, now, boundaryId ?? input.current.id);
+    const shrunk = shrinkToLimits(filteredMessages, now, input.current.id);
     const { messages: selected, startMessageId } = shrunk;
     const sessionId = crypto.randomUUID();
     if (commitState) {
@@ -805,19 +805,16 @@ export class ConversationWindowService {
     generation: number,
   ): Promise<WindowBuildResult | null> {
     if (signal.aborted) return null;
-    const anchor =
-      state.startMessageId === state.boundaryId
-        ? undefined
-        : await this.fetchMessage(
-            input.current.channel_id,
-            state.startMessageId,
-            budget,
-            externalDeletions,
-            signal,
-          );
+    const anchor = await this.fetchMessage(
+      input.current.channel_id,
+      state.startMessageId,
+      budget,
+      externalDeletions,
+      signal,
+    );
     if (signal.aborted) return null;
     const fetched: RawDiscordMessage[] =
-      anchor?.status === "found" && compareMessageIds(anchor.message.id, input.current.id) < 0
+      anchor.status === "found" && compareMessageIds(anchor.message.id, input.current.id) < 0
         ? [anchor.message]
         : [];
     let after = state.startMessageId;
@@ -874,7 +871,7 @@ export class ConversationWindowService {
     if (signal.aborted) return null;
     selected = selected.filter((message) => !externalDeletions.has(message.exchangeId));
     if (rawLimitExceeded(selected, now)) {
-      const shrunk = shrinkToLimits(selected, now, state.boundaryId ?? input.current.id);
+      const shrunk = shrinkToLimits(selected, now, input.current.id);
       selected = shrunk.messages;
       startMessageId = shrunk.startMessageId;
       sessionId = crypto.randomUUID();
@@ -941,7 +938,13 @@ export class ConversationWindowService {
       if (!result.eligible) continue;
       const pollEntry = this.normalizePollEntry(message, result, input.botUserId);
       if (pollEntry) {
-        entries.push(pollEntry);
+        if (
+          boundaryId === undefined ||
+          pollEntry.kind !== "assistant" ||
+          compareMessageIds(pollEntry.exchangeId, boundaryId) > 0
+        ) {
+          entries.push(pollEntry);
+        }
         continue;
       }
       if (result.isHuman) {
@@ -1536,8 +1539,9 @@ export class ConversationWindowService {
         state.checkedBoundaries.set(boundary.messageId, null);
         continue;
       }
+      const activeCount = [...state.checkedBoundaries.values()].filter(Boolean).length;
       const value = {
-        ref: `b${state.checkedBoundaries.size + 1}`,
+        ref: `b${activeCount + 1}`,
         message_id: boundary.messageId,
         time: new Date(boundary.createdAt).toISOString(),
       };

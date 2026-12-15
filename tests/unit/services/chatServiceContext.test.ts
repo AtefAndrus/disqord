@@ -83,6 +83,7 @@ function createUpdater(): IToolLoopUpdater {
 function createRetryFixture(
   webSearchEnabled = false,
   discordToolsEnabled = false,
+  supportsTools = true,
 ): {
   chatService: ChatService;
   llmClient: ReturnType<typeof createMockLLMClient>;
@@ -101,7 +102,7 @@ function createRetryFixture(
       pricing: { prompt: "0", completion: "0" },
       inputModalities: ["text", "image"],
       outputModalities: ["text"],
-      supportedParameters: ["tools"],
+      supportedParameters: supportsTools ? ["tools"] : [],
     },
   ]);
   const settingsService = createMockSettingsService();
@@ -231,6 +232,36 @@ describe("conversation-context request construction", () => {
       }
     },
   );
+  test("describes the boundary without promising a history tool when the model cannot use tools", async () => {
+    const fixture = createRetryFixture(false, false, false);
+    fixture.llmClient.chatStream = mock((request) => {
+      fixture.requests.push(request);
+      return finalTurn("answer");
+    });
+    const input = retryInput(fixture.readEarlier);
+    const createdAt = Date.parse("2026-12-14T19:20:00.000Z");
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      {
+        ...input,
+        text: "question",
+        conversation: { ...input.conversation, boundary: { messageId: "101", createdAt } },
+      },
+      "request",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const request = fixture.requests[0];
+    expect(request).toBeDefined();
+    expect(request?.tools ?? []).toEqual([]);
+    const advice = request?.messages.find(
+      ({ role, content }) =>
+        role === "system" && String(content).includes("A conversation boundary was set at"),
+    );
+    expect(advice?.content).toContain("2026-12-14T19:20:00.000Z");
+    expect(advice?.content).not.toContain("read_earlier_messages");
+    expect(advice?.content).not.toContain("boundary_ref");
+  });
   test("does not offer Discord tools when guild settings disable them even if input supplies a context", async () => {
     const fixture = createRetryFixture(false, false);
     fixture.llmClient.chatStream = mock((request) => {

@@ -11,6 +11,7 @@ import {
   ConversationWindowService,
   type ReadEarlierMessageResult,
   TOOL_REST_LIMIT,
+  WINDOW_REBUILD_AFTER_MS,
 } from "../../../src/services/conversationWindow";
 import type { IDiscordMessageReader } from "../../../src/services/discordMessageReader";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
@@ -43,7 +44,10 @@ function current(id: number, fields?: Partial<RawDiscordMessage>): BuildConversa
   };
 }
 
-function setup(db: Database): {
+function setup(
+  db: Database,
+  now: () => number = () => NOW,
+): {
   boundaries: ConversationBoundaryRepository;
   records: ReplyRecordRepository;
   service: ConversationWindowService;
@@ -121,7 +125,7 @@ function setup(db: Database): {
     service: new ConversationWindowService(
       reader,
       records,
-      () => NOW,
+      now,
       undefined,
       undefined,
       undefined,
@@ -185,6 +189,90 @@ test("keeps a late reply out after the window starts at a message newer than the
   const extended = await service.build(current(940));
   expect(extended?.sessionId).toBe(first?.sessionId);
   expect(extended?.messages.map(({ id }) => id)).toEqual(["920", "930"]);
+});
+
+test("reads both sides of the boundary after a long pause leaves the rebuilt window empty", async () => {
+  using db = new Database(":memory:");
+  let now = NOW;
+  const { messages, service, place } = setup(db, () => now);
+  messages.set("900", message(900));
+  place(910);
+  messages.set("920", message(920));
+  const first = await service.build(current(930));
+  expect(first?.messages.map(({ id }) => id)).toEqual(["920"]);
+
+  now += WINDOW_REBUILD_AFTER_MS + 1;
+  const context = await service.build(current(940, { timestamp: new Date(now).toISOString() }));
+  expect(context?.sessionId).not.toBe(first?.sessionId);
+  expect(context?.messages).toEqual([]);
+  const earlier = await read(context, 2);
+  expect(earlier.messages).toMatchObject([
+    { text: "message-900", boundary_ref: "b1" },
+    { text: "message-920" },
+  ]);
+  expect(earlier.messages[1]?.boundary_ref).toBeUndefined();
+  expect(earlier.boundaries).toEqual([
+    { ref: "b1", message_id: "910", time: message(910).timestamp },
+  ]);
+  expect(context?.windowStartMessageId).toBe("940");
+});
+
+test("keeps a message reachable by tool when extending shrinks an oversized window to empty", async () => {
+  using db = new Database(":memory:");
+  const { messages, service, place } = setup(db);
+  place(910);
+  const first = await service.build(current(920));
+  expect(first?.messages).toEqual([]);
+  const content = "x".repeat(36_000);
+  messages.set("930", message(930, { content }));
+
+  const context = await service.build(current(940));
+  expect(context?.messages).toEqual([]);
+  expect(context?.windowStartMessageId).toBe("940");
+  const earlier = await read(context, 1);
+  expect(earlier.messages).toMatchObject([{ text: content }]);
+  expect(earlier.boundaries).toBeUndefined();
+});
+
+test("omits bot polls and notices for pre-boundary requests from the automatic window", async () => {
+  using db = new Database(":memory:");
+  const { messages, service, place } = setup(db);
+  messages.set("900", message(900));
+  place(910);
+  messages.set("920", message(920));
+  const poll = {
+    content: "",
+    author: { id: "bot", username: "bot", bot: true },
+    poll: {
+      question: { text: "Which topic?" },
+      answers: [{ answer_id: 1, poll_media: { text: "First" } }],
+      allow_multiselect: false,
+    },
+    type: 19,
+  };
+  messages.set("930", message(930, { ...poll, message_reference: { message_id: "900" } }));
+  messages.set("940", message(940, { ...poll, message_reference: { message_id: "920" } }));
+  messages.set(
+    "950",
+    message(950, {
+      author: poll.author,
+      type: 46,
+      message_reference: { message_id: "930" },
+      embeds: [
+        {
+          type: "poll_result",
+          fields: [
+            { name: "poll_question_text", value: "Which topic?" },
+            { name: "total_votes", value: "0" },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const context = await service.build(current(960, { message_reference: { message_id: "930" } }));
+  expect(context?.messages.map(({ id }) => id)).toEqual(["920", "940"]);
+  expect(context?.replyTarget?.id).toBe("930");
 });
 
 test.each(["remove row", "delete message"])(
@@ -279,7 +367,7 @@ test("tags messages from different boundaries and reuses those tags when reading
   place(920);
   const context = await service.build(current(950));
   expect(context?.messages).toEqual([]);
-  expect(context?.windowStartMessageId).toBe("920");
+  expect(context?.windowStartMessageId).toBe("950");
 
   const first = await read(context, 3);
   const markerByRef = new Map(
@@ -311,8 +399,10 @@ test("discards a deleted older boundary and falls back to the next verified boun
   place(910, false);
   place(920);
   const result = await read(await service.build(current(950)), 1);
-  expect(result.boundaries?.map(({ message_id }) => message_id)).toEqual(["920"]);
-  expect(result.messages[0]?.boundary_ref).toBe(result.boundaries?.[0]?.ref);
+  expect(result.boundaries).toEqual([
+    { ref: "b1", message_id: "920", time: message(920).timestamp },
+  ]);
+  expect(result.messages[0]?.boundary_ref).toBe("b1");
   expect(boundaries.findByMessage("910")).toBeNull();
   expect(fetches).toEqual(["920", "910"]);
 });
@@ -350,11 +440,16 @@ test("recovers an unseen late reply from its record and returns it directly afte
     "reply-935\nreply-936",
     "message-905",
   ]);
-  expect(result.messages.map(({ boundary_ref }) => boundary_ref)).toEqual(
-    Array(3).fill(result.boundaries?.[0]?.ref),
-  );
+  expect(result.boundaries).toEqual([
+    { ref: "b1", message_id: "920", time: message(920).timestamp },
+  ]);
+  expect(result.messages.map(({ boundary_ref }) => boundary_ref)).toEqual(["b1", "b1", "b1"]);
   expect(fetches).toEqual(["920", "935", "936"]);
-  expect((await read(context, 2)).messages).toEqual([]);
+  expect(await read(context, 2)).toMatchObject({
+    messages: [],
+    has_more: false,
+    stop_reason: null,
+  });
 });
 
 test("stops when there is budget for a message but not its boundary metadata", async () => {
@@ -370,15 +465,15 @@ test("stops when there is budget for a message but not its boundary metadata", a
   );
   place(920);
   const withBoundary = await service.build(current(950));
-  boundaries.deleteByMessage("920");
-  messages.delete("920");
-  messages.set("930", message(930));
-  const unrestricted = await service.build(current(950));
   const frame = estimateToolResultTokens(
     '{"messages":[],"has_more":true,"stop_reason":"result_budget_exhausted"}',
   );
   const stop = await read(withBoundary, 1, frame + 64);
   expect(stop).toEqual({ messages: [], has_more: true, stop_reason: "result_budget_exhausted" });
   expect((await read(withBoundary, 1)).stop_reason).toBe("result_budget_exhausted");
-  expect((await read(unrestricted, 1, frame + 64)).messages).toHaveLength(1);
+
+  boundaries.deleteByMessage("920");
+  messages.delete("920");
+  const unrestricted = await service.build(current(950));
+  expect((await read(unrestricted, 1, frame + 64)).messages).toMatchObject([{ text: "before" }]);
 });
