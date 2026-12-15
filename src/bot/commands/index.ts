@@ -2,6 +2,7 @@ import { REST, Routes } from "discord.js";
 import { accountCommand } from "./account";
 import { configCommand } from "./config";
 import { cronCommand } from "./cron";
+import { explainCommand } from "./explain";
 import { helpCommand } from "./help";
 import { inspectInputCommand } from "./inspectInput";
 import { modelCommand } from "./model";
@@ -21,6 +22,7 @@ export const commandDefinitions = [
   releaseNoteCommand,
   statsCommand,
   inspectInputCommand,
+  explainCommand,
 ];
 
 export async function registerCommands(applicationId: string, token: string): Promise<void> {

@@ -42,6 +42,32 @@ describe("parseAttachments", () => {
     globalThis.fetch = originalFetch;
   });
 
+  test("bounds the body of a component PDF without declared size", async () => {
+    const small = {
+      name: "small.pdf",
+      url: "https://cdn.example/small.pdf",
+      contentType: "application/pdf",
+    };
+    const large = { ...small, name: "large.pdf", url: "https://cdn.example/large.pdf" };
+    mockFetch.mockResolvedValueOnce(new Response("PDF"));
+    const cancel = mock(() => {});
+    const chunk = new Uint8Array(1024 * 1024);
+    mockFetch.mockResolvedValueOnce(
+      new Response(new ReadableStream({ pull: (controller) => controller.enqueue(chunk), cancel })),
+    );
+
+    const result = await parseAttachments([small, large]);
+
+    expect(result.parts).toEqual([
+      {
+        type: "file",
+        file: { filename: "small.pdf", file_data: "data:application/pdf;base64,UERG" },
+      },
+    ]);
+    expect(result.rejected).toEqual([{ filename: "large.pdf", reason: "FILE_TOO_LARGE" }]);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   test("画像のみの場合は image_url part を返す (fetch されない)", async () => {
     const result = await parseAttachments(
       makeCollection([

@@ -60,6 +60,7 @@ const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 export interface ChatUserInput {
   text: string;
+  systemPrompt?: string;
   parts?: ChatMessageContent[];
   customEmojiNames?: readonly string[];
   authorLabel?: string;
@@ -135,14 +136,22 @@ function raceWithAbort<T>(
   });
 }
 
+function requestSystemMessages(input: ChatUserInput): ChatMessage[] {
+  return input.systemPrompt ? [{ role: "system", content: input.systemPrompt }] : [];
+}
+
+function buildUserMessage(input: ChatUserInput, tweetParts: ChatMessageContent[]): ChatMessage {
+  const parts = [...(input.parts ?? []), ...tweetParts];
+  if (parts.length === 0) return { role: "user", content: input.text };
+  const text = input.text.length > 0 ? input.text : pickDefaultPrompt(parts);
+  return { role: "user", content: [{ type: "text", text }, ...parts] };
+}
+
 export function buildChatMessages(
   input: ChatUserInput,
   tweetParts: ChatMessageContent[] = [],
 ): ChatMessage[] {
-  const parts = [...(input.parts ?? []), ...tweetParts];
-  if (parts.length === 0) return [{ role: "user", content: input.text }];
-  const text = input.text.length > 0 ? input.text : pickDefaultPrompt(parts);
-  return [{ role: "user", content: [{ type: "text", text }, ...parts] }];
+  return [...requestSystemMessages(input), buildUserMessage(input, tweetParts)];
 }
 
 function hasFilePart(messages: readonly ChatMessage[]): boolean {
@@ -574,8 +583,11 @@ export class ChatService implements IChatService {
           : undefined;
       const tweetParts = expansion?.parts ?? [];
       const commonSystemMessages: ChatMessage[] = [
+        ...requestSystemMessages(input),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
-        {
+      ];
+      if (!input.systemPrompt) {
+        commonSystemMessages.push({
           role: "system",
           content: buildBotSelfDescription(
             settings,
@@ -583,9 +595,11 @@ export class ChatService implements IChatService {
             packageJson.version,
             COMMAND_DEFINITIONS,
           ),
-        },
-        ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
-      ];
+        });
+      }
+      if (settings.webSearchEnabled) {
+        commonSystemMessages.push(buildWebSearchStaticSystemMessage());
+      }
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
@@ -610,7 +624,7 @@ export class ChatService implements IChatService {
         buildChatRequest(settings.defaultModel, input, tweetParts, [
           ...commonSystemMessages,
           ...volatileSystemMessages,
-          ...buildChatMessages(input, tweetParts),
+          buildUserMessage(input, tweetParts),
         ]);
 
       const requestBase = conversation

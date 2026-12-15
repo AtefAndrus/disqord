@@ -200,6 +200,7 @@ async function bootstrap(): Promise<void> {
       reactionGate: new ReactionGateService(),
     },
   );
+  const tracker = createInFlightTracker();
   const interactionCreateHandler = createInteractionCreateHandler(
     commandHandlers,
     settingsService,
@@ -216,6 +217,7 @@ async function bootstrap(): Promise<void> {
     ),
     apiKeyService,
     conversationBoundaries,
+    tracker,
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(
@@ -242,7 +244,6 @@ async function bootstrap(): Promise<void> {
   client.on(Events.ThreadDelete, (thread) => void replyRecordCleanup.threadDelete(thread));
   client.on(Events.MessageDelete, replyRecordCleanup.messageDelete);
   let shuttingDown = false;
-  const tracker = createInFlightTracker();
   client.on("messageCreate", (message): void => {
     if (shuttingDown) return;
     // The tracker settles on rejection too, so log here or the error would vanish.
