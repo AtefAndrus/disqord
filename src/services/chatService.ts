@@ -2,7 +2,13 @@ import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
 import type { ReplyGeneration } from "../db/repositories/replyRecord";
-import { ApiKeyRequiredError, AppError, BadRequestError, WebSearchFailedError } from "../errors";
+import {
+  ApiKeyRequiredError,
+  ApiKeyUnreadableError,
+  AppError,
+  BadRequestError,
+  WebSearchFailedError,
+} from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
 import { type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
 import type { IToolLoopUpdater, ToolLoopResult } from "../llm/toolLoop";
@@ -25,13 +31,15 @@ import type {
   ChatMessage,
   ChatMessageContent,
   GuildId,
+  GuildSettings,
   MessageId,
   ResolvedApiKey,
   ResponsesInputContentPart,
   ServerTool,
   WebSearchTrace,
 } from "../types";
-import { buildBotSelfDescription } from "../utils/botSelfDescription";
+import { isAutoReplyChannel } from "../utils/autoReplyChannel";
+import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
 import { messageBody } from "../utils/discordMessageNormalizer";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
@@ -487,7 +495,12 @@ export class ChatService implements IChatService {
         DISCORD_FORMAT_SYSTEM_MESSAGE,
         {
           role: "system",
-          content: buildBotSelfDescription(settings, ctx, packageJson.version, COMMAND_DEFINITIONS),
+          content: buildBotSelfDescription(
+            settings,
+            { autoReply: this.getAutoReplyAvailability(settings, ctx), supportsTools },
+            packageJson.version,
+            COMMAND_DEFINITIONS,
+          ),
         },
         ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
       ];
@@ -688,6 +701,22 @@ export class ChatService implements IChatService {
       return { status: "error", error, history: initialMessages, generations };
     } finally {
       this.activeRequests.delete(requestId);
+    }
+  }
+
+  private getAutoReplyAvailability(
+    settings: GuildSettings,
+    ctx: ChatRequestContext,
+  ): AutoReplyAvailability {
+    if (!isAutoReplyChannel(settings.autoReplyChannels, ctx.channelId, ctx.parentChannelId)) {
+      return "off";
+    }
+    if (ctx.payer.source !== "user") return "available";
+    try {
+      return this.apiKeyService.resolveForGuild(settings.guildId) ? "available" : "missing-payer";
+    } catch (error) {
+      if (!(error instanceof ApiKeyUnreadableError)) throw error;
+      return "missing-payer";
     }
   }
 

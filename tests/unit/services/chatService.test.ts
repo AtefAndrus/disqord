@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import type { CronJob } from "../../../src/db/repositories/cronRepository";
-import { AppError, BadRequestError, WebSearchFailedError } from "../../../src/errors";
+import {
+  ApiKeyUnreadableError,
+  AppError,
+  BadRequestError,
+  WebSearchFailedError,
+} from "../../../src/errors";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createAddReactionTool } from "../../../src/llm/tools/discord/addReaction";
@@ -44,6 +49,7 @@ type MockedTweetService = ReturnType<typeof createMockTweetService> & {
 };
 
 interface ChatFixture {
+  apiKeyService: ReturnType<typeof createMockApiKeyService>;
   chatService: ChatService;
   llmClient: MockedLlmClient;
   settingsService: MockedSettingsService;
@@ -70,6 +76,7 @@ function createFixture(overrides: Partial<GuildSettings> = {}): ChatFixture {
   );
   const tweetService = createMockTweetService() as MockedTweetService;
   const toolRegistry = new ToolRegistry();
+  const apiKeyService = createMockApiKeyService(llmClient);
   const chatService = new ChatService(
     llmClient,
     settingsService,
@@ -77,9 +84,9 @@ function createFixture(overrides: Partial<GuildSettings> = {}): ChatFixture {
     "perplexity",
     tweetService,
     new ModelService(llmClient),
-    createMockApiKeyService(llmClient),
+    apiKeyService,
   );
-  return { chatService, llmClient, settingsService, tweetService, toolRegistry };
+  return { apiKeyService, chatService, llmClient, settingsService, tweetService, toolRegistry };
 }
 
 function scheduledJob(webSearch: boolean): CronJob {
@@ -728,42 +735,62 @@ describe("ChatService", () => {
     }
   });
 
-  test("offers Discord tools when history is off and the model supports tools", async () => {
-    const fixture = createFixture({ historyEnabled: false, discordToolsEnabled: true });
-    fixture.toolRegistry.register(createAddReactionTool());
-    fixture.toolRegistry.register(createCreateEventTool());
-    fixture.llmClient.listModelsWithPricing = mock(async () => [
-      {
-        id: "test-model:fixture",
-        name: "Fixture",
-        created: 0,
-        contextLength: 128_000,
-        pricing: { prompt: "0", completion: "0" },
-        inputModalities: ["text"],
-        outputModalities: ["text"],
-        supportedParameters: ["tools"],
-      },
-    ]);
-    const discord: DiscordToolContext = {
-      channelType: 0,
-      addReaction: async () => '{"ok":true}',
-      createPoll: async () => '{"ok":true}',
-      createThread: async () => '{"ok":true}',
-      pinMessage: async () => '{"ok":true}',
-      createEvent: async () => '{"ok":true}',
-    };
-    await fixture.chatService.generateChatResponse(
-      "guild",
-      { text: "react", discord },
-      "request",
-      createUpdater(),
-      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
-    );
-    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-    expect(JSON.stringify(request.tools)).toContain('"name":"add_reaction"');
-    expect(JSON.stringify(request.tools)).toContain('"name":"create_event"');
-    expect(request.messages.at(-1)?.content).toBe("react");
-  });
+  test.each([true, false])(
+    "offers and describes Discord tools and cron proposals according to model support (%p)",
+    async (supportsTools) => {
+      const fixture = createFixture({
+        historyEnabled: false,
+        discordToolsEnabled: true,
+        cronEnabled: true,
+      });
+      fixture.toolRegistry.register(createAddReactionTool());
+      fixture.toolRegistry.register(createCreateEventTool());
+      fixture.toolRegistry.register(createProposeCronJobTool());
+      fixture.llmClient.listModelsWithPricing = mock(async () => [
+        {
+          id: "test-model:fixture",
+          name: "Fixture",
+          created: 0,
+          contextLength: 128_000,
+          pricing: { prompt: "0", completion: "0" },
+          inputModalities: ["text"],
+          outputModalities: ["text"],
+          supportedParameters: supportsTools ? ["tools"] : [],
+        },
+      ]);
+      const discord: DiscordToolContext = {
+        channelType: 0,
+        addReaction: async () => '{"ok":true}',
+        createPoll: async () => '{"ok":true}',
+        createThread: async () => '{"ok":true}',
+        pinMessage: async () => '{"ok":true}',
+        createEvent: async () => '{"ok":true}',
+      };
+      const cron: CronToolContext = { channelType: 0, propose: async () => '{"ok":true}' };
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "react", discord, cron },
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+      const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+      if (supportsTools) {
+        expect(JSON.stringify(request.tools)).toContain('"name":"add_reaction"');
+        expect(JSON.stringify(request.tools)).toContain('"name":"create_event"');
+        expect(JSON.stringify(request.tools)).toContain('"name":"propose_cron_job"');
+        expect(request.messages[1]?.content).not.toContain(
+          "今のモデルがツールに対応しないため使えない機能",
+        );
+      } else {
+        expect(request.tools).toBeUndefined();
+        expect(request.messages[1]?.content).toContain(
+          "今のモデルがツールに対応しないため使えない機能は Discord 操作",
+        );
+      }
+      expect(request.messages.at(-1)?.content).toBe("react");
+    },
+  );
 
   test("offers propose_cron_job only when scheduled jobs are enabled", async () => {
     const models = mock(async () => [
@@ -803,6 +830,35 @@ describe("ChatService", () => {
     expect(await toolsFor(true)).toContain('"name":"propose_cron_job"');
     expect(await toolsFor(false)).not.toContain("propose_cron_job");
   });
+
+  test.each(["missing", "unreadable", "available"] as const)(
+    "describes auto-replies for a user-paid mention when the guild payer is %s",
+    async (guildPayer) => {
+      const fixture = createFixture({ autoReplyChannels: ["auto-channel"] });
+      const resolveForGuild = mock(() => {
+        if (guildPayer === "unreadable") throw new ApiKeyUnreadableError("guild");
+        return guildPayer === "available" ? { key: "test-guild", source: "guild" as const } : null;
+      });
+      fixture.apiKeyService.resolveForGuild = resolveForGuild;
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "自動応答できる？" },
+        "request",
+        createUpdater(),
+        { channelId: "auto-channel", userId: "user", payer: { key: "test-user", source: "user" } },
+      );
+
+      expect(resolveForGuild).toHaveBeenCalledTimes(1);
+      expect(resolveForGuild).toHaveBeenCalledWith("guild");
+      expect(result.status).toBe("final");
+      const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+      expect(request.messages[1]?.content).toContain(
+        guildPayer === "available"
+          ? "メンションの無い発言にも返答する"
+          : "支払い先が無いため、今はメンションの無い発言には返答しない",
+      );
+    },
+  );
 
   test("history places static systems first, prefixes authors, and sends session_id", async () => {
     const fixture = createFixture({
