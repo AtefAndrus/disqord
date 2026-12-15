@@ -266,8 +266,16 @@ describe("/model", () => {
     const client = createMockLLMClient();
     const handlers = createCommandHandlers(settings, new ModelService(client));
     const c = command("model-1", "admin", false);
+    let deferralCompleted = false;
+    c.editReply.mockImplementation(async () => {
+      await Bun.sleep(1);
+      deferralCompleted = true;
+    });
+    // A follow-up sent before the deferral is completed edits the private reply instead of posting.
+    let announcedAfterDeferral: boolean | undefined;
     let announced = false;
     c.followUp.mockImplementation(async () => {
+      announcedAfterDeferral = deferralCompleted;
       await Bun.sleep(1);
       announced = true;
     });
@@ -276,6 +284,7 @@ describe("/model", () => {
       announcedBeforeRemoval = announced;
     });
     await handlers.model(c.interaction);
+    expect(announcedAfterDeferral).toBe(true);
     expect(announcedBeforeRemoval).toBe(true);
     expect(c.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
     expect(client.listModelsWithPricing).toHaveBeenCalledWith({ throwOnFailure: true });
