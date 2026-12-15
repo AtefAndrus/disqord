@@ -23,7 +23,6 @@ const STREAM_UPDATE_INTERVAL = 2000; // 2秒
 const STREAM_NEXT_PAGE_MIN_CHARS = 200;
 
 interface FixedStreamingPage {
-  text: string;
   end: MessageSourcePosition;
   fence: MessageSplitPosition["fence"];
 }
@@ -160,7 +159,6 @@ async function updateStreamingMessages(
         botMessages.push(newMessage);
         const previous = pages[offset - 1];
         fixedPages.push({
-          text: previous.text,
           end: prepared.sourcePosition(previous.end.offset),
           fence: previous.end.fence,
         });
