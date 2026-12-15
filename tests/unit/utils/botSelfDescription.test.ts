@@ -64,6 +64,9 @@ describe("buildBotSelfDescription", () => {
 
     expect(description).toContain("メンションされた発言に返答する。");
     expect(description).toContain(
+      "呼び出し方の説明は、利用者に Bot の使い方を問われたときに答えるためのものである。",
+    );
+    expect(description).toContain(
       "今答えている発言は返答すると判定済みなので、メンションの有無を確認したり、それを理由に返答を断ったりしないこと。",
     );
     expect(description).toContain(expected);
