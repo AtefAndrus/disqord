@@ -67,7 +67,7 @@ summary: "メッセージの右クリックメニュー「アプリ → 解説�
 - 修正: `src/utils/logger.ts` — 書き出す行から interaction と webhook の URL の token を伏せる。
 - 修正: `src/llm/toolLoop.ts` — updater の callback の例外を `console` へ直接出している箇所を logger 経由にする。
 - `scripts/generate-readme.ts` のコマンド表は `flattenCommandDefinitions()` で chat input コマンドに絞る。
-- `/help` の本文にある右クリックメニューの説明には、[command-redesign](../command-redesign/design.md) と統合するときに「解説する」を加える。
+- `/help` の本文にある右クリックメニューの説明に「解説する」を加える。コマンドの一覧は [command-redesign](../command-redesign/design.md) がコマンドの定義から作るが、message command は説明文を持たないので一覧に出ない。
 - 修正: `README.md` — コマンド一覧の AUTO ブロックの外に解説コマンドの使い方を 1 行足す。
 
 ### 実装内容
@@ -257,9 +257,9 @@ interaction 版の `InteractionReplyDestination` は、ephemeral メッセージ
 - [x] 締め切りとエラー処理を実装する
 - [x] logger で interaction と webhook の URL の token を伏せ、`toolLoop.ts` の送信エラーを logger 経由にする
 - [x] 生成するコマンド表から解説コマンドを除き、README の AUTO ブロックの外に使い方を記す
-- [ ] command-redesign と統合するときに、`/help` の本文にある右クリックメニューの説明に「解説する」を足す
+- [x] `/help` の本文にある右クリックメニューの説明に「解説する」を足す
 - [x] 単体テストを追加する
-- [ ] `bun run e2e` で既存のチャット経路が壊れていないことを確かめる
+- [x] `bun run e2e` で既存のチャット経路が壊れていないことを確かめる
 - [ ] 手動確認: 開発サーバーでメッセージを右クリック → アプリ → 解説する を実行し、本人にだけ見える解説がストリーミング表示され、長文なら分割され、LLM 詳細表示の設定が有効なら footer が出ることを確かめる
 - [ ] 手動確認: 2 通以上に分かれる解説の生成中に、2 通目以降に付いた停止ボタンを押し、停止表示に切り替わることを確かめる
 - [ ] 手動確認: 画像付き、PDF 付き、bot 自身の返信（Components V2）、返信の付いたメッセージ、転送メッセージ、画像を MediaGallery で表示したメッセージに対して実行し、それぞれの内容が解説に反映されることを確かめる

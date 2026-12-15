@@ -440,7 +440,7 @@ export async function handleExplainCommand(
       await destination.edit(
         ORIGINAL_REPLY,
         buildErrorContainer(
-          `現在のモデル \`${model}\` は画像入力に対応していません。\n\`/disqord model set\` で画像対応モデルに切り替えてください。`,
+          `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
           "モデル非対応",
         ),
       );
