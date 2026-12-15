@@ -18,6 +18,16 @@ Copy this checklist and work through it:
 - [ ] 4. Report verified facts, inferences, and the remaining gaps
 ```
 
+### Before you start
+
+Procedures specific to the deployment live in `.ops/README.md` at the repository root, which the operator links in and git ignores (AGENTS.md, Release). Read it before the first command.
+
+Every `scripts/admin.ts` command contacts the admin API as soon as it starts, so check its target first. From the repository root, `bun -e 'console.log(new URL(process.env.ADMIN_API_BASE_URL ?? "").origin)'` prints the origin the commands will use, without contacting it (Bun loads `.env` the same way, and an exported variable overrides it).
+
+- When `.ops/README.md` can be read and names the deployment's origin, stop and tell the user if the printed origin differs.
+- When it cannot be read, treat the origin as the deployment the user means, and say in the report that the deployment's procedures could not be read.
+- Either way, stop and ask when the user names a different bot or deployment.
+
 ### 1. Read the conversation
 
 Run from the repository root:
@@ -44,7 +54,7 @@ bun scripts/admin.ts logs --level warn --lines 500
 bun scripts/admin.ts logs --since 2026-10-15T04:00:00Z --lines 2000
 ```
 
-Every command first prints `admin API: <host>` on stderr, taken from `ADMIN_API_BASE_URL` in `.env`. Procedures specific to the deployment live in `.ops/README.md` at the repository root, which the operator links in and git ignores (AGENTS.md, Release); read it before the first request. When it can be read and names the deployment's host, stop and tell the user if the printed host differs. When it cannot be read, treat the host as the deployment the user means and say in the report that the deployment's procedures could not be read. Either way, name the host in the report, and stop and ask when the user names a different bot or deployment.
+Every command first prints `admin API: <host>` on stderr, taken from `ADMIN_API_BASE_URL` (Before you start, above, says how the target is checked). Name the host in the report.
 
 - `logBytes: 0` in metrics means the deployment stores no logs: it has no `LOG_DIR`, or the directory is not writable by the container's `bun` user. `message` then prints `logs: none stored`, and `logs` prints nothing but a stderr note. Neither is evidence that nothing happened.
 - Without stored logs, the container's stdout log is the fallback; how to read it in the deployment is in `.ops/README.md`, and without that file ask the user for it. It has every logger line plus lines the file never gets: `console.error` output such as `[logFile] Failed to open log file`.
