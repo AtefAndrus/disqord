@@ -32,7 +32,7 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 - 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 2 つのトグルは同 change の「機能」ページの項目として足し、有効化は同 change の確認の 2 段で行う
 - 連携: [回答の再生成と取り消し](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。生成が失効したときの公開の停止と、結果メッセージの扱いは同 change に従う（後述）
 - 連携: [使用統計](../usage-stats/design.md) — サンドボックス課金（`server_tool_cost`）を保存対象に含める
-- 関連: [OAuth BYOK](../oauth-byok/design.md) — コンテナは API キーの workspace に scope されるので、利用者の鍵で生成した場合のファイル取得は、生成に使ったのと同じ鍵で行う必要がある
+- 関連: [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) — コンテナは API キーの workspace に scope されるので、利用者の鍵で生成した場合のファイル取得は、生成に使ったのと同じ鍵で行う必要がある
 
 ## Goals / Non-Goals
 

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.20.0] - 2026-12-15
+
+
+### Added
+
+- OpenRouter アカウントを接続して自分のキーで支払えるようにする ([#256](https://github.com/AtefAndrus/disqord/pull/256))
+- 礼や相づちにリアクションだけで応えられるようにする ([#257](https://github.com/AtefAndrus/disqord/pull/257))
+
+
+### Fixed
+
+- 本番イメージを distroless にし、脆弱な推移的依存を上げる ([#262](https://github.com/AtefAndrus/disqord/pull/262))
+- Firecrawl の検索の課金先と料金の説明を直す ([#264](https://github.com/AtefAndrus/disqord/pull/264))
+- Web 検索の回数の上限をリクエストあたりで説明する ([#265](https://github.com/AtefAndrus/disqord/pull/265))
+- ツールを打ち切る要求を断るモデルでも答えを返す ([#268](https://github.com/AtefAndrus/disqord/pull/268))
+- 返答の失敗のログに発言とモデルの設定を残す ([#269](https://github.com/AtefAndrus/disqord/pull/269))
+
+
+### Dependencies
+
+- update dependency croner to v11
+- update bun toolchain to v1.4.5
+- update zizmor
+- update all non-major dependencies
+
+
 ## [1.19.0] - 2026-10-29
 
 
@@ -427,6 +453,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.20.0]: https://github.com/AtefAndrus/disqord/compare/v1.19.0...v1.20.0
 [1.19.0]: https://github.com/AtefAndrus/disqord/compare/v1.18.0...v1.19.0
 [1.18.0]: https://github.com/AtefAndrus/disqord/compare/v1.17.1...v1.18.0
 [1.17.1]: https://github.com/AtefAndrus/disqord/compare/v1.17.0...v1.17.1

@@ -15,7 +15,7 @@ OpenAI の Sign in with ChatGPT（以下 SIWC）で本人のプランを接続�
 
 ## 依存 / 関連 change
 
-- 連携: [OAuth BYOK](../oauth-byok/design.md) — 「誰の発言を誰の支払いで答えるか」を決める仕組みは同じである。本 change は支払い元の種類に ChatGPT プランを足す最初の一歩で、ホスティング者本人だけを対象にする。ほかの利用者が各自のプランを接続する形は、BYOK のキー解決（ユーザー → Guild → デフォルト）に ChatGPT プランを支払い元として加える形で設計する
+- 連携: [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) — 「誰の発言を誰の支払いで答えるか」を決める仕組みは同じである。本 change は支払い元の種類に ChatGPT プランを足す最初の一歩で、ホスティング者本人だけを対象にする。ほかの利用者が各自のプランを接続する形は、BYOK のキー解決（ユーザー → Guild → デフォルト）に ChatGPT プランを支払い元として加える形で設計する
 - 連携: [使用統計](../usage-stats/design.md) — 支払い元を記録する列に、OpenRouter のキーとは別の値（ChatGPT プラン）が要る。プランでの応答はコストを返さないので、金額の集計からは外れる
 - 関連: [サーバーツール付きの返答の LLM 入力を見る](../llm-input-server-tools/design.md) — 「LLM 入力を見る」は OpenRouter の生成ログを引くので、プランで答えた返答には使えない
 
@@ -37,7 +37,7 @@ OpenAI の Sign in with ChatGPT（以下 SIWC）で本人のプランを接続�
 
 **将来別 change 候補:**
 
-- 利用者ごとのプラン接続 → OpenAI の waitlist で承認が下りてから、[OAuth BYOK](../oauth-byok/design.md) の支払い元として扱う
+- 利用者ごとのプラン接続 → OpenAI の waitlist で承認が下りてから、[OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) の支払い元として扱う
 - プランで使うモデルを利用者が選ぶ設定 → [設定階層化](../settings-hierarchy/design.md) のユーザー設定に載せる
 
 ## Decisions
