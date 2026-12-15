@@ -10,7 +10,12 @@ import {
 import type { ChatCompletionResponse, MessageId } from "../types";
 import { EmbedColors } from "../types/embed";
 import { createStopButton } from "./buttonBuilder";
-import { readLinkAt, transformOutsideCodeFences } from "./messageRefLinks";
+import {
+  type LinkedMessageText,
+  readLinkAt,
+  type TextReplacement,
+  transformOutsideCodeFences,
+} from "./messageRefLinks";
 
 /**
  * 1 message の全 TextDisplay 合計文字数上限。
@@ -165,6 +170,19 @@ interface CodeFenceState {
   language: string;
 }
 
+export interface MessageSplitPosition {
+  offset: number;
+  fence: CodeFenceState | null;
+}
+
+export interface MessageSplitPage {
+  text: string;
+  end: MessageSplitPosition;
+  rawChars: number;
+}
+
+const MESSAGE_SPLIT_START: MessageSplitPosition = { offset: 0, fence: null };
+
 interface MarkdownSplitCandidate {
   end: number;
   state: CodeFenceState | null;
@@ -247,9 +265,20 @@ export function splitMarkdownByCharsAndBytes(
   /** A smaller budget for the first chunk only (room kept on the first page for other content). */
   firstChunk?: { maxChars: number; maxBytes: number },
 ): string[] {
-  const chunks: string[] = [];
-  let position = 0;
-  let state: CodeFenceState | null = null;
+  return splitMarkdownPages(text, MESSAGE_SPLIT_START, maxChars, maxBytes, firstChunk).map(
+    (page) => page.text,
+  );
+}
+
+function splitMarkdownPages(
+  text: string,
+  start: MessageSplitPosition,
+  maxChars: number,
+  maxBytes: number,
+  firstChunk?: { maxChars: number; maxBytes: number; minEnd?: number },
+): MessageSplitPage[] {
+  const chunks: MessageSplitPage[] = [];
+  let { offset: position, fence: state } = start;
 
   while (position < text.length) {
     // 直前 chunk の表示用 close が、生テキスト上の closing fence の役割をすでに果たしている。
@@ -260,8 +289,9 @@ export function splitMarkdownByCharsAndBytes(
       continue;
     }
 
-    const limitChars = chunks.length === 0 && firstChunk ? firstChunk.maxChars : maxChars;
-    const limitBytes = chunks.length === 0 && firstChunk ? firstChunk.maxBytes : maxBytes;
+    const first = chunks.length === 0 ? firstChunk : undefined;
+    const limitChars = first?.maxChars ?? maxChars;
+    const limitBytes = first?.maxBytes ?? maxBytes;
     const prefix = reopenedFence(state);
     const prefixChars = prefix.length;
     const prefixBytes = byteLength(prefix);
@@ -312,6 +342,7 @@ export function splitMarkdownByCharsAndBytes(
       textRemains &&
       lastFit &&
       lastNewlineFit &&
+      lastNewlineFit.end >= (first?.minEnd ?? 0) &&
       lastNewlineFit.rawChars > lastFit.rawChars * 0.8
     ) {
       chosen = lastNewlineFit;
@@ -328,7 +359,7 @@ export function splitMarkdownByCharsAndBytes(
         (unit.length > limitChars || byteLength(unit) > limitBytes) &&
         readLinkAt(text, position) === unit
       ) {
-        chunks.push("");
+        chunks.push({ text: "", end: { offset: position, fence: state }, rawChars: 0 });
         continue;
       }
       chosen = {
@@ -341,7 +372,11 @@ export function splitMarkdownByCharsAndBytes(
 
     const raw = text.slice(position, chosen.end);
     const suffix = temporaryFenceClose(chosen.state, chosen.endsWithNewline);
-    chunks.push(`${prefix}${raw}${suffix}`);
+    chunks.push({
+      text: `${prefix}${raw}${suffix}`,
+      end: { offset: chosen.end, fence: chosen.state },
+      rawChars: chosen.rawChars,
+    });
     position = chosen.end;
     state = chosen.state;
   }
@@ -363,18 +398,32 @@ export function splitTextIntoMessages(
   /** Budget taken from the first page only, on top of badge and footer. */
   firstPageReserve: TextBudget = ZERO_TEXT_BUDGET,
 ): string[] {
+  return splitPreparedTextIntoMessages(
+    markThematicBreaks(text),
+    badge,
+    footer,
+    MESSAGE_SPLIT_START,
+    { reserve: firstPageReserve },
+  ).map((page) => page.text);
+}
+
+/** Offsets refer to the full text after marking thematic breaks, before adding display fences. */
+export function splitPreparedTextIntoMessages(
+  text: string,
+  badge: TextBudget,
+  footer: TextBudget,
+  start: MessageSplitPosition = MESSAGE_SPLIT_START,
+  firstPage: { reserve?: TextBudget; minEnd?: number } = {},
+): MessageSplitPage[] {
   const bodyBudgetChars = Math.max(1, MAX_TOTAL_CHARS_PER_MESSAGE - badge.chars - footer.chars);
   const bodyBudgetBytes = Math.max(1, MAX_TOTAL_BYTES_PER_MESSAGE - badge.bytes - footer.bytes);
-  const chunks = splitMarkdownByCharsAndBytes(
-    markThematicBreaks(text),
-    bodyBudgetChars,
-    bodyBudgetBytes,
-    {
-      maxChars: Math.max(1, bodyBudgetChars - firstPageReserve.chars),
-      maxBytes: Math.max(1, bodyBudgetBytes - firstPageReserve.bytes),
-    },
-  );
-  return chunks.length > 0 ? chunks : [""];
+  const reserve = firstPage.reserve ?? ZERO_TEXT_BUDGET;
+  const chunks = splitMarkdownPages(text, start, bodyBudgetChars, bodyBudgetBytes, {
+    maxChars: Math.max(1, bodyBudgetChars - reserve.chars),
+    maxBytes: Math.max(1, bodyBudgetBytes - reserve.bytes),
+    minEnd: firstPage.minEnd,
+  });
+  return chunks.length > 0 ? chunks : [{ text: "", end: start, rawChars: 0 }];
 }
 
 /**
@@ -503,12 +552,102 @@ export const THEMATIC_BREAK_MARK = "\uE000".repeat(3);
  * fence can span pages and a page alone cannot tell whether it is inside one.
  */
 export function markThematicBreaks(text: string): string {
-  return transformOutsideCodeFences(text.replaceAll("\r\n", "\n"), (outside) =>
+  return markNormalizedThematicBreaks(text.replaceAll("\r\n", "\n"));
+}
+
+function markNormalizedThematicBreaks(text: string, replacements?: TextReplacement[]): string {
+  return transformOutsideCodeFences(text, (outside, offset) =>
     outside
       .split("\n")
-      .map((line) => (THEMATIC_BREAK.test(line) ? THEMATIC_BREAK_MARK : line))
+      .map((line) => {
+        const start = offset;
+        offset += line.length + 1;
+        if (!THEMATIC_BREAK.test(line)) return line;
+        replacements?.push({
+          start,
+          end: start + line.length,
+          outputLength: THEMATIC_BREAK_MARK.length,
+        });
+        return THEMATIC_BREAK_MARK;
+      })
       .join("\n"),
   );
+}
+
+interface ReplacementPosition {
+  offset: number;
+  withinReplacement: number;
+}
+
+function inputPosition(offset: number, replacements: TextReplacement[]): ReplacementPosition {
+  let delta = 0;
+  for (const { start, end, outputLength } of replacements) {
+    const outputStart = start + delta;
+    if (offset <= outputStart) break;
+    if (offset < outputStart + outputLength) {
+      return { offset: start, withinReplacement: offset - outputStart };
+    }
+    delta += outputLength - (end - start);
+  }
+  return { offset: offset - delta, withinReplacement: 0 };
+}
+
+function outputOffset(
+  offset: number,
+  withinReplacement: number,
+  replacements: TextReplacement[],
+): number {
+  let delta = 0;
+  for (const { start, end, outputLength } of replacements) {
+    if (offset < start) break;
+    if (offset < end) {
+      return start + delta + Math.min(outputLength, offset - start + withinReplacement);
+    }
+    delta += outputLength - (end - start);
+  }
+  return offset + delta;
+}
+
+export interface MessageSourcePosition {
+  offset: number;
+  withinLink: number;
+  withinBreak: number;
+}
+
+interface PreparedMessageText {
+  text: string;
+  sourcePosition: (offset: number) => MessageSourcePosition;
+  preparedOffset: (position: MessageSourcePosition) => number;
+}
+
+/** A fixed page needs a source position because new text can shorten a link label on that page. */
+export function prepareStreamingText(linked: LinkedMessageText): PreparedMessageText {
+  const lineEndings: TextReplacement[] = [];
+  const normalized = linked.text.replace(/\r\n/gu, (_lineEnding: string, start: number) => {
+    lineEndings.push({ start, end: start + 2, outputLength: 1 });
+    return "\n";
+  });
+  const breaks: TextReplacement[] = [];
+  const text = markNormalizedThematicBreaks(normalized, breaks);
+
+  return {
+    text,
+    sourcePosition: (offset): MessageSourcePosition => {
+      const beforeBreaks = inputPosition(offset, breaks);
+      const beforeNormalization = inputPosition(beforeBreaks.offset, lineEndings);
+      const beforeLinks = inputPosition(beforeNormalization.offset, linked.replacements);
+      return {
+        offset: beforeLinks.offset,
+        withinLink: beforeLinks.withinReplacement,
+        withinBreak: beforeBreaks.withinReplacement,
+      };
+    },
+    preparedOffset: ({ offset, withinLink, withinBreak }): number => {
+      const afterLinks = outputOffset(offset, withinLink, linked.replacements);
+      const afterNormalization = outputOffset(afterLinks, 0, lineEndings);
+      return outputOffset(afterNormalization, withinBreak, breaks);
+    },
+  };
 }
 
 /**

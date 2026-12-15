@@ -1,7 +1,24 @@
 import { afterEach, describe, expect, mock, setSystemTime, test } from "bun:test";
-import type { Message } from "discord.js";
+import {
+  type APIContainerComponent,
+  ComponentType,
+  ContainerBuilder,
+  type Message,
+  type MessageCreateOptions,
+  type MessageEditOptions,
+} from "discord.js";
 import { DiscordStreamingUpdater } from "../../../../src/bot/events/streamingUpdater";
-import { linkMessageRefs } from "../../../../src/utils/messageRefLinks";
+import {
+  badgeText,
+  MAX_TOTAL_CHARS_PER_MESSAGE,
+  measureTextBudget,
+  STREAMING_LABEL,
+  splitTextIntoMessages,
+} from "../../../../src/utils/chatContainerBuilder";
+import {
+  type LinkedMessageText,
+  linkMessageRefsWithPositions,
+} from "../../../../src/utils/messageRefLinks";
 
 /** 手動で resolve タイミングを制御できる Promise。 */
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -11,6 +28,237 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   });
   return { promise, resolve };
 }
+
+function componentsOf(
+  payload: MessageCreateOptions | MessageEditOptions,
+): APIContainerComponent["components"] {
+  const container = payload.components?.[0];
+  if (!(container instanceof ContainerBuilder)) throw new Error("expected a ContainerBuilder");
+  return container.toJSON().components;
+}
+
+describe("DiscordStreamingUpdater — page boundaries", () => {
+  afterEach(() => setSystemTime());
+
+  const pageSize = MAX_TOTAL_CHARS_PER_MESSAGE - badgeText("Model").length - STREAMING_LABEL.length;
+
+  test("waits for 200 overflow characters and preserves the previous page when moving the stop button", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const edit = mock(async (_payload: MessageEditOptions) => {});
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextEdit = mock(async (_payload: MessageEditOptions) => {});
+    const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const firstBody = `${"a".repeat(3700)}\n`;
+    const overflow = "b".repeat(199);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(firstBody + overflow);
+    const before = componentsOf(edit.mock.calls[0][0]);
+    expect(before[1]).toMatchObject({ type: ComponentType.TextDisplay, content: firstBody });
+    expect(before.at(-1)?.type).toBe(ComponentType.Section);
+    expect(send).not.toHaveBeenCalled();
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${firstBody}${overflow}c`);
+    expect(send).toHaveBeenCalledTimes(1);
+    const previousPage = componentsOf(edit.mock.calls[1][0]);
+    expect(previousPage).toEqual(before.slice(0, 2));
+    const newPage = componentsOf(send.mock.calls[0][0]);
+    expect(newPage[0]).toMatchObject({ type: ComponentType.TextDisplay, content: `${overflow}c` });
+    expect(newPage.at(-1)?.type).toBe(ComponentType.Section);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${firstBody}${overflow}cd`);
+    expect(edit).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(nextEdit.mock.calls[0][0])[0]).toMatchObject({
+      type: ComponentType.TextDisplay,
+      content: `${overflow}cd`,
+    });
+  });
+
+  test("keeps a displayed paragraph on its page as the answer starts to overflow", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const edit = mock(async (_payload: MessageEditOptions) => {});
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextMessage = { id: "bot-2", edit: mock(async () => {}) } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const firstBody = `${"a".repeat(3700)}\n`;
+    const visible = firstBody + "b".repeat(70);
+    const filledPage = visible + "b".repeat(pageSize - visible.length);
+    const overflow = "c".repeat(199);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(visible);
+    expect(componentsOf(edit.mock.calls[0][0])[1]).toMatchObject({ content: visible });
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(filledPage + overflow[0]);
+    expect(componentsOf(edit.mock.calls[1][0])[1]).toMatchObject({ content: filledPage });
+    expect(send).not.toHaveBeenCalled();
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(filledPage + overflow);
+    expect(componentsOf(edit.mock.calls[2][0])[1]).toMatchObject({ content: filledPage });
+    expect(send).not.toHaveBeenCalled();
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${filledPage}${overflow}d`);
+    const fixed = componentsOf(edit.mock.calls[3][0]);
+    expect(fixed[1]).toMatchObject({ content: filledPage });
+    expect(fixed.at(-1)?.type).toBe(ComponentType.TextDisplay);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(send.mock.calls[0][0])[0]).toMatchObject({ content: `${overflow}d` });
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${filledPage}${overflow}de`);
+    expect(edit).toHaveBeenCalledTimes(4);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(
+      splitTextIntoMessages(
+        `${filledPage}${overflow}de`,
+        measureTextBudget(badgeText("Model")),
+        measureTextBudget(STREAMING_LABEL),
+      )[0],
+    ).toBe(firstBody);
+  });
+
+  test("flushes a short overflow on tool commit and resumes with the streaming threshold", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const edit = mock(async (_payload: MessageEditOptions) => {});
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextEdit = mock(async (_payload: MessageEditOptions) => {});
+    const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const overflow = "b".repeat(30);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent("a".repeat(pageSize) + overflow);
+    expect(send).not.toHaveBeenCalled();
+
+    await updater.commitTurn("tool_calls");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(send.mock.calls[0][0])[0]).toMatchObject({ content: overflow });
+    expect(componentsOf(send.mock.calls[0][0]).at(-1)?.type).toBe(ComponentType.Section);
+
+    updater.beginTurn();
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent("c".repeat(pageSize - overflow.length + 1));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(nextEdit.mock.calls[0][0])[0]).toMatchObject({
+      content: overflow + "c".repeat(pageSize - overflow.length),
+    });
+  });
+
+  test("flushes the overflow before tool commit completes when a trailing update is pending", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const firstEdit = deferred<void>();
+    const trailingEdit = deferred<void>();
+    const trailingStarted = deferred<void>();
+    const edit = mock(async (_payload: MessageEditOptions) => {})
+      .mockImplementationOnce(() => firstEdit.promise)
+      .mockImplementationOnce(() => {
+        trailingStarted.resolve();
+        return trailingEdit.promise;
+      });
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextMessage = { id: "bot-2" } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const firstBody = "a".repeat(pageSize);
+    const overflow = "b".repeat(30);
+
+    setSystemTime(Date.now() + 2100);
+    const staged = updater.stageContent(firstBody);
+    await Promise.resolve();
+    await updater.stageContent(firstBody + overflow);
+    firstEdit.resolve();
+    await trailingStarted.promise;
+
+    let committed = false;
+    const commit = Promise.resolve(updater.commitTurn("tool_calls")).then(() => {
+      committed = true;
+    });
+    await Promise.resolve();
+    expect(committed).toBe(false);
+    expect(edit).toHaveBeenCalledTimes(2);
+    expect(send).not.toHaveBeenCalled();
+
+    trailingEdit.resolve();
+    await commit;
+    await staged;
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(send.mock.calls[0][0])[0]).toMatchObject({ content: overflow });
+  });
+
+  test("excludes a closing fence consumed at the boundary from the next page's character count", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const initialMessage = { id: "bot-1", edit: mock(async () => {}) } as unknown as Message;
+    const nextMessage = { id: "bot-2" } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const open = "```ts\n";
+    const code = "x".repeat(pageSize - open.length - 4);
+    const text = `${open}${code}\n\`\`\`\n${"y".repeat(198)}`;
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(text);
+    expect(send).not.toHaveBeenCalled();
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${text}z`);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(componentsOf(send.mock.calls[0][0])[0]).toMatchObject({
+      type: ComponentType.TextDisplay,
+      content: `\n${"y".repeat(198)}z`,
+    });
+  });
+
+  test("restores the stop button on the newest page when a later send fails in the same update", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const edit = mock(async () => {});
+    const initialMessage = { id: "bot-1", edit } as unknown as Message;
+    const nextEdit = mock(async (_payload: MessageEditOptions) => {});
+    const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
+    const lastMessage = { id: "bot-3" } as unknown as Message;
+    const send = mock(async (_payload: MessageCreateOptions) => lastMessage)
+      .mockResolvedValueOnce(nextMessage)
+      .mockRejectedValueOnce(new Error("third page failed"));
+    const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
+    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const secondBody = "b".repeat(pageSize);
+    const text = "a".repeat(pageSize) + secondBody + "c".repeat(200);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(text);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(updater.messages).toEqual([initialMessage, nextMessage]);
+    const restored = componentsOf(nextEdit.mock.calls[0][0]);
+    expect(restored[0]).toMatchObject({ type: ComponentType.TextDisplay, content: secondBody });
+    expect(restored.at(-1)?.type).toBe(ComponentType.Section);
+
+    setSystemTime(Date.now() + 2100);
+    await updater.stageContent(`${text}d`);
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(updater.messages).toEqual([initialMessage, nextMessage, lastMessage]);
+    const thirdPage = componentsOf(send.mock.calls[2][0]);
+    expect(thirdPage[0]).toMatchObject({
+      type: ComponentType.TextDisplay,
+      content: `${"c".repeat(200)}d`,
+    });
+    expect(thirdPage.at(-1)?.type).toBe(ComponentType.Section);
+  });
+});
 
 describe("DiscordStreamingUpdater — markFinalized", () => {
   test("transforms full streaming text before splitting, including a ref completed in a later update", async () => {
@@ -22,8 +270,8 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
     );
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
     const link = "[Alice の発言](https://discord.com/channels/guild/channel/message)";
-    const transform = (text: string): string =>
-      linkMessageRefs(text, (ref) =>
+    const transform = (text: string): LinkedMessageText =>
+      linkMessageRefsWithPositions(text, (ref) =>
         ref === "m12"
           ? {
               name: "Alice",
@@ -496,47 +744,6 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       // 既に描画済みの内容に対して commitTurn を重ねて呼んでも、追加の edit は発生しない。
       await updater.commitTurn("tool_calls");
       expect(editMock).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  test(
-    'commitTurn("tool_calls") 呼び出し時点で reconciliation が進行中の場合、' +
-      "直接 2 本目を起動せず dirty を立てて既存の trailing 機構に委ねる",
-    async () => {
-      setSystemTime(new Date(2020, 0, 1, 0, 0, 0));
-
-      const editDeferred = deferred<void>();
-      const editMock = mock(() => editDeferred.promise);
-      const initialMessage = { id: "bot-1", edit: editMock } as unknown as Message;
-      const sendMock = mock(() =>
-        Promise.resolve({ id: "bot-2", edit: mock() } as unknown as Message),
-      );
-      const originalMessage = {
-        id: "trigger-1",
-        channel: { id: "chan-1", send: sendMock },
-      } as unknown as Message;
-
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
-
-      setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));
-      const firstStage = updater.stageContent("first");
-
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(editMock).toHaveBeenCalledTimes(1);
-
-      // 1本目の reconciliation (edit #1, "first") が pending のうちに commitTurn("tool_calls")
-      // を呼ぶ: 2本目を直接起動せず dirty を立てるだけで即座に返る。
-      const commitPromise = updater.commitTurn("tool_calls");
-      expect(editMock).toHaveBeenCalledTimes(1);
-
-      // 1本目を resolve すると dirty により trailing reconciliation が走り、
-      // commit 後の最新テキスト ("first") が反映される。
-      editDeferred.resolve();
-      await firstStage;
-      await commitPromise;
-
-      expect(editMock).toHaveBeenCalledTimes(2);
     },
   );
 
