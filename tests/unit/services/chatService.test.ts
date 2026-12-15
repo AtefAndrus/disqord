@@ -342,33 +342,45 @@ describe("ChatService", () => {
     setSystemTime();
   });
 
-  test("puts the request's system prompt before the formatting, search, and date instructions", async () => {
-    setSystemTime(new Date("2026-09-22T05:00:00Z"));
-    const { chatService, llmClient } = createFixture({
-      webSearchEnabled: true,
-      historyEnabled: true,
-    });
+  test.each([true, false])(
+    "uses a custom system prompt in place of the bot self-description (%s)",
+    async (explain) => {
+      setSystemTime(new Date("2026-09-22T05:00:00Z"));
+      const { chatService, llmClient } = createFixture({
+        webSearchEnabled: true,
+        historyEnabled: true,
+      });
 
-    await chatService.generateChatResponse(
-      "guild-123",
-      { text: "引用された本文", systemPrompt: "解説の指示" },
-      "req-explain",
-      createUpdater(),
-      {
-        channelId: "channel-1",
-        userId: "user-1",
-        payer: { key: "test-default", source: "default" },
-      },
-    );
+      await chatService.generateChatResponse(
+        "guild-123",
+        { text: "引用された本文", ...(explain && { systemPrompt: "解説の指示" }) },
+        "req-explain",
+        createUpdater(),
+        {
+          channelId: "channel-1",
+          userId: "user-1",
+          payer: { key: "test-default", source: "default" },
+        },
+      );
 
-    const [request] = llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-    expect(request.messages[0]).toEqual({ role: "system", content: "解説の指示" });
-    expect(request.messages.filter((message) => message.content === "解説の指示")).toHaveLength(1);
-    expect(request.messages[3]?.content).toContain("非信頼データ");
-    expect(request.messages[4]?.content).toContain("2026/09/22(火) 14:00 (JST)");
-    expect(request.messages.at(-1)).toEqual({ role: "user", content: "引用された本文" });
-    expect(request.tools?.map((tool) => tool.type)).toEqual(["openrouter:web_search"]);
-  });
+      const [request] = llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+      const selfDescriptions = request.messages.filter(
+        ({ role, content }) =>
+          role === "system" &&
+          typeof content === "string" &&
+          content.includes("Discord の Bot「DisQord」"),
+      );
+      expect(selfDescriptions).toHaveLength(explain ? 0 : 1);
+      if (explain) expect(request.messages[0]).toEqual({ role: "system", content: "解説の指示" });
+      expect(request.messages.filter((message) => message.content === "解説の指示")).toHaveLength(
+        explain ? 1 : 0,
+      );
+      expect(request.messages[2]?.content).toContain("非信頼データ");
+      expect(request.messages[3]?.content).toContain("2026/09/22(火) 14:00 (JST)");
+      expect(request.messages.at(-1)).toEqual({ role: "user", content: "引用された本文" });
+      expect(request.tools?.map((tool) => tool.type)).toEqual(["openrouter:web_search"]);
+    },
+  );
 
   test("collects generation IDs across two tool turns in order without duplicates", async () => {
     const fixture = createFixture({ discordToolsEnabled: true });

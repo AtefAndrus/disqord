@@ -6,6 +6,8 @@ import {
 } from "discord.js";
 
 export const EXPLAIN_COMMAND_NAME = "解説する";
+export const EXPLAIN_RESTARTING_MESSAGE =
+  "Bot は再起動中です。少し待ってからもう一度お試しください。";
 
 export const explainCommand = new ContextMenuCommandBuilder()
   .setName(EXPLAIN_COMMAND_NAME)

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "b
 import {
   ApplicationCommandType,
   ApplicationIntegrationType,
-  ChannelType,
   ComponentType,
   DiscordAPIError,
   InteractionContextType,
@@ -27,6 +26,7 @@ import {
 } from "../../../../src/bot/events/interactionCreate";
 import { updateFinalMessages } from "../../../../src/bot/events/streamingUpdater";
 import { AppError } from "../../../../src/errors";
+import { MAX_PDF_BYTES } from "../../../../src/services/attachmentParser";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
@@ -87,6 +87,7 @@ function fixture(
   settings: Partial<GuildSettings> = {},
 ) {
   const visible = new Map<string, string>();
+  const reply = mock(async (_options: InteractionReplyOptions) => {});
   const deferReply = mock(async (_options: { flags: MessageFlags }) => {});
   const editReply = mock(async (options: InteractionEditReplyOptions) => {
     visible.set("@original", JSON.stringify(options));
@@ -108,7 +109,6 @@ function fixture(
   const channel = {
     send: channelSend,
     isThread: () => false,
-    type: ChannelType.GuildText,
     messages: { cache: new Map<string, { content: string }>() },
   };
   const get = mock(async (_route: string, _options?: { signal: AbortSignal }) => message);
@@ -122,6 +122,7 @@ function fixture(
     channel,
     client: { rest: { get }, channels: { fetch: fetchChannel } },
     deferReply,
+    reply,
     editReply,
     followUp,
     webhook: { editMessage: writeFollowup, deleteMessage },
@@ -197,6 +198,7 @@ function fixture(
     },
     get,
     deferReply,
+    reply,
     editReply,
     followUp,
     writeFollowup,
@@ -439,24 +441,18 @@ describe("解説する", () => {
 
   test.each([
     [
-      "deleted",
-      ChannelType.GuildText,
+      "10008 Unknown Message",
       discordError(RESTJSONErrorCodes.UnknownMessage, "Unknown Message", 404),
     ],
     [
-      "missing READ_MESSAGE_HISTORY",
-      ChannelType.GuildText,
+      "50013 Missing Permissions",
       discordError(RESTJSONErrorCodes.MissingPermissions, "Missing Permissions", 403),
     ],
-    [
-      "missing CONNECT",
-      ChannelType.GuildVoice,
-      discordError(RESTJSONErrorCodes.MissingAccess, "Missing Access", 403),
-    ],
-    ["timeout", ChannelType.GuildText, null],
+    ["50001 Missing Access", discordError(RESTJSONErrorCodes.MissingAccess, "Missing Access", 403)],
+    ["timeout", null],
   ] as const)(
     "continues without the cached reply when REST fails (%s)",
-    async (_failure, channelType, error) => {
+    async (_failure, error) => {
       setSystemTime(NOW);
       const cachedReply = { content: "キャッシュに残った返信先の本文" };
       const reply = {
@@ -466,7 +462,6 @@ describe("解説する", () => {
         referenced_message: cachedReply,
       };
       const f = fixture(reply);
-      f.channel.type = channelType;
       f.channel.messages.cache.set("quoted", cachedReply);
       const fetchReference = mock(async () => cachedReply);
       Object.defineProperty(f.interaction, "targetMessage", {
@@ -551,7 +546,7 @@ describe("解説する", () => {
     [
       { attachments: [{ filename: "file.gz", content_type: "application/gzip" }] },
       true,
-      "サポート外の形式です",
+      "解説できる内容がありません",
     ],
     [
       { attachments: [{ filename: "image.png", content_type: "image/png", url: IMAGE, size: 4 }] },
@@ -572,6 +567,115 @@ describe("解説する", () => {
       expect(f.followUp).not.toHaveBeenCalled();
     },
   );
+
+  test("explains the bot's visible answer alongside its reasoning.md file", async () => {
+    setSystemTime(NOW);
+    const f = fixture({
+      content: "",
+      author: { id: "bot", bot: true },
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        {
+          type: ComponentType.Container,
+          components: [
+            { type: ComponentType.TextDisplay, content: "Bot の回答本文" },
+            {
+              type: ComponentType.File,
+              name: "reasoning.md",
+              size: 100,
+              file: {
+                attachment_id: "reasoning",
+                url: "https://cdn.discordapp.com/attachments/channel/id/reasoning.md",
+                content_type: "text/markdown",
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    await f.run();
+
+    expect(f.generate).toHaveBeenCalledTimes(1);
+    expect(f.generate.mock.calls[0][1]).toMatchObject({
+      text: "対象メッセージ\nBot の回答本文",
+      parts: [],
+    });
+    expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  test("continues with text and images when video, text, or untyped files are attached", async () => {
+    setSystemTime(NOW);
+    const f = fixture({
+      content: "対象メッセージの本文",
+      attachments: [
+        {
+          id: "video",
+          filename: "video.mp4",
+          url: "https://cdn.discordapp.com/video.mp4",
+          content_type: "video/mp4",
+        },
+        {
+          id: "text",
+          filename: "notes.txt",
+          url: "https://cdn.discordapp.com/notes.txt",
+          content_type: "text/plain",
+        },
+        { id: "untyped", filename: "untyped", url: "https://cdn.discordapp.com/untyped" },
+        { id: "image", filename: "image.png", url: IMAGE, content_type: "image/png", size: 4 },
+      ],
+      components: [
+        {
+          type: ComponentType.MediaGallery,
+          items: [
+            {
+              media: {
+                attachment_id: "gallery-video",
+                url: "https://cdn.discordapp.com/gallery.mp4",
+                content_type: "video/mp4",
+              },
+            },
+            {
+              media: {
+                attachment_id: "gallery-untyped",
+                url: "https://cdn.discordapp.com/gallery",
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    await f.run();
+
+    expect(f.generate).toHaveBeenCalledTimes(1);
+    expect(f.generate.mock.calls[0][1]).toMatchObject({
+      text: "対象メッセージ\n対象メッセージの本文",
+      parts: [{ type: "image_url", image_url: { url: IMAGE } }],
+    });
+    expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  test.each([
+    [MAX_PDF_BYTES + 1, "PDF のサイズ上限"],
+    [100, "ファイルの取得に失敗しました"],
+  ])("reports a PDF processing failure for a %i byte file", async (size, reason) => {
+    setSystemTime(NOW);
+    const download = mock(async () => new Response(null, { status: 404 }));
+    globalThis.fetch = download as unknown as typeof fetch;
+    const f = fixture({
+      content: "説明する本文",
+      attachments: [
+        { id: "pdf", filename: "test.pdf", url: PDF, content_type: "application/pdf", size },
+      ],
+    });
+
+    await f.run();
+
+    expect(f.visible.get("@original")).toContain("添付ファイルエラー");
+    expect(f.visible.get("@original")).toContain(reason);
+    expect(f.generate).not.toHaveBeenCalled();
+  });
 
   test("rejects channels outside the allowlist and reports an unavailable payer", async () => {
     setSystemTime(NOW);
@@ -706,6 +810,22 @@ describe("解説する", () => {
     expect(remaining).not.toContain("stop_response_request");
     expect(f.channelSend).not.toHaveBeenCalled();
   });
+});
+
+test("a new explanation during shutdown receives an ephemeral restart notice", async () => {
+  setSystemTime(NOW);
+  const f = fixture();
+  f.chatService.cancelAll();
+
+  await f.dispatch(createInFlightTracker());
+
+  expect(f.reply).toHaveBeenCalledTimes(1);
+  const [payload] = f.reply.mock.calls[0];
+  expect(payload.flags).toBe(MessageFlags.Ephemeral | MessageFlags.IsComponentsV2);
+  expect(JSON.stringify(payload)).toContain("再起動中");
+  expect(f.deferReply).not.toHaveBeenCalled();
+  expect(f.get).not.toHaveBeenCalled();
+  expect(f.generate).not.toHaveBeenCalled();
 });
 
 test("shutdown drains the tracked explanation after the restart-stopped edit completes", async () => {

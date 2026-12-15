@@ -7,6 +7,7 @@
  */
 
 import type { ContainerBuilder } from "discord.js";
+import { EXPLAIN_RESTARTING_MESSAGE } from "../../src/bot/commands/explain";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
@@ -163,6 +164,12 @@ export function buildFixtures(): IFixture[] {
         reason: "deadline",
       }),
     ]),
+  });
+  fixtures.push({
+    id: "message-explain-restarting",
+    title: "再起動中に解説を実行",
+    note: "実行した本人にだけ見える案内",
+    messages: packContainers([buildErrorContainer(EXPLAIN_RESTARTING_MESSAGE)]),
   });
   for (const page of Object.keys(CONFIG_PAGES) as ConfigPage[]) {
     fixtures.push({

@@ -21,6 +21,8 @@ import {
   type AttachmentParseResult,
   type IAttachmentInput,
   parseAttachments,
+  SUPPORTED_FILE_MIME,
+  SUPPORTED_IMAGE_MIME,
 } from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
 import { untilAborted } from "../../services/conversationWindow";
@@ -185,15 +187,23 @@ function collectAttachments(
   message: MessageMaterial,
   attachments: Map<string, IAttachmentInput>,
 ): void {
+  function isSupportedMime(contentType: string | null | undefined): contentType is string {
+    return (
+      !!contentType &&
+      (SUPPORTED_IMAGE_MIME.has(contentType) || SUPPORTED_FILE_MIME.has(contentType))
+    );
+  }
+
   function addMedia(media: APIUnfurledMediaItem, name?: string, size?: number): void {
     if (!media.attachment_id || attachments.has(media.attachment_id)) return;
+    if (!isSupportedMime(media.content_type)) return;
     const url = URL.parse(media.url);
     const cdn = url?.protocol === "attachment:" ? URL.parse(media.proxy_url ?? "") : url;
     if (cdn?.protocol !== "https:") return;
     attachments.set(media.attachment_id, {
       name: name ?? cdn.pathname.split("/").at(-1) ?? media.attachment_id,
       url: cdn.href,
-      contentType: media.content_type ?? null,
+      contentType: media.content_type,
       size,
     });
   }
@@ -219,10 +229,11 @@ function collectAttachments(
   }
 
   for (const attachment of message.attachments ?? []) {
+    if (!isSupportedMime(attachment.content_type)) continue;
     attachments.set(attachment.id, {
       name: attachment.filename,
       url: attachment.url,
-      contentType: attachment.content_type ?? null,
+      contentType: attachment.content_type,
       size: attachment.size,
     });
   }

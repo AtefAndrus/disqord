@@ -25,7 +25,7 @@ import type { IInFlightTracker } from "../../utils/inFlight";
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
 import { buildStatusMessage } from "../../utils/statusMessage";
-import { EXPLAIN_COMMAND_NAME } from "../commands/explain";
+import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import {
@@ -157,7 +157,19 @@ export function createInteractionCreateHandler(
 
     if (interaction.isMessageContextMenuCommand()) {
       if (interaction.commandName === EXPLAIN_COMMAND_NAME && apiKeyService) {
-        if (chatService.isClosing) return;
+        if (chatService.isClosing) {
+          try {
+            await interaction.reply(
+              toNoticePayload(buildErrorContainer(EXPLAIN_RESTARTING_MESSAGE), true),
+            );
+          } catch (error) {
+            logger.warn("Failed to show the explanation restart notice", {
+              error,
+              requestId: interaction.id,
+            });
+          }
+          return;
+        }
         metrics.increment(`command.${interaction.commandName}`);
         const explanation = handleExplainCommand(
           interaction,

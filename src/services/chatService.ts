@@ -538,7 +538,9 @@ export class ChatService implements IChatService {
       const commonSystemMessages: ChatMessage[] = [
         ...requestSystemMessages(input),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
-        {
+      ];
+      if (!input.systemPrompt) {
+        commonSystemMessages.push({
           role: "system",
           content: buildBotSelfDescription(
             settings,
@@ -546,9 +548,11 @@ export class ChatService implements IChatService {
             packageJson.version,
             COMMAND_DEFINITIONS,
           ),
-        },
-        ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
-      ];
+        });
+      }
+      if (settings.webSearchEnabled) {
+        commonSystemMessages.push(buildWebSearchStaticSystemMessage());
+      }
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
