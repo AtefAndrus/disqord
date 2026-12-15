@@ -15,9 +15,8 @@ summary: "自分のこと（/account）、サーバーの設定（/config）、�
 - 機能のオンとオフの多くは `/status` に一覧で並ぶが、変えるのは `/config` である。モデルだけは `/config` ではなく `/model set` で変える。
 - OpenRouter アカウントの接続は `/connect user|guild`、解除は別のトップレベルのコマンド `/disconnect user|guild`、状態の確認は `/connect status` で、自分の接続とサーバーの接続が同じコマンドに混ざっている。
 
-`/model set` には権限の確認が無い（`src/bot/commands/handlers.ts` の `modelSet`、`src/services/settingsService.ts` の `setGuildModel`）。
-保存の前に確認するのはモデル ID が存在するかと無料モデル限定の制約だけで、サーバーのメンバーなら誰でも、サーバー全体の返答に使うモデルを変えられる。
-ほかの設定は `/config` で「サーバーの管理」権限か管理ロールを確認している（`src/services/settingsAuthorization.ts` の `canManageGuildSettings`）。
+`/model set` は、コマンドを受け取った時点に `/config` と同じ権限（「サーバーの管理」権限か管理ロール、`src/services/settingsAuthorization.ts` の `canManageGuildSettings`）を確認する（`src/bot/commands/handlers.ts` の `modelSet`）。
+その後のモデル一覧の確認を待つ間に権限を失った場合は確認し直さず、確認に使うモデル一覧はキャッシュである。
 
 接続の操作の返信は、見出しと名前付きのリンクはあるものの、状態、操作の案内、注意書きを改行でつないだ本文で、どれが状態でどれが注意かを読み分けにくい（`src/bot/events/connectHandler.ts`）。
 
@@ -140,4 +139,3 @@ summary: "自分のこと（/account）、サーバーの設定（/config）、�
 
 - コマンドの名前が変わると、利用者が覚えていた呼び方は使えなくなる。削除したコマンド（`/connect` など）がクライアントの一覧から消えるまでの時間と、消える前に実行したときの表示は確認していない。Discord のドキュメントが説明しているのは、更新したコマンドの古いバージョンを実行したときの再読み込みで、削除したコマンドの扱いではない
 - 設定階層化で本人がモデルを上書きできるようになると、本人のキーを接続していない人の上書きが、サーバーのキーや Bot の既定のキーで払う返答に効くかが問題になる。管理者が選んだモデルを本人が費用の高いモデルに変えられるからである。どのキーで払う返答に本人の上書きを効かせるかは、[設定階層化](../settings-hierarchy/design.md) で決める
-- `/model set` に権限の確認が無いことは、本 change を待たずに直す価値がある。本 change より先に直す場合は、本 change の「モデルの変更の権限」の項目がその修正を引き継ぐ
