@@ -7,7 +7,7 @@ import {
 } from "discord.js";
 import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
-import { isAutoReplyChannel } from "./autoReplyChannel";
+import { getChannelResponseMode } from "./autoReplyChannel";
 import { CONFIG_SWITCHES, USER_PAYER_DESCRIPTION } from "./configPanel";
 
 export type GuildPayer = "guild" | "unreadable" | "default" | "none";
@@ -35,13 +35,9 @@ function describeResponse({
   parentChannelId,
   payer,
 }: NonNullable<StatusMessageData["guild"]>): string {
-  if (
-    settings.allowedChannels &&
-    !isAutoReplyChannel(settings.allowedChannels, channelId, parentChannelId)
-  )
-    return "応答しない";
-  if (!isAutoReplyChannel(settings.autoReplyChannels, channelId, parentChannelId))
-    return "メンションだけ";
+  const mode = getChannelResponseMode(settings, channelId, parentChannelId);
+  if (mode === "blocked") return "応答しない";
+  if (mode === "mention-only") return "メンションだけ";
   return payer === "none" || payer === "unreadable"
     ? "自動応答（支払い先が無いため、今は返答しない）"
     : "自動応答";

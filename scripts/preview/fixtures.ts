@@ -148,6 +148,16 @@ export function buildFixtures(): IFixture[] {
     });
   }
   fixtures.push({
+    id: "config-admin-unreadable",
+    title: "/config · 管理（キーを読み取れない接続）",
+    note: "接続し直すボタンと解除ボタンを表示",
+    messages: packContainers(
+      buildConfigPanel("admin", settings, {
+        guildConnection: { status: "unreadable", revision: "preview-iv" },
+      }).components,
+    ),
+  });
+  fixtures.push({
     id: "account",
     title: "/account",
     note: "本人に表示する接続状態、残額、操作ボタン",

@@ -17,6 +17,7 @@ import { describeSearchBilling } from "../../../../src/llm/tools/webSearch";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
+import { settingsPermissionDeniedMessage } from "../../../../src/services/settingsAuthorization";
 import { SettingsService } from "../../../../src/services/settingsService";
 import {
   buildConfigPanel,
@@ -89,7 +90,6 @@ describe("config panel interactions", () => {
     model = {
       isFreeModel: mock(async () => true),
       refreshCache: mock(async () => {}),
-      getCacheStatus: () => ({ lastUpdatedAt: null, modelCount: 0 }),
     } as unknown as IModelService;
     handler = createInteractionCreateHandler(
       {} as CommandHandlers,
@@ -452,42 +452,53 @@ describe("config panel interactions", () => {
     expect(next.update).toHaveBeenCalledTimes(1);
     expect((await service.getGuildSettings("guild")).settingsVersion).toBe(0);
   });
-  test("admin page is publicly readable and carries connection controls without a balance or key hash", async () => {
-    const keys = createMockApiKeyService();
-    keys.getConnection = mock(() => ({
-      status: "connected" as const,
-      revision: "iv",
-      keyHash: "key-hash",
-    }));
-    handler = createInteractionCreateHandler(
-      {} as CommandHandlers,
-      service,
-      model,
-      {} as IChatService,
-      "perplexity",
-      {} as ICronService,
-      undefined,
-      keys,
-    );
-    const page = interaction("cfg:page", "string", ["admin"], false);
-    await handler(page as unknown as Interaction);
-    const payload = page.update.mock.calls[0][0];
-    expect(flags(payload)).toBe(MessageFlags.IsComponentsV2);
-    expect(JSON.stringify(payload)).toContain("connect:remove:guild:iv");
-    expect(JSON.stringify(payload)).toContain("残額を見る");
-    expect(JSON.stringify(payload)).not.toContain("**残額**");
-    expect(JSON.stringify(payload)).not.toContain("key-hash");
-    expect(keys.resolveForGuild).not.toHaveBeenCalled();
-  });
+  test.each(["connected", "unreadable"] as const)(
+    "public admin page renders the %s connection controls",
+    async (status) => {
+      const keys = createMockApiKeyService();
+      keys.getConnection = mock(() =>
+        status === "connected"
+          ? { status, revision: "iv", keyHash: "key-hash" }
+          : { status, revision: "iv" },
+      );
+      handler = createInteractionCreateHandler(
+        {} as CommandHandlers,
+        service,
+        model,
+        {} as IChatService,
+        "perplexity",
+        {} as ICronService,
+        undefined,
+        keys,
+      );
+      const page = interaction("cfg:page", "string", ["admin"], false);
+      await handler(page as unknown as Interaction);
+      const payload = page.update.mock.calls[0][0];
+      expect(flags(payload)).toBe(MessageFlags.IsComponentsV2);
+      const serialized = JSON.stringify(payload);
+      expect(serialized).toContain("connect:start:guild:iv");
+      expect(serialized).toContain("connect:remove:guild:iv");
+      expect(serialized.includes("残額を見る")).toBe(status === "connected");
+      expect(serialized).not.toContain("**残額**");
+      expect(serialized).not.toContain("key-hash");
+      expect(keys.resolveForGuild).not.toHaveBeenCalled();
+    },
+  );
   test("free-only is refused when the actor loses guild permissions while the model check is pending", async () => {
     const press = interaction("cfg:response:set:free_only:on");
-    press.fetchMember.mockResolvedValueOnce({
-      permissions: new PermissionsBitField(),
-      roles: { cache: new Map() },
+    model.isFreeModel = mock(async () => {
+      press.fetchMember.mockResolvedValueOnce({
+        permissions: new PermissionsBitField(),
+        roles: { cache: new Map() },
+      });
+      return true;
     });
     await handler(press as unknown as Interaction);
-    expect((await service.getGuildSettings("guild")).freeModelsOnly).toBe(false);
-    expect(flags(press.followUp.mock.calls[0][0]) & MessageFlags.Ephemeral).toBeTruthy();
+    const settings = await service.getGuildSettings("guild");
+    const notice = press.followUp.mock.calls[0][0];
+    expect(settings.freeModelsOnly).toBe(false);
+    expect(flags(notice) & MessageFlags.Ephemeral).toBeTruthy();
+    expect(JSON.stringify(notice)).toContain(settingsPermissionDeniedMessage(settings));
   });
   test("free model validation defers before network and reports a conflict privately", async () => {
     const press = interaction("cfg:response:set:free_only:on");

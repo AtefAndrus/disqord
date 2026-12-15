@@ -59,7 +59,7 @@ function addConnectionSection(
         .setLabel("接続を解除する")
         .setStyle(ButtonStyle.Danger),
     );
-    if (scope === "guild") {
+    if (scope === "guild" && status === "connected") {
       row.addComponents(
         new ButtonBuilder()
           .setCustomId("connect:balance:guild")

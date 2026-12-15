@@ -275,13 +275,19 @@ async function handleButtonInteraction(
     }
     const guidance =
       customId === "status_model_refresh"
-        ? "モデルキャッシュ更新は廃止しました。現在のモデルは `/model` で確認できます。管理者は `/model` の model オプションで変更できます。"
+        ? {
+            title: "モデルの確認と変更",
+            text: "モデルキャッシュ更新は廃止しました。現在のモデルは `/model` で確認できます。管理者は `/model` の model オプションで変更できます。",
+          }
         : customId === "status_auto_reply_list"
-          ? "自動応答チャンネルは `/config` の「チャンネル」ページで確認できます。"
+          ? {
+              title: "設定パネル",
+              text: "自動応答チャンネルは `/config` の「チャンネル」ページで確認できます。",
+            }
           : null;
     if (guidance) {
       await interaction.reply(
-        toNoticePayload(buildSuccessNoticeContainer(guidance, "設定パネル"), true),
+        toNoticePayload(buildSuccessNoticeContainer(guidance.text, guidance.title), true),
       );
       return;
     }

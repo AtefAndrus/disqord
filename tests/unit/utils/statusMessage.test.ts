@@ -46,7 +46,9 @@ describe("buildStatusMessage", () => {
 
   test.each([
     { allowed: ["elsewhere"], auto: ["thread"], expected: "応答しない" },
+    { allowed: [], auto: ["parent"], expected: "応答しない" },
     { allowed: ["parent"], auto: ["parent"], expected: "自動応答" },
+    { allowed: ["parent"], auto: ["thread"], expected: "自動応答" },
     { allowed: ["thread"], auto: ["thread"], expected: "自動応答" },
     { allowed: ["parent"], auto: ["elsewhere"], expected: "メンションだけ" },
   ])("uses both the thread and its parent: $expected", ({ allowed, auto, expected }) => {

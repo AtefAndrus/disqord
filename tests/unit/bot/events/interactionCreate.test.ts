@@ -79,7 +79,6 @@ function createStatusHarness(
   );
   const modelService = {
     isFreeModel: mock(() => Promise.resolve(isFree)),
-    getCacheStatus: mock(() => ({ lastUpdatedAt: null, modelCount: 0 })),
     refreshCache: mock(() => Promise.resolve()),
   } as unknown as IModelService;
   const handler = createInteractionCreateHandler(
@@ -193,19 +192,23 @@ describe("interactionCreate: 停止ボタン", () => {
     expect(modelService.refreshCache).not.toHaveBeenCalled();
   });
   test.each([
-    ["status_model_refresh", "/model"],
-    ["status_auto_reply_list", "「チャンネル」ページ"],
-  ])("old %s button redirects privately without redrawing the panel", async (id, guidance) => {
-    const { handler, modelService, settingsService } = createStatusHarness();
-    const interaction = buttonInteraction(id);
-    await handler(interaction as never);
-    expectComponentsV2(interaction.reply, true);
-    expect(responseText(interaction.reply)).toContain(guidance);
-    expect(interaction.deferUpdate).not.toHaveBeenCalled();
-    expect(interaction.editReply).not.toHaveBeenCalled();
-    expect(modelService.refreshCache).not.toHaveBeenCalled();
-    expect(settingsService.getGuildSettings).not.toHaveBeenCalled();
-  });
+    ["status_model_refresh", "/model", "モデルの確認と変更"],
+    ["status_auto_reply_list", "「チャンネル」ページ", "設定パネル"],
+  ])(
+    "old %s button redirects privately without redrawing the panel",
+    async (id, guidance, title) => {
+      const { handler, modelService, settingsService } = createStatusHarness();
+      const interaction = buttonInteraction(id);
+      await handler(interaction as never);
+      expectComponentsV2(interaction.reply, true);
+      expect(responseText(interaction.reply)).toContain(guidance);
+      expect(responseText(interaction.reply)).toStartWith(`## ${title}\n`);
+      expect(interaction.deferUpdate).not.toHaveBeenCalled();
+      expect(interaction.editReply).not.toHaveBeenCalled();
+      expect(modelService.refreshCache).not.toHaveBeenCalled();
+      expect(settingsService.getGuildSettings).not.toHaveBeenCalled();
+    },
+  );
   test("停止対象があれば deferUpdate する", async () => {
     const cancelRequest = mock(() => true);
     const handler = createInteractionCreateHandler(

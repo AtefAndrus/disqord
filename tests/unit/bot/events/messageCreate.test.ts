@@ -382,17 +382,11 @@ describe("createMessageCreateHandler", () => {
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
       getAutocompleteModels: mock(() => []),
       getFreshModelDetails: mock(async () => null),
-      validateModelSelection: mock(() => Promise.resolve({ valid: true })),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
       supportsTools: mock(() => Promise.resolve(false)),
       isMultimodalCapable: mock(() => Promise.resolve<boolean | null>(null)),
       refreshCache: mock(() => Promise.resolve()),
-      getCacheStatus: mock(() => ({
-        lastUpdatedAt: new Date(),
-        modelCount: 0,
-        isExpired: false,
-      })),
     };
 
     mockReply = mock(() => Promise.resolve());
@@ -1617,17 +1611,18 @@ describe("createMessageCreateHandler", () => {
   });
 
   test.each([
-    ["parent", false],
-    ["channel-123", false],
-    ["parent", true],
+    ["parent", "parent", false],
+    ["channel-123", "parent", false],
+    ["parent", "channel-123", false],
+    ["parent", "other", true],
   ] as const)(
-    "スレッドは %s の許可で応答し親 ID を渡す (mention: %p)",
-    async (allowed, mention) => {
+    "スレッドは %s の許可で応答し親 ID を渡す (auto: %s, mention: %p)",
+    async (allowed, autoReplyChannel, mention) => {
       const settings = await mockSettingsService.getGuildSettings("guild-123");
       mockSettingsService.getGuildSettings = mock(async () => ({
         ...settings,
         allowedChannels: [allowed],
-        autoReplyChannels: ["parent"],
+        autoReplyChannels: [autoReplyChannel],
       }));
       Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
       mockMessage.mentions.has.mockReturnValue(mention);

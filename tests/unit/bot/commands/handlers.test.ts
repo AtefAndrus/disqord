@@ -233,21 +233,21 @@ describe("/model", () => {
     expect(repliedText(c.followUp)).toContain("## [モデル変更](https://openrouter.ai/model-1)");
   });
 
-  test.each(["missing", "offline"] as const)(
+  test.each(["missing", "empty", "offline"] as const)(
     "distinguishes a %s fresh model list from stale metadata",
     async (condition) => {
       const client = createMockLLMClient();
       const models = new ModelService(client);
-      await models.getAllModels();
+      const [cachedModel] = await models.getAllModels();
       client.listModelsWithPricing = mock(async () => {
         if (condition === "offline") throw new Error("network failed");
-        return [];
+        return condition === "empty" ? [] : [{ ...cachedModel, id: "another-model" }];
       });
       const settings = createMockSettingsService();
       const c = command("model-1");
       await createCommandHandlers(settings, models).model(c.interaction);
       expect(repliedText(c.editReply)).toContain(
-        condition === "offline" ? "モデル一覧を取得できませんでした" : "は見つかりませんでした",
+        condition === "missing" ? "は見つかりませんでした" : "モデル一覧を取得できませんでした",
       );
       expect(settings.setGuildModel).not.toHaveBeenCalled();
       expect(c.followUp).not.toHaveBeenCalled();

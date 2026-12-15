@@ -76,9 +76,17 @@ function connectionPath(target: ConnectionTarget): string {
   return target.scope === "user" ? "`/account`" : "`/config` の「管理」ページ";
 }
 
-function outcomeText(outcome: ConnectionOutcome, target: ConnectionTarget): string {
-  if (outcome === "connected")
-    return `**状態**: 接続済み\n-# 接続し直す前のキーは、不要なら OpenRouter の ${KEYS_LINK} から削除してください。\n-# 接続の状態は ${connectionPath(target)} を開き直すと確認できます。`;
+function outcomeText(
+  outcome: ConnectionOutcome,
+  target: ConnectionTarget,
+  replacing = false,
+): string {
+  if (outcome === "connected") {
+    const cleanup = replacing
+      ? `\n-# 接続し直す前のキーは、不要なら OpenRouter の ${KEYS_LINK} から削除してください。`
+      : "";
+    return `**状態**: 接続済み${cleanup}\n-# 接続の状態は ${connectionPath(target)} を開き直すと確認できます。`;
+  }
   if (outcome === "not_saved")
     return `**状態**: Bot は新しい接続を保存しませんでした。\n-# OpenRouter で作られたキーは、承認したアカウントの ${KEYS_LINK} から削除できます。\n-# 使ったコードは再利用できません。${connectionPath(target)} から接続をやり直してください。`;
   return `**状態**: 接続できませんでした。\n-# ${connectionPath(target)} からやり直してください。`;
@@ -97,10 +105,9 @@ export function createConnectHandler(
           ? { scope, guildId: interaction.guildId }
           : undefined;
     const notice = async (text: string, failed = false): Promise<void> => {
-      const container = (failed ? buildErrorContainer : buildSuccessNoticeContainer)(
-        `### OpenRouter 接続\n${text}`,
-        failed ? "接続エラー" : undefined,
-      );
+      const container = failed
+        ? buildErrorContainer(text, "OpenRouter 接続エラー")
+        : buildSuccessNoticeContainer(`### OpenRouter 接続\n${text}`);
       if (interaction.deferred || interaction.replied)
         await interaction.editReply(toNoticeEditPayload(container));
       else await interaction.reply(toNoticePayload(container, true));
@@ -143,6 +150,7 @@ export function createConnectHandler(
 
       if (interaction.isModalSubmit() && action === "code" && value) {
         await defer();
+        const replacing = apiKeys.getConnection(target).revision !== null;
         const result = await apiKeys.completeConnection(
           interaction.user.id,
           target,
@@ -150,7 +158,9 @@ export function createConnectHandler(
           value,
         );
         await notice(
-          result === "processing" ? "**状態**: 処理中です。" : outcomeText(result, target),
+          result === "processing"
+            ? "**状態**: 処理中です。"
+            : outcomeText(result, target, replacing),
         );
         return;
       }
@@ -220,7 +230,8 @@ export function createConnectHandler(
         target,
         {
           authorize: freshAuthorization,
-          report: (outcome) => notice(outcomeText(outcome, target), outcome !== "connected"),
+          report: (outcome) =>
+            notice(outcomeText(outcome, target, revision !== null), outcome !== "connected"),
         },
         revision,
       );
@@ -236,7 +247,11 @@ export function createConnectHandler(
         target.scope === "user"
           ? "-# ・自分の接続は、この Bot が参加しているすべてのサーバーで使われます。"
           : `-# ・自動応答の取捨選択を使うには、OpenRouter の workspace で ${REPLY_GATE_MODEL} を許可してください。`,
-        `-# ・古いキーは OpenRouter に残ります。不要なら ${KEYS_LINK} から削除してください。`,
+        ...(revision === null
+          ? []
+          : [
+              `-# ・古いキーは OpenRouter に残ります。不要なら ${KEYS_LINK} から削除してください。`,
+            ]),
       ].join("\n");
       const container = buildSuccessNoticeContainer(text);
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(

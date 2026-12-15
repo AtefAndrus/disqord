@@ -2,17 +2,6 @@ import type { ILLMClient } from "../llm/openrouter";
 import type { OpenRouterModel } from "../types";
 import { logger } from "../utils/logger";
 
-export interface ModelValidationResult {
-  valid: boolean;
-  error?: "MODEL_NOT_FOUND" | "MODEL_NOT_FREE";
-}
-
-export interface CacheStatus {
-  lastUpdatedAt: Date | null;
-  modelCount: number;
-  isExpired: boolean;
-}
-
 export interface ModelDetails {
   id: string;
   name: string;
@@ -40,13 +29,11 @@ export interface IModelService {
   isModelAvailable(modelId: string): Promise<boolean>;
   isFreeModel(modelId: string): Promise<boolean>;
   isFreeModelWithFreshData(modelId: string): Promise<boolean | null>;
-  validateModelSelection(modelId: string, freeModelsOnly: boolean): Promise<ModelValidationResult>;
   getModelName(modelId: string): Promise<string | null>;
   getModelDetails(modelId: string): Promise<ModelDetails | null>;
   supportsTools(modelId: string): Promise<boolean>;
   isMultimodalCapable(modelId: string, kind: Modality): Promise<boolean | null>;
   refreshCache(): Promise<void>;
-  getCacheStatus(): CacheStatus;
 }
 
 interface CacheEntry<T> {
@@ -101,9 +88,8 @@ export class ModelService implements IModelService {
     const models = await (strict
       ? this.llmClient.listModelsWithPricing({ throwOnFailure: true })
       : this.llmClient.listModelsWithPricing());
-    if (models.length === 0 && !strict) {
-      // OpenRouter client は一時的な Models API 失敗を空配列として返す。
-      // 正常取得済み cache を空一覧で上書きせず、期限切れでも stale data を fallback に使う。
+    if (models.length === 0) {
+      if (strict) throw new Error("Models API returned an empty list");
       return this.modelsCache?.data ?? [];
     }
     if (version > this.cachedVersion) {
@@ -133,25 +119,6 @@ export class ModelService implements IModelService {
     if (!this.modelsCache || this.modelsCache.expiresAt <= this.now()) return null;
     const model = this.modelsCache.data.find((entry) => entry.id === modelId);
     return model ? isFree(model) : null;
-  }
-
-  async validateModelSelection(
-    modelId: string,
-    freeModelsOnly: boolean,
-  ): Promise<ModelValidationResult> {
-    const isAvailable = await this.isModelAvailable(modelId);
-    if (!isAvailable) {
-      return { valid: false, error: "MODEL_NOT_FOUND" };
-    }
-
-    if (freeModelsOnly) {
-      const isFree = await this.isFreeModel(modelId);
-      if (!isFree) {
-        return { valid: false, error: "MODEL_NOT_FREE" };
-      }
-    }
-
-    return { valid: true };
   }
 
   async getModelName(modelId: string): Promise<string | null> {
@@ -206,23 +173,5 @@ export class ModelService implements IModelService {
 
   async refreshCache(): Promise<void> {
     await this.getAllModels({ noCache: true });
-  }
-
-  getCacheStatus(): CacheStatus {
-    if (!this.modelsCache) {
-      return {
-        lastUpdatedAt: null,
-        modelCount: 0,
-        isExpired: true,
-      };
-    }
-
-    const now = this.now();
-    const lastUpdatedAt = new Date(this.modelsCache.expiresAt - CACHE_TTL_MS);
-    return {
-      lastUpdatedAt,
-      modelCount: this.modelsCache.data.length,
-      isExpired: this.modelsCache.expiresAt <= now,
-    };
   }
 }

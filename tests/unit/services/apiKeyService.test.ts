@@ -28,7 +28,7 @@ describe("ApiKeyService", () => {
   const originalFetch = globalThis.fetch;
   const user: ConnectionTarget = { scope: "user", userId: "u" };
   const guild: ConnectionTarget = { scope: "guild", guildId: "g" };
-  function save(ownerId: string, scope: "user" | "guild", value: string): void {
+  function save(ownerId: string, scope: "user" | "guild", value: string): string {
     const encrypted = crypto.encrypt(value, `${scope}:${ownerId}`);
     repo.upsert({
       ownerId,
@@ -37,6 +37,7 @@ describe("ApiKeyService", () => {
       iv: encrypted.iv,
       authTag: encrypted.authTag,
     });
+    return encrypted.iv;
   }
   function mockExchange(): ReturnType<typeof mock> {
     const fetch = mock(
@@ -99,13 +100,10 @@ describe("ApiKeyService", () => {
   });
   test("unreadable user and guild rows never fall back; disconnect still removes the row", () => {
     save("g", "guild", "guild-fixture");
-    save("u", "user", "user-fixture");
+    const revision = save("u", "user", "user-fixture");
     db.run("UPDATE api_keys SET auth_tag = 'invalid' WHERE scope = 'user'");
     expect(() => service.resolveForMention("u", "g")).toThrow(ApiKeyUnreadableError);
-    expect(service.getConnection(user)).toMatchObject({
-      status: "unreadable",
-      revision: repo.find("u", "user")?.iv,
-    });
+    expect(service.getConnection(user)).toEqual({ status: "unreadable", revision });
     expect(service.disconnect(user)).toEqual({ removed: true, keyHash: null });
     db.run("UPDATE api_keys SET auth_tag = 'invalid' WHERE scope = 'guild'");
     expect(() => service.resolveForGuild("g")).toThrow(ApiKeyUnreadableError);
@@ -187,8 +185,7 @@ describe("ApiKeyService", () => {
     expect(service.resolveForMention("u", "g")?.key).toBe("connected-fixture");
   });
   test("key verification failure consumes the request and keeps the previous connection", async () => {
-    save("u", "user", "old-key");
-    const revision = service.getConnection(user).revision;
+    const revision = save("u", "user", "old-key");
     const { requestId } = service.startConnection("u", user, hooks(), revision);
     const fetch = mock(async (input: unknown) =>
       String(input).endsWith("/auth/keys")

@@ -243,7 +243,30 @@ describe("OpenRouter connection controls", () => {
       "request",
     );
     expect(output(modal.editReply)).toContain("接続済み");
+    expect(output(modal.editReply)).not.toContain("接続し直す前のキー");
   });
+
+  test("paste success shows the old key guidance when replacing a connection", async () => {
+    const h = harness("connect:code:user:request", { modal: true });
+    connected(h.keys);
+    await h.run();
+    expect(output(h.editReply)).toContain("接続し直す前のキー");
+  });
+
+  test.each([false, true])(
+    "callback success uses old key guidance only when replacing = %s",
+    async (replacing) => {
+      const h = harness(`connect:start:user:${replacing ? "iv" : "none"}`);
+      if (replacing) connected(h.keys);
+      await h.run();
+      const hooks = (h.keys.startConnection as ReturnType<typeof mock>).mock
+        .calls[0][2] as ConnectionHooks;
+      h.editReply.mockClear();
+      await hooks.report("connected");
+      expect(output(h.editReply)).toContain("接続済み");
+      expect(output(h.editReply).includes("接続し直す前のキー")).toBe(replacing);
+    },
+  );
 
   test.each([false, true])(
     "paste gives suitable guidance when code was consumed = %s",
@@ -256,6 +279,8 @@ describe("OpenRouter connection controls", () => {
       await h.run();
       const text = output(h.editReply);
       expect(text).toContain("/account");
+      expect(text).toContain("OpenRouter 接続エラー");
+      expect(text).not.toContain("### OpenRouter 接続");
       if (consumed) {
         expect(text).toContain("Bot は新しい接続を保存しませんでした");
         expect(text).toContain("使ったコードは再利用できません");
