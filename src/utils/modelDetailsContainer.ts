@@ -1,6 +1,7 @@
 import { ContainerBuilder } from "discord.js";
 import type { ModelDetails } from "../services/modelService";
 import { EmbedColors } from "../types/embed";
+import { buildSuccessNoticeContainer } from "./chatContainerBuilder";
 import { formatContextLength, formatModalities, formatPrice } from "./modelDetailsFormatter";
 
 const OPENROUTER_MODEL_BASE_URL = "https://openrouter.ai/";
@@ -20,7 +21,19 @@ export interface ModelDetailsContainerOptions {
   description: string;
 }
 
-/** `/model current` と `/model set` が共有するモデル詳細表示。 */
+export function buildCurrentModelContainer(
+  modelId: string,
+  details: ModelDetails | null,
+): ContainerBuilder {
+  const description = `現在のモデルは \`${modelId}\` です。\n[OpenRouter のモデル一覧](https://openrouter.ai/models)`;
+  return details
+    ? buildModelDetailsContainer(details, { title: "現在のモデル", description })
+    : buildSuccessNoticeContainer(
+        `${description}\n[モデルの詳細](${getOpenRouterModelUrl(modelId)})`,
+        "現在のモデル",
+      );
+}
+
 export function buildModelDetailsContainer(
   details: ModelDetails,
   options: ModelDetailsContainerOptions,

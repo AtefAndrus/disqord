@@ -17,6 +17,7 @@ import { describeSearchBilling } from "../../../../src/llm/tools/webSearch";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
+import { settingsPermissionDeniedMessage } from "../../../../src/services/settingsAuthorization";
 import { SettingsService } from "../../../../src/services/settingsService";
 import {
   buildConfigPanel,
@@ -24,7 +25,7 @@ import {
   type ConfigSwitch,
   configCustomId,
 } from "../../../../src/utils/configPanel";
-import { createMockLLMClient } from "../../../helpers/mockFactories";
+import { createMockApiKeyService } from "../../../helpers/mockFactories";
 
 function interaction(
   customId: string,
@@ -33,6 +34,13 @@ function interaction(
   manage = true,
   roles: string[] = [],
 ) {
+  const memberPermissions = new PermissionsBitField(
+    manage ? [PermissionFlagsBits.ManageGuild] : [],
+  );
+  const fetchMember = mock(async () => ({
+    permissions: memberPermissions,
+    roles: { cache: new Map(roles.map((id) => [id, {}])) },
+  }));
   const fixture = {
     customId,
     guildId: "guild",
@@ -41,12 +49,15 @@ function interaction(
     values,
     roles: new Map<string, { managed: boolean }>(),
     member: { roles },
-    memberPermissions: new PermissionsBitField(manage ? [PermissionFlagsBits.ManageGuild] : []),
+    memberPermissions,
+    client: { guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) } },
+    fetchMember,
     isAutocomplete: () => false,
     isButton: () => kind === "button",
     isStringSelectMenu: () => kind === "string",
     isChannelSelectMenu: () => kind === "channel",
     isRoleSelectMenu: () => kind === "role",
+    isModalSubmit: () => false,
     isChatInputCommand: () => false,
     replied: false,
     deferred: false,
@@ -72,7 +83,6 @@ describe("config panel interactions", () => {
   let service: SettingsService;
   let model: IModelService;
   let handler: (value: Interaction) => Promise<void>;
-  const llm = createMockLLMClient();
   beforeEach(() => {
     db = new Database(":memory:");
     applyMigrations(db);
@@ -80,13 +90,11 @@ describe("config panel interactions", () => {
     model = {
       isFreeModel: mock(async () => true),
       refreshCache: mock(async () => {}),
-      getCacheStatus: () => ({ lastUpdatedAt: null, modelCount: 0 }),
     } as unknown as IModelService;
     handler = createInteractionCreateHandler(
       {} as CommandHandlers,
       service,
       model,
-      llm,
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       {} as ICronService,
@@ -170,7 +178,6 @@ describe("config panel interactions", () => {
       {} as CommandHandlers,
       service,
       model,
-      llm,
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "native",
       {} as ICronService,
@@ -444,7 +451,54 @@ describe("config panel interactions", () => {
     await handler(next as unknown as Interaction);
     expect(next.update).toHaveBeenCalledTimes(1);
     expect((await service.getGuildSettings("guild")).settingsVersion).toBe(0);
-    expect(llm.getCredits).not.toHaveBeenCalled();
+  });
+  test.each(["connected", "unreadable"] as const)(
+    "public admin page renders the %s connection controls",
+    async (status) => {
+      const keys = createMockApiKeyService();
+      keys.getConnection = mock(() =>
+        status === "connected"
+          ? { status, revision: "iv", keyHash: "key-hash" }
+          : { status, revision: "iv" },
+      );
+      handler = createInteractionCreateHandler(
+        {} as CommandHandlers,
+        service,
+        model,
+        {} as IChatService,
+        "perplexity",
+        {} as ICronService,
+        undefined,
+        keys,
+      );
+      const page = interaction("cfg:page", "string", ["admin"], false);
+      await handler(page as unknown as Interaction);
+      const payload = page.update.mock.calls[0][0];
+      expect(flags(payload)).toBe(MessageFlags.IsComponentsV2);
+      const serialized = JSON.stringify(payload);
+      expect(serialized).toContain("connect:start:guild:iv");
+      expect(serialized).toContain("connect:remove:guild:iv");
+      expect(serialized.includes("残額を見る")).toBe(status === "connected");
+      expect(serialized).not.toContain("**残額**");
+      expect(serialized).not.toContain("key-hash");
+      expect(keys.resolveForGuild).not.toHaveBeenCalled();
+    },
+  );
+  test("free-only is refused when the actor loses guild permissions while the model check is pending", async () => {
+    const press = interaction("cfg:response:set:free_only:on");
+    model.isFreeModel = mock(async () => {
+      press.fetchMember.mockResolvedValueOnce({
+        permissions: new PermissionsBitField(),
+        roles: { cache: new Map() },
+      });
+      return true;
+    });
+    await handler(press as unknown as Interaction);
+    const settings = await service.getGuildSettings("guild");
+    const notice = press.followUp.mock.calls[0][0];
+    expect(settings.freeModelsOnly).toBe(false);
+    expect(flags(notice) & MessageFlags.Ephemeral).toBeTruthy();
+    expect(JSON.stringify(notice)).toContain(settingsPermissionDeniedMessage(settings));
   });
   test("free model validation defers before network and reports a conflict privately", async () => {
     const press = interaction("cfg:response:set:free_only:on");

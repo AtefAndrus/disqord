@@ -230,6 +230,8 @@ function markdownToHtml(input: string, opts: { headings?: boolean } = {}): strin
     "<discord-italic>$1</discord-italic>",
   );
 
+  text = text.replace(/^-# +([^\n]+)$/gm, '<span class="dq-subtext">$1</span>');
+
   // 8. 行頭 "- " 箇条書き → 中黒、改行
   text = text.replace(/(^|\n)- /g, "$1• ");
   text = text.replace(/\n/g, "<br>");

@@ -21,7 +21,10 @@ function flattenCommand(cmd: RESTPostAPIChatInputApplicationCommandsJSONBody): C
   );
 
   if (!hasSubcommands) {
-    rows.push({ command: `/${cmd.name}`, description: cmd.description });
+    rows.push({
+      command: `/${cmd.name}${formatOptionHints(options)}`,
+      description: cmd.description,
+    });
     return rows;
   }
 

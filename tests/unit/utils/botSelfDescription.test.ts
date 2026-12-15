@@ -81,7 +81,7 @@ describe("buildBotSelfDescription", () => {
     );
 
     expect(description).toContain("- /help — DisQordの使い方を表示");
-    expect(description).toContain("- /model set ");
+    expect(description).toContain("- /model [model]");
     expect(description).not.toContain("LLM 入力を見る");
     expect(description).toContain("ここに無いことは分からないと答え、/help を案内する");
   });

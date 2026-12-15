@@ -25,7 +25,7 @@ import type {
   ReplyGeneration,
 } from "../../../../src/db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError, RateLimitError } from "../../../../src/errors";
-import type { IToolLoopUpdater, ToolLoopResult } from "../../../../src/llm/toolLoop";
+import type { IToolLoopUpdater, ToolLoopOutcome } from "../../../../src/llm/toolLoop";
 import type {
   ChatRequestContext,
   ChatUserInput,
@@ -181,7 +181,7 @@ type ChatResponseFn = (
   requestId: string,
   updater: IToolLoopUpdater,
   ctx: ChatRequestContext,
-) => Promise<ToolLoopResult & { generations: ReplyGeneration[] }>;
+) => Promise<ToolLoopOutcome & { generations: ReplyGeneration[] }>;
 
 /**
  * chatService.generateChatResponse() のフェイク実装。runToolLoop() 自体は経由せず、
@@ -394,17 +394,13 @@ describe("createMessageCreateHandler", () => {
       isModelAvailable: mock(() => Promise.resolve(true)),
       isFreeModel: mock(() => Promise.resolve(true)),
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
-      validateModelSelection: mock(() => Promise.resolve({ valid: true })),
+      getAutocompleteModels: mock(() => []),
+      getFreshModelDetails: mock(async () => null),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
       supportsTools: mock(() => Promise.resolve(false)),
       isMultimodalCapable: mock(() => Promise.resolve<boolean | null>(null)),
       refreshCache: mock(() => Promise.resolve()),
-      getCacheStatus: mock(() => ({
-        lastUpdatedAt: new Date(),
-        modelCount: 0,
-        isExpired: false,
-      })),
     };
 
     mockReply = mock(() => Promise.resolve());
@@ -558,7 +554,7 @@ describe("createMessageCreateHandler", () => {
     expect(mockReply).toHaveBeenCalledTimes(kind === "direct" ? 1 : 0);
     if (kind === "direct")
       expect(extractTextContents(toContainerJSON(lastCallArg(mockReply))).join("\n")).toContain(
-        "/connect user",
+        "/account",
       );
   });
 
@@ -1629,17 +1625,18 @@ describe("createMessageCreateHandler", () => {
   });
 
   test.each([
-    ["parent", false],
-    ["channel-123", false],
-    ["parent", true],
+    ["parent", "parent", false],
+    ["channel-123", "parent", false],
+    ["parent", "channel-123", false],
+    ["parent", "other", true],
   ] as const)(
-    "スレッドは %s の許可で応答し親 ID を渡す (mention: %p)",
-    async (allowed, mention) => {
+    "スレッドは %s の許可で応答し親 ID を渡す (auto: %s, mention: %p)",
+    async (allowed, autoReplyChannel, mention) => {
       const settings = await mockSettingsService.getGuildSettings("guild-123");
       mockSettingsService.getGuildSettings = mock(async () => ({
         ...settings,
         allowedChannels: [allowed],
-        autoReplyChannels: ["parent"],
+        autoReplyChannels: [autoReplyChannel],
       }));
       Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
       mockMessage.mentions.has.mockReturnValue(mention);
@@ -2375,7 +2372,7 @@ describe("createMessageCreateHandler", () => {
     let stageText: string | undefined;
     let fixedPageEditCount = 0;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
-      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopResult> => {
+      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopOutcome> => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent(raw);
         fixedPage = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit)));
@@ -2418,7 +2415,7 @@ describe("createMessageCreateHandler", () => {
     let streaming: string | undefined;
     let stagedText: string | undefined;
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
-      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopResult> => {
+      async (_guild, _input, _id, updater: IToolLoopUpdater): Promise<ToolLoopOutcome> => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent(raw);
         streaming = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join(
@@ -2461,7 +2458,7 @@ describe("createMessageCreateHandler", () => {
         _input: ChatUserInput,
         _id,
         updater: IToolLoopUpdater,
-      ): Promise<ToolLoopResult> => {
+      ): Promise<ToolLoopOutcome> => {
         setSystemTime(Date.now() + 2100);
         await updater.stageContent("Great :okay");
         partial = extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n");

@@ -9,7 +9,76 @@ import {
   RoleSelectMenuBuilder,
   StringSelectMenuBuilder,
 } from "discord.js";
+import type { ConnectionStatus, ConnectionTarget } from "../services/apiKeyService";
 import type { GuildSettings } from "../types";
+
+const USER_PAYER_DESCRIPTION =
+  "Bot への直接のメンションと、Bot の発言への通知付きの返信（ロールへのメンションを添えていても）には、自分の接続が使われます。";
+
+function addConnectionSection(
+  container: ContainerBuilder,
+  scope: ConnectionTarget["scope"],
+  connection?: ConnectionStatus,
+  balance?: string,
+): void {
+  const title =
+    scope === "user" ? "自分の OpenRouter アカウント" : "サーバーの OpenRouter アカウント";
+  const status = connection?.status;
+  const state = !connection
+    ? "この Bot では使えません"
+    : status === "unreadable"
+      ? "キーを読み取れません（接続し直してください）"
+      : status === "connected"
+        ? "接続済み"
+        : "未接続";
+  const lines = [`### ${title}`, `**状態**: ${state}`];
+  if (scope === "user" && connection && connection.status !== "disconnected") {
+    lines.push(`**残額**: ${balance ?? "取得できません"}`);
+    if (connection.status === "connected") {
+      lines.push(
+        `[キー設定](https://openrouter.ai/keys/${connection.keyHash}) ・ [利用ログ](https://openrouter.ai/logs?api_key_hash=${connection.keyHash})`,
+      );
+    }
+    lines.push(
+      `-# ${USER_PAYER_DESCRIPTION}サーバーで設定されたモデルで、自分のクレジットから支払われます。ロールだけへのメンション、自動応答、定期実行には使われません。`,
+    );
+  }
+  container.addTextDisplayComponents((text) => text.setContent(lines.join("\n")));
+  if (!connection) return;
+  const revision = connection.revision ?? "none";
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`connect:start:${scope}:${revision}`)
+      .setLabel(status === "disconnected" ? "接続する" : "接続し直す")
+      .setStyle(ButtonStyle.Primary),
+  );
+  if (status !== "disconnected") {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`connect:remove:${scope}:${revision}`)
+        .setLabel("接続を解除する")
+        .setStyle(ButtonStyle.Danger),
+    );
+    if (scope === "guild" && status === "connected") {
+      row.addComponents(
+        new ButtonBuilder()
+          .setCustomId("connect:balance:guild")
+          .setLabel("残額を見る")
+          .setStyle(ButtonStyle.Secondary),
+      );
+    }
+  }
+  container.addActionRowComponents(row);
+}
+
+export function buildAccountPanel(
+  connection?: ConnectionStatus,
+  balance?: string,
+): ContainerBuilder {
+  const container = new ContainerBuilder();
+  addConnectionSection(container, "user", connection, balance);
+  return container;
+}
 
 export const CONFIG_PAGES = {
   response: "応答",
@@ -187,6 +256,7 @@ export interface IConfigPanelOptions {
   autoPage?: number;
   allowedPage?: number;
   channel?: (id: string) => { name: string; parentId: string | null } | undefined;
+  guildConnection?: ConnectionStatus;
 }
 
 export function buildConfigPanel(
@@ -389,6 +459,7 @@ export function buildConfigPanel(
           .setDisabled(settings.adminRoleId === null),
       ),
     );
+    addConnectionSection(container, "guild", options.guildConnection);
   }
   return {
     components: [container],

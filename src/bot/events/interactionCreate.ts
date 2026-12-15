@@ -5,10 +5,8 @@ import type {
   ContainerBuilder,
   Interaction,
 } from "discord.js";
-import packageJson from "../../../package.json";
 import type { IConversationBoundaryRepository } from "../../db/repositories/conversationBoundary";
 import { isSettingsRejection } from "../../errors";
-import type { ILLMClient } from "../../llm/openrouter";
 import type { WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IChatService } from "../../services/chatService";
@@ -18,12 +16,11 @@ import type { ISettingsService } from "../../services/settingsService";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
-  formatAutoReplyChannelList,
+  toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
-import { buildStatusMessage } from "../../utils/statusMessage";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import {
@@ -32,7 +29,7 @@ import {
   removeConversationBoundary,
 } from "../commands/newtopic";
 import { handleConfigPanelInteraction } from "./configPanelHandler";
-import { createConnectHandler, guildBalanceText } from "./connectHandler";
+import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
 
@@ -50,11 +47,9 @@ function settingsErrorContainer(error: unknown): ContainerBuilder | undefined {
 
 export interface CommandHandlers {
   help: (interaction: ChatInputCommandInteraction) => Promise<void>;
-  modelCurrent: (interaction: ChatInputCommandInteraction) => Promise<void>;
-  modelSet: (interaction: ChatInputCommandInteraction) => Promise<void>;
-  modelList: (interaction: ChatInputCommandInteraction) => Promise<void>;
-  modelRefresh: (interaction: ChatInputCommandInteraction) => Promise<void>;
+  model: (interaction: ChatInputCommandInteraction) => Promise<void>;
   status: (interaction: ChatInputCommandInteraction) => Promise<void>;
+  stats?: (interaction: ChatInputCommandInteraction) => Promise<void>;
   config: (interaction: ChatInputCommandInteraction) => Promise<void>;
   releaseNote: (interaction: ChatInputCommandInteraction) => Promise<void>;
   releaseNoteAutocomplete: (interaction: AutocompleteInteraction) => Promise<void>;
@@ -64,7 +59,6 @@ export function createInteractionCreateHandler(
   handlers: CommandHandlers,
   settingsService: ISettingsService,
   modelService: IModelService,
-  llmClient: ILLMClient,
   chatService: IChatService,
   webSearchEngine: WebSearchEngine,
   cronService: ICronService,
@@ -72,15 +66,13 @@ export function createInteractionCreateHandler(
   apiKeyService?: IApiKeyService,
   boundaries?: IConversationBoundaryRepository,
 ): (interaction: Interaction) => Promise<void> {
+  const handleConnect = createConnectHandler(apiKeyService, settingsService);
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
-      apiKeyService &&
-      ((interaction.isChatInputCommand() &&
-        ["connect", "disconnect"].includes(interaction.commandName)) ||
-        ((interaction.isButton() || interaction.isModalSubmit()) &&
-          interaction.customId.startsWith("connect:")))
+      (interaction.isButton() || interaction.isModalSubmit()) &&
+      interaction.customId.startsWith("connect:")
     ) {
-      await createConnectHandler(apiKeyService, settingsService)(interaction);
+      await handleConnect(interaction);
       return;
     }
     if (interaction.isAutocomplete()) {
@@ -104,6 +96,7 @@ export function createInteractionCreateHandler(
         settingsService,
         modelService,
         webSearchEngine,
+        apiKeyService,
       );
       return;
     }
@@ -138,16 +131,7 @@ export function createInteractionCreateHandler(
     }
 
     if (interaction.isButton()) {
-      await handleButtonInteraction(
-        interaction,
-        settingsService,
-        modelService,
-        llmClient,
-        chatService,
-        webSearchEngine,
-        cronService,
-        apiKeyService,
-      );
+      await handleButtonInteraction(interaction, chatService);
       return;
     }
 
@@ -183,28 +167,21 @@ export function createInteractionCreateHandler(
           await handlers.status(interaction);
           break;
 
+        case "stats":
+          await handlers.stats?.(interaction);
+          break;
+
         case "release-note":
           await handlers.releaseNote(interaction);
           break;
 
-        case "model": {
-          const subcommand = interaction.options.getSubcommand();
-          switch (subcommand) {
-            case "current":
-              await handlers.modelCurrent(interaction);
-              break;
-            case "set":
-              await handlers.modelSet(interaction);
-              break;
-            case "list":
-              await handlers.modelList(interaction);
-              break;
-            case "refresh":
-              await handlers.modelRefresh(interaction);
-              break;
-          }
+        case "model":
+          await handlers.model(interaction);
           break;
-        }
+
+        case "account":
+          await openAccountPanel(interaction, apiKeyService);
+          break;
 
         case "config":
           await handlers.config(interaction);
@@ -234,10 +211,20 @@ export function createInteractionCreateHandler(
         const settingsError = settingsErrorContainer(error);
         const container =
           settingsError ?? buildErrorContainer("コマンドの実行中にエラーが発生しました。");
+        if (
+          interaction.deferred &&
+          !interaction.replied &&
+          ["model", "account"].includes(interaction.commandName)
+        ) {
+          await interaction.editReply(toNoticeEditPayload(container));
+          return;
+        }
         await reply(
           toNoticePayload(
             container,
-            ["config", "cron", "newtopic"].includes(interaction.commandName),
+            ["account", "model", "config", "cron", "newtopic", "stats"].includes(
+              interaction.commandName,
+            ),
           ),
         );
       } catch (replyError) {
@@ -249,13 +236,7 @@ export function createInteractionCreateHandler(
 
 async function handleButtonInteraction(
   interaction: ButtonInteraction,
-  settingsService: ISettingsService,
-  modelService: IModelService,
-  llmClient: ILLMClient,
   chatService: IChatService,
-  webSearchEngine: WebSearchEngine,
-  cronService: ICronService,
-  apiKeyService?: IApiKeyService,
 ): Promise<void> {
   if (!interaction.guildId) {
     await interaction.reply(
@@ -299,58 +280,25 @@ async function handleButtonInteraction(
       );
       return;
     }
-    if (customId === "status_model_refresh") {
-      await interaction.deferUpdate();
-      await modelService.refreshCache();
-    } else if (customId === "status_auto_reply_list") {
-      // 自動応答チャンネル一覧は別メッセージで表示
-      const settings = await settingsService.getGuildSettings(interaction.guildId);
-      const channels = settings.autoReplyChannels;
-
-      if (channels.length === 0) {
-        await interaction.reply(
-          toNoticePayload(
-            buildSuccessNoticeContainer(
-              "自動応答チャンネルは設定されていません。",
-              "自動応答チャンネル一覧",
-            ),
-          ),
-        );
-      } else {
-        await interaction.reply(
-          toNoticePayload(
-            buildSuccessNoticeContainer(
-              formatAutoReplyChannelList(channels),
-              "自動応答チャンネル一覧",
-            ),
-          ),
-        );
-      }
-      return;
-    } else {
-      logger.warn("Unknown button customId", { customId });
+    const guidance =
+      customId === "status_model_refresh"
+        ? {
+            title: "モデルの確認と変更",
+            text: "モデルキャッシュ更新は廃止しました。現在のモデルは `/model` で確認できます。管理者は `/model` の model オプションで変更できます。",
+          }
+        : customId === "status_auto_reply_list"
+          ? {
+              title: "設定パネル",
+              text: "自動応答チャンネルは `/config` の「チャンネル」ページで確認できます。",
+            }
+          : null;
+    if (guidance) {
+      await interaction.reply(
+        toNoticePayload(buildSuccessNoticeContainer(guidance.text, guidance.title), true),
+      );
       return;
     }
-
-    // メッセージ再構築
-    const guildKeyBalance = apiKeyService
-      ? await guildBalanceText(apiKeyService, interaction.guildId)
-      : undefined;
-    const credits = guildKeyBalance === undefined ? await llmClient.getCredits() : { remaining: 0 };
-    const cacheStatus = modelService.getCacheStatus();
-    const updatedSettings = await settingsService.getGuildSettings(interaction.guildId);
-
-    const message = buildStatusMessage({
-      guildKeyBalance,
-      credits,
-      cacheStatus,
-      settings: updatedSettings,
-      webSearchEngine,
-      version: packageJson.version,
-      cronJobCount: cronService.countJobs(interaction.guildId),
-    });
-
-    await interaction.editReply(message);
+    logger.warn("Unknown button customId", { customId });
   } catch (error) {
     (isSettingsRejection(error) ? logger.warn : logger.error)("Button interaction failed", {
       error,

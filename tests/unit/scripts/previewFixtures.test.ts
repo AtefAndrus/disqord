@@ -96,8 +96,8 @@ describe("プレビュー fixture", () => {
     expect(JSON.stringify(component)).not.toContain("status_set:");
   });
 
-  test("/help と /model list の TextDisplay は4,000文字以内で描画される", () => {
-    for (const id of ["help", "model-list"]) {
+  test("/help と /model の TextDisplay は4,000文字以内で描画される", () => {
+    for (const id of ["help", "model-current"]) {
       const fixture = findFixture(id);
       const text = textsOf(fixture, 0)[0];
       expect(text?.length).toBeLessThanOrEqual(4000);
@@ -127,9 +127,7 @@ describe("プレビュー fixture", () => {
     expect(errorMarkup).toContain('<discord-header level="2">');
     expect(errorMarkup).toContain("エラー</discord-header>");
     expect(errorMarkup).toContain("OpenRouter API がタイムアウトしました。");
-    expect(successMarkup).toContain(
-      '<discord-header level="2">自動応答チャンネル一覧</discord-header>',
-    );
-    expect(successMarkup).toContain("<discord-bold>自動応答チャンネル:</discord-bold>");
+    expect(successMarkup).toContain('<discord-header level="2">設定パネル</discord-header>');
+    expect(successMarkup).toContain("「チャンネル」ページで確認できます");
   });
 });

@@ -1,19 +1,24 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
+  type AutocompleteInteraction,
   type ChatInputCommandInteraction,
   ComponentType,
   type ContainerBuilder,
+  InteractionContextType,
   MessageFlags,
   PermissionFlagsBits,
+  PermissionsBitField,
 } from "discord.js";
 import { configCommand } from "../../../../src/bot/commands/config";
-import { createCommandHandlers } from "../../../../src/bot/commands/handlers";
+import { createCommandHandlers, handleAutocomplete } from "../../../../src/bot/commands/handlers";
+import { modelCommand } from "../../../../src/bot/commands/model";
 import { GuildSettingsRepository } from "../../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../../src/db/schema";
-import { SettingsRuleError } from "../../../../src/errors";
+import { ApiKeyUnreadableError } from "../../../../src/errors";
 import { ModelService } from "../../../../src/services/modelService";
 import { SettingsService } from "../../../../src/services/settingsService";
+import type { OpenRouterModel } from "../../../../src/types";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -26,356 +31,349 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function createInteraction(model?: string): {
-  interaction: ChatInputCommandInteraction;
-  reply: ReturnType<typeof mock>;
-  deferReply: ReturnType<typeof mock>;
-  editReply: ReturnType<typeof mock>;
-} {
-  const reply = mock(() => Promise.resolve());
-  const deferReply = mock(() => Promise.resolve());
-  const editReply = mock(() => Promise.resolve());
+function command(model: string | null = null, roleId?: string, manager = true) {
+  const reply = mock(async (_data: unknown) => {});
+  const deferReply = mock(async (_data?: unknown) => {});
+  const editReply = mock(async (_data: unknown) => {});
+  const followUp = mock(async (_data: unknown) => {});
+  const member = {
+    permissions: new PermissionsBitField(manager ? PermissionFlagsBits.ManageGuild : 0n),
+    roles: { cache: new Map(roleId ? [[roleId, {}]] : []) },
+  };
+  const fetchMember = mock(async () => member);
+  const channel = { isThread: () => true, parentId: "parent-1" };
+  const fetchChannel = mock(async (_id: string) => channel);
   const interaction = {
     guildId: "guild-1",
+    channelId: "thread-1",
+    channel,
     user: { id: "actor-1" },
-    member: null,
-    memberPermissions: {
-      has: mock((permission: bigint) => permission === PermissionFlagsBits.ManageGuild),
+    member: roleId ? { roles: [roleId] } : null,
+    memberPermissions: member.permissions,
+    client: {
+      channels: { fetch: fetchChannel },
+      guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) },
     },
-    options: {
-      getString: mock(() => model),
-    },
+    options: { getString: mock(() => model) },
     reply,
     deferReply,
     editReply,
+    followUp,
   } as unknown as ChatInputCommandInteraction;
-  return { interaction, reply, deferReply, editReply };
+  return { interaction, reply, deferReply, editReply, followUp, fetchMember, fetchChannel, member };
 }
 
-function repliedText(reply: ReturnType<typeof mock>): string {
-  const payload = reply.mock.calls[0]?.[0] as
+function payload(call: ReturnType<typeof mock>) {
+  const result = call.mock.calls[0]?.[0] as
     | {
-        components?: ContainerBuilder[];
-        flags?: number;
-        allowedMentions?: { parse: [] };
-        embeds?: [];
+        components: ContainerBuilder[];
+        flags: number;
+        allowedMentions: { parse: [] };
       }
     | undefined;
-  const container = payload?.components?.[0];
-  if (!container || typeof payload.flags !== "number") {
-    throw new Error("Expected a Components V2 reply");
-  }
-  expect(payload.flags & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2);
-  expect(payload.allowedMentions).toEqual({ parse: [] });
-  if (payload.embeds) expect(payload.embeds).toEqual([]);
-  const text = container
-    .toJSON()
-    .components.find((component) => component.type === ComponentType.TextDisplay);
-  if (!text || text.type !== ComponentType.TextDisplay) throw new Error("Expected a TextDisplay");
-  return text.content;
+  if (!result) throw new Error("expected reply payload");
+  expect(result.flags & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2);
+  expect(result.allowedMentions).toEqual({ parse: [] });
+  return result;
 }
 
-describe("Components V2 command replies", () => {
-  test("/config has no subcommands or default permission and opens publicly", async () => {
-    expect(configCommand.toJSON().options).toEqual([]);
+function repliedText(call: ReturnType<typeof mock>): string {
+  return payload(call)
+    .components[0].toJSON()
+    .components.flatMap((component) =>
+      component.type === ComponentType.TextDisplay ? [component.content] : [],
+    )
+    .join("\n");
+}
+
+describe("public command replies", () => {
+  test("/config opens publicly in the guild with no permission requirement", async () => {
+    expect(configCommand.toJSON()).toMatchObject({
+      options: [],
+      contexts: [InteractionContextType.Guild],
+    });
     expect(configCommand.toJSON().default_member_permissions).toBeUndefined();
     const handlers = createCommandHandlers(
-      createMockLLMClient(),
       createMockSettingsService(),
       new ModelService(createMockLLMClient()),
-      "perplexity",
-      () => 0,
     );
-    const { interaction, reply } = createInteraction();
-    await handlers.config(interaction);
-    expect((reply.mock.calls[0][0] as { flags: number }).flags).toBe(MessageFlags.IsComponentsV2);
-    expect(JSON.stringify(reply.mock.calls[0][0])).toContain("cfg:page");
+    const c = command();
+    await handlers.config(c.interaction);
+    expect(payload(c.reply).flags).toBe(MessageFlags.IsComponentsV2);
+    expect(JSON.stringify(payload(c.reply))).toContain("cfg:page");
   });
-  test("/help と /model list は4,000文字以内のContainerで返信する", async () => {
-    const llmClient = createMockLLMClient();
+
+  test("/help lists slash commands with options and describes the app menu", async () => {
     const handlers = createCommandHandlers(
-      llmClient,
       createMockSettingsService(),
-      new ModelService(llmClient),
-      "perplexity",
-      () => 0,
+      new ModelService(createMockLLMClient()),
     );
-    const help = createInteraction();
-    const modelList = createInteraction();
-
-    await handlers.help(help.interaction);
-    await handlers.modelList(modelList.interaction);
-
-    const helpText = repliedText(help.reply);
-    const modelListText = repliedText(modelList.reply);
-    expect(helpText).toStartWith("## DisQord ヘルプ\n\n");
-    expect(modelListText).toStartWith("## モデル一覧\n\n");
-    expect(helpText.length).toBeLessThanOrEqual(4000);
-    expect(modelListText.length).toBeLessThanOrEqual(4000);
+    const c = command();
+    await handlers.help(c.interaction);
+    const text = repliedText(c.reply);
+    expect(text.length).toBeLessThanOrEqual(4000);
+    expect(text).toContain("/model [model]");
+    expect(text).toContain("/account");
+    expect(text).toContain("/release-note [version]");
+    expect(text).toContain("右クリック");
+    expect(text).not.toContain("/LLM 入力を見る");
+    expect(text).not.toContain("/connect");
   });
 
-  test("/status はrate-limit値を読まずV2フラグとembeds空配列で更新する", async () => {
-    const llmClient = createMockLLMClient();
-    const isRateLimited = spyOn(llmClient, "isRateLimited");
-    const handlers = createCommandHandlers(
-      llmClient,
-      createMockSettingsService(),
-      new ModelService(llmClient),
-      "perplexity",
-      (guildId) => (guildId === "guild-1" ? 4 : 0),
-    );
-    const status = createInteraction();
-
-    await handlers.status(status.interaction);
-
-    expect(isRateLimited).not.toHaveBeenCalled();
-    expect(status.deferReply).toHaveBeenCalledTimes(1);
-    expect(repliedText(status.editReply)).toContain("## ステータス");
-    expect(JSON.stringify(status.editReply.mock.calls[0]?.[0])).toContain(
-      "定期実行の登録数**\\n4 件",
-    );
-    const payload = status.editReply.mock.calls[0]?.[0] as { flags: number; embeds: [] };
-    expect(payload.flags & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2);
-    expect(payload.embeds).toEqual([]);
-  });
-  test("/status shows guild key balance without querying default credits", async () => {
-    const llmClient = createMockLLMClient();
-    const keys = createMockApiKeyService();
-    keys.getConnection = mock(() => ({ status: "connected" as const, keyHash: "guild-hash" }));
-    keys.resolveForGuild = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
-    const fetch = mock(async (_input: unknown, init?: RequestInit) => {
-      expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
-        "Bearer guild-fixture",
+  test.each(["guild", "default", "unreadable", "none"] as const)(
+    "/status reports %s billing and never fetches a balance",
+    async (source) => {
+      const keys = createMockApiKeyService();
+      keys.resolveForGuild = mock(() => {
+        if (source === "unreadable") throw new ApiKeyUnreadableError("guild");
+        return source === "none" ? null : { source, key: "private-key" };
+      });
+      const fetch = mock(async () => Response.json({ data: { limit_remaining: 12.5 } }));
+      globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+      const settings = createMockSettingsService();
+      settings.getGuildSettings = mock(async () =>
+        createMockGuildSettings({ autoReplyChannels: ["parent-1"] }),
       );
-      return Response.json({ data: { limit_remaining: 12.5 } });
-    });
-    globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
-    const handlers = createCommandHandlers(
-      llmClient,
-      createMockSettingsService(),
-      new ModelService(llmClient),
-      "perplexity",
-      () => 0,
-      undefined,
-      keys,
+      const handlers = createCommandHandlers(
+        settings,
+        new ModelService(createMockLLMClient()),
+        undefined,
+        keys,
+      );
+      const c = command();
+      await handlers.status(c.interaction);
+      const text = repliedText(c.reply);
+      expect(text).toContain(
+        {
+          guild: "サーバーの接続",
+          default: "Bot の既定のキー",
+          unreadable: "キーを読み取れません",
+          none: "なし（接続が必要）",
+        }[source],
+      );
+      expect(text).toContain(
+        source === "none" || source === "unreadable"
+          ? "自動応答（支払い先が無いため"
+          : "**このチャンネルでの応答**\n自動応答",
+      );
+      expect(text).not.toContain("残額");
+      expect(keys.resolveForGuild).toHaveBeenCalledWith("guild-1");
+      expect(c.fetchChannel).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test("/status uses the parent of an uncached thread to determine automatic replies", async () => {
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () =>
+      createMockGuildSettings({ allowedChannels: ["parent-1"], autoReplyChannels: ["parent-1"] }),
     );
-    const status = createInteraction();
-    await handlers.status(status.interaction);
-    const payload = JSON.stringify(status.editReply.mock.calls);
-    expect(payload).toContain("サーバーの OpenRouter キー");
-    expect(payload).toContain("キーの上限までの残額 $12.50");
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(keys.resolveForGuild).toHaveBeenCalledWith("guild-1");
-    expect(llmClient.getCredits).not.toHaveBeenCalled();
+    const c = command();
+    Object.assign(c.interaction, { channel: null });
+    c.fetchChannel.mockImplementationOnce(async () => {
+      expect(c.deferReply).toHaveBeenCalledWith();
+      return { isThread: () => true, parentId: "parent-1" };
+    });
+    await createCommandHandlers(settings, new ModelService(createMockLLMClient())).status(
+      c.interaction,
+    );
+    expect(c.fetchChannel).toHaveBeenCalledWith("thread-1");
+    expect(repliedText(c.editReply)).toContain("**このチャンネルでの応答**\n自動応答");
+    expect(payload(c.editReply).flags).toBe(MessageFlags.IsComponentsV2);
   });
 
-  test("/model refresh はV2フラグとembeds空配列で編集する", async () => {
-    const llmClient = createMockLLMClient();
-    const handlers = createCommandHandlers(
-      llmClient,
+  test("/status reports that channel information is unavailable if the thread fetch fails", async () => {
+    const c = command();
+    Object.assign(c.interaction, { channel: null });
+    c.fetchChannel.mockRejectedValueOnce(new Error("channel gone"));
+    await createCommandHandlers(
       createMockSettingsService(),
-      new ModelService(llmClient),
-      "perplexity",
-      () => 0,
-    );
-    const refresh = createInteraction();
-
-    await handlers.modelRefresh(refresh.interaction);
-
-    expect(repliedText(refresh.editReply)).toContain("モデルキャッシュを更新しました。");
-    const payload = refresh.editReply.mock.calls[0]?.[0] as { flags: number; embeds: [] };
-    expect(payload.flags & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2);
-    expect(payload.embeds).toEqual([]);
+      new ModelService(createMockLLMClient()),
+    ).status(c.interaction);
+    expect(repliedText(c.editReply)).toContain("このチャンネルの情報を取得できませんでした");
+    expect(repliedText(c.editReply)).not.toContain("このチャンネルでの応答");
   });
 });
 
-describe("model command handlers", () => {
-  test("currentとsetが同じモデル詳細フィールドとOpenRouter URLを表示する", async () => {
-    const llmClient = createMockLLMClient();
-    const settingsService = createMockSettingsService();
-    settingsService.getGuildSettings = mock(() =>
-      Promise.resolve(createMockGuildSettings({ guildId: "guild-1", defaultModel: "model-1" })),
-    );
-    const modelService = new ModelService(llmClient);
-    const handlers = createCommandHandlers(
-      llmClient,
-      settingsService,
-      modelService,
-      "perplexity",
-      () => 0,
-    );
-    const current = createInteraction();
-    const set = createInteraction("model-1");
-
-    await handlers.modelCurrent(current.interaction);
-    await handlers.modelSet(set.interaction);
-
-    const currentText = repliedText(current.editReply);
-    const setText = repliedText(set.reply);
-    const currentFields = currentText.slice(currentText.indexOf("**モデル名**"));
-    const setFields = setText.slice(setText.indexOf("**モデル名**"));
-    expect(currentFields).toBe(setFields);
-    expect(currentText).toContain("## [現在のモデル](https://openrouter.ai/model-1)");
-    expect(setText).toContain("## [モデル変更](https://openrouter.ai/model-1)");
-    const currentPayload = current.editReply.mock.calls[0]?.[0] as { flags: number; embeds: [] };
-    expect(currentPayload.flags & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2);
-    expect(currentPayload.embeds).toEqual([]);
-    expect(current.deferReply).toHaveBeenCalledTimes(1);
-    expect(current.reply).not.toHaveBeenCalled();
-    expect(settingsService.setGuildModel).toHaveBeenCalledWith(
-      "guild-1",
-      {
-        model: "model-1",
-        isFree: true,
-      },
-      "actor-1",
-    );
-  });
-
-  test("詳細取得不能でもcurrentのモデルページURLを表示する", async () => {
-    const llmClient = createMockLLMClient();
-    const settingsService = createMockSettingsService();
-    settingsService.getGuildSettings = mock(() =>
-      Promise.resolve(createMockGuildSettings({ defaultModel: "missing/model:free" })),
-    );
-    const modelService = new ModelService(llmClient);
-    const handlers = createCommandHandlers(
-      llmClient,
-      settingsService,
-      modelService,
-      "perplexity",
-      () => 0,
-    );
-    const current = createInteraction();
-
-    await handlers.modelCurrent(current.interaction);
-
-    expect(repliedText(current.editReply)).toContain(
-      "<https://openrouter.ai/missing/model%3Afree>",
-    );
-  });
-
-  test("Models APIが失敗してもcurrentは設定済みモデルとURLを表示する", async () => {
-    const llmClient = createMockLLMClient();
-    llmClient.listModelsWithPricing = mock(() => Promise.reject(new Error("unavailable")));
-    const settingsService = createMockSettingsService();
-    settingsService.getGuildSettings = mock(() =>
-      Promise.resolve(createMockGuildSettings({ defaultModel: "fallback/model" })),
-    );
-    const modelService = new ModelService(llmClient);
-    const handlers = createCommandHandlers(
-      llmClient,
-      settingsService,
-      modelService,
-      "perplexity",
-      () => 0,
-    );
-    const current = createInteraction();
-
-    await handlers.modelCurrent(current.interaction);
-
-    expect(repliedText(current.editReply)).toContain("<https://openrouter.ai/fallback/model>");
-  });
-});
-
-describe("model set の権限", () => {
-  function setup(adminRoleId: string | null): {
-    handlers: ReturnType<typeof createCommandHandlers>;
-    settingsService: ReturnType<typeof createMockSettingsService>;
-  } {
-    const llmClient = createMockLLMClient();
-    const settingsService = createMockSettingsService();
-    settingsService.getGuildSettings = mock(() =>
-      Promise.resolve(createMockGuildSettings({ guildId: "guild-1", adminRoleId })),
-    );
-    const handlers = createCommandHandlers(
-      llmClient,
-      settingsService,
-      new ModelService(llmClient),
-      "perplexity",
-      () => 0,
-    );
-    return { handlers, settingsService };
-  }
-
-  function withoutManageGuild(
-    created: ReturnType<typeof createInteraction>,
-    roleIds: string[],
-  ): ReturnType<typeof createInteraction> {
-    Object.assign(created.interaction, {
-      memberPermissions: { has: mock(() => false) },
-      member: { roles: roleIds },
+describe("/model", () => {
+  test("registers one optional autocomplete option, with model details visible to non-admins", async () => {
+    expect(modelCommand.toJSON()).toMatchObject({
+      contexts: [InteractionContextType.Guild],
+      options: [{ name: "model", autocomplete: true, required: false }],
     });
-    return created;
-  }
-
-  test("サーバーの管理権限も管理ロールも無い人は変更できず、本人だけに断りが返る", async () => {
-    const { handlers, settingsService } = setup("role-admin");
-    const { interaction, reply } = withoutManageGuild(createInteraction("model-1"), ["role-other"]);
-
-    await handlers.modelSet(interaction);
-
-    expect(settingsService.setGuildModel).not.toHaveBeenCalled();
-    const payload = reply.mock.calls[0]?.[0] as { flags: number };
-    expect(payload.flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
-    expect(repliedText(reply)).toContain("<@&role-admin>");
+    expect(modelCommand.toJSON().default_member_permissions).toBeUndefined();
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () =>
+      createMockGuildSettings({ defaultModel: "model-1" }),
+    );
+    const handlers = createCommandHandlers(settings, new ModelService(createMockLLMClient()));
+    const c = command(null, undefined, false);
+    await handlers.model(c.interaction);
+    expect(c.deferReply).toHaveBeenCalledWith();
+    const text = repliedText(c.editReply);
+    expect(text).toContain("https://openrouter.ai/models");
+    expect(text).toContain("## [現在のモデル](https://openrouter.ai/model-1)");
+    expect(text).toContain("**コンテキスト長**");
   });
 
-  test("管理ロールの持ち主はサーバーの管理権限が無くても変更できる", async () => {
-    const { handlers, settingsService } = setup("role-admin");
-    const { interaction } = withoutManageGuild(createInteraction("model-1"), ["role-admin"]);
+  test("falls back to the stored model and links if metadata is unavailable", async () => {
+    const client = createMockLLMClient();
+    client.listModelsWithPricing = mock(async () => {
+      throw new Error("offline");
+    });
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () =>
+      createMockGuildSettings({ defaultModel: "missing/model:free" }),
+    );
+    const handlers = createCommandHandlers(settings, new ModelService(client));
+    const c = command();
+    await handlers.model(c.interaction);
+    expect(repliedText(c.editReply)).toContain("https://openrouter.ai/missing/model%3Afree");
+    expect(repliedText(c.editReply)).toContain("https://openrouter.ai/models");
+  });
 
-    await handlers.modelSet(interaction);
+  test("rejects a non-manager privately without fetching a list", async () => {
+    const client = createMockLLMClient();
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () => createMockGuildSettings({ adminRoleId: "admin" }));
+    const handlers = createCommandHandlers(settings, new ModelService(client));
+    const c = command("model-1", "other", false);
+    await handlers.model(c.interaction);
+    expect(c.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(client.listModelsWithPricing).not.toHaveBeenCalled();
+    expect(repliedText(c.editReply)).toContain("<@&admin>");
+    expect(settings.setGuildModel).not.toHaveBeenCalled();
+    expect(c.followUp).not.toHaveBeenCalled();
+  });
 
-    expect(settingsService.setGuildModel).toHaveBeenCalledWith(
+  test("a current admin role can change the model and announces only success publicly", async () => {
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () => createMockGuildSettings({ adminRoleId: "admin" }));
+    const client = createMockLLMClient();
+    const handlers = createCommandHandlers(settings, new ModelService(client));
+    const c = command("model-1", "admin", false);
+    await handlers.model(c.interaction);
+    expect(c.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(client.listModelsWithPricing).toHaveBeenCalledWith({ throwOnFailure: true });
+    expect(settings.setGuildModel).toHaveBeenCalledWith(
       "guild-1",
       { model: "model-1", isFree: true },
       "actor-1",
+      {
+        permissions: c.member.permissions,
+        roleIds: ["admin"],
+      },
     );
+    expect(c.fetchMember).toHaveBeenCalledWith({ user: "actor-1", force: true, cache: false });
+    expect(repliedText(c.editReply)).toContain("変更しました");
+    expect(payload(c.followUp).flags).toBe(MessageFlags.IsComponentsV2);
+    expect(repliedText(c.followUp)).toContain("## [モデル変更](https://openrouter.ai/model-1)");
   });
-});
 
-describe("model set と無料モデル限定の競合", () => {
-  test("有料モデルの確認中に限定が ON になったら、モデルは保存されず規則違反になる", async () => {
-    const db = new Database(":memory:");
-    db.run("PRAGMA foreign_keys = ON");
-    applyMigrations(db);
-    const settingsService = new SettingsService(new GuildSettingsRepository(db, "free/model:free"));
-    let releaseCheck: (() => void) | undefined;
-    const modelService = {
-      validateModelSelection: mock(() => Promise.resolve({ valid: true })),
-      // Held so that free-only turns on after /model set has read the settings.
-      isFreeModel: mock(
-        () =>
-          new Promise<boolean>((resolve) => {
-            releaseCheck = () => resolve(false);
-          }),
-      ),
-      getModelDetails: mock(() => Promise.resolve(null)),
-    } as unknown as ModelService;
-    const handlers = createCommandHandlers(
-      createMockLLMClient(),
-      settingsService,
-      modelService,
-      "perplexity",
-      () => 0,
+  test.each(["missing", "empty", "offline"] as const)(
+    "distinguishes a %s fresh model list from stale metadata",
+    async (condition) => {
+      const client = createMockLLMClient();
+      const models = new ModelService(client);
+      const [cachedModel] = await models.getAllModels();
+      client.listModelsWithPricing = mock(async () => {
+        if (condition === "offline") throw new Error("network failed");
+        return condition === "empty" ? [] : [{ ...cachedModel, id: "another-model" }];
+      });
+      const settings = createMockSettingsService();
+      const c = command("model-1");
+      await createCommandHandlers(settings, models).model(c.interaction);
+      expect(repliedText(c.editReply)).toContain(
+        condition === "missing" ? "は見つかりませんでした" : "モデル一覧を取得できませんでした",
+      );
+      expect(settings.setGuildModel).not.toHaveBeenCalled();
+      expect(c.followUp).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(["revoked role", "changed admin role", "free-only enabled"] as const)(
+    "refuses the model change when %s during the API request",
+    async (condition) => {
+      using db = new Database(":memory:");
+      applyMigrations(db);
+      const settings = new SettingsService(new GuildSettingsRepository(db, "original/model"));
+      await settings.setAdminRoleId("guild-1", "admin");
+      const client = createMockLLMClient();
+      const entered = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<OpenRouterModel[]>();
+      client.listModelsWithPricing = mock(() => {
+        entered.resolve();
+        return response.promise;
+      });
+      const c = command("paid/model", "admin", false);
+      const handlers = createCommandHandlers(settings, new ModelService(client));
+      const change = handlers.model(c.interaction);
+      await entered.promise;
+      if (condition === "revoked role") c.member.roles.cache.clear();
+      else if (condition === "changed admin role")
+        await settings.setAdminRoleId("guild-1", "new-admin");
+      else
+        await settings.setFreeModelsOnly("guild-1", true, {
+          model: "original/model",
+          isFree: true,
+        });
+      response.resolve([
+        {
+          id: "paid/model",
+          name: "Paid",
+          created: 0,
+          contextLength: 100,
+          pricing: { prompt: "1", completion: "1" },
+          inputModalities: [],
+          outputModalities: [],
+        },
+      ]);
+      await change;
+      expect((await settings.getGuildSettings("guild-1")).defaultModel).toBe("original/model");
+      expect(repliedText(c.editReply)).toContain(
+        condition === "free-only enabled" ? "無料モデルではありません" : "「サーバーの管理」権限",
+      );
+      expect(c.followUp).not.toHaveBeenCalled();
+    },
+  );
+
+  test("autocomplete filters free models before limiting and preserves complete legal IDs", async () => {
+    const client = createMockLLMClient();
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () => createMockGuildSettings({ freeModelsOnly: true }));
+    const model = (id: string, created: number, prompt = "0"): OpenRouterModel => ({
+      id,
+      created,
+      name: "長".repeat(110),
+      contextLength: 100,
+      pricing: { prompt, completion: "0" },
+      inputModalities: [],
+      outputModalities: [],
+    });
+    const longId = `provider/${"a".repeat(91)}`;
+    client.listModelsWithPricing = mock(async () => [
+      model(`${longId}a`, 200),
+      ...Array.from({ length: 30 }, (_, i) => model(`provider/paid-${i}`, 150, "1")),
+      model(longId, 100),
+      ...Array.from({ length: 30 }, (_, i) => model(`provider/free-${i}`, i)),
+    ]);
+    const models = new ModelService(client);
+    await models.getAllModels();
+    const respond = mock(async (_choices: { name: string; value: string }[]) => {});
+    await handleAutocomplete(
+      {
+        commandName: "model",
+        guildId: "guild-1",
+        options: { getFocused: () => "provider/" },
+        respond,
+      } as unknown as AutocompleteInteraction,
+      settings,
+      models,
     );
-    const { interaction, reply } = createInteraction("paid/model");
-
-    const setting = handlers.modelSet(interaction);
-    await Bun.sleep(0);
-    await settingsService.setFreeModelsOnly("guild-1", true, {
-      model: "free/model:free",
-      isFree: true,
-    });
-    releaseCheck?.();
-
-    await expect(setting).rejects.toBeInstanceOf(SettingsRuleError);
-    expect(reply).not.toHaveBeenCalled();
-    expect(await settingsService.getGuildSettings("guild-1")).toMatchObject({
-      defaultModel: "free/model:free",
-      freeModelsOnly: true,
-    });
-    db.close();
+    const [choices] = respond.mock.calls[0];
+    expect(choices).toHaveLength(25);
+    expect(choices[0]).toEqual({ name: "長".repeat(100), value: longId });
+    expect(choices.every(({ value }) => !value.includes("paid") && value.length <= 100)).toBe(true);
+    expect(client.listModelsWithPricing).toHaveBeenCalledTimes(1);
   });
 });

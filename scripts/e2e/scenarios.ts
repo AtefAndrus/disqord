@@ -669,9 +669,7 @@ export const SCENARIOS: Scenario[] = [
       ...(!reply.isError
         ? ["expected an authentication error rather than a generated answer"]
         : []),
-      ...(!reply.body.includes("/connect user")
-        ? ["missing reconnect guidance for the user key"]
-        : []),
+      ...(!reply.body.includes("/account") ? ["missing reconnect guidance for the user key"] : []),
       ...(!reply.body.includes("接続した OpenRouter キーが使えなくなっています")
         ? ["expected the connected user's authentication error, not a decryption or fallback error"]
         : []),

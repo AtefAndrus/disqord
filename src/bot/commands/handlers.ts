@@ -1,13 +1,14 @@
-import type {
-  AutocompleteInteraction,
-  ChatInputCommandInteraction,
-  InteractionReplyOptions,
+import {
+  type AutocompleteInteraction,
+  type ChatInputCommandInteraction,
+  type ContainerBuilder,
+  type InteractionReplyOptions,
+  MessageFlags,
 } from "discord.js";
 import packageJson from "../../../package.json";
-import type { ILLMClient } from "../../llm/openrouter";
-import type { WebSearchEngine } from "../../llm/tools/webSearch";
+import { ApiKeyUnreadableError, isSettingsRejection } from "../../errors";
 import type { IApiKeyService } from "../../services/apiKeyService";
-import type { IModelService } from "../../services/modelService";
+import type { IModelService, ModelDetails } from "../../services/modelService";
 import {
   buildReleaseNotePages,
   formatVersion,
@@ -16,10 +17,13 @@ import {
 } from "../../services/releaseNotes";
 import {
   canManageGuildSettings,
+  fetchSettingsActor,
+  type SettingsActor,
   settingsActorFromInteraction,
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import type { StatsService } from "../../services/statsService";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
@@ -29,195 +33,182 @@ import {
 import { buildConfigPanel } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
 import {
+  buildCurrentModelContainer,
   buildModelDetailsContainer,
-  getOpenRouterModelUrl,
 } from "../../utils/modelDetailsContainer";
-import { buildStatusMessage } from "../../utils/statusMessage";
-import { guildBalanceText } from "../events/connectHandler";
+import { buildStatusMessage, type GuildPayer } from "../../utils/statusMessage";
 import type { CommandHandlers } from "../events/interactionCreate";
-
-function successNotice(message: string, title?: string): InteractionReplyOptions {
-  return toNoticePayload(buildSuccessNoticeContainer(message, title));
-}
+import { commandDefinitions } from ".";
+import { flattenCommandDefinitions } from "./commandRows";
+import { createStatsHandler } from "./stats";
 
 function errorNotice(message: string, title?: string, ephemeral = false): InteractionReplyOptions {
   return toNoticePayload(buildErrorContainer(message, title), ephemeral);
 }
 
+export function buildHelpContainer(): ContainerBuilder {
+  const commands = flattenCommandDefinitions(commandDefinitions.map((command) => command.toJSON()));
+  return buildSuccessNoticeContainer(
+    [
+      "**使い方**",
+      "- `@DisQord` のように Bot にメンションして話しかけてください。",
+      "- 自動応答が設定されたチャンネルでは、メンションがない発言にも返答します。",
+      "- 設定の変更には「サーバーの管理」権限か管理ロールが必要です。管理ロールの変更には「サーバーの管理」権限が必要です。",
+      "- メッセージを右クリックして「アプリ」を開くと、そのメッセージに使える操作が表示されます。",
+      "",
+      "**コマンド**",
+      ...commands.map(({ command, description }) => `- \`${command}\` — ${description}`),
+    ].join("\n"),
+    "DisQord ヘルプ",
+  );
+}
+
 export function createCommandHandlers(
-  llmClient: ILLMClient,
   settingsService: ISettingsService,
   modelService: IModelService,
-  webSearchEngine: WebSearchEngine,
-  countCronJobs: (guildId: string) => number,
   /** Undefined when CHANGELOG.md could not be read at startup. */
   releaseNotes?: ReleaseNotes,
   apiKeyService?: IApiKeyService,
+  statsService?: StatsService,
 ): CommandHandlers {
   return {
+    stats: statsService && createStatsHandler(settingsService, statsService),
     async help(interaction: ChatInputCommandInteraction): Promise<void> {
-      const helpText = `**使い方:**
-- Botにメンションして話しかけると、LLMが応答します
-- 例: \`@DisQord こんにちは\`
-
-**コマンド:**
-- \`/help\` - このヘルプを表示
-- \`/status\` - Bot状態（残高等）を表示
-- \`/model current\` - 現在のモデルを表示
-- \`/model set <model>\` - モデルを変更
-- \`/model list\` - OpenRouterのモデル一覧ページへ
-- \`/model refresh\` - モデルキャッシュを更新
-- \`/release-note [version]\` - リリースノート（変更点）を表示
-- \`/config\` - 設定パネルを開く
-- \`/cron\` - 定期実行のパネルを開く
-- \`/newtopic\` - このチャンネルの会話に区切りを置く
-- \`/connect user|guild|status\` - OpenRouter アカウントの接続と確認
-- \`/disconnect user|guild\` - OpenRouter アカウントの接続解除
-- 返答を右クリック → アプリ → LLM 入力を見る - 管理者向けに入出力ログを本人だけに表示
-
-設定の変更には「サーバーの管理」権限または管理ロールが必要です。管理ロールの変更は「サーバーの管理」権限の持ち主だけが行えます。`;
-
-      await interaction.reply(successNotice(helpText, "DisQord ヘルプ"));
+      await interaction.reply(toNoticePayload(buildHelpContainer()));
     },
 
-    async modelCurrent(interaction: ChatInputCommandInteraction): Promise<void> {
-      if (!interaction.guildId) {
-        await interaction.reply(errorNotice("このコマンドはサーバー内でのみ使用できます。"));
-        return;
-      }
-
-      await interaction.deferReply();
-      const settings = await settingsService.getGuildSettings(interaction.guildId);
-      let details: Awaited<ReturnType<IModelService["getModelDetails"]>> = null;
-      try {
-        details = await modelService.getModelDetails(settings.defaultModel);
-      } catch (error) {
-        logger.warn("Failed to fetch current model details", {
-          error,
-          model: settings.defaultModel,
-        });
-      }
-      const container = details
-        ? buildModelDetailsContainer(details, {
-            title: "現在のモデル",
-            description: `現在のモデルは \`${settings.defaultModel}\` です。`,
-          })
-        : buildSuccessNoticeContainer(
-            `現在のモデル: \`${settings.defaultModel}\`\n\n<${getOpenRouterModelUrl(settings.defaultModel)}>`,
-            "現在のモデル",
-          );
-      await interaction.editReply(toNoticeEditPayload(container));
-    },
-
-    async modelSet(interaction: ChatInputCommandInteraction): Promise<void> {
-      if (!interaction.guildId) {
-        await interaction.reply(errorNotice("このコマンドはサーバー内でのみ使用できます。"));
-        return;
-      }
-
-      const model = interaction.options.getString("model", true);
-      const settings = await settingsService.getGuildSettings(interaction.guildId);
-      if (!canManageGuildSettings(settingsActorFromInteraction(interaction), settings)) {
+    async model(interaction: ChatInputCommandInteraction): Promise<void> {
+      const guildId = interaction.guildId;
+      if (!guildId) {
         await interaction.reply(
-          errorNotice(settingsPermissionDeniedMessage(settings), "モデル設定エラー", true),
+          errorNotice("このコマンドはサーバー内でのみ使用できます。", undefined, true),
         );
         return;
       }
 
-      const validation = await modelService.validateModelSelection(model, settings.freeModelsOnly);
-      if (!validation.valid) {
-        if (validation.error === "MODEL_NOT_FOUND") {
-          await interaction.reply(
-            errorNotice(
-              `モデル \`${model}\` は見つかりませんでした。\`/model list\` で利用可能なモデルを確認してください。`,
-              "モデル設定エラー",
-            ),
-          );
-        } else if (validation.error === "MODEL_NOT_FREE") {
-          await interaction.reply(
-            errorNotice(
-              `このサーバーは無料モデル限定に設定されています。モデル \`${model}\` は無料モデルではありません。`,
-              "モデル設定エラー",
-            ),
-          );
+      const model = interaction.options.getString("model");
+      if (model === null) {
+        await interaction.deferReply();
+        const settings = await settingsService.getGuildSettings(guildId);
+        let details: ModelDetails | null = null;
+        try {
+          details = await modelService.getModelDetails(settings.defaultModel);
+        } catch (error) {
+          logger.warn("Failed to fetch current model details", {
+            error,
+            model: settings.defaultModel,
+          });
         }
+        await interaction.editReply(
+          toNoticeEditPayload(buildCurrentModelContainer(settings.defaultModel, details)),
+        );
         return;
       }
 
-      // The check above used settings read before any await; the save
-      // re-checks free-only against the stored settings.
-      const isFree = await modelService.isFreeModel(model);
-      await settingsService.setGuildModel(
-        interaction.guildId,
-        { model, isFree },
-        interaction.user.id,
-      );
-
-      // モデル詳細情報を取得して表示
-      const details = await modelService.getModelDetails(model);
-
-      if (details) {
-        const container = buildModelDetailsContainer(details, {
-          title: "モデル変更",
-          description: `モデルを \`${model}\` に変更しました。`,
-        });
-        await interaction.reply(toNoticePayload(container));
-      } else {
-        // フォールバック（詳細取得失敗時）
-        await interaction.reply(
-          successNotice(
-            `モデルを \`${model}\` に変更しました。\n\n<${getOpenRouterModelUrl(model)}>`,
-            "モデル変更",
-          ),
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const rejectChange = async (message: string): Promise<void> => {
+        await interaction.editReply(
+          toNoticeEditPayload(buildErrorContainer(message, "モデル設定エラー")),
         );
+      };
+      const settings = await settingsService.getGuildSettings(guildId);
+      if (!canManageGuildSettings(settingsActorFromInteraction(interaction), settings)) {
+        await rejectChange(settingsPermissionDeniedMessage(settings));
+        return;
       }
-    },
-
-    async modelList(interaction: ChatInputCommandInteraction): Promise<void> {
-      const message = `モデル一覧はOpenRouterのサイトで確認できます:
-<https://openrouter.ai/models>
-
-モデルを変更するには \`/model set <model>\` を使用してください。`;
-
-      await interaction.reply(successNotice(message, "モデル一覧"));
-    },
-
-    async modelRefresh(interaction: ChatInputCommandInteraction): Promise<void> {
-      await interaction.deferReply();
-      await modelService.refreshCache();
-      const cacheStatus = modelService.getCacheStatus();
-      const container = buildSuccessNoticeContainer(
-        `モデルキャッシュを更新しました。${cacheStatus.modelCount}件のモデルを取得しました。`,
-        "モデルキャッシュ更新",
+      let details: ModelDetails | null;
+      try {
+        details = await modelService.getFreshModelDetails(model);
+      } catch (error) {
+        logger.warn("Failed to fetch models for model change", { error });
+        await rejectChange(
+          "OpenRouter のモデル一覧を取得できませんでした。時間をおいてやり直してください。",
+        );
+        return;
+      }
+      if (!details) {
+        await rejectChange(
+          `モデル \`${model}\` は見つかりませんでした。引数なしの \`/model\` から [OpenRouter のモデル一覧](https://openrouter.ai/models) を開けます。`,
+        );
+        return;
+      }
+      let actor: SettingsActor;
+      try {
+        actor = await fetchSettingsActor(interaction.client, guildId, interaction.user.id);
+      } catch (error) {
+        logger.warn("Failed to verify model change permissions", { error });
+        await rejectChange("サーバーを管理する権限を確認できませんでした。");
+        return;
+      }
+      try {
+        await settingsService.setGuildModel(
+          guildId,
+          { model, isFree: details.isFree },
+          interaction.user.id,
+          actor,
+        );
+      } catch (error) {
+        if (!isSettingsRejection(error)) throw error;
+        await rejectChange(error.userMessage);
+        return;
+      }
+      const changed = `モデルを \`${model}\` に変更しました。`;
+      await interaction.editReply(toNoticeEditPayload(buildSuccessNoticeContainer(changed)));
+      await interaction.followUp(
+        toNoticePayload(
+          buildModelDetailsContainer(details, {
+            title: "モデル変更",
+            description: changed,
+          }),
+        ),
       );
-      await interaction.editReply(toNoticeEditPayload(container));
     },
 
     async status(interaction: ChatInputCommandInteraction): Promise<void> {
-      await interaction.deferReply();
-
-      const guildKeyBalance = apiKeyService
-        ? await guildBalanceText(apiKeyService, interaction.guildId)
-        : undefined;
-      const credits =
-        guildKeyBalance === undefined ? await llmClient.getCredits() : { remaining: 0 };
-      const cacheStatus = modelService.getCacheStatus();
-
-      const settings = interaction.guildId
-        ? await settingsService.getGuildSettings(interaction.guildId)
-        : undefined;
-
-      const message = buildStatusMessage({
-        guildKeyBalance,
-        credits,
-        cacheStatus,
-        settings,
-        webSearchEngine,
+      const guildId = interaction.guildId;
+      if (!guildId) {
+        await interaction.reply(buildStatusMessage({ version: packageJson.version }));
+        return;
+      }
+      const cachedChannel = interaction.channel;
+      if (!cachedChannel) await interaction.deferReply();
+      const channel =
+        cachedChannel ??
+        (await interaction.client.channels.fetch(interaction.channelId).catch((error: unknown) => {
+          logger.warn("Failed to fetch channel for status", {
+            channelId: interaction.channelId,
+            error,
+          });
+          return null;
+        }));
+      if (!channel) {
+        await interaction.editReply(
+          toNoticeEditPayload(buildErrorContainer("このチャンネルの情報を取得できませんでした。")),
+        );
+        return;
+      }
+      const settings = await settingsService.getGuildSettings(guildId);
+      let payer: GuildPayer = "default";
+      if (apiKeyService) {
+        try {
+          const resolved = apiKeyService.resolveForGuild(guildId);
+          payer = resolved?.source === "guild" ? "guild" : resolved ? "default" : "none";
+        } catch (error) {
+          if (!(error instanceof ApiKeyUnreadableError)) throw error;
+          payer = "unreadable";
+        }
+      }
+      const status = buildStatusMessage({
         version: packageJson.version,
-        ...(interaction.guildId && { cronJobCount: countCronJobs(interaction.guildId) }),
+        guild: {
+          settings,
+          channelId: interaction.channelId,
+          parentChannelId: channel.isThread() ? channel.parentId : null,
+          payer,
+        },
       });
-
-      await interaction.editReply(message);
+      if (cachedChannel) await interaction.reply(status);
+      else await interaction.editReply(status);
     },
 
     async config(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -299,38 +290,25 @@ export async function handleAutocomplete(
 ): Promise<void> {
   try {
     const guildId = interaction.guildId;
-    if (!guildId) {
-      await interaction.respond([]);
-      return;
-    }
-
-    // model set のAutocomplete
-    if (interaction.commandName !== "model" || interaction.options.getSubcommand() !== "set") {
+    if (!guildId || interaction.commandName !== "model") {
       await interaction.respond([]);
       return;
     }
 
     const focusedValue = interaction.options.getFocused().toLowerCase();
-
-    // Guild設定を取得
     const settings = await settingsService.getGuildSettings(guildId);
-
-    // モデル一覧取得
-    const models = settings.freeModelsOnly
-      ? await modelService.getFreeModels()
-      : await modelService.getAllModels();
-
-    // フィルタリング（name/id部分一致、大文字小文字無視）
+    const models = modelService.getAutocompleteModels(settings.freeModelsOnly);
     const filtered = models
       .filter(
         (model) =>
-          model.name.toLowerCase().includes(focusedValue) ||
-          model.id.toLowerCase().includes(focusedValue),
+          model.id.length <= 100 &&
+          (model.name.toLowerCase().includes(focusedValue) ||
+            model.id.toLowerCase().includes(focusedValue)),
       )
-      .sort((a, b) => b.created - a.created) // 新しい順
-      .slice(0, 25) // Discord制限
+      .sort((a, b) => b.created - a.created)
+      .slice(0, 25)
       .map((model) => ({
-        name: `${model.name} (${model.id})`,
+        name: `${model.name} (${model.id})`.slice(0, 100).replace(/[\uD800-\uDBFF]$/u, ""),
         value: model.id,
       }));
 

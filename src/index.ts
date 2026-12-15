@@ -16,6 +16,7 @@ import { ConversationBoundaryRepository } from "./db/repositories/conversationBo
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
+import { UsageRepository } from "./db/repositories/usageRepository";
 import { assertEncryptionKeyConfigured } from "./db/schema";
 import { startHttpServer } from "./health";
 import { createOAuthCallbackHandler } from "./http/oauthCallback";
@@ -51,6 +52,7 @@ import { loadReleaseNotes } from "./services/releaseNotes";
 import { ReplyGateService } from "./services/replyGateService";
 import { ReplyRecordService } from "./services/replyRecordService";
 import { SettingsService } from "./services/settingsService";
+import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
 import { createInFlightTracker } from "./utils/inFlight";
 import { createLogFileWriter } from "./utils/logFile";
@@ -83,6 +85,7 @@ async function bootstrap(): Promise<void> {
   const guildSettingsRepo = new GuildSettingsRepository(db, config.defaultModel);
   const cronRepository = new CronRepository(db);
   const replyRecordRepository = new ReplyRecordRepository(db);
+  const usageRepository = new UsageRepository(db);
   const conversationBoundaries = new ConversationBoundaryRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
@@ -98,6 +101,9 @@ async function bootstrap(): Promise<void> {
   );
   const settingsService = new SettingsService(guildSettingsRepo);
   const modelService = new ModelService(llmClient);
+  void modelService.refreshCache().catch((error: unknown) => {
+    logger.warn("Failed to warm the model cache", { error });
+  });
   const tweetService = new TweetService(config.fxtwitterApiBase, packageJson.version);
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(createReadEarlierMessagesTool());
@@ -120,17 +126,16 @@ async function bootstrap(): Promise<void> {
     tweetService,
     modelService,
     apiKeyService,
+    usageRepository,
   );
 
   const releaseNotes = await loadReleaseNotes();
   const commandHandlers = createCommandHandlers(
-    llmClient,
     settingsService,
     modelService,
-    config.webSearchEngine,
-    (guildId) => cronRepository.countJobs(guildId),
     releaseNotes,
     apiKeyService,
+    new StatsService(usageRepository),
   );
 
   const client = await createBotClient();
@@ -199,7 +204,6 @@ async function bootstrap(): Promise<void> {
     commandHandlers,
     settingsService,
     modelService,
-    llmClient,
     chatService,
     config.webSearchEngine,
     cronService,

@@ -88,22 +88,23 @@ GitHub Release を正式版として公開すると（prerelease を正式版に
 
 ### OpenRouter アカウントの接続
 
-運営者が `ENCRYPTION_KEY` に `openssl rand -hex 32` で生成した値を設定すると、利用者が `/connect user` で自分の OpenRouter アカウントを接続できる。
+運営者が `ENCRYPTION_KEY` に `openssl rand -hex 32` で生成した値を設定すると、利用者が `/account` で自分の OpenRouter アカウントを接続できる。
 認可ページを開き、表示されたコードを Discord の「コードを入力」に貼り付ける。
 接続キーは運営者のサーバーに暗号化して保存されるため、DB のバックアップには同じ `ENCRYPTION_KEY` を保持する。
 認可ページのリンクは他人に渡さない。
 
-Bot への直接のメンションと Bot の発言への返信では、ユーザー、サーバー、デフォルトの順に支払い元を選ぶ。
+Bot への直接のメンションと Bot の発言への通知付きの返信では、ユーザー、サーバー、Bot の既定のキーの順に支払い元を選ぶ。
 自動応答、ロールだけへのメンション、自動応答の判定、定期実行はサーバー、デフォルトの順で支払い、ユーザーキーは使わない。
-サーバーの管理権限か管理ロールを持つ人は `/connect guild` でサーバー用アカウントを接続できる。
+「サーバーの管理」権限か管理ロールを持つ人は `/config` の「管理」ページでサーバー用アカウントを接続できる。
 入出力ログを有効にしたサーバー用アカウントの持ち主は、そのキーで支払った会話を OpenRouter 上で読める。
 自動応答の取捨選択を使う場合は、判定モデル `typesafe/jev-1.14` も接続先 workspace で許可する。
 接続キーが無効になった場合や復号できない場合は、別の支払い元へ切り替えずエラーにする。
 
-`/connect status` は本人だけに接続状態と自分のキーの上限までの残額を表示する。
+`/account` は本人だけに接続状態と自分のキーの上限までの残額を表示する。
 上限なしのキーではアカウント残高を表示できないため、OpenRouter で確認する。
-`/status` はサーバー接続キーの残額を表示し、接続が無ければデフォルトキーの残高を表示する。
-`/disconnect user|guild` は Bot の保存分だけを消し、OpenRouter 上のキーは残すため、不要なキーは返答に示される設定ページで削除する。
+サーバー接続キーの残額は `/config` の「管理」ページの「残額を見る」で確認でき、操作した管理者本人に表示される。
+「接続を解除する」を押すと Bot に保存したキーが消える。
+OpenRouter 上に残るキーが不要なら、返答に示されるキー設定で削除する。
 接続し直す前のキーも OpenRouter に残る。
 
 未接続時にデフォルトキーを使わせない運用では、`ALLOW_UNAUTHENTICATED=false` と `ENCRYPTION_KEY` を設定する。
@@ -193,20 +194,16 @@ Discord上で既にLLMへ送られた内容は、後から発言や添付ファ�
 | コマンド | 説明 |
 | -------- | ---- |
 | `/help` | DisQordの使い方を表示 |
-| `/connect user` | 自分の OpenRouter アカウントを接続する |
-| `/connect guild` | サーバー用の OpenRouter アカウントを接続する |
-| `/connect status` | 接続状態と自分のキーの残額を確認する |
-| `/disconnect user` | 自分の接続を解除する |
-| `/disconnect guild` | サーバーの接続を解除する |
-| `/status` | Botのステータス（OpenRouter残高等）を表示 |
-| `/model current` | 現在のデフォルトモデルを表示 |
-| `/model set <model>` | デフォルトモデルを変更 |
-| `/model list` | OpenRouterのモデル一覧ページへ |
-| `/model refresh` | モデルキャッシュを更新 |
+| `/account` | 自分の OpenRouter アカウントの接続を管理する |
+| `/status` | このチャンネルでの Bot の動きを確認する |
+| `/model [model]` | サーバーの既定のモデルを表示または変更する |
 | `/config` | 設定パネルを開く |
 | `/cron` | 定期実行のパネルを開く |
 | `/newtopic` | このチャンネルの会話に区切りを置く |
-| `/release-note` | リリースノート（変更点）を表示 |
+| `/release-note [version]` | リリースノート（変更点）を表示 |
+| `/stats user [user] [period]` | 自分または指定したメンバーの使用統計を表示する |
+| `/stats server [period]` | サーバー全体の使用統計を表示する |
+| `/stats model [model] [period]` | モデル別の使用統計を表示する |
 <!-- AUTO:COMMANDS:END -->
 
 返答を右クリック → アプリ → **LLM 入力を見る**: 管理者向けに、その返答の入出力ログと生成情報を JSON ファイルで本人だけに返す。

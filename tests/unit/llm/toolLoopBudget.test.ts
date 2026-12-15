@@ -294,6 +294,7 @@ describe("runToolLoop context overflow recovery", () => {
     expect(result.status).toBe("final");
     if (result.status === "final") expect(result.text).toBe("recovered");
     expect(requests).toHaveLength(3);
+    expect(result.turnCount).toBe(2);
     expect(requests[2]?.tool_choice).toBe("none");
     const sent = requests[2]?.messages.filter((message) => message.role === "tool");
     expect(sent?.map((message) => message.content)).toEqual([
@@ -353,6 +354,7 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
 
     expect(result.status).toBe("final");
     if (result.status === "final") expect(result.text).toBe("done");
+    expect(result.turnCount).toBe(MAX_TURNS);
     expect(requests.map((request) => request.tool_choice)).toEqual([
       ...Array.from({ length: MAX_TURNS - 1 }, () => "auto" as const),
       "none",
@@ -385,6 +387,7 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
 
     expect(result.status).toBe("error");
     expect(requests).toHaveLength(MAX_TURNS);
+    expect(result.turnCount).toBe(MAX_TURNS);
   });
 
   test.each([

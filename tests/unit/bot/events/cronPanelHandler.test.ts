@@ -22,7 +22,6 @@ import { CronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
 import { SettingsService } from "../../../../src/services/settingsService";
 import { CRON_INVALID_MESSAGE, cronCustomId } from "../../../../src/utils/cronPanel";
-import { createMockLLMClient } from "../../../helpers/mockFactories";
 
 const manager = {
   permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
@@ -130,7 +129,6 @@ describe("cron panel interactions", () => {
       {} as CommandHandlers,
       settings,
       {} as IModelService,
-      createMockLLMClient(),
       { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
       "perplexity",
       cron,

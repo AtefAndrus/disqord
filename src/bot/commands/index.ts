@@ -1,24 +1,25 @@
 import { REST, Routes } from "discord.js";
+import { accountCommand } from "./account";
 import { configCommand } from "./config";
-import { connectCommand, disconnectCommand } from "./connect";
 import { cronCommand } from "./cron";
 import { helpCommand } from "./help";
 import { inspectInputCommand } from "./inspectInput";
 import { modelCommand } from "./model";
 import { newtopicCommand } from "./newtopic";
 import { releaseNoteCommand } from "./releaseNote";
+import { statsCommand } from "./stats";
 import { statusCommand } from "./status";
 
 export const commandDefinitions = [
   helpCommand,
-  connectCommand,
-  disconnectCommand,
+  accountCommand,
   statusCommand,
   modelCommand,
   configCommand,
   cronCommand,
   newtopicCommand,
   releaseNoteCommand,
+  statsCommand,
   inspectInputCommand,
 ];
 

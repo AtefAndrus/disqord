@@ -5,13 +5,18 @@ import { ApiKeyRepository } from "../../../src/db/repositories/apiKey";
 import { applyMigrations } from "../../../src/db/schema";
 import { ApiKeyUnreadableError } from "../../../src/errors";
 import { OpenRouterClient } from "../../../src/llm/openrouter";
-import { ApiKeyService, type ConnectionTarget } from "../../../src/services/apiKeyService";
+import {
+  ApiKeyService,
+  type ConnectionOutcome,
+  ConnectionSaveError,
+  type ConnectionTarget,
+} from "../../../src/services/apiKeyService";
 import { CryptoService } from "../../../src/services/cryptoService";
 import { logger } from "../../../src/utils/logger";
 
 const hooks = (): {
   authorize: ReturnType<typeof mock<() => Promise<boolean>>>;
-  report: ReturnType<typeof mock<(result: "connected" | "failed") => Promise<void>>>;
+  report: ReturnType<typeof mock<(result: ConnectionOutcome) => Promise<void>>>;
 } => ({ authorize: mock(async () => true), report: mock(async () => {}) });
 describe("ApiKeyService", () => {
   let db: Database;
@@ -23,7 +28,7 @@ describe("ApiKeyService", () => {
   const originalFetch = globalThis.fetch;
   const user: ConnectionTarget = { scope: "user", userId: "u" };
   const guild: ConnectionTarget = { scope: "guild", guildId: "g" };
-  function save(ownerId: string, scope: "user" | "guild", value: string): void {
+  function save(ownerId: string, scope: "user" | "guild", value: string): string {
     const encrypted = crypto.encrypt(value, `${scope}:${ownerId}`);
     repo.upsert({
       ownerId,
@@ -32,6 +37,7 @@ describe("ApiKeyService", () => {
       iv: encrypted.iv,
       authTag: encrypted.authTag,
     });
+    return encrypted.iv;
   }
   function mockExchange(): ReturnType<typeof mock> {
     const fetch = mock(
@@ -94,21 +100,22 @@ describe("ApiKeyService", () => {
   });
   test("unreadable user and guild rows never fall back; disconnect still removes the row", () => {
     save("g", "guild", "guild-fixture");
-    save("u", "user", "user-fixture");
+    const revision = save("u", "user", "user-fixture");
     db.run("UPDATE api_keys SET auth_tag = 'invalid' WHERE scope = 'user'");
     expect(() => service.resolveForMention("u", "g")).toThrow(ApiKeyUnreadableError);
-    expect(service.getConnection(user)).toEqual({ status: "unreadable" });
+    expect(service.getConnection(user)).toEqual({ status: "unreadable", revision });
     expect(service.disconnect(user)).toEqual({ removed: true, keyHash: null });
     db.run("UPDATE api_keys SET auth_tag = 'invalid' WHERE scope = 'guild'");
     expect(() => service.resolveForGuild("g")).toThrow(ApiKeyUnreadableError);
   });
   test("headless PKCE verifies and saves an exchanged key, without Authorization on exchange", async () => {
     const fetch = mockExchange();
-    const url = new URL(service.startConnection("u", user, hooks()));
+    const { url: authorization, requestId } = service.startConnection("u", user, hooks(), null);
+    const url = new URL(authorization);
     expect(url.searchParams.has("callback_url")).toBe(false);
     expect(url.searchParams.has("state")).toBe(false);
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
-    await service.completeConnection("u", user, "code-fixture");
+    await service.completeConnection("u", user, "code-fixture", requestId);
     const request = fetch.mock.calls[0]?.[1] as RequestInit;
     const body = JSON.parse(String(request.body)) as { code_verifier: string };
     expect(body.code_verifier).toMatch(/^[\w-]{43,128}$/);
@@ -122,21 +129,25 @@ describe("ApiKeyService", () => {
   });
   test("pending expires with injected time and rejects another actor", async () => {
     const fetch = mockExchange();
-    service.startConnection("u", user, hooks());
-    await expect(service.completeConnection("other", user, "code-fixture")).rejects.toThrow();
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    await expect(
+      service.completeConnection("other", user, "code-fixture", requestId),
+    ).rejects.toThrow();
     expect(fetch).not.toHaveBeenCalled();
     now += 15 * 60_000;
     expect(service.hasPendingConnection("u", user)).toBe(false);
-    await expect(service.completeConnection("u", user, "code-fixture")).rejects.toThrow();
+    await expect(
+      service.completeConnection("u", user, "code-fixture", requestId),
+    ).rejects.toThrow();
   });
   test("concurrent paste submissions exchange once and report processing for the second", async () => {
     const exchange = Promise.withResolvers<Response>();
     const fetch = mockExchange();
     fetch.mockImplementationOnce(() => exchange.promise);
-    service.startConnection("u", user, hooks());
-    const first = service.completeConnection("u", user, "code-fixture");
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    const first = service.completeConnection("u", user, "code-fixture", requestId);
     try {
-      await expect(service.completeConnection("u", user, "code-fixture")).resolves.toBe(
+      await expect(service.completeConnection("u", user, "code-fixture", requestId)).resolves.toBe(
         "processing",
       );
       expect(fetch).toHaveBeenCalledTimes(1);
@@ -152,43 +163,77 @@ describe("ApiKeyService", () => {
     const exchange = Promise.withResolvers<Response>();
     const fetch = mockExchange();
     fetch.mockImplementationOnce(() => exchange.promise);
-    service.startConnection("u", user, hooks());
-    const completion = service.completeConnection("u", user, "code-fixture");
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    const completion = service.completeConnection("u", user, "code-fixture", requestId);
     now += 15 * 60_000;
     exchange.resolve(Response.json({ key: "connected-fixture" }));
     await expect(completion).rejects.toThrow();
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(repo.find("u", "user")).toBeNull();
   });
-  test.each(["exchange", "verify"])(
-    "paste retains the same pending request after %s failure",
-    async (stage) => {
-      service.startConnection("u", user, hooks());
-      let verifier: string | undefined;
-      const failed = mock(async (input: string | URL | Request, init?: RequestInit) => {
-        if (String(input).endsWith("/auth/keys")) {
-          verifier = (JSON.parse(String(init?.body)) as { code_verifier: string }).code_verifier;
-          if (stage === "verify") return Response.json({ key: "connected-fixture" });
-        }
-        return new Response("", { status: 403 });
-      });
-      globalThis.fetch = failed as unknown as typeof globalThis.fetch;
-      await expect(service.completeConnection("u", user, "typo-fixture")).rejects.toThrow();
-      expect(service.hasPendingConnection("u", user)).toBe(true);
-      expect(repo.find("u", "user")).toBeNull();
-      const retried = mockExchange();
-      await service.completeConnection("u", user, "corrected-fixture");
-      expect(JSON.parse(String((retried.mock.calls[0][1] as RequestInit).body))).toMatchObject({
-        code: "corrected-fixture",
-        code_verifier: verifier,
-      });
-      expect(service.hasPendingConnection("u", user)).toBe(false);
-      expect(service.resolveForMention("u", "g")?.key).toBe("connected-fixture");
-    },
-  );
+  test("a failed exchange allows a corrected code on the same request", async () => {
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    const failed = mock(async () => new Response("", { status: 403 }));
+    globalThis.fetch = failed as unknown as typeof globalThis.fetch;
+    await expect(
+      service.completeConnection("u", user, "typo-fixture", requestId),
+    ).rejects.toThrow();
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(true);
+    mockExchange();
+    await service.completeConnection("u", user, "corrected-fixture", requestId);
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(false);
+    expect(service.resolveForMention("u", "g")?.key).toBe("connected-fixture");
+  });
+  test("key verification failure consumes the request and keeps the previous connection", async () => {
+    const revision = save("u", "user", "old-key");
+    const { requestId } = service.startConnection("u", user, hooks(), revision);
+    const fetch = mock(async (input: unknown) =>
+      String(input).endsWith("/auth/keys")
+        ? Response.json({ key: "new-key" })
+        : new Response("", { status: 403 }),
+    );
+    globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+    await expect(service.completeConnection("u", user, "code", requestId)).rejects.toBeInstanceOf(
+      ConnectionSaveError,
+    );
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(false);
+    expect(service.getConnection(user).revision).toBe(revision);
+    expect(service.resolveForMention("u", "g")?.key).toBe("old-key");
+  });
+  test("a new paste flow for the same actor cannot be completed through an earlier modal", async () => {
+    const fetch = mockExchange();
+    const old = service.startConnection("u", user, hooks(), null);
+    const next = service.startConnection("u", user, hooks(), null);
+    await expect(service.completeConnection("u", user, "code", old.requestId)).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(service.hasPendingConnection("u", user, next.requestId)).toBe(true);
+  });
+  test("a new connection saved elsewhere during exchange is preserved", async () => {
+    const verification = Promise.withResolvers<Response>();
+    const fetch = mockExchange();
+    fetch.mockImplementationOnce(async () => Response.json({ key: "exchanged-key" }));
+    fetch.mockImplementationOnce(() => verification.promise);
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    const completion = service.completeConnection("u", user, "code", requestId);
+    save("u", "user", "other-connection");
+    verification.resolve(Response.json({ data: { limit_remaining: null } }));
+    await expect(completion).rejects.toBeInstanceOf(ConnectionSaveError);
+    expect(service.resolveForMention("u", "g")?.key).toBe("other-connection");
+  });
+  test("paste rechecks guild authorization after exchanging the code", async () => {
+    const fetch = mockExchange();
+    const denied = { ...hooks(), authorize: mock(async () => false) };
+    const { requestId } = service.startConnection("admin", guild, denied, null);
+    await expect(
+      service.completeConnection("admin", guild, "code", requestId),
+    ).rejects.toBeInstanceOf(ConnectionSaveError);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(denied.authorize).toHaveBeenCalledTimes(1);
+    expect(repo.find("g", "guild")).toBeNull();
+  });
   test.each(["encrypt", "save"])("logs only safe failure metadata at %s", async (stage) => {
     mockExchange();
-    service.startConnection("u", user, hooks());
+    const { requestId } = service.startConnection("u", user, hooks(), null);
     const failure = Object.assign(new Error("secret-key code state verifier"), {
       name: "secret-name",
     });
@@ -202,7 +247,9 @@ describe("ApiKeyService", () => {
           });
     const logs = spyOn(logger, "warn").mockImplementation(() => {});
     try {
-      await expect(service.completeConnection("u", user, "secret-code")).rejects.toThrow();
+      await expect(
+        service.completeConnection("u", user, "secret-code", requestId),
+      ).rejects.toThrow();
       expect(logs.mock.calls).toEqual([
         ["OAuth connection failed", { stage, status: undefined, errorType: "Error" }],
       ]);
@@ -228,10 +275,10 @@ describe("ApiKeyService", () => {
         return Response.json({ data: { limit_remaining: null } });
       });
       globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
-      service.startConnection("actor-a", guild, hooks());
-      const completion = service.completeConnection("actor-a", guild, "code-fixture");
+      const { requestId } = service.startConnection("actor-a", guild, hooks(), null);
+      const completion = service.completeConnection("actor-a", guild, "code-fixture", requestId);
       if (change === "disconnect") service.disconnect(guild);
-      if (change === "replace") service.startConnection("actor-b", guild, hooks());
+      if (change === "replace") service.startConnection("actor-b", guild, hooks(), null);
       if (change === "removeGuild") service.removeGuild("g");
       if (change === "reconcile") service.removeGuildsNotIn([]);
       release();
@@ -255,7 +302,7 @@ describe("ApiKeyService", () => {
       service.clientFor(payer).chat({ model: "fixture", messages: [] }),
     ).rejects.toMatchObject({
       statusCode: 401,
-      userMessage: expect.stringContaining("/connect user"),
+      userMessage: expect.stringContaining("/account"),
     });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(repo.find("u", "user")).not.toBeNull();

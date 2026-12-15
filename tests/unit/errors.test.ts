@@ -87,7 +87,7 @@ describe("InvalidModelError", () => {
 
     expect(error.message).toBe("nonexistent/model is not a valid model ID");
     expect(error.userMessage).toBe(
-      "指定されたモデルは存在しません。`/disqord model set`で有効なモデルを設定してください。",
+      "指定されたモデルは存在しません。管理者は `/model` でモデルを変更できます。変更できない場合は管理者に頼んでください。",
     );
     expect(error.statusCode).toBe(400);
     expect(error.name).toBe("InvalidModelError");

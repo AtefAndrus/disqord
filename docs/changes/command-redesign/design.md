@@ -1,6 +1,6 @@
 ---
 title: "コマンド体系の作り直し"
-status: planned
+status: in-progress
 priority: medium
 summary: "自分のこと（/account）、サーバーの設定（/config）、状態の閲覧（/status）に入口を分け、同じ情報や操作の入口を 1 つにする"
 ---
@@ -126,11 +126,11 @@ summary: "自分のこと（/account）、サーバーの設定（/config）、�
 
 ## Tasks
 
-- [ ] `/model` をまとめ、変更に権限の確認を足し、補完と一覧に無いモデルの取り直しを変える
-- [ ] `/account` のパネルと、`/config` の「管理」ページのサーバーの接続と残額
-- [ ] `/status` を動き方の要約にし、`/help` の一覧を定義から作る
-- [ ] 接続への案内の文言と、廃止したボタンへの返信
-- [ ] `bun run preview` の画像で表示を確認する
+- [x] `/model` をまとめ、変更に権限の確認を足し、補完と一覧に無いモデルの取り直しを変える
+- [x] `/account` のパネルと、`/config` の「管理」ページのサーバーの接続と残額
+- [x] `/status` を動き方の要約にし、`/help` の一覧を定義から作る
+- [x] 接続への案内の文言と、廃止したボタンへの返信
+- [x] `bun run preview` の画像で表示を確認する
 - [ ] 手動確認: 開発 bot で `/account` から接続、接続し直し、解除ができること、`/config` の「管理」ページからサーバーの接続、残額の表示、解除ができること、管理者でない人の `/model <model>` が断られること、`/model` の補完、`/status` と `/help` の表示
 - [ ] リリースノートに新旧の対応を書く
 - [ ] `docs/changes/command-redesign/` 削除（リリース完了時、git 履歴がアーカイブ）
