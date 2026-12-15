@@ -5,7 +5,6 @@ import type {
   ContainerBuilder,
   Interaction,
 } from "discord.js";
-import type { IConversationBoundaryRepository } from "../../db/repositories/conversationBoundary";
 import { isSettingsRejection } from "../../errors";
 import type { WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
@@ -25,11 +24,6 @@ import { metrics } from "../../utils/metrics";
 import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
-import {
-  placeConversationBoundary,
-  REMOVE_BOUNDARY_PREFIX,
-  removeConversationBoundary,
-} from "../commands/newtopic";
 import { handleConfigPanelInteraction } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
@@ -67,7 +61,6 @@ export function createInteractionCreateHandler(
   cronService: ICronService,
   inspectInput?: (interaction: InspectInputInteraction) => Promise<void>,
   apiKeyService?: IApiKeyService,
-  boundaries?: IConversationBoundaryRepository,
   tracker?: IInFlightTracker,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
@@ -120,16 +113,6 @@ export function createInteractionCreateHandler(
       } catch (error) {
         // As with the command below, only the deferral itself can fail here without a reply.
         logger.error("LLM input retry failed", { error });
-      }
-      return;
-    }
-
-    if (interaction.isButton() && interaction.customId.startsWith(REMOVE_BOUNDARY_PREFIX)) {
-      if (!boundaries) return;
-      try {
-        await removeConversationBoundary(interaction, boundaries);
-      } catch (error) {
-        logger.error("Conversation boundary button response failed", { error });
       }
       return;
     }
@@ -222,10 +205,6 @@ export function createInteractionCreateHandler(
           await openCronPanel(interaction, cronService);
           break;
 
-        case "newtopic":
-          if (boundaries) await placeConversationBoundary(interaction, settingsService, boundaries);
-          break;
-
         default:
           logger.warn("Unknown command", { commandName });
       }
@@ -253,9 +232,7 @@ export function createInteractionCreateHandler(
         await reply(
           toNoticePayload(
             container,
-            ["account", "model", "config", "cron", "newtopic", "stats"].includes(
-              interaction.commandName,
-            ),
+            ["account", "model", "config", "cron", "stats"].includes(interaction.commandName),
           ),
         );
       } catch (replyError) {

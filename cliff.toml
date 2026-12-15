@@ -48,6 +48,8 @@ tag_pattern = "v[0-9].*"
 sort_commits = "oldest"
 commit_parsers = [
   # Skip noise
+  # /newtopic (#280) was removed before any release shipped it, so the notes must not announce it
+  { sha = "f0bc7ae027dcf5c0961e1b5792e305aefda781c5", skip = true },
   { message = "^Merge", skip = true },
   { message = '^\[release\]', skip = true },
   { message = '^\[chore\]', skip = true },

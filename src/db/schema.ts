@@ -241,19 +241,6 @@ export function applyMigrations(db: Database): void {
       "ALTER TABLE reply_generations ADD COLUMN key_source TEXT NOT NULL DEFAULT 'default' CHECK (key_source IN ('user','guild','default'))",
     );
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_records_finalized ON reply_records(finalized_at)");
-  db.run(`
-    CREATE TABLE IF NOT EXISTS conversation_boundaries (
-      message_id TEXT PRIMARY KEY NOT NULL,
-      guild_id TEXT NOT NULL,
-      channel_id TEXT NOT NULL,
-      created_by TEXT NOT NULL,
-      created_at INTEGER NOT NULL
-    )
-  `);
-  db.run(`
-    CREATE INDEX IF NOT EXISTS idx_conversation_boundaries_channel_message
-    ON conversation_boundaries (channel_id, message_id)
-  `);
   db.run(`CREATE TABLE IF NOT EXISTS cron_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,
     user_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL,

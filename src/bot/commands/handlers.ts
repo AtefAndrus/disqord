@@ -162,6 +162,12 @@ export function createCommandHandlers(
           }),
         ),
       );
+      // The deferral stays private so a refusal is seen only by the requester; once the change is
+      // announced to the channel the private copy repeats the same news, so it is removed. The change
+      // has already succeeded, so a failed removal is not reported to the requester as an error.
+      await interaction.deleteReply().catch((error: unknown) => {
+        logger.warn("Failed to remove the private model change notice", { error });
+      });
     },
 
     async status(interaction: ChatInputCommandInteraction): Promise<void> {

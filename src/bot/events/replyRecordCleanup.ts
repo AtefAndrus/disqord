@@ -1,4 +1,3 @@
-import type { IConversationBoundaryRepository } from "../../db/repositories/conversationBoundary";
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import { logger } from "../../utils/logger";
 
@@ -11,7 +10,6 @@ export interface ReplyRecordCleanupHandlers {
   guildDelete(guild: { id: string }): Promise<void>;
   channelDelete(channel: { id: string }): Promise<void>;
   threadDelete(thread: { id: string }): Promise<void>;
-  messageDelete(message: { id: string }): void;
   /** Run once the client is ready, with every guild it is in, to catch guilds left while stopped. */
   reconcileGuilds(guildIds: Iterable<string>): Promise<void>;
 }
@@ -34,10 +32,6 @@ export function createReplyRecordCleanupHandlers(
     removeGuild(guildId: string): void;
     removeGuildsNotIn(guildIds: readonly string[]): void;
   },
-  boundaries?: Pick<
-    IConversationBoundaryRepository,
-    "deleteByGuild" | "deleteByChannel" | "deleteGuildsNotIn" | "deleteByMessage"
-  >,
 ): ReplyRecordCleanupHandlers {
   const log = (scope: string, id: string, removed: number): void => {
     if (removed > 0)
@@ -72,16 +66,8 @@ export function createReplyRecordCleanupHandlers(
     if (cronResult.status === "rejected") throw cronResult.reason;
     if (apiKeyResult.status === "rejected") throw apiKeyResult.reason;
   };
-  const cleanBoundaries = (scope: string, id: string, remove: () => number): void => {
-    try {
-      remove();
-    } catch (error) {
-      logger.error("Conversation boundary cleanup failed", { scope, id, error });
-    }
-  };
   return {
     guildDelete: async (guild) => {
-      if (boundaries) cleanBoundaries("guild", guild.id, () => boundaries.deleteByGuild(guild.id));
       await clean(
         "guild",
         guild.id,
@@ -91,8 +77,6 @@ export function createReplyRecordCleanupHandlers(
       );
     },
     channelDelete: async (channel) => {
-      if (boundaries)
-        cleanBoundaries("channel", channel.id, () => boundaries.deleteByChannel(channel.id));
       await clean(
         "channel",
         channel.id,
@@ -101,8 +85,6 @@ export function createReplyRecordCleanupHandlers(
       );
     },
     threadDelete: async (thread) => {
-      if (boundaries)
-        cleanBoundaries("thread", thread.id, () => boundaries.deleteByChannel(thread.id));
       await clean(
         "thread",
         thread.id,
@@ -112,7 +94,6 @@ export function createReplyRecordCleanupHandlers(
     },
     reconcileGuilds: async (guildIds) => {
       const ids = [...guildIds];
-      if (boundaries) cleanBoundaries("guilds left", "", () => boundaries.deleteGuildsNotIn(ids));
       await clean(
         "guilds left",
         "",
@@ -120,10 +101,6 @@ export function createReplyRecordCleanupHandlers(
         () => cron?.deleteGuildsNotIn(ids),
         () => apiKeys?.removeGuildsNotIn(ids),
       );
-    },
-    messageDelete: (message) => {
-      if (boundaries)
-        cleanBoundaries("message", message.id, () => boundaries.deleteByMessage(message.id));
     },
   };
 }
