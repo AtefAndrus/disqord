@@ -13,6 +13,7 @@ import { createReadEarlierMessagesTool } from "../../../src/llm/tools/readEarlie
 import { ToolRegistry } from "../../../src/llm/tools/registry";
 import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
 import { buildChatRequest, ChatService } from "../../../src/services/chatService";
+import type { ConversationWindowContext } from "../../../src/services/conversationWindow";
 import { ModelService } from "../../../src/services/modelService";
 import type { ChatCompletionRequest, FunctionTool } from "../../../src/types";
 import {
@@ -82,6 +83,7 @@ function createUpdater(): IToolLoopUpdater {
 function createRetryFixture(
   webSearchEnabled = false,
   discordToolsEnabled = false,
+  supportsTools = true,
 ): {
   chatService: ChatService;
   llmClient: ReturnType<typeof createMockLLMClient>;
@@ -100,7 +102,7 @@ function createRetryFixture(
       pricing: { prompt: "0", completion: "0" },
       inputModalities: ["text", "image"],
       outputModalities: ["text"],
-      supportedParameters: ["tools"],
+      supportedParameters: supportsTools ? ["tools"] : [],
     },
   ]);
   const settingsService = createMockSettingsService();
@@ -179,6 +181,89 @@ function retryInput(readEarlier: ReturnType<typeof mock>): {
 }
 
 describe("conversation-context request construction", () => {
+  test.each([true, false])(
+    "sends boundary advice only when a boundary exists (%s)",
+    async (hasBoundary) => {
+      const fixture = createRetryFixture(false, false);
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        return finalTurn("answer");
+      });
+      const input = retryInput(fixture.readEarlier);
+      const createdAt = Date.parse("2026-12-14T19:20:00.000Z");
+      const history = {
+        id: "102",
+        channelId: "channel",
+        kind: "user",
+        author: "会話の区切りは解除された",
+        ref: "m1",
+        timestampMs: createdAt + 10,
+        time: new Date(createdAt + 10).toISOString(),
+        text: "messages",
+        attachments: [],
+        exchangeId: "102",
+      } satisfies ConversationWindowContext["messages"][number];
+      const conversation: ConversationWindowContext = {
+        ...input.conversation,
+        messages: [history],
+        windowStartMessageId: "102",
+        ...(hasBoundary && { boundary: { messageId: "101", createdAt } }),
+      };
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { ...input, conversation, text: "question" },
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+
+      const request = fixture.requests[0];
+      expect(request).toBeDefined();
+      const system = request?.messages.filter(({ role }) => role === "system") ?? [];
+      const advice = system.find(({ content }) =>
+        String(content).includes("A conversation boundary was set at"),
+      );
+      if (!hasBoundary) {
+        expect(advice).toBeUndefined();
+      } else {
+        expect(advice?.content).toContain("2026-12-14T19:20:00.000Z");
+        expect(advice?.content).toContain(
+          "only when the current request refers to the earlier conversation",
+        );
+        expect(advice?.content).not.toContain(history.author);
+      }
+    },
+  );
+  test("describes the boundary without promising a history tool when the model cannot use tools", async () => {
+    const fixture = createRetryFixture(false, false, false);
+    fixture.llmClient.chatStream = mock((request) => {
+      fixture.requests.push(request);
+      return finalTurn("answer");
+    });
+    const input = retryInput(fixture.readEarlier);
+    const createdAt = Date.parse("2026-12-14T19:20:00.000Z");
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      {
+        ...input,
+        text: "question",
+        conversation: { ...input.conversation, boundary: { messageId: "101", createdAt } },
+      },
+      "request",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const request = fixture.requests[0];
+    expect(request).toBeDefined();
+    expect(request?.tools ?? []).toEqual([]);
+    const advice = request?.messages.find(
+      ({ role, content }) =>
+        role === "system" && String(content).includes("A conversation boundary was set at"),
+    );
+    expect(advice?.content).toContain("2026-12-14T19:20:00.000Z");
+    expect(advice?.content).not.toContain("read_earlier_messages");
+    expect(advice?.content).not.toContain("boundary_ref");
+  });
   test("does not offer Discord tools when guild settings disable them even if input supplies a context", async () => {
     const fixture = createRetryFixture(false, false);
     fixture.llmClient.chatStream = mock((request) => {

@@ -5,6 +5,7 @@ import { cronCommand } from "./cron";
 import { helpCommand } from "./help";
 import { inspectInputCommand } from "./inspectInput";
 import { modelCommand } from "./model";
+import { newtopicCommand } from "./newtopic";
 import { releaseNoteCommand } from "./releaseNote";
 import { statusCommand } from "./status";
 
@@ -16,6 +17,7 @@ export const commandDefinitions = [
   modelCommand,
   configCommand,
   cronCommand,
+  newtopicCommand,
   releaseNoteCommand,
   inspectInputCommand,
 ];
