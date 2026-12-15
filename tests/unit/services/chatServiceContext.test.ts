@@ -409,6 +409,7 @@ describe("conversation-context request construction", () => {
       ...expected,
       messages: [
         { role: "system", content: expect.stringContaining("Markdown の表") },
+        { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
         { role: "system", content: expect.stringContaining("現在日時") },
         ...expected.messages,
       ],

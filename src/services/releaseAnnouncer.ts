@@ -9,7 +9,7 @@ import {
   type TextChannel,
 } from "discord.js";
 import type { BotStateRepository } from "../db/repositories/botState";
-import { AppError } from "../errors";
+import { AppError, MessageChannelError } from "../errors";
 import { logger } from "../utils/logger";
 import {
   buildReleaseNotePages,
@@ -35,7 +35,8 @@ export async function resolveMessageChannel(
       channel.type !== ChannelType.GuildAnnouncement &&
       !(allowPublicThread && channel.type === ChannelType.PublicThread))
   ) {
-    throw new AppError(
+    throw new MessageChannelError(
+      "invalid_destination",
       "Invalid destination",
       "このサーバーの投稿可能なチャンネルを選択してください。",
     );
@@ -49,7 +50,11 @@ export async function resolveMessageChannel(
   ];
   if (thread && channel.locked) required.push(PermissionFlagsBits.ManageThreads);
   if (!channel.permissionsFor(member)?.has(required)) {
-    throw new AppError("Missing destination permissions", "配信先で bot に投稿権限が必要です。");
+    throw new MessageChannelError(
+      "missing_destination_permissions",
+      "Missing destination permissions",
+      "配信先で bot に投稿権限が必要です。",
+    );
   }
   return channel;
 }
@@ -60,17 +65,16 @@ export async function resolveReleaseChannel(
 ): Promise<TextChannel | NewsChannel> {
   const channel = await resolveMessageChannel(guild, channelId).catch((error: unknown) => {
     logger.error("Release destination fetch failed", { guildId: guild.id, channelId, error });
-    if (error instanceof AppError) {
-      if (error.message === "Invalid destination")
+    if (error instanceof MessageChannelError) {
+      if (error.reason === "invalid_destination")
         throw new AppError(
           "Invalid release destination",
           "通知先にはこのサーバーのテキストチャンネルかアナウンスチャンネルを選択してください。",
         );
-      if (error.message === "Missing destination permissions")
-        throw new AppError(
-          "Missing release destination permissions",
-          "通知先で bot に「チャンネルを見る」と「メッセージを送信」の権限が必要です。",
-        );
+      throw new AppError(
+        "Missing release destination permissions",
+        "通知先で bot に「チャンネルを見る」と「メッセージを送信」の権限が必要です。",
+      );
     }
     const code = error instanceof Error && "code" in error ? error.code : undefined;
     let reason = "通知先を確認できませんでした。しばらくしてから再度お試しください。";

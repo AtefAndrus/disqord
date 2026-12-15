@@ -279,19 +279,29 @@ describe("Discord release destination", () => {
       ChannelType.PublicThread,
       "guild",
       [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
-      false,
+      "通知先にはこのサーバーのテキストチャンネルかアナウンスチャンネルを選択してください。",
     ],
     [
       ChannelType.GuildText,
       "other",
       [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
-      false,
+      "通知先にはこのサーバーのテキストチャンネルかアナウンスチャンネルを選択してください。",
     ],
-    [ChannelType.GuildText, "guild", [PermissionFlagsBits.ViewChannel], false],
-    [ChannelType.GuildText, "guild", [PermissionFlagsBits.SendMessages], false],
+    [
+      ChannelType.GuildText,
+      "guild",
+      [PermissionFlagsBits.ViewChannel],
+      "通知先で bot に「チャンネルを見る」と「メッセージを送信」の権限が必要です。",
+    ],
+    [
+      ChannelType.GuildText,
+      "guild",
+      [PermissionFlagsBits.SendMessages],
+      "通知先で bot に「チャンネルを見る」と「メッセージを送信」の権限が必要です。",
+    ],
   ] as const)(
     "validates type %s, guild %s and permissions %s",
-    async (type, guildId, permissions, valid) => {
+    async (type, guildId, permissions, result) => {
       const channel = {
         type,
         guildId,
@@ -305,14 +315,14 @@ describe("Discord release destination", () => {
       } as unknown as Guild;
       const client = { guilds: { fetch: mock(async () => guild) } } as unknown as Client;
       const send = createReleaseSender(client);
-      if (valid) {
+      if (result === true) {
         await send("guild", "channel", { components: [], allowedMentions: { parse: [] } });
         expect(channel.send).toHaveBeenCalledTimes(1);
         expect(channel.send.mock.calls[0]).toEqual([
           { components: [], flags: "IsComponentsV2", allowedMentions: { parse: [] } },
         ]);
       } else {
-        await expect(send("guild", "channel", {})).rejects.toThrow();
+        await expect(send("guild", "channel", {})).rejects.toMatchObject({ userMessage: result });
         expect(channel.send).not.toHaveBeenCalled();
       }
       expect(guild.channels.fetch).toHaveBeenCalledWith("channel", { force: true });

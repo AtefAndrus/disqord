@@ -1,8 +1,17 @@
+import packageJson from "../../package.json";
+import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
 import type { ReplyGeneration } from "../db/repositories/replyRecord";
-import { ApiKeyRequiredError, AppError, BadRequestError, WebSearchFailedError } from "../errors";
+import {
+  ApiKeyRequiredError,
+  ApiKeyUnreadableError,
+  AppError,
+  BadRequestError,
+  CronRunError,
+  WebSearchFailedError,
+} from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
-import { type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
+import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
 import type { IToolLoopUpdater, ToolLoopResult } from "../llm/toolLoop";
 import { addUsage, runToolLoop } from "../llm/toolLoop";
 import type {
@@ -23,13 +32,17 @@ import type {
   ChatMessage,
   ChatMessageContent,
   GuildId,
+  GuildSettings,
   MessageId,
   ResolvedApiKey,
   ResponsesInputContentPart,
   ServerTool,
   WebSearchTrace,
 } from "../types";
+import { isAutoReplyChannel } from "../utils/autoReplyChannel";
+import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
 import { messageBody } from "../utils/discordMessageNormalizer";
+import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
@@ -40,6 +53,8 @@ import {
   type ITweetService,
   type TweetExpansionResult,
 } from "./tweetService";
+
+const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
 
 export interface ChatUserInput {
   text: string;
@@ -55,6 +70,7 @@ export interface ChatUserInput {
 
 export interface ChatRequestContext {
   channelId: string;
+  parentChannelId?: string;
   userId: string;
   payer: ResolvedApiKey;
 }
@@ -255,11 +271,15 @@ export class ChatService implements IChatService {
       const free = await this.modelService.isFreeModelWithFreshData(settings.defaultModel);
       // Two messages so that last_error tells a paid model from a models list that could not be read.
       if (free === false)
-        throw new Error(
+        throw new CronRunError(
+          "paid_model",
           `無料モデル限定のため、有料の既定モデル \`${settings.defaultModel}\` では実行しません。`,
         );
       if (free !== true)
-        throw new Error("無料モデル限定のため、既定モデルの無料状態を確認できません。");
+        throw new CronRunError(
+          "model_price_unknown",
+          "無料モデル限定のため、既定モデルの無料状態を確認できません。",
+        );
     }
     return settings.defaultModel;
   }
@@ -336,6 +356,7 @@ export class ChatService implements IChatService {
         DISCORD_FORMAT_SYSTEM_MESSAGE,
         ...(withSearch ? [buildWebSearchStaticSystemMessage()] : []),
         buildDateTimeSystemMessage(now, withSearch),
+        { role: "system", content: "作業の経過を書かず、結論だけを書くこと。" },
         ...(job.silent
           ? [
               {
@@ -348,7 +369,7 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
     });
-    let response: ChatCompletionResponse;
+    let response: ChatResponse;
     let webSearchSkipped: true | undefined;
     try {
       response = await client.chat(request(search), signal);
@@ -357,8 +378,16 @@ export class ChatService implements IChatService {
       webSearchSkipped = true;
       response = await client.chat(request(false), signal);
     }
+    if (response.webSearch) {
+      logger.info("Web search", {
+        guildId: job.guildId,
+        jobId: job.id,
+        engine: this.webSearchEngine,
+        searches: response.webSearch.calls,
+      });
+    }
     return {
-      text: response.choices[0]?.message.content ?? "",
+      text: response.finalText ?? response.choices[0]?.message.content ?? "",
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),
@@ -497,9 +526,21 @@ export class ChatService implements IChatService {
             )
           : undefined;
       const tweetParts = expansion?.parts ?? [];
-      const leadingSystemMessages: ChatMessage[] = [
+      const commonSystemMessages: ChatMessage[] = [
         DISCORD_FORMAT_SYSTEM_MESSAGE,
+        {
+          role: "system",
+          content: buildBotSelfDescription(
+            settings,
+            { autoReply: this.getAutoReplyAvailability(settings, ctx), supportsTools },
+            packageJson.version,
+            COMMAND_DEFINITIONS,
+          ),
+        },
         ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
+      ];
+      const leadingSystemMessages: ChatMessage[] = [
+        ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
         ...(tweets ? [buildTweetSystemMessage()] : []),
       ];
@@ -512,8 +553,7 @@ export class ChatService implements IChatService {
       ];
       const buildWithoutHistory = (): ChatCompletionRequest =>
         buildChatRequest(settings.defaultModel, input, tweetParts, [
-          DISCORD_FORMAT_SYSTEM_MESSAGE,
-          ...(settings.webSearchEnabled ? [buildWebSearchStaticSystemMessage()] : []),
+          ...commonSystemMessages,
           ...volatileSystemMessages,
           ...buildChatMessages(input, tweetParts),
         ]);
@@ -702,6 +742,22 @@ export class ChatService implements IChatService {
       return { status: "error", error, history: initialMessages, generations };
     } finally {
       this.activeRequests.delete(requestId);
+    }
+  }
+
+  private getAutoReplyAvailability(
+    settings: GuildSettings,
+    ctx: ChatRequestContext,
+  ): AutoReplyAvailability {
+    if (!isAutoReplyChannel(settings.autoReplyChannels, ctx.channelId, ctx.parentChannelId)) {
+      return "off";
+    }
+    if (ctx.payer.source !== "user") return "available";
+    try {
+      return this.apiKeyService.resolveForGuild(settings.guildId) ? "available" : "missing-payer";
+    } catch (error) {
+      if (!(error instanceof ApiKeyUnreadableError)) throw error;
+      return "missing-payer";
     }
   }
 

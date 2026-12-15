@@ -1335,6 +1335,7 @@ export const SCENARIOS: Scenario[] = [
           ? []
           : ["the reply has no masked link to a message (is /config → 機能 → 会話履歴 enabled?)"]),
         ...(/\[m\d+\]|\bm\d+\b/u.test(answer) ? ["the reply still shows a message number"] : []),
+        ...(/\[current\]/u.test(answer) ? ["the reply still shows the [current] marker"] : []),
         ...hasUsageFooter(reply),
       ];
     },

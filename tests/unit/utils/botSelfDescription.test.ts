@@ -1,0 +1,88 @@
+import { describe, expect, test } from "bun:test";
+import { commandDefinitions } from "../../../src/bot/commands";
+import { buildBotSelfDescription } from "../../../src/utils/botSelfDescription";
+import { createMockGuildSettings } from "../../helpers/mockFactories";
+
+const commands = commandDefinitions.map((command) => command.toJSON());
+
+describe("buildBotSelfDescription", () => {
+  test("identifies the bot and lists features according to their guild settings", () => {
+    const settings = createMockGuildSettings({ webSearchEnabled: true, cronEnabled: false });
+    const description = buildBotSelfDescription(
+      settings,
+      { autoReply: "off", supportsTools: true },
+      "1.20.1",
+      commands,
+    );
+    const lines = description.split("\n");
+    const enabled = lines.find((line) => line.startsWith("このサーバーで有効な機能"));
+    const disabled = lines.find((line) => line.startsWith("このサーバーで無効な機能"));
+
+    expect(description).toContain("Discord の Bot「DisQord」v1.20.1");
+    expect(description).toContain(
+      "OpenRouter 経由で、このサーバーで使うモデル（test-model:fixture）が返答を書いている。",
+    );
+    expect(enabled).toContain("Web 検索（最新情報を検索します。検索ごとに費用が発生します。）");
+    expect(enabled).not.toContain("定期実行");
+    expect(disabled).toContain("定期実行（登録したプロンプトを指定時刻に実行して投稿します。）");
+    expect(disabled).not.toContain("Web 検索");
+  });
+
+  test("distinguishes tools the model cannot use from disabled features", () => {
+    const description = buildBotSelfDescription(
+      createMockGuildSettings({ discordToolsEnabled: true, cronEnabled: true }),
+      { autoReply: "off", supportsTools: false },
+      "1.20.1",
+      commands,
+    );
+    const lines = description.split("\n");
+    const enabled = lines.find((line) => line.startsWith("このサーバーで有効な機能"));
+    const disabled = lines.find((line) => line.startsWith("このサーバーで無効な機能"));
+    const unavailable = lines.find((line) =>
+      line.startsWith("今のモデルがツールに対応しないため使えない機能"),
+    );
+
+    expect(unavailable).toContain("Discord 操作");
+    expect(unavailable).toContain("定期実行の提案");
+    expect(enabled).not.toContain("Discord 操作");
+    expect(enabled).not.toContain("定期実行");
+    expect(disabled).not.toContain("Discord 操作");
+    expect(disabled).not.toContain("定期実行");
+  });
+
+  test.each([
+    ["off", "このチャンネルでの呼び出しにはメンションが必要"],
+    ["available", "メンションの無い発言にも返答する"],
+    ["missing-payer", "支払い先が無いため、今はメンションの無い発言には返答しない"],
+  ] as const)("describes automatic replies when they are %s", (autoReply, expected) => {
+    const description = buildBotSelfDescription(
+      createMockGuildSettings(),
+      { autoReply, supportsTools: true },
+      "1.20.1",
+      commands,
+    );
+
+    expect(description).toContain("メンションされた発言に返答する。");
+    expect(description).toContain(
+      "呼び出し方の説明は、利用者に Bot の使い方を問われたときに答えるためのものである。",
+    );
+    expect(description).toContain(
+      "今答えている発言は返答すると判定済みなので、メンションの有無を確認したり、それを理由に返答を断ったりしないこと。",
+    );
+    expect(description).toContain(expected);
+  });
+
+  test("lists slash commands and excludes the administrator context menu", () => {
+    const description = buildBotSelfDescription(
+      createMockGuildSettings(),
+      { autoReply: "off", supportsTools: true },
+      "1.20.1",
+      commands,
+    );
+
+    expect(description).toContain("- /help — DisQordの使い方を表示");
+    expect(description).toContain("- /model set ");
+    expect(description).not.toContain("LLM 入力を見る");
+    expect(description).toContain("ここに無いことは分からないと答え、/help を案内する");
+  });
+});

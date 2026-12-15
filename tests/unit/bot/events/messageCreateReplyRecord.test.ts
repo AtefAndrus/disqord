@@ -42,7 +42,7 @@ describe("message create reply-record funnel", () => {
         edit: mock(async () => {}),
         delete: mock(async () => {}),
       };
-      const channel = { id: "channel", send: mock(async () => page) };
+      const channel = { id: "channel", isThread: () => false, send: mock(async () => page) };
       const message = {
         id: "trigger",
         content: "<@bot> request",
@@ -202,6 +202,7 @@ describe("message create reply-record funnel", () => {
     }));
     const channel = {
       id: "channel",
+      isThread: () => false,
       send: mock(async () => pageMessages.shift() ?? pageMessages[0]),
     };
     const message = {
@@ -308,7 +309,7 @@ describe("message create reply-record funnel", () => {
         }),
         delete: mock(async () => {}),
       };
-      const channel = { id: "channel", send: mock(async () => pageMessage) };
+      const channel = { id: "channel", isThread: () => false, send: mock(async () => pageMessage) };
       const message = {
         id: "trigger",
         content: "<@bot> request",
