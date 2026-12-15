@@ -1,6 +1,11 @@
 import type { IGuildSettingsRepository } from "../db/repositories/guildSettings";
 import { SettingsConflictError, SettingsRuleError } from "../errors";
 import type { GuildSettings } from "../types";
+import {
+  canManageGuildSettings,
+  type SettingsActor,
+  settingsPermissionDeniedMessage,
+} from "./settingsAuthorization";
 
 /** Model metadata is fetched outside the transaction, then checked against the stored model. */
 export interface ModelCheck {
@@ -15,7 +20,12 @@ export interface ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings>;
   getGuildSettings(guildId: string): Promise<GuildSettings>;
-  setGuildModel(guildId: string, check: ModelCheck, actorId?: string): Promise<GuildSettings>;
+  setGuildModel(
+    guildId: string,
+    check: ModelCheck,
+    actorId?: string,
+    actor?: SettingsActor,
+  ): Promise<GuildSettings>;
   setFreeModelsOnly(
     guildId: string,
     enabled: boolean,
@@ -119,10 +129,17 @@ export class SettingsService implements ISettingsService {
     guildId: string,
     check: ModelCheck,
     actorId?: string,
+    actor?: SettingsActor,
   ): Promise<GuildSettings> {
     return this.repo.update(
       guildId,
       (current) => {
+        if (actor && !canManageGuildSettings(actor, current)) {
+          throw new SettingsRuleError(
+            "model change permission denied",
+            settingsPermissionDeniedMessage(current),
+          );
+        }
         if (current.freeModelsOnly && !check.isFree) {
           throw new SettingsRuleError(
             `model ${check.model} is not free while free-only is on`,

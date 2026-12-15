@@ -69,7 +69,7 @@ export class InvalidModelError extends AppError {
   constructor(message: string) {
     super(
       message,
-      "指定されたモデルは存在しません。`/disqord model set`で有効なモデルを設定してください。",
+      "指定されたモデルは存在しません。管理者は `/model` でモデルを変更できます。変更できない場合は管理者に頼んでください。",
       400,
     );
   }
@@ -98,7 +98,7 @@ export class ApiKeyRequiredError extends AppError {
   constructor() {
     super(
       "OpenRouter connection required",
-      "`/connect guild` でこのサーバーの OpenRouter アカウントを接続してください。",
+      "管理者に `/config` の「管理」ページで、このサーバーの OpenRouter アカウントを接続するよう頼んでください。",
     );
   }
 }
@@ -107,7 +107,9 @@ export class ApiKeyUnreadableError extends AppError {
   constructor(scope: "user" | "guild") {
     super(
       "Stored OpenRouter key cannot be decrypted",
-      `保存した OpenRouter キーを読み取れません。${scope === "guild" ? "管理者が " : ""}\`/connect ${scope}\` で接続し直してください。`,
+      scope === "guild"
+        ? "保存した OpenRouter キーを読み取れません。管理者に `/config` の「管理」ページで接続し直すよう頼んでください。"
+        : "保存した OpenRouter キーを読み取れません。`/account` で接続し直してください。",
     );
   }
 }

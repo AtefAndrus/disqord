@@ -7,7 +7,9 @@
  */
 
 import type { ContainerBuilder } from "discord.js";
+import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
+import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
 import type { ModelDetails } from "../../src/services/modelService";
@@ -27,10 +29,18 @@ import {
   STREAMING_LABEL,
   splitTextIntoMessages,
 } from "../../src/utils/chatContainerBuilder";
-import { buildConfigPanel, CONFIG_PAGES, type ConfigPage } from "../../src/utils/configPanel";
+import {
+  buildAccountPanel,
+  buildConfigPanel,
+  CONFIG_PAGES,
+  type ConfigPage,
+} from "../../src/utils/configPanel";
 import { buildCronDetail, buildCronList, buildCronProposalCard } from "../../src/utils/cronPanel";
 import { getColorForModel } from "../../src/utils/embedBuilder";
-import { buildModelDetailsContainer } from "../../src/utils/modelDetailsContainer";
+import {
+  buildCurrentModelContainer,
+  buildModelDetailsContainer,
+} from "../../src/utils/modelDetailsContainer";
 import { buildStatusMessage } from "../../src/utils/statusMessage";
 import type { IRenderMessage } from "./payloadToMarkup";
 
@@ -72,20 +82,11 @@ const settings: GuildSettings = {
   updatedAt: new Date().toISOString(),
 };
 
-const HELP_TEXT = `**使い方:**
-- Botにメンションして話しかけると、LLMが応答します
-- 例: \`@DisQord こんにちは\`
-
-**コマンド:**
-- \`/help\` - このヘルプを表示
-- \`/status\` - Bot状態（残高等）を表示
-- \`/model current\` - 現在のモデルを表示
-- \`/model set <model>\` - モデルを変更
-- \`/model list\` - OpenRouterのモデル一覧ページへ
-- \`/model refresh\` - モデルキャッシュを更新
-- \`/release-note [version]\` - リリースノート（変更点）を表示
-- \`/config\` - 設定パネルを開く
-- \`/cron\` - 定期実行のパネルを開く`;
+const CONNECTED: ConnectionStatus = {
+  status: "connected",
+  revision: "preview-iv",
+  keyHash: "preview-hash",
+};
 
 const RELEASE_NOTE_BODY = (() => {
   const items = Array.from(
@@ -141,9 +142,17 @@ export function buildFixtures(): IFixture[] {
       id: `config-${page}`,
       title: `/config · ${CONFIG_PAGES[page]}`,
       note: "公開の設定パネル",
-      messages: packContainers(buildConfigPanel(page, settings).components),
+      messages: packContainers(
+        buildConfigPanel(page, settings, { guildConnection: CONNECTED }).components,
+      ),
     });
   }
+  fixtures.push({
+    id: "account",
+    title: "/account",
+    note: "本人に表示する接続状態、残額、操作ボタン",
+    messages: packContainers([buildAccountPanel(CONNECTED, "$4.20（上限 $5.00）")]),
+  });
 
   const now = Date.now();
   const cronJobs: CronJob[] = [
@@ -322,31 +331,28 @@ export function buildFixtures(): IFixture[] {
 
   // 1. /status（ギルド内・ボタンあり）
   const statusGuild = buildStatusMessage({
-    credits: { remaining: 1.2345 },
-    cacheStatus: { lastUpdatedAt: new Date(Date.now() - 42 * 60 * 1000), modelCount: 327 },
-    settings,
-    webSearchEngine: "perplexity",
     version: "1.4.0",
-    cronJobCount: 3,
+    guild: {
+      settings: { ...settings, replyGateEnabled: true },
+      channelId: "300000000000000000",
+      payer: "guild",
+    },
   });
   fixtures.push({
     id: "status-guild",
     title: "/status（ギルド・ボタンあり）",
-    note: "buildStatusMessage: TextDisplay + 設定ごとのボタン accessory を持つ Section",
+    note: "このチャンネルでの応答のしかた、サーバー側の支払い先、設定へのボタン",
     messages: packContainers(statusGuild.components),
   });
 
   // 2. /status（DM・ボタンなし）
   const statusDm = buildStatusMessage({
-    credits: { remaining: Number.POSITIVE_INFINITY },
-    cacheStatus: { lastUpdatedAt: null, modelCount: 0 },
-    webSearchEngine: "perplexity",
     version: "1.4.0",
   });
   fixtures.push({
     id: "status-dm",
     title: "/status（DM・設定なし）",
-    note: "settings 無しでボタンが出ない分岐と残高無制限を表示",
+    note: "DM で表示するバージョン",
     messages: packContainers(statusDm.components),
   });
 
@@ -355,7 +361,7 @@ export function buildFixtures(): IFixture[] {
     id: "help",
     title: "/help",
     note: "成功通知用 Components V2 Container: 見出し、太字、インラインコード",
-    messages: packContainers([buildSuccessNoticeContainer(HELP_TEXT, "DisQord ヘルプ")]),
+    messages: packContainers([buildHelpContainer()]),
   });
 
   // /release-note（長い節が複数ページに分かれる）
@@ -370,7 +376,6 @@ export function buildFixtures(): IFixture[] {
     ),
   });
 
-  // 4. /model set 確認（モデル詳細 Container）
   const details: ModelDetails = {
     id: DEMO_MODEL,
     name: "Demo Preview Model",
@@ -384,7 +389,7 @@ export function buildFixtures(): IFixture[] {
   };
   fixtures.push({
     id: "model-set",
-    title: "/model set 確認",
+    title: "/model の変更結果",
     note: "buildModelDetailsContainer: OpenRouter へのタイトルリンクとモデル詳細の TextDisplay",
     messages: packContainers([
       buildModelDetailsContainer(details, {
@@ -406,28 +411,22 @@ export function buildFixtures(): IFixture[] {
     ]),
   });
 
-  // 6. /model list
   fixtures.push({
-    id: "model-list",
-    title: "/model list",
-    note: "成功通知 Container: 埋め込み抑制リンクとインラインコード",
-    messages: packContainers([
-      buildSuccessNoticeContainer(
-        "モデル一覧はOpenRouterのサイトで確認できます:\n<https://openrouter.ai/models>\n\nモデルを変更するには `/model set <model>` を使用してください。",
-        "モデル一覧",
-      ),
-    ]),
+    id: "model-current",
+    title: "/model",
+    note: "既定のモデルと OpenRouter のモデル一覧へのリンク",
+    messages: packContainers([buildCurrentModelContainer(DEMO_MODEL, details)]),
   });
 
   // 7. 既存の /status に残る一覧ボタン
   fixtures.push({
     id: "auto-reply-list",
-    title: "旧 /status の自動応答チャンネル一覧",
-    note: "成功通知 Container: 太字、箇条書き、複数チャンネルメンション",
+    title: "旧 /status のボタンからの案内",
+    note: "自動応答チャンネルの確認先を表示",
     messages: packContainers([
       buildSuccessNoticeContainer(
-        "**自動応答チャンネル:**\n- <#300000000000000000>\n- <#300000000000000001>\n- <#300000000000000002>",
-        "自動応答チャンネル一覧",
+        "自動応答チャンネルは `/config` の「チャンネル」ページで確認できます。",
+        "設定パネル",
       ),
     ]),
   });
@@ -463,7 +462,7 @@ export function buildFixtures(): IFixture[] {
   const shortAnswer = [
     "承知しました ✅",
     "",
-    "OpenRouter のモデルは `/model set` で切り替えられます。",
+    "OpenRouter のモデルは `/model` で切り替えられます。",
     "無料枠で試すなら `:free` サフィックス付きのモデルがおすすめです 🎉",
   ].join("\n");
   fixtures.push({

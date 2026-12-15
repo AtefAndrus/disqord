@@ -8,10 +8,12 @@ import {
 } from "discord.js";
 import { AppError, isSettingsRejection, SettingsConflictError } from "../../errors";
 import { describeSearchBilling, type WebSearchEngine } from "../../llm/tools/webSearch";
+import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IModelService } from "../../services/modelService";
 import { resolveReleaseChannel } from "../../services/releaseAnnouncer";
 import {
   canManageGuildSettings,
+  fetchSettingsActor,
   settingsActorFromInteraction,
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
@@ -69,6 +71,7 @@ export async function handleConfigPanelInteraction(
   settingsService: ISettingsService,
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
+  apiKeys?: IApiKeyService,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
     const payload = toNoticePayload(buildErrorContainer(message, "設定エラー"), true);
@@ -86,6 +89,13 @@ export async function handleConfigPanelInteraction(
       return;
     }
     const guildId = interaction.guildId;
+    const canStillManage = async (): Promise<boolean> => {
+      const actor = await fetchSettingsActor(interaction.client, guildId, interaction.user.id);
+      const current = await settingsService.getGuildSettings(guildId);
+      if (canManageGuildSettings(actor, current)) return true;
+      await notice(settingsPermissionDeniedMessage(current));
+      return false;
+    };
     let page: ConfigPage = "page" in action ? action.page : "response";
     const options: IConfigPanelOptions = {
       channel: (id) => {
@@ -160,11 +170,7 @@ export async function handleConfigPanelInteraction(
             );
             return;
           }
-          const latest = await settingsService.getGuildSettings(guildId);
-          if (!canManageGuildSettings(settingsActorFromInteraction(interaction), latest)) {
-            await notice(settingsPermissionDeniedMessage(latest));
-            return;
-          }
+          if (!(await canStillManage())) return;
         }
         await settingsService.setReleaseAnnounceChannelId(guildId, channelId, actorId);
       } else if (action.action === "role" || action.action === "clear") {
@@ -195,11 +201,7 @@ export async function handleConfigPanelInteraction(
             if (enabled) {
               await interaction.deferUpdate();
               const isFree = await modelService.isFreeModel(settings.defaultModel);
-              const latest = await settingsService.getGuildSettings(guildId);
-              if (!canManageGuildSettings(settingsActorFromInteraction(interaction), latest)) {
-                await notice(settingsPermissionDeniedMessage(latest));
-                return;
-              }
+              if (!(await canStillManage())) return;
               await settingsService.setFreeModelsOnly(
                 guildId,
                 true,
@@ -249,6 +251,7 @@ export async function handleConfigPanelInteraction(
           for (const id of stored.filter((id) => !interaction.values.includes(id))) {
             if (await removableBy(interaction, id)) removed.push(id);
           }
+          if (!(await canStillManage())) return;
           try {
             await settingsService.changeChannelList(
               guildId,
@@ -274,6 +277,9 @@ export async function handleConfigPanelInteraction(
           await settingsService.removeAutoReplyChannel(guildId, interaction.values[0], actorId);
         else await settingsService.removeAllowedChannel(guildId, interaction.values[0], actorId);
       }
+    }
+    if (page === "admin" && apiKeys?.enabled) {
+      options.guildConnection = apiKeys.getConnection({ scope: "guild", guildId });
     }
     const payload = buildConfigPanel(
       page,

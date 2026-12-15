@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { beforeEach, describe, expect, mock, test } from "bun:test";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import { ModelService } from "../../../src/services/modelService";
 import type { OpenRouterModel } from "../../../src/types";
@@ -46,6 +46,7 @@ describe("ModelService", () => {
 
   let mockLLMClient: ILLMClient;
   let modelService: ModelService;
+  let now: number;
 
   beforeEach(() => {
     mockLLMClient = {
@@ -68,7 +69,27 @@ describe("ModelService", () => {
       getCredits: mock(() => Promise.resolve({ remaining: 100 })),
       isRateLimited: mock(() => false),
     };
-    modelService = new ModelService(mockLLMClient);
+    now = 1_000_000;
+    modelService = new ModelService(mockLLMClient, () => now);
+  });
+
+  test("autocomplete responds immediately with empty or stale results while refreshing once", async () => {
+    const initial = Promise.withResolvers<OpenRouterModel[]>();
+    mockLLMClient.listModelsWithPricing = mock(() => initial.promise);
+    expect(modelService.getAutocompleteModels(false)).toEqual([]);
+    expect(modelService.getAutocompleteModels(false)).toEqual([]);
+    expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+    initial.resolve(mockModels);
+    await modelService.getAllModels();
+    now += 3_600_000;
+    const refresh = Promise.withResolvers<OpenRouterModel[]>();
+    mockLLMClient.listModelsWithPricing = mock(() => refresh.promise);
+    expect(modelService.getAutocompleteModels(true)).toEqual(mockModels.slice(0, 2));
+    expect(modelService.getAutocompleteModels(false)).toEqual(mockModels);
+    expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+    refresh.resolve([mockModels[1]]);
+    await modelService.getAllModels();
+    expect(modelService.getAutocompleteModels(false)).toEqual([mockModels[1]]);
   });
 
   describe("getAllModels", () => {
@@ -123,13 +144,8 @@ describe("ModelService", () => {
     test("expired fallback data cannot authorize scheduled paid requests", async () => {
       await modelService.getAllModels();
       mockLLMClient.listModelsWithPricing = mock(() => Promise.resolve([]));
-      const now = Date.now();
-      const clock = spyOn(Date, "now").mockReturnValue(now + 3_600_001);
-      try {
-        expect(await modelService.isFreeModelWithFreshData("free-model-1")).toBeNull();
-      } finally {
-        clock.mockRestore();
-      }
+      now += 3_600_001;
+      expect(await modelService.isFreeModelWithFreshData("free-model-1")).toBeNull();
     });
     test("returns only free models (pricing.prompt === '0' and pricing.completion === '0')", async () => {
       const freeModels = await modelService.getFreeModels();

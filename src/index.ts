@@ -98,6 +98,9 @@ async function bootstrap(): Promise<void> {
   );
   const settingsService = new SettingsService(guildSettingsRepo);
   const modelService = new ModelService(llmClient);
+  void modelService.refreshCache().catch((error: unknown) => {
+    logger.warn("Failed to warm the model cache", { error });
+  });
   const tweetService = new TweetService(config.fxtwitterApiBase, packageJson.version);
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(createReadEarlierMessagesTool());
@@ -124,11 +127,8 @@ async function bootstrap(): Promise<void> {
 
   const releaseNotes = await loadReleaseNotes();
   const commandHandlers = createCommandHandlers(
-    llmClient,
     settingsService,
     modelService,
-    config.webSearchEngine,
-    (guildId) => cronRepository.countJobs(guildId),
     releaseNotes,
     apiKeyService,
   );
@@ -199,7 +199,6 @@ async function bootstrap(): Promise<void> {
     commandHandlers,
     settingsService,
     modelService,
-    llmClient,
     chatService,
     config.webSearchEngine,
     cronService,

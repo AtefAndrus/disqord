@@ -27,9 +27,9 @@ describe("OAuth callback", () => {
     report: mock(async () => {}),
   });
   function begin(target = user, hooks = makeHooks()): string {
-    const state = new URL(service.startConnection("actor", target, hooks)).searchParams.get(
-      "state",
-    );
+    const state = new URL(
+      service.startConnection("actor", target, hooks, service.getConnection(target).revision).url,
+    ).searchParams.get("state");
     if (!state) throw new Error("missing fixture state");
     return state;
   }
@@ -96,7 +96,7 @@ describe("OAuth callback", () => {
     expect(fetch).not.toHaveBeenCalled();
     release();
     expect(await first).toBe("connected");
-    expect(hooks.authorize).toHaveBeenCalledTimes(1);
+    expect(hooks.authorize).toHaveBeenCalledTimes(2);
     expect(service.getConnection(guild).status).toBe("connected");
   });
   test.each(["denied", "failed"])(
@@ -138,6 +138,24 @@ describe("OAuth callback", () => {
     expect(await service.completeCallback(state, "fixture")).toBe("already_used");
     expect(service.getConnection(user).status).toBe("disconnected");
     expect(service.hasPendingConnection("actor", user)).toBe(false);
+  });
+  test("permission lost during exchange prevents the save and reports the consumed code once", async () => {
+    const hooks = makeHooks();
+    const authorize = mock(async () => true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    hooks.authorize = authorize;
+    const state = begin(guild, hooks);
+    const handler = createOAuthCallbackHandler(service);
+    const request = new Request(
+      `https://callback.example/auth/callback?state=${state}&code=fixture`,
+    );
+    expect(await (await handler(request)).text()).toContain("Bot は新しい接続を保存しませんでした");
+    expect(await (await handler(request)).text()).toContain("処理済み");
+    expect(hooks.report).toHaveBeenCalledTimes(1);
+    expect(hooks.report).toHaveBeenCalledWith("not_saved");
+    expect(service.getConnection(guild).status).toBe("disconnected");
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
   test("callback authorization logs no exception, state or code", async () => {
     const hooks = makeHooks();

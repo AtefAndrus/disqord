@@ -1,5 +1,6 @@
 import type { ILLMClient } from "../llm/openrouter";
 import type { OpenRouterModel } from "../types";
+import { logger } from "../utils/logger";
 
 export interface ModelValidationResult {
   valid: boolean;
@@ -32,6 +33,8 @@ export interface ModelDetails {
 export type Modality = "image" | "file";
 
 export interface IModelService {
+  getAutocompleteModels(freeOnly: boolean): readonly OpenRouterModel[];
+  getFreshModelDetails(modelId: string): Promise<ModelDetails | null>;
   getAllModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]>;
   getFreeModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]>;
   isModelAvailable(modelId: string): Promise<boolean>;
@@ -53,34 +56,66 @@ interface CacheEntry<T> {
 
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 
+function isFree(model: OpenRouterModel): boolean {
+  return model.pricing.prompt === "0" && model.pricing.completion === "0";
+}
+
 export class ModelService implements IModelService {
   private modelsCache: CacheEntry<OpenRouterModel[]> | null = null;
+  private refresh: Promise<OpenRouterModel[]> | null = null;
+  private refreshVersion = 0;
+  private cachedVersion = 0;
 
-  constructor(private readonly llmClient: ILLMClient) {}
+  constructor(
+    private readonly llmClient: ILLMClient,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  getAutocompleteModels(freeOnly: boolean): readonly OpenRouterModel[] {
+    const models = this.modelsCache?.data ?? [];
+    if ((!this.modelsCache || this.modelsCache.expiresAt <= this.now()) && !this.refresh) {
+      void this.getAllModels().catch((error: unknown) => {
+        logger.warn("Failed to refresh model suggestions", { error });
+      });
+    }
+    return freeOnly ? models.filter(isFree) : models;
+  }
+
+  async getFreshModelDetails(modelId: string): Promise<ModelDetails | null> {
+    const models = await this.fetchModels(true);
+    return this.findModelDetails(models, modelId);
+  }
 
   async getAllModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]> {
-    const now = Date.now();
-
-    if (!options?.noCache && this.modelsCache && this.modelsCache.expiresAt > now) {
+    if (!options?.noCache && this.modelsCache && this.modelsCache.expiresAt > this.now()) {
       return this.modelsCache.data;
     }
+    this.refresh ??= this.fetchModels(false).finally(() => {
+      this.refresh = null;
+    });
+    return this.refresh;
+  }
 
-    const models = await this.llmClient.listModelsWithPricing();
-    if (models.length === 0) {
+  private async fetchModels(strict: boolean): Promise<OpenRouterModel[]> {
+    const version = ++this.refreshVersion;
+    const models = await (strict
+      ? this.llmClient.listModelsWithPricing({ throwOnFailure: true })
+      : this.llmClient.listModelsWithPricing());
+    if (models.length === 0 && !strict) {
       // OpenRouter client は一時的な Models API 失敗を空配列として返す。
       // 正常取得済み cache を空一覧で上書きせず、期限切れでも stale data を fallback に使う。
       return this.modelsCache?.data ?? [];
     }
-    this.modelsCache = {
-      data: models,
-      expiresAt: now + CACHE_TTL_MS,
-    };
+    if (version > this.cachedVersion) {
+      this.cachedVersion = version;
+      this.modelsCache = { data: models, expiresAt: this.now() + CACHE_TTL_MS };
+    }
     return models;
   }
 
   async getFreeModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]> {
     const models = await this.getAllModels(options);
-    return models.filter((m) => m.pricing.prompt === "0" && m.pricing.completion === "0");
+    return models.filter(isFree);
   }
 
   async isModelAvailable(modelId: string): Promise<boolean> {
@@ -95,9 +130,9 @@ export class ModelService implements IModelService {
 
   async isFreeModelWithFreshData(modelId: string): Promise<boolean | null> {
     await this.getAllModels();
-    if (!this.modelsCache || this.modelsCache.expiresAt <= Date.now()) return null;
+    if (!this.modelsCache || this.modelsCache.expiresAt <= this.now()) return null;
     const model = this.modelsCache.data.find((entry) => entry.id === modelId);
-    return model ? model.pricing.prompt === "0" && model.pricing.completion === "0" : null;
+    return model ? isFree(model) : null;
   }
 
   async validateModelSelection(
@@ -126,14 +161,15 @@ export class ModelService implements IModelService {
   }
 
   async getModelDetails(modelId: string): Promise<ModelDetails | null> {
-    const models = await this.getAllModels();
+    return this.findModelDetails(await this.getAllModels(), modelId);
+  }
+
+  private findModelDetails(models: OpenRouterModel[], modelId: string): ModelDetails | null {
     const model = models.find((m) => m.id === modelId);
 
     if (!model) {
       return null;
     }
-
-    const isFree = model.pricing.prompt === "0" && model.pricing.completion === "0";
 
     return {
       id: model.id,
@@ -143,7 +179,7 @@ export class ModelService implements IModelService {
         prompt: model.pricing.prompt,
         completion: model.pricing.completion,
       },
-      isFree,
+      isFree: isFree(model),
       inputModalities: model.inputModalities,
       outputModalities: model.outputModalities,
       supportedParameters: model.supportedParameters ?? [],
@@ -181,7 +217,7 @@ export class ModelService implements IModelService {
       };
     }
 
-    const now = Date.now();
+    const now = this.now();
     const lastUpdatedAt = new Date(this.modelsCache.expiresAt - CACHE_TTL_MS);
     return {
       lastUpdatedAt,

@@ -78,7 +78,8 @@ describe("OpenRouter OAuth", () => {
     await expect(getKeyInfo("fixture")).rejects.toBeInstanceOf(OAuthError);
     expect(formatKeyBalance(null)).toBe("取得できません");
     expect(formatKeyBalance({ limit_remaining: null })).toContain("上限なし");
-    expect(formatKeyBalance({ limit_remaining: 12.5 })).toBe("キーの上限までの残額 $12.50");
+    expect(formatKeyBalance({ limit_remaining: 12.5 })).toBe("$12.50（キーの上限まで）");
+    expect(formatKeyBalance({ limit_remaining: 12.5, limit: 16 })).toBe("$12.50（上限 $16.00）");
   });
   test.each(["malformed", "offline"])(
     "exchange hides sensitive %s response content",

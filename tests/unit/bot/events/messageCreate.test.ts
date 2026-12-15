@@ -380,6 +380,8 @@ describe("createMessageCreateHandler", () => {
       isModelAvailable: mock(() => Promise.resolve(true)),
       isFreeModel: mock(() => Promise.resolve(true)),
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
+      getAutocompleteModels: mock(() => []),
+      getFreshModelDetails: mock(async () => null),
       validateModelSelection: mock(() => Promise.resolve({ valid: true })),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
@@ -544,7 +546,7 @@ describe("createMessageCreateHandler", () => {
     expect(mockReply).toHaveBeenCalledTimes(kind === "direct" ? 1 : 0);
     if (kind === "direct")
       expect(extractTextContents(toContainerJSON(lastCallArg(mockReply))).join("\n")).toContain(
-        "/connect user",
+        "/account",
       );
   });
 

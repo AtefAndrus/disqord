@@ -1,17 +1,17 @@
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { MessageFlags, PermissionFlagsBits, PermissionsBitField } from "discord.js";
-import { connectCommand, disconnectCommand } from "../../../../src/bot/commands/connect";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
-  type ConnectInteraction,
-  createConnectHandler,
-  guildBalanceText,
-} from "../../../../src/bot/events/connectHandler";
+  type ButtonInteraction,
+  type ChatInputCommandInteraction,
+  InteractionContextType,
+  MessageFlags,
+  type ModalSubmitInteraction,
+  PermissionFlagsBits,
+  PermissionsBitField,
+} from "discord.js";
+import { accountCommand } from "../../../../src/bot/commands/account";
+import { createConnectHandler, openAccountPanel } from "../../../../src/bot/events/connectHandler";
 import { OAuthError } from "../../../../src/llm/openrouterAuth";
-import type { ConnectionHooks } from "../../../../src/services/apiKeyService";
-import { REPLY_GATE_MODEL } from "../../../../src/services/replyGateService";
-import { buildErrorContainer } from "../../../../src/utils/chatContainerBuilder";
-import { logger } from "../../../../src/utils/logger";
-import { metrics } from "../../../../src/utils/metrics";
+import { type ConnectionHooks, ConnectionSaveError } from "../../../../src/services/apiKeyService";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -22,361 +22,283 @@ const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
 });
+
 function harness(
-  action: string,
-  options: {
-    kind?: "command" | "button" | "modal";
-    command?: string;
+  customId: string,
+  {
+    manage = true,
+    role,
+    modal = false,
+    dm = false,
+  }: {
+    manage?: boolean;
+    role?: string;
+    modal?: boolean;
     dm?: boolean;
-    authorized?: boolean;
-    callbackAuthorized?: boolean;
-    adminRoleId?: string;
   } = {},
-): {
-  keys: ReturnType<typeof createMockApiKeyService>;
-  interaction: ConnectInteraction;
-  reply: ReturnType<typeof mock>;
-  edit: ReturnType<typeof mock>;
-  defer: ReturnType<typeof mock>;
-  modal: ReturnType<typeof mock>;
-  fetchMember: ReturnType<typeof mock>;
-  run: () => Promise<void>;
-} {
+) {
   const keys = createMockApiKeyService();
   const settings = createMockSettingsService();
   settings.getGuildSettings = mock(async () =>
-    createMockGuildSettings({ adminRoleId: options.adminRoleId ?? null }),
+    createMockGuildSettings({ adminRoleId: role ?? null }),
   );
-  const reply = mock(async () => {});
-  const edit = mock(async () => {});
-  const modal = mock(async () => {});
-  const fetchMember = mock(async () => ({
-    permissions: new PermissionsBitField(
-      options.callbackAuthorized === false ? 0n : PermissionFlagsBits.ManageGuild,
-    ),
-    roles: { cache: new Map(options.adminRoleId ? [[options.adminRoleId, {}]] : []) },
-  }));
-  const interaction = {
-    commandName: options.command ?? "connect",
-    guildId: options.dm ? null : "guild",
-    user: { id: "actor" },
-    memberPermissions: new PermissionsBitField(
-      options.authorized ? PermissionFlagsBits.ManageGuild : 0n,
-    ),
-    member: { roles: options.adminRoleId ? [options.adminRoleId] : [] },
-    client: {
-      guilds: {
-        fetch: mock(async () => ({
-          members: {
-            fetch: fetchMember,
-          },
-        })),
-      },
-    },
-    customId: `connect:${options.kind === "button" ? "enter" : "code"}:${action}`,
-    options: { getSubcommand: () => action },
-    fields: { getTextInputValue: () => "code-fixture" },
-    deferred: false,
-    replied: false,
-    isChatInputCommand: () => !options.kind || options.kind === "command",
-    isButton: () => options.kind === "button",
-    isModalSubmit: () => options.kind === "modal",
-    reply,
-    editReply: edit,
-    showModal: modal,
-    deferReply: async (_payload: unknown) => {},
+  const reply = mock(async (_data: unknown) => {});
+  const editReply = mock(async (_data: unknown) => {});
+  const showModal = mock(async (_data: unknown) => {});
+  const member = {
+    permissions: new PermissionsBitField(manage ? PermissionFlagsBits.ManageGuild : 0n),
+    roles: { cache: new Map(role ? [[role, {}]] : []) },
   };
-  const defer = mock(async (_payload: unknown) => {
+  const fetchMember = mock(async () => member);
+  const deferReply = mock(async (_data: unknown) => {
     interaction.deferred = true;
   });
-  interaction.deferReply = defer;
-  const typed = interaction as unknown as ConnectInteraction;
+  const interaction = {
+    customId,
+    guildId: dm ? null : "guild",
+    user: { id: "actor" },
+    member: { roles: role ? [role] : [] },
+    memberPermissions: member.permissions,
+    client: { guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) } },
+    deferred: false,
+    replied: false,
+    fields: { getTextInputValue: () => "code" },
+    isButton: () => !modal,
+    isModalSubmit: () => modal,
+    deferReply,
+    reply,
+    editReply,
+    showModal,
+  };
+  const run = (): Promise<void> =>
+    createConnectHandler(
+      keys,
+      settings,
+    )(interaction as unknown as ButtonInteraction | ModalSubmitInteraction);
   return {
     keys,
-    interaction: typed,
+    settings,
+    member,
+    interaction,
+    run,
     reply,
-    edit,
-    defer,
-    modal,
+    editReply,
+    deferReply,
+    showModal,
     fetchMember,
-    run: () => createConnectHandler(keys, settings)(typed),
   };
 }
-function output(mocked: ReturnType<typeof mock>): string {
-  return JSON.stringify(mocked.mock.calls);
+
+function output(call: ReturnType<typeof mock>): string {
+  return JSON.stringify(call.mock.calls[0]?.[0]);
 }
 
-describe("OpenRouter connection UI", () => {
-  test("registers user, guild and status subcommands and permits DMs", () => {
-    expect(connectCommand.toJSON().options?.map((option) => option.name)).toEqual([
-      "user",
-      "guild",
-      "status",
+function connected(keys: ReturnType<typeof createMockApiKeyService>): void {
+  keys.getConnection = mock(() => ({
+    status: "connected" as const,
+    revision: "iv",
+    keyHash: "hash",
+  }));
+  keys.resolveForGuild = mock(() => ({ key: "guild-key", source: "guild" as const }));
+  keys.resolveForMention = mock(() => ({ key: "user-key", source: "user" as const }));
+}
+
+function fetchBalance() {
+  const fetch = mock(async (_input: unknown, _options: RequestInit) =>
+    Response.json({ data: { limit_remaining: 4.2, limit: 5 } }),
+  );
+  globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+  return fetch;
+}
+
+describe("/account", () => {
+  test("uses server and bot DM contexts and opens privately with only a connect button when disconnected", async () => {
+    expect(accountCommand.toJSON().contexts).toEqual([
+      InteractionContextType.Guild,
+      InteractionContextType.BotDM,
     ]);
-    expect(disconnectCommand.toJSON().options?.map((option) => option.name)).toEqual([
-      "user",
-      "guild",
-    ]);
-    expect(connectCommand.toJSON().contexts).toContain(1);
+    const h = harness("", { dm: true });
+    await openAccountPanel(h.interaction as unknown as ChatInputCommandInteraction, h.keys);
+    expect(output(h.reply)).toContain("connect:start:user:none");
+    expect(output(h.reply)).toContain("未接続");
+    expect(output(h.reply)).not.toContain("残額");
+    expect(output(h.reply)).not.toContain("認可");
+    expect(h.reply.mock.calls[0]?.[0]).toMatchObject({
+      flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
+    });
   });
-  test.each(["paste", "callback"] as const)(
-    "connect user in DM uses ephemeral %s UI",
-    async (mode) => {
-      const h = harness("user", { dm: true });
-      Object.assign(h.keys, { connectionMode: mode });
-      await h.run();
-      expect(h.defer).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
-      expect(h.keys.startConnection).toHaveBeenCalledWith(
-        "actor",
-        { scope: "user", userId: "actor" },
-        expect.anything(),
-      );
-      const json = output(h.edit);
-      for (const text of [
-        "暗号化",
-        "自分のクレジット",
-        "自動応答と定期実行には使われません",
-        "他人に渡さない",
-        "アカウントの持ち主（組織の workspace では組織の管理者も）が入力と出力を読めます",
-      ])
-        expect(json).toContain(text);
-      expect(json.includes("connect:enter:user")).toBe(mode === "paste");
-      expect(json).not.toContain("code_verifier");
-    },
-  );
-  test.each(["connect", "disconnect"])(
-    "%s guild requires a guild and management permission",
-    async (command) => {
-      for (const dm of [false, true]) {
-        const h = harness("guild", { command, dm });
-        await h.run();
-        expect(h.keys.startConnection).not.toHaveBeenCalled();
-        expect(h.keys.disconnect).not.toHaveBeenCalled();
-        expect(h.reply).toHaveBeenCalled();
-      }
-    },
-  );
-  test("guild callback reauthorizes with fresh member data and edits the ephemeral result", async () => {
-    const h = harness("guild", { authorized: true });
-    Object.assign(h.keys, { connectionMode: "callback" });
-    await h.run();
-    const start = h.keys.startConnection as ReturnType<typeof mock>;
-    const hooks = start.mock.calls[0]?.[2] as ConnectionHooks;
-    expect(await hooks.authorize()).toBe(true);
-    expect(h.interaction.client.guilds.fetch).toHaveBeenCalledWith("guild");
-    expect(h.fetchMember).toHaveBeenCalledWith({ user: "actor", force: true, cache: false });
-    await hooks.report("connected");
-    expect(output(h.edit)).toContain("接続しました");
-    expect(output(h.edit)).toContain("入出力ログ");
-    expect(output(h.edit)).toContain(
-      "アカウントの持ち主（組織の workspace では組織の管理者も）が入力と出力を読めます",
+
+  test("renders the user's balance, named links, and revision-bound buttons", async () => {
+    const h = harness("", { dm: true });
+    connected(h.keys);
+    const fetch = fetchBalance();
+    await openAccountPanel(h.interaction as unknown as ChatInputCommandInteraction, h.keys);
+    expect(h.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    const text = output(h.editReply);
+    expect(text).toContain("$4.20（上限 $5.00）");
+    expect(text).toContain("https://openrouter.ai/keys/hash");
+    expect(text).toContain("connect:remove:user:iv");
+    expect(text).toContain("connect:start:user:iv");
+    expect(text).toContain("通知付きの返信");
+    expect(fetch.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer user-key" });
+  });
+
+  test("disabled or unreadable connections expose only the applicable actions", async () => {
+    const h = harness("");
+    await openAccountPanel(h.interaction as unknown as ChatInputCommandInteraction);
+    expect(output(h.reply)).toContain("この Bot では使えません");
+    expect(output(h.reply)).not.toContain("connect:");
+    const unreadable = harness("");
+    unreadable.keys.getConnection = mock(() => ({
+      status: "unreadable" as const,
+      revision: "broken",
+    }));
+    await openAccountPanel(
+      unreadable.interaction as unknown as ChatInputCommandInteraction,
+      unreadable.keys,
     );
-    expect(output(h.edit)).toContain(REPLY_GATE_MODEL);
+    expect(output(unreadable.reply)).toContain("connect:remove:user:broken");
+    expect(output(unreadable.reply)).toContain("取得できません");
+    expect(output(unreadable.reply)).not.toContain("api_key_hash");
   });
-  test("guild callback refuses a member who lost management permission", async () => {
-    const h = harness("guild", { authorized: true, callbackAuthorized: false });
-    Object.assign(h.keys, { connectionMode: "callback" });
+});
+
+describe("OpenRouter connection controls", () => {
+  test("the private directions link to OAuth and bind paste controls to the originating request", async () => {
+    const h = harness("connect:start:guild:none", { manage: false, role: "admin" });
     await h.run();
-    const hooks = (h.keys.startConnection as ReturnType<typeof mock>).mock
-      .calls[0]?.[2] as ConnectionHooks;
-    expect(await hooks.authorize()).toBe(false);
-  });
-  test("guild callback authorizes a member with only the configured admin role", async () => {
-    const h = harness("guild", { adminRoleId: "admin-role", callbackAuthorized: false });
-    Object.assign(h.keys, { connectionMode: "callback" });
-    await h.run();
-    expect(h.keys.startConnection).toHaveBeenCalledTimes(1);
-    const hooks = (h.keys.startConnection as ReturnType<typeof mock>).mock
-      .calls[0]?.[2] as ConnectionHooks;
-    expect(await hooks.authorize()).toBe(true);
-    expect(h.fetchMember).toHaveBeenCalledWith({ user: "actor", force: true, cache: false });
-  });
-  test.each(["connected", "disconnected", "unreadable"] as const)(
-    "status exposes only the guild %s label",
-    async (status) => {
-      const h = harness("status");
-      h.keys.getConnection = mock((target) =>
-        target.scope === "user"
-          ? { status: "disconnected" as const }
-          : status === "connected"
-            ? { status, keyHash: "guild-secret-hash" }
-            : { status },
-      );
-      await h.run();
-      const text = output(h.edit);
-      expect(text).toContain(
-        `サーバー: ${{ connected: "接続済み", disconnected: "未接続", unreadable: "取得できません" }[status]}`,
-      );
-      expect(text).not.toContain("guild-secret-hash");
-      expect(text).not.toContain("https://openrouter.ai/");
-      expect(text).not.toContain("接続し直してください");
-    },
-  );
-  test("permission denial and connection failure use the error container", async () => {
-    const denied = harness("guild");
-    await denied.run();
-    const expectedColor = buildErrorContainer("fixture").toJSON().accent_color;
-    expect(
-      (
-        denied.reply.mock.calls[0][0] as {
-          components: { toJSON(): { accent_color?: number | null } }[];
-        }
-      ).components[0]?.toJSON().accent_color,
-    ).toBe(expectedColor);
-    const failed = harness("user", { kind: "modal" });
-    failed.keys.completeConnection = mock(async () => {
-      throw new Error("fixture");
-    });
-    await failed.run();
-    expect(
-      (
-        failed.edit.mock.calls[0][0] as {
-          components: { toJSON(): { accent_color?: number | null } }[];
-        }
-      ).components[0]?.toJSON().accent_color,
-    ).toBe(expectedColor);
-  });
-  test.each(["connect", "disconnect"])("%s counts executions and failures", async (command) => {
-    const counts = spyOn(metrics, "increment");
-    try {
-      const h = harness("user", { command });
-      await h.run();
-      expect(counts).toHaveBeenCalledWith(`command.${command}`);
-      expect(counts).not.toHaveBeenCalledWith("command.errors");
-      const failure = (): never => {
-        throw new Error("fixture");
-      };
-      h.keys.startConnection = mock(failure);
-      h.keys.disconnect = mock(failure);
-      await h.run();
-      expect(counts).toHaveBeenCalledWith("command.errors");
-    } finally {
-      counts.mockRestore();
-    }
-  });
-  test("code-entry button requires current pending request and contains only scope", async () => {
-    const h = harness("user", { kind: "button" });
-    await h.run();
-    expect(h.modal).not.toHaveBeenCalled();
-    h.keys.hasPendingConnection = mock(() => true);
-    await h.run();
-    expect(output(h.modal)).toContain("connect:code:user");
-    expect(output(h.modal)).not.toContain("code_verifier");
-  });
-  test("modal defers before completing and checks guild authorization again", async () => {
-    const denied = harness("guild", { kind: "modal" });
-    await denied.run();
-    expect(denied.keys.completeConnection).not.toHaveBeenCalled();
-    const h = harness("guild", { kind: "modal", authorized: true });
-    h.keys.completeConnection = mock(async () => {
-      expect(h.defer).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
-      return "connected" as const;
-    });
-    await h.run();
-    expect(h.keys.completeConnection).toHaveBeenCalledWith(
+    expect(h.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(output(h.editReply)).toContain("https://openrouter.ai/auth");
+    expect(output(h.editReply)).toContain("connect:enter:guild:request");
+    expect(output(h.editReply)).toContain("リンクを他人に渡さない");
+    expect(h.keys.startConnection).toHaveBeenCalledWith(
       "actor",
       { scope: "guild", guildId: "guild" },
-      "code-fixture",
+      expect.anything(),
+      null,
     );
+    const hooks = (h.keys.startConnection as ReturnType<typeof mock>).mock
+      .calls[0][2] as ConnectionHooks;
+    expect(await hooks.authorize()).toBe(true);
+    expect(h.fetchMember).toHaveBeenCalledWith({ user: "actor", force: true, cache: false });
   });
-  test("a second modal submission shows processing without suggesting a new connection", async () => {
-    const h = harness("user", { kind: "modal" });
-    h.keys.completeConnection = mock(async () => "processing" as const);
+
+  test.each(["start", "remove"] as const)(
+    "stale %s neither opens OAuth nor deletes the new key",
+    async (action) => {
+      const h = harness(`connect:${action}:guild:old`);
+      connected(h.keys);
+      await h.run();
+      expect(output(h.reply)).toContain("パネルの表示後に接続が変わりました");
+      expect(h.keys.startConnection).not.toHaveBeenCalled();
+      expect(h.keys.disconnect).not.toHaveBeenCalled();
+    },
+  );
+
+  test("disconnect with a matching revision updates storage and sends a private notice", async () => {
+    const h = harness("connect:remove:guild:iv");
+    connected(h.keys);
+    h.keys.disconnect = mock(() => ({ removed: true, keyHash: "hash" }));
     await h.run();
-    expect(output(h.edit)).toContain("処理中です。結果をお待ちください。");
-    expect(output(h.edit)).not.toContain("/connect");
-    expect(output(h.edit)).not.toContain("接続しました");
+    expect(h.keys.disconnect).toHaveBeenCalledWith({ scope: "guild", guildId: "guild" });
+    expect(output(h.reply)).toContain("https://openrouter.ai/keys/hash");
+    expect(h.reply.mock.calls[0]?.[0]).toMatchObject({
+      flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
+    });
   });
-  test.each([true, false])(
-    "modal failure offers code reentry only with pending=%s",
-    async (pending) => {
-      const h = harness("user", { kind: "modal" });
-      h.keys.hasPendingConnection = mock(() => pending);
-      h.keys.completeConnection = mock(async () => {
-        throw new OAuthError();
+
+  test.each(["start", "remove", "balance", "enter", "code"] as const)(
+    "a non-admin cannot use the guild %s control",
+    async (action) => {
+      const h = harness(`connect:${action}:guild:none`, {
+        modal: action === "code",
+        manage: false,
       });
       await h.run();
-      expect(output(h.edit)).toContain(
-        pending
-          ? "コードを確認して同じメッセージの「コードを入力」から入力し直すか、`/connect` からやり直してください。"
-          : "接続できませんでした。`/connect` からやり直してください。",
-      );
-      expect(output(h.edit).includes("コードを入力")).toBe(pending);
+      expect(output(h.reply)).toContain("「サーバーの管理」権限か管理ロール");
+      expect(h.keys.startConnection).not.toHaveBeenCalled();
+      expect(h.keys.completeConnection).not.toHaveBeenCalled();
+      expect(h.keys.disconnect).not.toHaveBeenCalled();
+      expect(h.keys.resolveForGuild).not.toHaveBeenCalled();
+      expect(h.showModal).not.toHaveBeenCalled();
     },
   );
-  test("callback failure keeps the instruction to start a new connection", async () => {
-    const h = harness("user");
-    Object.assign(h.keys, { connectionMode: "callback" });
-    await h.run();
-    const hooks = (h.keys.startConnection as ReturnType<typeof mock>).mock
-      .calls[0]?.[2] as ConnectionHooks;
-    await hooks.report("failed");
-    expect(output(h.edit)).toContain("接続できませんでした。`/connect` からやり直してください。");
-    expect(output(h.edit)).not.toContain("コードを入力");
+
+  test("paste opens a request-bound modal and submits the code with its request ID", async () => {
+    const button = harness("connect:enter:user:request", { dm: true });
+    button.keys.hasPendingConnection = mock(() => true);
+    await button.run();
+    expect(output(button.showModal)).toContain("connect:code:user:request");
+    expect(button.keys.hasPendingConnection).toHaveBeenCalledWith(
+      "actor",
+      { scope: "user", userId: "actor" },
+      "request",
+    );
+    const modal = harness("connect:code:user:request", { modal: true, dm: true });
+    await modal.run();
+    expect(modal.keys.completeConnection).toHaveBeenCalledWith(
+      "actor",
+      { scope: "user", userId: "actor" },
+      "code",
+      "request",
+    );
+    expect(output(modal.editReply)).toContain("接続済み");
   });
-  test.each(["button", "modal"] as const)(
-    "%s notification failure resolves and logs safe metadata",
-    async (kind) => {
-      const h = harness("user", { kind });
-      const fail = async (): Promise<never> => {
-        throw Object.assign(new Error("secret-message key code state verifier"), {
-          name: "secret-name",
+
+  test.each([false, true])(
+    "paste gives suitable guidance when code was consumed = %s",
+    async (consumed) => {
+      const h = harness("connect:code:user:request", { modal: true });
+      h.keys.hasPendingConnection = mock(() => !consumed);
+      h.keys.completeConnection = mock(async () => {
+        throw consumed ? new ConnectionSaveError() : new OAuthError(403);
+      });
+      await h.run();
+      const text = output(h.editReply);
+      expect(text).toContain("/account");
+      if (consumed) {
+        expect(text).toContain("Bot は新しい接続を保存しませんでした");
+        expect(text).toContain("使ったコードは再利用できません");
+        expect(text).toContain("https://openrouter.ai/keys");
+        expect(text).not.toContain("入力し直す");
+      } else expect(text).toContain("入力し直す");
+    },
+  );
+
+  test.each([true, false])(
+    "guild balance is disclosed only after fresh authorization = %s",
+    async (authorized) => {
+      const h = harness("connect:balance:guild", { manage: false, role: "admin" });
+      connected(h.keys);
+      const fetch = fetchBalance();
+      if (!authorized) {
+        const response = Promise.withResolvers<Response>();
+        const started = Promise.withResolvers<void>();
+        fetch.mockImplementationOnce(() => {
+          started.resolve();
+          return response.promise;
         });
-      };
-      h.keys.hasPendingConnection = mock(() => true);
-      if (kind === "button") {
-        h.modal.mockImplementation(fail);
-        h.reply.mockImplementation(fail);
-      } else {
-        h.keys.completeConnection = mock(fail);
-        h.edit.mockImplementation(fail);
-      }
-      const logs = spyOn(logger, "warn").mockImplementation(() => {});
-      try {
-        await expect(h.run()).resolves.toBeUndefined();
-        expect(logs.mock.calls).toEqual([
-          ["OpenRouter connection operation failed", { stage: "interaction", errorType: "Error" }],
-          [
-            "Failed to report the OpenRouter connection failure",
-            { stage: "report", errorType: "Error" },
-          ],
-        ]);
-        expect(JSON.stringify(logs.mock.calls)).not.toContain("secret");
-      } finally {
-        logs.mockRestore();
+        const run = h.run();
+        await started.promise;
+        h.member.roles.cache.clear();
+        response.resolve(Response.json({ data: { limit_remaining: 4.2, limit: 5 } }));
+        await run;
+      } else await h.run();
+      expect(h.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+      const text = output(h.editReply);
+      if (authorized) expect(text).toContain("$4.20（上限 $5.00）");
+      else {
+        expect(text).not.toContain("$4.20");
+        expect(text).toContain("「サーバーの管理」権限か管理ロール");
       }
     },
   );
-  test("disconnect DM uses the saved hash and keeps instructions to delete the remote key", async () => {
-    const h = harness("user", { command: "disconnect", dm: true });
-    h.keys.disconnect = mock(() => ({ removed: true, keyHash: "hash-fixture" }));
+
+  test("balance never looks up the bot's key after the server disconnects", async () => {
+    const h = harness("connect:balance:guild");
+    const fetch = fetchBalance();
     await h.run();
-    expect(output(h.edit)).toContain("https://openrouter.ai/keys/hash-fixture");
-    expect(output(h.edit)).toContain("OpenRouter 上のキーは残る");
-  });
-  test("status shows user cap privately and guild status, and guild balance never selects user", async () => {
-    const h = harness("status");
-    h.keys.getConnection = mock(() => ({ status: "connected" as const, keyHash: "hash-fixture" }));
-    h.keys.resolveForMention = mock(() => ({ key: "user-fixture", source: "user" as const }));
-    h.keys.resolveForGuild = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
-    globalThis.fetch = mock(async () =>
-      Response.json({ data: { limit_remaining: null } }),
-    ) as unknown as typeof globalThis.fetch;
-    await h.run();
-    expect(h.defer).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
-    expect(output(h.edit)).toContain("上限なし");
-    expect(await guildBalanceText(h.keys, "guild")).toContain("上限なし");
-    expect(h.keys.resolveForGuild).toHaveBeenCalledWith("guild");
-    h.keys.resolveForGuild = mock(() => {
-      throw new Error("fixture");
-    });
-    expect(await guildBalanceText(h.keys, "guild")).toBe("取得できません");
-  });
-  test("disabled connection feature answers privately", async () => {
-    const h = harness("user");
-    Object.assign(h.keys, { enabled: false });
-    await h.run();
-    expect(h.keys.startConnection).not.toHaveBeenCalled();
-    expect(output(h.reply)).toContain("無効");
+    expect(fetch).not.toHaveBeenCalled();
+    expect(output(h.editReply)).toContain("サーバーの接続はありません");
   });
 });

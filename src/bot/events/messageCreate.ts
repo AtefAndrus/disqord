@@ -324,7 +324,7 @@ export function createMessageCreateHandler(
       if (directMention)
         await message.reply(
           toComponentsV2ReplyPayload(
-            buildErrorContainer("`/connect user` で OpenRouter アカウントを接続してください。"),
+            buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
           ),
         );
       return;
@@ -410,7 +410,7 @@ export function createMessageCreateHandler(
         const capable = await modelService.isMultimodalCapable(settings.defaultModel, "image");
         if (capable === false) {
           const errorContainer = buildErrorContainer(
-            `現在のモデル \`${settings.defaultModel}\` は画像入力に対応していません。\n\`/disqord model set\` で画像対応モデルに切り替えてください。`,
+            `現在のモデル \`${settings.defaultModel}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
           );
           await message.reply(toComponentsV2ReplyPayload(errorContainer));

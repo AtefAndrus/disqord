@@ -9,21 +9,14 @@ import packageJson from "../../../../package.json";
 import { createCommandHandlers } from "../../../../src/bot/commands/handlers";
 import type { IModelService } from "../../../../src/services/modelService";
 import { parseChangelog, type ReleaseNotes } from "../../../../src/services/releaseNotes";
-import { createMockLLMClient, createMockSettingsService } from "../../../helpers/mockFactories";
+import { createMockSettingsService } from "../../../helpers/mockFactories";
 
 function changelogWith(versions: readonly string[], body = "- change (#1)"): string {
   return versions.map((version) => `## [${version}] - 2026-01-01\n\n${body}\n`).join("\n");
 }
 
 function handlersFor(notes: ReleaseNotes | undefined): ReturnType<typeof createCommandHandlers> {
-  return createCommandHandlers(
-    createMockLLMClient(),
-    createMockSettingsService(),
-    {} as IModelService,
-    "perplexity",
-    () => 0,
-    notes,
-  );
+  return createCommandHandlers(createMockSettingsService(), {} as IModelService, notes);
 }
 
 function commandInteraction(version: string | null): {
