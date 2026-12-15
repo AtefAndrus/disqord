@@ -41,21 +41,26 @@ function command(model: string | null = null, roleId?: string, manager = true) {
     roles: { cache: new Map(roleId ? [[roleId, {}]] : []) },
   };
   const fetchMember = mock(async () => member);
+  const channel = { isThread: () => true, parentId: "parent-1" };
+  const fetchChannel = mock(async (_id: string) => channel);
   const interaction = {
     guildId: "guild-1",
     channelId: "thread-1",
-    channel: { isThread: () => true, parentId: "parent-1" },
+    channel,
     user: { id: "actor-1" },
     member: roleId ? { roles: [roleId] } : null,
     memberPermissions: member.permissions,
-    client: { guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) } },
+    client: {
+      channels: { fetch: fetchChannel },
+      guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) },
+    },
     options: { getString: mock(() => model) },
     reply,
     deferReply,
     editReply,
     followUp,
   } as unknown as ChatInputCommandInteraction;
-  return { interaction, reply, deferReply, editReply, followUp, fetchMember, member };
+  return { interaction, reply, deferReply, editReply, followUp, fetchMember, fetchChannel, member };
 }
 
 function payload(call: ReturnType<typeof mock>) {
@@ -153,9 +158,41 @@ describe("public command replies", () => {
       );
       expect(text).not.toContain("残額");
       expect(keys.resolveForGuild).toHaveBeenCalledWith("guild-1");
+      expect(c.fetchChannel).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
     },
   );
+
+  test("/status uses the parent of an uncached thread to determine automatic replies", async () => {
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () =>
+      createMockGuildSettings({ allowedChannels: ["parent-1"], autoReplyChannels: ["parent-1"] }),
+    );
+    const c = command();
+    Object.assign(c.interaction, { channel: null });
+    c.fetchChannel.mockImplementationOnce(async () => {
+      expect(c.deferReply).toHaveBeenCalledWith();
+      return { isThread: () => true, parentId: "parent-1" };
+    });
+    await createCommandHandlers(settings, new ModelService(createMockLLMClient())).status(
+      c.interaction,
+    );
+    expect(c.fetchChannel).toHaveBeenCalledWith("thread-1");
+    expect(repliedText(c.editReply)).toContain("**このチャンネルでの応答**\n自動応答");
+    expect(payload(c.editReply).flags).toBe(MessageFlags.IsComponentsV2);
+  });
+
+  test("/status reports that channel information is unavailable if the thread fetch fails", async () => {
+    const c = command();
+    Object.assign(c.interaction, { channel: null });
+    c.fetchChannel.mockRejectedValueOnce(new Error("channel gone"));
+    await createCommandHandlers(
+      createMockSettingsService(),
+      new ModelService(createMockLLMClient()),
+    ).status(c.interaction);
+    expect(repliedText(c.editReply)).toContain("このチャンネルの情報を取得できませんでした");
+    expect(repliedText(c.editReply)).not.toContain("このチャンネルでの応答");
+  });
 });
 
 describe("/model", () => {

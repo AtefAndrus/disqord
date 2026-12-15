@@ -8,7 +8,7 @@ import {
 import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
 import { getChannelResponseMode } from "./autoReplyChannel";
-import { CONFIG_SWITCHES, USER_PAYER_DESCRIPTION } from "./configPanel";
+import { CONFIG_SWITCHES } from "./configPanel";
 
 export type GuildPayer = "guild" | "unreadable" | "default" | "none";
 
@@ -28,6 +28,9 @@ const PAYER_TEXT: Record<GuildPayer, string> = {
   default: "Bot の既定のキー",
   none: "なし（接続が必要）",
 };
+
+const PERSONAL_BILLING_NOTE =
+  "自分の OpenRouter アカウントを接続した人は、Bot への直接のメンションや Bot の発言への通知付きの返信（ロールへのメンションを添えていても）に対する返答の料金を、自分のクレジットで支払います。";
 
 function describeResponse({
   settings,
@@ -68,7 +71,7 @@ export function buildStatusMessage(data: StatusMessageData): {
       (text) => text.setContent(`**このチャンネルでの応答**\n${describeResponse(guild)}`),
       (text) =>
         text.setContent(
-          `**サーバー側の支払い先**\n${PAYER_TEXT[payer]}\n-# ${USER_PAYER_DESCRIPTION}`,
+          `**サーバー側の支払い先**\n${PAYER_TEXT[payer]}\n-# ${PERSONAL_BILLING_NOTE}`,
         ),
       (text) => text.setContent(`**オンになっている機能**\n${features.join("、") || "なし"}`),
       (text) => text.setContent(`**定期実行**\n${settings.cronEnabled ? "有効" : "無効"}`),

@@ -166,7 +166,23 @@ export function createCommandHandlers(
         await interaction.reply(buildStatusMessage({ version: packageJson.version }));
         return;
       }
-      const channel = interaction.channel;
+      const cachedChannel = interaction.channel;
+      if (!cachedChannel) await interaction.deferReply();
+      const channel =
+        cachedChannel ??
+        (await interaction.client.channels.fetch(interaction.channelId).catch((error: unknown) => {
+          logger.warn("Failed to fetch channel for status", {
+            channelId: interaction.channelId,
+            error,
+          });
+          return null;
+        }));
+      if (!channel) {
+        await interaction.editReply(
+          toNoticeEditPayload(buildErrorContainer("このチャンネルの情報を取得できませんでした。")),
+        );
+        return;
+      }
       const settings = await settingsService.getGuildSettings(guildId);
       let payer: GuildPayer = "default";
       if (apiKeyService) {
@@ -178,17 +194,17 @@ export function createCommandHandlers(
           payer = "unreadable";
         }
       }
-      await interaction.reply(
-        buildStatusMessage({
-          version: packageJson.version,
-          guild: {
-            settings,
-            channelId: interaction.channelId,
-            parentChannelId: channel?.isThread() ? channel.parentId : null,
-            payer,
-          },
-        }),
-      );
+      const status = buildStatusMessage({
+        version: packageJson.version,
+        guild: {
+          settings,
+          channelId: interaction.channelId,
+          parentChannelId: channel.isThread() ? channel.parentId : null,
+          payer,
+        },
+      });
+      if (cachedChannel) await interaction.reply(status);
+      else await interaction.editReply(status);
     },
 
     async config(interaction: ChatInputCommandInteraction): Promise<void> {

@@ -63,6 +63,18 @@ describe("buildStatusMessage", () => {
     expect(statusText(message)).toContain(`**このチャンネルでの応答**\n${expected}\n`);
   });
 
+  test("personal billing guidance applies only to members who connected an account", () => {
+    const message = buildStatusMessage({
+      version: "1.3.2",
+      guild: { settings: createMockGuildSettings(), channelId: "channel", payer: "default" },
+    });
+    const text = statusText(message);
+    expect(text).toContain("自分の OpenRouter アカウントを接続した人は");
+    expect(text).toContain("Bot への直接のメンション");
+    expect(text).toContain("Bot の発言への通知付きの返信");
+    expect(text).toContain("自分のクレジットで支払います");
+  });
+
   test("DM shows only the version and has no controls", () => {
     const message = buildStatusMessage({ version: "1.3.2" });
     expect(statusText(message)).toBe("## ステータス\n**バージョン** v1.3.2");

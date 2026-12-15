@@ -4,6 +4,7 @@ import {
   type ButtonInteraction,
   ButtonStyle,
   type ChatInputCommandInteraction,
+  ContainerBuilder,
   MessageFlags,
   ModalBuilder,
   type ModalSubmitInteraction,
@@ -25,8 +26,8 @@ import {
   settingsActorFromInteraction,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import { EmbedColors } from "../../types/embed";
 import {
-  buildErrorContainer,
   buildSuccessNoticeContainer,
   toNoticeEditPayload,
   toNoticePayload,
@@ -36,6 +37,13 @@ import { logger } from "../../utils/logger";
 
 const KEYS_LINK = "[キー設定](https://openrouter.ai/keys)";
 const PERMISSION_DENIED = "この操作には「サーバーの管理」権限か管理ロールが必要です。";
+
+export function buildConnectionNotice(text: string, failed: boolean): ContainerBuilder {
+  const title = failed ? "OpenRouter 接続エラー" : "OpenRouter 接続";
+  return new ContainerBuilder()
+    .setAccentColor(failed ? EmbedColors.RED : EmbedColors.BLURPLE)
+    .addTextDisplayComponents((display) => display.setContent(`### ${title}\n${text}`));
+}
 
 async function connectionBalance(
   apiKeys: IApiKeyService,
@@ -105,9 +113,7 @@ export function createConnectHandler(
           ? { scope, guildId: interaction.guildId }
           : undefined;
     const notice = async (text: string, failed = false): Promise<void> => {
-      const container = failed
-        ? buildErrorContainer(text, "OpenRouter 接続エラー")
-        : buildSuccessNoticeContainer(`### OpenRouter 接続\n${text}`);
+      const container = buildConnectionNotice(text, failed);
       if (interaction.deferred || interaction.replied)
         await interaction.editReply(toNoticeEditPayload(container));
       else await interaction.reply(toNoticePayload(container, true));

@@ -8,6 +8,7 @@
 
 import type { ContainerBuilder } from "discord.js";
 import { buildHelpContainer } from "../../src/bot/commands/handlers";
+import { buildConnectionNotice } from "../../src/bot/events/connectHandler";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
@@ -162,6 +163,17 @@ export function buildFixtures(): IFixture[] {
     title: "/account",
     note: "本人に表示する接続状態、残額、操作ボタン",
     messages: packContainers([buildAccountPanel(CONNECTED, "$4.20（上限 $5.00）")]),
+  });
+  fixtures.push({
+    id: "connection-error",
+    title: "OpenRouter の接続に失敗したとき",
+    note: "見出し、状態、やり直し方を表示",
+    messages: packContainers([
+      buildConnectionNotice(
+        "**状態**: 接続できませんでした。\n-# `/account` からやり直してください。",
+        true,
+      ),
+    ]),
   });
 
   const now = Date.now();

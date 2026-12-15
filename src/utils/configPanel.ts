@@ -12,7 +12,7 @@ import {
 import type { ConnectionStatus, ConnectionTarget } from "../services/apiKeyService";
 import type { GuildSettings } from "../types";
 
-export const USER_PAYER_DESCRIPTION =
+const USER_PAYER_DESCRIPTION =
   "Bot への直接のメンションと、Bot の発言への通知付きの返信（ロールへのメンションを添えていても）には、自分の接続が使われます。";
 
 function addConnectionSection(

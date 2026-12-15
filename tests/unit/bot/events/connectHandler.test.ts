@@ -279,8 +279,8 @@ describe("OpenRouter connection controls", () => {
       await h.run();
       const text = output(h.editReply);
       expect(text).toContain("/account");
-      expect(text).toContain("OpenRouter 接続エラー");
-      expect(text).not.toContain("### OpenRouter 接続");
+      expect(text).toContain("### OpenRouter 接続エラー");
+      expect(text).not.toContain("## ⚠️ OpenRouter 接続エラー");
       if (consumed) {
         expect(text).toContain("Bot は新しい接続を保存しませんでした");
         expect(text).toContain("使ったコードは再利用できません");
