@@ -1,5 +1,5 @@
 import type { ContainerBuilder, MessageCreateOptions } from "discord.js";
-import { RESTJSONErrorCodes } from "discord.js";
+import { DiscordAPIError, RESTJSONErrorCodes } from "discord.js";
 import {
   type CronJob,
   type CronProposal,
@@ -7,7 +7,7 @@ import {
   type ICronRepository,
   isChannelAllowed,
 } from "../db/repositories/cronRepository";
-import { AppError } from "../errors";
+import { AppError, CronRunError, MessageChannelError } from "../errors";
 import { formatSearchResultLinks } from "../llm/tools/webSearch";
 import type { ChatCompletionResponse, GuildSettings, WebSearchTrace } from "../types";
 import { EmbedColors } from "../types/embed";
@@ -41,6 +41,7 @@ const INTERPRET_TIMEOUT_MS = 60_000;
 const PAGE_TIMEOUT_MS = 15_000;
 const STARTUP_GRACE_MS = 10 * 60_000;
 const MAX_SCHEDULE_LENGTH = 200;
+const SILENT_MARKER = "[SILENT]";
 
 export interface CronDestination {
   parentId: string | null;
@@ -160,6 +161,15 @@ function errorText(error: unknown): string {
       ? error.message
       : String(error);
 }
+function runErrorCode(error: unknown): string {
+  if (error instanceof CronRunError) return error.code;
+  if (error instanceof MessageChannelError) return error.reason;
+  if (error instanceof DiscordAPIError && typeof error.code === "number")
+    return `discord:${error.code}`;
+  if (error instanceof AppError && error.statusCode !== undefined)
+    return `http:${error.statusCode}`;
+  return error instanceof Error ? error.name : typeof error;
+}
 function isUnknownChannel(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -182,7 +192,12 @@ async function withTimeout<T>(
     const interrupted = new Promise<T>((_, reject) => {
       controller.signal.addEventListener(
         "abort",
-        () => reject(new Error(parent.aborted ? "中断されました。" : "タイムアウトしました。")),
+        () =>
+          reject(
+            parent.aborted
+              ? new Error("中断されました。")
+              : new CronRunError("timeout", "タイムアウトしました。"),
+          ),
         { once: true },
       );
     });
@@ -690,83 +705,119 @@ export class CronService implements ICronService {
     signal: AbortSignal,
     actor?: SettingsActor,
   ): Promise<CronResult<void>> {
+    const startedAt = this.now();
+    let model: string | null = null;
     let destination: CronDestination | undefined;
+    const logRun = (
+      result:
+        | { outcome: "posted" | "silent" | "interrupted" }
+        | { outcome: "failed"; error: string; failCount: number | null },
+    ): void => {
+      const log = result.outcome === "failed" ? logger.warn : logger.info;
+      log("Cron run", {
+        jobId: job.id,
+        guildId: job.guildId,
+        channelId: job.channelId,
+        scheduled,
+        model,
+        elapsed: this.now() - startedAt,
+        ...result,
+      });
+    };
+    const interrupt = (reason = "中断されました。"): CronResult<void> => {
+      logRun({ outcome: "interrupted" });
+      return failure(reason);
+    };
     try {
-      if (this.closing || signal.aborted) return failure("中断されました。");
+      if (this.closing || signal.aborted) return interrupt();
       destination = await this.delivery.resolve(job.guildId, job.channelId);
       const channel = destination;
       const settings = await this.checkRunnable(job, channel, actor);
       // withTimeout also refuses an already aborted signal before generation starts; this
       // check stays so that a stop during resolve does not depend on that helper alone.
-      if (this.closing || signal.aborted) return failure("中断されました。");
-      if (!settings) return failure("定期実行が無効になりました。");
+      if (this.closing || signal.aborted) return interrupt();
+      if (!settings) return interrupt("定期実行が無効になりました。");
+      model = settings.defaultModel;
       const response = await withTimeout(
         (s) => this.chat.generateScheduledResponse(job, s),
         GENERATION_TIMEOUT_MS,
         signal,
       );
-      if (this.closing || signal.aborted || !this.current(job)) return failure("中断されました。");
-      if (!job.silent || response.text.trim() !== "[SILENT]") {
-        const metadata: FinalMetadata = {
-          showDetails: settings.showLlmDetails,
-          model: response.model,
-          usage: response.usage,
-        };
-        for (const [index, container] of buildScheduledPages(
-          job.name,
-          response.text,
-          response.model,
-          metadata,
-          {
-            ...(response.webSearchSkipped && {
-              notice: "Web 検索に失敗したため検索なしで答えました。",
-            }),
-            ...(response.webSearch && {
-              links: formatSearchResultLinks(response.webSearch),
-            }),
-          },
-        ).entries()) {
-          if (this.closing || signal.aborted || !this.current(job))
-            return failure("中断されました。");
-          try {
-            await withTimeout(
-              () => channel.send(toComponentsV2Payload(container)),
-              PAGE_TIMEOUT_MS,
-              signal,
-            );
-          } catch (error) {
-            if (index === 0) throw error;
-            logger.error("Cron later page failed", { jobId: job.id, page: index + 1, error });
-            break;
-          }
-          // The run succeeds once the first page is out; what happens to the later pages
-          // (an interruption or a failure) is not counted against the job.
-          if (index === 0 && scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
+      model = response.model;
+      if (this.closing || signal.aborted || !this.current(job)) return interrupt();
+      const withoutMarker = response.text.replaceAll(SILENT_MARKER, "");
+      const text = withoutMarker.trim();
+      if (
+        (job.silent && response.text.trimEnd().endsWith(SILENT_MARKER)) ||
+        (!text && (job.silent || withoutMarker !== response.text))
+      ) {
+        if (scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
+        logRun({ outcome: "silent" });
+        return { ok: true, value: undefined };
+      }
+      const metadata: FinalMetadata = {
+        showDetails: settings.showLlmDetails,
+        model,
+        usage: response.usage,
+      };
+      for (const [index, container] of buildScheduledPages(job.name, text, model, metadata, {
+        ...(response.webSearchSkipped && {
+          notice: "Web 検索に失敗したため検索なしで答えました。",
+        }),
+        ...(response.webSearch && {
+          links: formatSearchResultLinks(response.webSearch),
+        }),
+      }).entries()) {
+        if (this.closing || signal.aborted || !this.current(job)) {
+          logRun({ outcome: index === 0 ? "interrupted" : "posted" });
+          return failure("中断されました。");
         }
-      } else if (scheduled && !this.closing && !signal.aborted && this.current(job))
-        this.repo.saveSuccess(job.id, job.version, this.now());
+        try {
+          await withTimeout(
+            () => channel.send(toComponentsV2Payload(container)),
+            PAGE_TIMEOUT_MS,
+            signal,
+          );
+        } catch (error) {
+          if (index === 0) throw error;
+          logger.error("Cron later page failed", { jobId: job.id, page: index + 1, error });
+          break;
+        }
+        // Only delivery of the first page affects the job's failure count.
+        if (index === 0 && scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
+      }
+      logRun({ outcome: "posted" });
       return { ok: true, value: undefined };
     } catch (error) {
-      if (this.closing || signal.aborted || !this.current(job)) return failure("中断されました。");
+      if (this.closing || signal.aborted || !this.current(job)) return interrupt();
       if (isUnknownChannel(error)) {
         this.repo.deleteByChannel(job.channelId);
+        logRun({
+          outcome: "failed",
+          error: `discord:${RESTJSONErrorCodes.UnknownChannel}`,
+          failCount: null,
+        });
         return failure("配信先が削除されました。");
       }
       const reason = errorText(error);
-      if (scheduled) {
-        const updated = this.repo.saveFailure(job.id, job.version, this.now(), reason);
-        if (updated?.status === "paused" && updated.failCount === 3 && destination) {
-          try {
-            // A destination taken off the allowed channels is not posted to even for this
-            // notice; the panel's status and last error are left to tell the owner.
-            const settings = await this.settings.getGuildSettings(job.guildId);
-            if (isChannelAllowed(settings.allowedChannels, job.channelId, destination.parentId))
-              await destination.notifyPaused(job.userId, job.name);
-          } catch (notifyError) {
-            logger.error("Cron pause notice failed", { jobId: job.id, error: notifyError });
-          }
+      const updated = scheduled
+        ? this.repo.saveFailure(job.id, job.version, this.now(), reason)
+        : null;
+      if (updated?.status === "paused" && updated.failCount === 3 && destination) {
+        try {
+          // The panel shows the failure even if the destination can no longer receive a pause notice.
+          const settings = await this.settings.getGuildSettings(job.guildId);
+          if (isChannelAllowed(settings.allowedChannels, job.channelId, destination.parentId))
+            await destination.notifyPaused(job.userId, job.name);
+        } catch (notifyError) {
+          logger.error("Cron pause notice failed", { jobId: job.id, error: notifyError });
         }
       }
+      logRun({
+        outcome: "failed",
+        error: runErrorCode(error),
+        failCount: updated?.failCount ?? null,
+      });
       return failure(reason);
     }
   }
@@ -787,9 +838,9 @@ export class CronService implements ICronService {
     const settings = await this.settings.getGuildSettings(job.guildId);
     if (!settings.cronEnabled) return null;
     if (actor && !canManageGuildSettings(actor, settings))
-      throw new Error("操作権限がありません。");
+      throw new CronRunError("missing_permissions", "操作権限がありません。");
     if (!isChannelAllowed(settings.allowedChannels, job.channelId, destination.parentId))
-      throw new Error("許可チャンネル外です。");
+      throw new CronRunError("channel_not_allowed", "許可チャンネル外です。");
     return settings;
   }
   private current(job: CronJob): boolean {
