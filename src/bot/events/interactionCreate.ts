@@ -21,6 +21,7 @@ import {
   formatAutoReplyChannelList,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
+import type { IInFlightTracker } from "../../utils/inFlight";
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
 import { buildStatusMessage } from "../../utils/statusMessage";
@@ -73,6 +74,7 @@ export function createInteractionCreateHandler(
   inspectInput?: (interaction: InspectInputInteraction) => Promise<void>,
   apiKeyService?: IApiKeyService,
   boundaries?: IConversationBoundaryRepository,
+  tracker?: IInFlightTracker,
 ): (interaction: Interaction) => Promise<void> {
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
@@ -155,8 +157,9 @@ export function createInteractionCreateHandler(
 
     if (interaction.isMessageContextMenuCommand()) {
       if (interaction.commandName === EXPLAIN_COMMAND_NAME && apiKeyService) {
+        if (chatService.isClosing) return;
         metrics.increment(`command.${interaction.commandName}`);
-        await handleExplainCommand(
+        const explanation = handleExplainCommand(
           interaction,
           settingsService,
           modelService,
@@ -164,6 +167,8 @@ export function createInteractionCreateHandler(
           apiKeyService,
           webSearchEngine,
         );
+        tracker?.track(explanation);
+        await explanation;
         return;
       }
       if (interaction.commandName === INSPECT_INPUT_COMMAND_NAME && inspectInput) {

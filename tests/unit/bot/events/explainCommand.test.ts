@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "b
 import {
   ApplicationCommandType,
   ApplicationIntegrationType,
+  ChannelType,
   ComponentType,
   DiscordAPIError,
   InteractionContextType,
@@ -20,15 +21,23 @@ import {
   handleExplainCommand,
   InteractionReplyDestination,
 } from "../../../../src/bot/events/explainCommand";
+import {
+  type CommandHandlers,
+  createInteractionCreateHandler,
+} from "../../../../src/bot/events/interactionCreate";
 import { updateFinalMessages } from "../../../../src/bot/events/streamingUpdater";
 import { AppError } from "../../../../src/errors";
 import type { IChatService } from "../../../../src/services/chatService";
+import type { ICronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { GuildSettings } from "../../../../src/types";
 import { buildErrorContainer } from "../../../../src/utils/chatContainerBuilder";
+import { createInFlightTracker, type IInFlightTracker } from "../../../../src/utils/inFlight";
+import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
+  createMockLLMClient,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -95,6 +104,13 @@ function fixture(
     visible.delete(page);
   });
   const channelSend = mock();
+  const fetchChannel = mock(async (_channelId: string): Promise<unknown> => null);
+  const channel = {
+    send: channelSend,
+    isThread: () => false,
+    type: ChannelType.GuildText,
+    messages: { cache: new Map<string, { content: string }>() },
+  };
   const get = mock(async (_route: string, _options?: { signal: AbortSignal }) => message);
   const interaction = {
     guildId: "guild",
@@ -103,8 +119,8 @@ function fixture(
     targetId: "target",
     createdTimestamp: NOW,
     user: { id: "person" },
-    channel: { send: channelSend, isThread: () => false },
-    client: { rest: { get } },
+    channel,
+    client: { rest: { get }, channels: { fetch: fetchChannel } },
     deferReply,
     editReply,
     followUp,
@@ -127,14 +143,19 @@ function fixture(
       return finalResult();
     },
   );
+  const cancelAll = mock(() => {});
   const chatService = {
     generateChatResponse: generate,
     cancelRequest: mock(() => true),
-    cancelAll: mock(),
-    isClosing: false,
+    cancelAll,
+    get isClosing(): boolean {
+      return cancelAll.mock.calls.length > 0;
+    },
   } satisfies IChatService;
   return {
     interaction,
+    channel,
+    fetchChannel,
     apiKeyService,
     chatService,
     run: () =>
@@ -146,6 +167,34 @@ function fixture(
         apiKeyService,
         "perplexity",
       ),
+    dispatch(tracker: IInFlightTracker): Promise<void> {
+      const handler = createInteractionCreateHandler(
+        {} as CommandHandlers,
+        settingsService,
+        modelService,
+        createMockLLMClient(),
+        chatService,
+        "perplexity",
+        {} as ICronService,
+        undefined,
+        apiKeyService,
+        undefined,
+        tracker,
+      );
+      return handler(
+        Object.assign(interaction, {
+          commandName: "解説する",
+          isAutocomplete: () => false,
+          isButton: () => false,
+          isChatInputCommand: () => false,
+          isStringSelectMenu: () => false,
+          isChannelSelectMenu: () => false,
+          isRoleSelectMenu: () => false,
+          isModalSubmit: () => false,
+          isMessageContextMenuCommand: () => true,
+        }),
+      );
+    },
     get,
     deferReply,
     editReply,
@@ -388,31 +437,56 @@ describe("解説する", () => {
     },
   );
 
-  test.each(["deleted", "missing history", "missing connect", "timeout"])(
-    "continues when the reply is unavailable (%s)",
-    async (failure) => {
+  test.each([
+    [
+      "deleted",
+      ChannelType.GuildText,
+      discordError(RESTJSONErrorCodes.UnknownMessage, "Unknown Message", 404),
+    ],
+    [
+      "missing READ_MESSAGE_HISTORY",
+      ChannelType.GuildText,
+      discordError(RESTJSONErrorCodes.MissingPermissions, "Missing Permissions", 403),
+    ],
+    [
+      "missing CONNECT",
+      ChannelType.GuildVoice,
+      discordError(RESTJSONErrorCodes.MissingAccess, "Missing Access", 403),
+    ],
+    ["timeout", ChannelType.GuildText, null],
+  ] as const)(
+    "continues without the cached reply when REST fails (%s)",
+    async (_failure, channelType, error) => {
       setSystemTime(NOW);
+      const cachedReply = { content: "キャッシュに残った返信先の本文" };
       const reply = {
         type: MessageType.Reply,
         content: "対象",
         message_reference: { message_id: "quoted" },
+        referenced_message: cachedReply,
       };
       const f = fixture(reply);
+      f.channel.type = channelType;
+      f.channel.messages.cache.set("quoted", cachedReply);
+      const fetchReference = mock(async () => cachedReply);
+      Object.defineProperty(f.interaction, "targetMessage", {
+        value: { channel: f.channel, fetchReference },
+      });
       const controller = new AbortController();
-      const code = failure === "deleted" ? 10008 : 50013;
-      const status = failure === "deleted" ? 404 : 403;
-      if (failure === "timeout") {
+      if (!error) {
         spyOn(AbortSignal, "timeout").mockImplementation(() => controller.signal);
       }
       f.get.mockImplementation(async (route) => {
         if (route === SOURCE_ROUTE) return reply;
-        if (failure !== "timeout") throw discordError(code, failure, status);
+        if (error) throw error;
         queueMicrotask(() => controller.abort());
         return new Promise(() => {});
       });
 
       await f.run();
 
+      expect(f.get.mock.calls.map(([route]) => route)).toEqual([SOURCE_ROUTE, REPLY_ROUTE]);
+      expect(fetchReference).not.toHaveBeenCalled();
       expect(f.generate.mock.calls[0][1].text).toBe("対象メッセージ\n対象");
       expect(f.visible.get("@original")).toContain(REPLY_UNAVAILABLE);
     },
@@ -439,19 +513,38 @@ describe("解説する", () => {
     expect(f.followUp).not.toHaveBeenCalled();
   });
 
-  test("returns an ephemeral V2 error when the target REST lookup fails", async () => {
-    setSystemTime(NOW);
-    const f = fixture();
-    f.get.mockRejectedValueOnce(discordError(10008, "Unknown Message", 404));
+  test.each([
+    [
+      discordError(RESTJSONErrorCodes.MissingAccess, "Missing Access", 403),
+      "Bot にメッセージを読む権限がありません。",
+    ],
+    [
+      discordError(RESTJSONErrorCodes.MissingPermissions, "Missing Permissions", 403),
+      "Bot にメッセージを読む権限がありません。",
+    ],
+    [
+      discordError(RESTJSONErrorCodes.UnknownMessage, "Unknown Message", 404),
+      "メッセージが見つかりません。",
+    ],
+    [new Error("ECONNRESET"), "メッセージの取得に失敗しました。"],
+  ])(
+    "returns a specific ephemeral V2 error when the target REST lookup fails (%s)",
+    async (error, reason) => {
+      setSystemTime(NOW);
+      const f = fixture();
+      f.get.mockRejectedValueOnce(error);
 
-    await f.run();
+      await f.run();
 
-    expect(f.generate).not.toHaveBeenCalled();
-    expect(f.editReply.mock.calls[0][0].flags).toBe(MessageFlags.IsComponentsV2);
-    expect(f.visible.get("@original")).toContain("解説中にエラーが発生しました");
-    expect(f.followUp).not.toHaveBeenCalled();
-    expect(f.channelSend).not.toHaveBeenCalled();
-  });
+      expect(f.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.editReply.mock.calls[0][0].flags).toBe(MessageFlags.IsComponentsV2);
+      expect(f.visible.get("@original")).toContain("対象のメッセージを読めませんでした。");
+      expect(f.visible.get("@original")).toContain(reason);
+      expect(f.followUp).not.toHaveBeenCalled();
+      expect(f.channelSend).not.toHaveBeenCalled();
+    },
+  );
 
   test.each([
     [{ content: "" }, true, "解説できる内容がありません"],
@@ -493,6 +586,20 @@ describe("解説する", () => {
     await noKey.run();
     expect(noKey.visible.get("@original")).toContain("/connect user");
     expect(noKey.generate).not.toHaveBeenCalled();
+  });
+
+  test("uses the allowed parent of a thread missing from the interaction cache", async () => {
+    setSystemTime(NOW);
+    const f = fixture(undefined, { allowedChannels: ["parent"] });
+    Object.defineProperty(f.interaction, "channel", { value: null });
+    f.fetchChannel.mockResolvedValueOnce({ isThread: () => true, parentId: "parent" });
+
+    await f.run();
+
+    expect(f.fetchChannel).toHaveBeenCalledWith("channel");
+    expect(f.get).toHaveBeenCalledWith(SOURCE_ROUTE);
+    expect(f.generate).toHaveBeenCalledTimes(1);
+    expect(f.visible.get("@original")).toContain(PARTIAL);
   });
 
   test("replaces a placeholder with the error page if generation produced no text", async () => {
@@ -601,6 +708,51 @@ describe("解説する", () => {
   });
 });
 
+test("shutdown drains the tracked explanation after the restart-stopped edit completes", async () => {
+  setSystemTime(NOW);
+  const f = fixture();
+  const generation = deferred<Generation>();
+  f.generate.mockReturnValueOnce(generation.promise);
+  const restartWrite = deferred<void>();
+  f.editReply
+    .mockImplementationOnce(async (payload) => {
+      f.visible.set("@original", JSON.stringify(payload));
+    })
+    .mockImplementationOnce(async (payload) => {
+      await restartWrite.promise;
+      f.visible.set("@original", JSON.stringify(payload));
+    });
+  f.chatService.cancelAll.mockImplementation(() => {
+    generation.resolve({ status: "cancelled", history: [], generations: [] });
+  });
+  const tracker = createInFlightTracker();
+  const track = spyOn(tracker, "track");
+  const interaction = f.dispatch(tracker);
+  await flush();
+  expect(f.generate).toHaveBeenCalledTimes(1);
+
+  f.chatService.cancelAll();
+  let drained = false;
+  const draining = tracker.drain(1_000).then((count) => {
+    drained = true;
+    return count;
+  });
+  try {
+    await flush();
+    expect(track).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(f.editReply.mock.calls[1])).toContain("Stopped by restart");
+    expect(drained).toBe(false);
+    expect(f.visible.get("@original")).toContain("stop_response_request");
+  } finally {
+    restartWrite.resolve();
+    await interaction;
+    await draining;
+  }
+  expect(await draining).toBe(0);
+  expect(f.visible.get("@original")).toContain("Stopped by restart");
+  expect(f.visible.get("@original")).not.toContain("stop_response_request");
+});
+
 describe("解説の締め切り", () => {
   test("settles while model information is pending and never starts generation after it arrives", async () => {
     setSystemTime(NOW);
@@ -616,6 +768,7 @@ describe("解説の締め切り", () => {
     await running;
     await flush();
     expect(f.visible.get("@original")).toContain(STOP_TEXT);
+    expect(f.visible.get("@original")).toContain("Stopped (time limit)");
 
     model.resolve("Fixture");
     await flush();
@@ -765,17 +918,40 @@ describe("解説の締め切り", () => {
     await destination.send(page);
     await destination.send(page);
     await destination.send(page);
-    f.deleteMessage.mockRejectedValueOnce(new Error("delete failed before deadline"));
-    f.deleteMessage.mockRejectedValueOnce(new Error("delete failed after deadline"));
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const beforeDeadline = new Error("delete failed before deadline");
+    const afterDeadline = new Error("delete failed after deadline");
+    const finishSecondDeletion = deferred<void>();
+    f.deleteMessage.mockRejectedValueOnce(beforeDeadline);
+    f.deleteMessage.mockImplementationOnce(async () => {
+      await finishSecondDeletion.promise;
+      throw afterDeadline;
+    });
 
     await updateFinalMessages(destination, "最終ページ", "model", 0, { showDetails: false });
+    await flush();
+    expect(warn).toHaveBeenCalledWith("Failed to delete an explanation page", {
+      error: beforeDeadline,
+      messageId: "page-1",
+    });
+    expect(f.writeFollowup).not.toHaveBeenCalled();
+    expect(f.visible.get("page-1")).toContain("余分なページ");
+    expect(f.deleteMessage.mock.calls).toEqual([["page-1"], ["page-2"]]);
+
     destination.expire(
       () => {},
       () => buildErrorContainer(STOP_TEXT),
     );
     await flush();
+    expect(f.visible.get("@original")).toContain(STOP_TEXT);
+    finishSecondDeletion.resolve();
+    await flush();
 
     expect(f.deleteMessage.mock.calls).toEqual([["page-1"], ["page-2"], ["page-3"]]);
+    expect(warn).toHaveBeenCalledWith("Failed to delete an explanation page", {
+      error: afterDeadline,
+      messageId: "page-2",
+    });
     expect(f.visible.has("page-3")).toBe(false);
     expect(f.visible.get("page-1")).toContain("余分なページ");
     expect(f.visible.get("page-2")).toContain("余分なページ");

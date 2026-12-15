@@ -66,7 +66,7 @@ summary: "メッセージの右クリックメニュー「アプリ → 解説�
 - 修正: `src/utils/logger.ts` — 書き出す行から interaction と webhook の URL の token を伏せる。
 - 修正: `src/llm/toolLoop.ts` — updater の callback の例外を `console` へ直接出している箇所を logger 経由にする。
 - `scripts/generate-readme.ts` のコマンド表は `flattenCommandDefinitions()` で chat input コマンドに絞る。
-- 解説コマンドは [command-redesign](../command-redesign/design.md) が定義から作る一覧に含まれる。
+- `/help` の本文にある右クリックメニューの説明には、[command-redesign](../command-redesign/design.md) と統合するときに「解説する」を加える。
 - 修正: `README.md` — コマンド一覧の AUTO ブロックの外に解説コマンドの使い方を 1 行足す。
 
 ### 実装内容
@@ -87,6 +87,7 @@ summary: "メッセージの右クリックメニュー「アプリ → 解説�
 
 材料は、discord.js のメッセージのキャッシュではなく、REST で取得した API の生のメッセージ（`APIMessage`）から取り出す。
 対象メッセージは `client.rest.get(Routes.channelMessage(channelId, messageId))` で取得し、転送の snapshot はその応答の `message_snapshots` を使う。
+対象メッセージを取得できないときは生成を始めず、権限の不足、メッセージが見つからない場合、それ以外の取得失敗を区別して、実行者にだけ理由を表示する。
 Discord は snapshot を転送した時点の内容で固定し、転送元の変更を反映しないと定めている（`developers/resources/message.mdx` の Message Reference Types）。
 一方 discord.js は、転送元のチャンネルがキャッシュにあると snapshot をそのキャッシュに登録し（`node_modules/discord.js/src/structures/Message.js:474`）、既存のキャッシュのメッセージへ上書きで合成する（`node_modules/discord.js/src/managers/CachedManager.js:50`）。
 snapshot は一部の項目だけを持つので、省略された項目（`components` など）にはキャッシュにある転送元の今の内容が残る（`node_modules/discord.js/src/structures/Message.js:152`）。
@@ -113,6 +114,8 @@ Discord は `type` の省略を Default と定めているが、discord.js は�
 返信先から使うのはテキストだけで、添付は含めない。
 
 ### 締め切りとエラー処理
+
+再起動時は通常の返信と同じ `tracker` で解説の処理を追跡し、生成を取り消してから、停止表示の書き込みが終わるまで既存の終了待ち時間の範囲で待つ。
 
 締め切りは `interaction.createdTimestamp` から 13 分とし、解説 1 件の処理全体（defer の後の準備、生成、描画）をこの 1 つの締め切りと競争させる。
 締め切りを段階ごとに確かめる形は採らない。
@@ -223,8 +226,9 @@ interaction 版は ephemeral メッセージを返答記録に入れず、ペー
 コードで確認した事項は次のとおりである。
 
 - `ContextMenuCommandBuilder` に名前 `解説する`、`type: 3`、`contexts: [Guild]` を与えると `{"name":"解説する","type":3,"contexts":[0]}` を出力し、検証で弾かれない（discord.js 14.27.0 で実行して確認）。
-- その JSON を今の `generateCommandTable()` に渡すと、説明欄が `undefined` の行 ``| `/解説する` | undefined |`` ができる（同上）。生成スクリプトで chat input 以外を除く理由である。
-- tool registry には `read_earlier_messages` と `view_attachment` が登録されている（`src/index.ts:58-60`）。どちらも `isEnabled` が `ctx.conversation` を要求し（`src/llm/tools/readEarlierMessages.ts:19-21` など）、`generateChatResponse()` は `input.conversation` が無いと tool の対応を調べず `supportsTools` を false のままにする（`src/services/chatService.ts:272-291`）ので、会話の窓を渡さない解説経路では提示されない。1 turn のストリームの上限は 10 分である（`src/llm/toolLoop.ts:138`）。
+- `generateCommandTable()` は `flattenCommandDefinitions()` を通して chat input コマンドだけを表に載せる。
+- 解説では `read_earlier_messages`、`view_attachment` を含むクライアントツールを提示しない。
+  現在登録されている各ツールの `isEnabled` が、解説の経路で渡さない会話の窓や Discord 操作などの文脈を要求するためである。
 - `chatService` が requestId を登録するのは `generateChatResponse()` の実行中だけで、呼び出し元の最終描画に入る前に外す（`src/services/chatService.ts:219-398`）。`cancelRequest()` だけでは締め切りを守れず、送信先を閉じる必要がある理由である。
 - logger は `Error` を `name`、`message`、`code`、`status` だけにして書き出す（`src/utils/logger.ts:11-26`）。偽の token を含む URL を持つ `DiscordAPIError` と `HTTPError` を `logger.error()` に渡すと、行に token は出ず、同じエラーを `console.error()` に渡すと token が出る（どちらも実行して確認）。
 
@@ -252,6 +256,7 @@ interaction 版は ephemeral メッセージを返答記録に入れず、ペー
 - [x] 締め切りとエラー処理を実装する
 - [x] logger で interaction と webhook の URL の token を伏せ、`toolLoop.ts` の送信エラーを logger 経由にする
 - [x] 生成するコマンド表から解説コマンドを除き、README の AUTO ブロックの外に使い方を記す
+- [ ] command-redesign と統合するときに、`/help` の本文にある右クリックメニューの説明に「解説する」を足す
 - [x] 単体テストを追加する
 - [ ] `bun run e2e` で既存のチャット経路が壊れていないことを確かめる
 - [ ] 手動確認: 開発サーバーでメッセージを右クリック → アプリ → 解説する を実行し、本人にだけ見える解説がストリーミング表示され、長文なら分割され、LLM 詳細表示の設定が有効なら footer が出ることを確かめる

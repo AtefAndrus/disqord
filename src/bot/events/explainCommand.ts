@@ -27,6 +27,7 @@ import { untilAborted } from "../../services/conversationWindow";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
 import {
+  appendReplyNotes,
   buildErrorContainer,
   buildStoppedContainer,
   buildStreamingContainer,
@@ -234,9 +235,25 @@ async function collectMaterials(interaction: MessageContextMenuCommandInteractio
   replyUnavailable: boolean;
 }> {
   const rest = interaction.client.rest;
-  const target = (await rest.get(
-    Routes.channelMessage(interaction.channelId, interaction.targetId),
-  )) as APIMessage;
+  let target: APIMessage;
+  try {
+    target = (await rest.get(
+      Routes.channelMessage(interaction.channelId, interaction.targetId),
+    )) as APIMessage;
+  } catch (error) {
+    const code = error instanceof DiscordAPIError ? error.code : undefined;
+    const reason =
+      code === RESTJSONErrorCodes.UnknownMessage
+        ? "メッセージが見つかりません。"
+        : code === RESTJSONErrorCodes.MissingAccess ||
+            code === RESTJSONErrorCodes.MissingPermissions
+          ? "Bot にメッセージを読む権限がありません。"
+          : "メッセージの取得に失敗しました。";
+    throw new AppError(
+      `Failed to read the target message: ${error instanceof Error ? error.message : String(error)}`,
+      `対象のメッセージを読めませんでした。\n${reason}`,
+    );
+  }
   const text: string[] = [];
   const attachments = new Map<string, IAttachmentInput>();
   const appendText = (label: string, message: MessageMaterial): void => {
@@ -354,16 +371,13 @@ export async function handleExplainCommand(
     );
   };
 
-  function appendNotes(text: string, ...notes: Array<string | undefined>): string {
-    const suffix = notes.filter(Boolean).join("\n\n");
-    if (!suffix) return text;
-    const openFence = (text.match(/```/g)?.length ?? 0) % 2 === 1;
-    return `${text}${openFence ? "\n```" : ""}\n\n${suffix}`;
-  }
-
   async function explain(): Promise<void> {
     const settings = await settingsService.getGuildSettings(serverId);
-    const channel = interaction.channel;
+    const channel =
+      interaction.channel ??
+      (isChannelAllowed(settings.allowedChannels, channelId, null)
+        ? null
+        : await interaction.client.channels.fetch(channelId));
     if (
       !isChannelAllowed(
         settings.allowedChannels,
@@ -454,7 +468,7 @@ export async function handleExplainCommand(
     if (result.status === "cancelled") {
       await updateStoppedMessages(
         destination,
-        appendNotes(updater.text || "（応答なし）", replyNote),
+        appendReplyNotes(updater.text || "（応答なし）", replyNote),
         modelName,
         color,
         updater.elapsedSeconds,
@@ -469,7 +483,7 @@ export async function handleExplainCommand(
         : modelName;
     await updateFinalMessages(
       destination,
-      appendNotes(
+      appendReplyNotes(
         updater.text || "（応答なし）",
         result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined,
         replyNote,
@@ -511,7 +525,7 @@ export async function handleExplainCommand(
       if (partialText) {
         await cleanupBotMessagesOnFatalError(
           destination,
-          appendNotes(partialText, replyUnavailable ? REPLY_UNAVAILABLE_NOTE : undefined),
+          appendReplyNotes(partialText, replyUnavailable ? REPLY_UNAVAILABLE_NOTE : undefined),
           modelName,
           color,
         );
