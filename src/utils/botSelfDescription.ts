@@ -49,6 +49,8 @@ export function buildBotSelfDescription(
     ...flattenCommandDefinitions(commands).map(
       ({ command, description }) => `- ${command} — ${description}`,
     ),
+    "呼び出し方の説明は、利用者に Bot の使い方を問われたときに答えるためのものである。",
+    "今答えている発言は返答すると判定済みなので、メンションの有無を確認したり、それを理由に返答を断ったりしないこと。",
     "自分の機能や設定について問われたら、このメッセージを根拠に答えること。",
     "Web 検索の結果や記憶から自分の機能や設定を推測しないこと。",
     "ここに無いことは分からないと答え、/help を案内すること。",
