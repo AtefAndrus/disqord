@@ -15,6 +15,7 @@ import {
   replaceMarkerSection,
   scanDesignDocs,
 } from "../../../scripts/generate-readme";
+import { explainCommand } from "../../../src/bot/commands/explain";
 import type { EnvVarDefinition } from "../../../src/config/envVars";
 
 describe("generateCommandTable", () => {
@@ -22,10 +23,12 @@ describe("generateCommandTable", () => {
     const result = generateCommandTable([
       { name: "help", description: "ヘルプ" },
       { name: "LLM 入力を見る", type: ApplicationCommandType.Message },
+      explainCommand.toJSON(),
       { name: "user action", type: ApplicationCommandType.User },
     ]);
     expect(result).toContain("/help");
     expect(result).not.toContain("LLM 入力を見る");
+    expect(result).not.toContain("解説する");
     expect(result).not.toContain("user action");
   });
   test("サブコマンドなしのコマンド", () => {

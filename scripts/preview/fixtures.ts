@@ -136,6 +136,34 @@ function buildFinalMessages(text: string, metadata: FinalMetadata): ContainerBui
 
 export function buildFixtures(): IFixture[] {
   const fixtures: IFixture[] = [];
+  fixtures.push({
+    id: "message-explain",
+    title: "アプリ → 解説する",
+    note: "実行した本人にだけ見える解説",
+    messages: packContainers(
+      buildFinalMessages(
+        "**WAL（先行書き込みログ）**\nSQLite がデータベース本体を更新する前に、変更を記録するログです。\nほかの接続が書き込み中でも、読み取りを続けられます。",
+        { showDetails: false },
+      ),
+    ),
+  });
+  fixtures.push({
+    id: "message-explain-deadline",
+    title: "解説の時間切れ",
+    note: "締め切りに達したときの表示",
+    messages: packContainers([
+      buildStoppedContainer({
+        text: "解説が制限時間に達しました。",
+        modelName: DEMO_MODEL,
+        color: DEMO_COLOR,
+        isFirst: true,
+        isLast: true,
+        elapsedSeconds: 780,
+        receivedChars: 0,
+        reason: "deadline",
+      }),
+    ]),
+  });
   for (const page of Object.keys(CONFIG_PAGES) as ConfigPage[]) {
     fixtures.push({
       id: `config-${page}`,

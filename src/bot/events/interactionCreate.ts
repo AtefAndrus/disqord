@@ -24,6 +24,7 @@ import {
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
 import { buildStatusMessage } from "../../utils/statusMessage";
+import { EXPLAIN_COMMAND_NAME } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import {
@@ -34,6 +35,7 @@ import {
 import { handleConfigPanelInteraction } from "./configPanelHandler";
 import { createConnectHandler, guildBalanceText } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
+import { handleExplainCommand } from "./explainCommand";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
 
 /**
@@ -152,6 +154,18 @@ export function createInteractionCreateHandler(
     }
 
     if (interaction.isMessageContextMenuCommand()) {
+      if (interaction.commandName === EXPLAIN_COMMAND_NAME && apiKeyService) {
+        metrics.increment(`command.${interaction.commandName}`);
+        await handleExplainCommand(
+          interaction,
+          settingsService,
+          modelService,
+          chatService,
+          apiKeyService,
+          webSearchEngine,
+        );
+        return;
+      }
       if (interaction.commandName === INSPECT_INPUT_COMMAND_NAME && inspectInput) {
         metrics.increment(`command.${interaction.commandName}`);
         try {

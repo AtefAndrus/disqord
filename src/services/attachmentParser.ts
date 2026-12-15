@@ -1,4 +1,3 @@
-import type { Attachment, Collection } from "discord.js";
 import type { ChatMessageContent, ChatPlugin } from "../types";
 import { logger } from "../utils/logger";
 
@@ -13,6 +12,13 @@ export interface AttachmentParseResult {
   hasImage: boolean;
   hasPdf: boolean;
   rejected: Array<{ filename: string; reason: AttachmentRejectReason }>;
+}
+
+export interface IAttachmentInput {
+  name: string;
+  url: string;
+  contentType: string | null;
+  size?: number;
 }
 
 export const SUPPORTED_IMAGE_MIME: ReadonlySet<string> = new Set([
@@ -41,19 +47,42 @@ export const MAX_TOTAL_PDF_BYTES = 40 * 1024 * 1024;
 // fetch のタイムアウト。Discord CDN がハングしてもユーザを長く待たせない。
 const PDF_FETCH_TIMEOUT_MS = 30_000;
 
-async function buildPdfDataUrl(url: string): Promise<string> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(PDF_FETCH_TIMEOUT_MS) });
+async function readPdf(attachment: IAttachmentInput, limit: number): Promise<Buffer | undefined> {
+  const response = await fetch(attachment.url, {
+    signal: AbortSignal.timeout(PDF_FETCH_TIMEOUT_MS),
+  });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
   }
-  const buffer = await response.arrayBuffer();
-  const base64 = Buffer.from(buffer).toString("base64");
-  return `data:application/pdf;base64,${base64}`;
+  if (attachment.size !== undefined) {
+    const buffer = await response.arrayBuffer();
+    return buffer.byteLength <= limit ? Buffer.from(buffer) : undefined;
+  }
+
+  // MediaGallery and Thumbnail responses can omit the size of an uploaded attachment.
+  const reader = response.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) return Buffer.concat(chunks, bytes);
+      bytes += chunk.value.byteLength;
+      if (bytes > limit) {
+        void reader.cancel().catch(() => {});
+        return undefined;
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
-export async function parseAttachments(
-  attachments: Collection<string, Attachment>,
-): Promise<AttachmentParseResult> {
+export async function parseAttachments(attachments: {
+  values(): Iterable<IAttachmentInput>;
+}): Promise<AttachmentParseResult> {
   const parts: ChatMessageContent[] = [];
   const rejected: AttachmentParseResult["rejected"] = [];
   let hasImage = false;
@@ -75,22 +104,26 @@ export async function parseAttachments(
     }
 
     if (SUPPORTED_FILE_MIME.has(contentType)) {
-      if (attachment.size > MAX_PDF_BYTES) {
-        rejected.push({ filename: attachment.name, reason: "FILE_TOO_LARGE" });
-        continue;
-      }
-      if (totalPdfBytes + attachment.size > MAX_TOTAL_PDF_BYTES) {
+      const limit = Math.min(MAX_PDF_BYTES, MAX_TOTAL_PDF_BYTES - totalPdfBytes);
+      if (attachment.size !== undefined && attachment.size > limit) {
         rejected.push({ filename: attachment.name, reason: "FILE_TOO_LARGE" });
         continue;
       }
       try {
-        const dataUrl = await buildPdfDataUrl(attachment.url);
+        const buffer = await readPdf(attachment, limit);
+        if (!buffer) {
+          rejected.push({ filename: attachment.name, reason: "FILE_TOO_LARGE" });
+          continue;
+        }
         parts.push({
           type: "file",
-          file: { filename: attachment.name, file_data: dataUrl },
+          file: {
+            filename: attachment.name,
+            file_data: `data:application/pdf;base64,${buffer.toString("base64")}`,
+          },
         });
         hasPdf = true;
-        totalPdfBytes += attachment.size;
+        totalPdfBytes += Math.max(attachment.size ?? 0, buffer.byteLength);
       } catch (err) {
         logger.error("Failed to fetch PDF attachment for base64 encoding", {
           filename: attachment.name,

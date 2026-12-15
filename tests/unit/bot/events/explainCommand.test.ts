@@ -1,0 +1,799 @@
+import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import {
+  ApplicationCommandType,
+  ApplicationIntegrationType,
+  ComponentType,
+  DiscordAPIError,
+  InteractionContextType,
+  type InteractionEditReplyOptions,
+  type InteractionReplyOptions,
+  type MessageContextMenuCommandInteraction,
+  MessageFlags,
+  MessageReferenceType,
+  MessageType,
+  RESTJSONErrorCodes,
+  Routes,
+} from "discord.js";
+import { EXPLAIN_SYSTEM_PROMPT } from "../../../../src/bot/commands/explain";
+import { commandDefinitions } from "../../../../src/bot/commands/index";
+import {
+  handleExplainCommand,
+  InteractionReplyDestination,
+} from "../../../../src/bot/events/explainCommand";
+import { updateFinalMessages } from "../../../../src/bot/events/streamingUpdater";
+import { AppError } from "../../../../src/errors";
+import type { IChatService } from "../../../../src/services/chatService";
+import type { IModelService } from "../../../../src/services/modelService";
+import type { GuildSettings } from "../../../../src/types";
+import { buildErrorContainer } from "../../../../src/utils/chatContainerBuilder";
+import {
+  createMockApiKeyService,
+  createMockGuildSettings,
+  createMockSettingsService,
+} from "../../../helpers/mockFactories";
+
+const NOW = Date.UTC(2026, 0, 1);
+const DEADLINE = 13 * 60_000;
+const SOURCE_ROUTE = Routes.channelMessage("channel", "target");
+const REPLY_ROUTE = Routes.channelMessage("channel", "quoted");
+const IMAGE = "https://cdn.discordapp.com/attachments/channel/id/image.png";
+const PDF = "https://cdn.discordapp.com/attachments/channel/id/test.pdf";
+const STOP_TEXT = "解説が制限時間に達しました。";
+const REPLY_UNAVAILABLE = "返信先のメッセージは取得できませんでした。";
+const PARTIAL = "受信済みの解説。";
+const LONG_TEXT = "用語の解説。".repeat(850);
+
+const originalFetch = globalThis.fetch;
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function flush(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function discordError(code: number, message: string, status: number): DiscordAPIError {
+  return new DiscordAPIError(
+    { code, message },
+    code,
+    status,
+    "PATCH",
+    "https://discord.com/api/v10/webhooks/123/test-interaction-token/messages/@original",
+    { body: undefined, files: undefined },
+  );
+}
+
+type Generation = Awaited<ReturnType<IChatService["generateChatResponse"]>>;
+function finalResult(text = PARTIAL): Generation {
+  return { status: "final", text, history: [], generations: [], finishReason: "stop" };
+}
+
+function fixture(
+  message: object = { type: MessageType.Default, content: "API について" },
+  settings: Partial<GuildSettings> = {},
+) {
+  const visible = new Map<string, string>();
+  const deferReply = mock(async (_options: { flags: MessageFlags }) => {});
+  const editReply = mock(async (options: InteractionEditReplyOptions) => {
+    visible.set("@original", JSON.stringify(options));
+  });
+  let followups = 0;
+  const followUp = mock(async (options: InteractionReplyOptions) => {
+    const id = `page-${++followups}`;
+    visible.set(id, JSON.stringify(options));
+    return { id };
+  });
+  const writeFollowup = mock(async (page: string, options: InteractionEditReplyOptions) => {
+    visible.set(page, JSON.stringify(options));
+  });
+  const deleteMessage = mock(async (page: string) => {
+    visible.delete(page);
+  });
+  const channelSend = mock();
+  const get = mock(async (_route: string, _options?: { signal: AbortSignal }) => message);
+  const interaction = {
+    guildId: "guild",
+    id: "request",
+    channelId: "channel",
+    targetId: "target",
+    createdTimestamp: NOW,
+    user: { id: "person" },
+    channel: { send: channelSend, isThread: () => false },
+    client: { rest: { get } },
+    deferReply,
+    editReply,
+    followUp,
+    webhook: { editMessage: writeFollowup, deleteMessage },
+    get targetMessage(): never {
+      throw new Error("The cached target must not be used");
+    },
+  } as unknown as MessageContextMenuCommandInteraction;
+  const settingsService = {
+    ...createMockSettingsService(),
+    getGuildSettings: mock(async () => createMockGuildSettings({ guildId: "guild", ...settings })),
+  };
+  const getModelName = mock(async (): Promise<string | null> => "Fixture");
+  const isMultimodalCapable = mock(async (): Promise<boolean | null> => true);
+  const modelService = { getModelName, isMultimodalCapable } as unknown as IModelService;
+  const apiKeyService = createMockApiKeyService();
+  const generate = mock<IChatService["generateChatResponse"]>(
+    async (_guild, _input, _id, updater) => {
+      await updater.stageContent(PARTIAL);
+      return finalResult();
+    },
+  );
+  const chatService = {
+    generateChatResponse: generate,
+    cancelRequest: mock(() => true),
+    cancelAll: mock(),
+    isClosing: false,
+  } satisfies IChatService;
+  return {
+    interaction,
+    apiKeyService,
+    chatService,
+    run: () =>
+      handleExplainCommand(
+        interaction,
+        settingsService,
+        modelService,
+        chatService,
+        apiKeyService,
+        "perplexity",
+      ),
+    get,
+    deferReply,
+    editReply,
+    followUp,
+    writeFollowup,
+    deleteMessage,
+    channelSend,
+    getModelName,
+    isMultimodalCapable,
+    generate,
+    visible,
+  };
+}
+
+function useDeadline(): () => void {
+  const schedule = globalThis.setTimeout;
+  let expire: (() => void) | undefined;
+  spyOn(globalThis, "setTimeout").mockImplementation(
+    new Proxy(schedule, {
+      apply(target, thisArgument, args) {
+        const [handler, delay, ...rest] = args as [TimerHandler, number, ...unknown[]];
+        if (delay === DEADLINE && typeof handler === "function") expire = () => handler(...rest);
+        return Reflect.apply(target, thisArgument, args);
+      },
+    }),
+  );
+  return () => {
+    if (!expire) throw new Error("The deadline was not scheduled");
+    setSystemTime(NOW + DEADLINE);
+    expire();
+  };
+}
+
+afterEach(() => {
+  mock.restore();
+  setSystemTime();
+  globalThis.fetch = originalFetch;
+});
+
+describe("解説する", () => {
+  test("registers a guild-installed message command without a default member permission", () => {
+    expect(commandDefinitions.find(({ name }) => name === "解説する")?.toJSON()).toMatchObject({
+      name: "解説する",
+      type: ApplicationCommandType.Message,
+      contexts: [InteractionContextType.Guild],
+      integration_types: [ApplicationIntegrationType.GuildInstall],
+      default_member_permissions: undefined,
+    });
+  });
+
+  test("collects raw text and uploaded media, and uses the invoking user's payer", async () => {
+    setSystemTime(NOW);
+    const fetchPdf = mock(
+      async () => new Response("%PDF-test", { headers: { "Content-Type": "application/pdf" } }),
+    );
+    globalThis.fetch = fetchPdf as unknown as typeof fetch;
+    const f = fixture(
+      {
+        type: MessageType.Default,
+        content: "対象本文",
+        attachments: [
+          { id: "1", filename: "image.png", url: IMAGE, content_type: "image/png", size: 4 },
+        ],
+        components: [
+          {
+            type: ComponentType.Container,
+            components: [
+              { type: ComponentType.TextDisplay, content: "コンテナの本文" },
+              {
+                type: ComponentType.Section,
+                components: [{ type: ComponentType.TextDisplay, content: "セクションの本文" }],
+                accessory: {
+                  type: ComponentType.Thumbnail,
+                  media: {
+                    attachment_id: "2",
+                    url: `${IMAGE}?thumbnail`,
+                    content_type: "image/png",
+                  },
+                },
+              },
+              {
+                type: ComponentType.MediaGallery,
+                items: [
+                  {
+                    media: {
+                      attachment_id: "3",
+                      url: `${IMAGE}?gallery`,
+                      content_type: "image/png",
+                    },
+                  },
+                  {
+                    media: { url: "https://external.example/image.png", content_type: "image/png" },
+                  },
+                  {
+                    media: {
+                      attachment_id: "2",
+                      url: `${IMAGE}?duplicate`,
+                      content_type: "image/png",
+                    },
+                  },
+                ],
+              },
+              {
+                type: ComponentType.File,
+                name: "test.pdf",
+                size: 9,
+                file: { attachment_id: "4", url: PDF, content_type: "application/pdf" },
+              },
+              {
+                type: ComponentType.ActionRow,
+                components: [{ type: ComponentType.Button, label: "button-label" }],
+              },
+            ],
+          },
+        ],
+        embeds: [
+          {
+            title: "見出し",
+            description: "説明",
+            footer: { text: "フッター" },
+            fields: [{ name: "項目", value: "値" }],
+            image: { url: "https://external.example/embed.png" },
+          },
+        ],
+      },
+      { historyEnabled: true },
+    );
+
+    await f.run();
+
+    expect(f.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(f.get.mock.calls).toEqual([[SOURCE_ROUTE]]);
+    expect(f.deferReply.mock.invocationCallOrder[0]).toBeLessThan(
+      f.get.mock.invocationCallOrder[0],
+    );
+    expect(f.apiKeyService.resolveForMention).toHaveBeenCalledWith("person", "guild");
+    const [guild, input, requestId, , ctx] = f.generate.mock.calls[0];
+    expect([guild, requestId, ctx]).toEqual([
+      "guild",
+      "request",
+      { channelId: "channel", userId: "person", payer: { key: "test-default", source: "default" } },
+    ]);
+    expect(input).toEqual({
+      text: "対象メッセージ\n対象本文\nコンテナの本文\nセクションの本文\n見出し\n説明\n項目\n値\nフッター",
+      parts: [
+        { type: "image_url", image_url: { url: IMAGE } },
+        { type: "image_url", image_url: { url: `${IMAGE}?thumbnail` } },
+        { type: "image_url", image_url: { url: `${IMAGE}?gallery` } },
+        {
+          type: "file",
+          file: {
+            filename: "test.pdf",
+            file_data: `data:application/pdf;base64,${btoa("%PDF-test")}`,
+          },
+        },
+      ],
+      systemPrompt: EXPLAIN_SYSTEM_PROMPT,
+    });
+    expect(f.isMultimodalCapable).toHaveBeenCalledWith("test-model:fixture", "image");
+    expect(fetchPdf).toHaveBeenCalledTimes(1);
+    expect(f.visible.get("@original")).toContain(PARTIAL);
+    expect(f.visible.get("@original")).not.toContain("stop_response_request");
+    expect(f.editReply.mock.calls[0][0].flags).toBe(MessageFlags.IsComponentsV2);
+    expect(JSON.stringify(f.editReply.mock.calls[0])).toContain("stop_response_request");
+    expect(f.channelSend).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])(
+    "uses only the forwarded snapshot even when its V2 field is omitted (%s)",
+    async (hasComponents) => {
+      setSystemTime(NOW);
+      const f = fixture({
+        type: MessageType.Reply,
+        content: "",
+        message_reference: {
+          type: MessageReferenceType.Forward,
+          channel_id: "other",
+          message_id: "source",
+        },
+        message_snapshots: [
+          {
+            message: {
+              content: "転送時の本文",
+              ...(hasComponents && {
+                components: [{ type: ComponentType.TextDisplay, content: "転送時の V2" }],
+              }),
+              attachments: [
+                { id: "1", filename: "image.png", url: IMAGE, content_type: "image/png", size: 4 },
+              ],
+            },
+          },
+        ],
+      });
+
+      await f.run();
+
+      expect(f.get.mock.calls).toEqual([[SOURCE_ROUTE]]);
+      const [, input] = f.generate.mock.calls[0];
+      expect(input.text).toBe(
+        `転送されたメッセージ\n転送時の本文${hasComponents ? "\n転送時の V2" : ""}`,
+      );
+      expect(input.parts).toEqual([{ type: "image_url", image_url: { url: IMAGE } }]);
+    },
+  );
+
+  test.each([MessageReferenceType.Default, undefined])(
+    "looks up one reply with reference type %s and uses only its text",
+    async (type) => {
+      setSystemTime(NOW);
+      const f = fixture({
+        type: MessageType.Reply,
+        content: "対象",
+        message_reference: { message_id: "quoted", type },
+      });
+      f.get.mockImplementation(async (route) =>
+        route === SOURCE_ROUTE
+          ? {
+              type: MessageType.Reply,
+              content: "対象",
+              message_reference: { message_id: "quoted", type },
+            }
+          : {
+              content: "返信先の本文",
+              embeds: [{ fields: [{ name: "返信先の項目", value: "値" }] }],
+              attachments: [
+                { id: "1", filename: "image.png", url: IMAGE, content_type: "image/png" },
+              ],
+              message_reference: { message_id: "older" },
+            },
+      );
+
+      await f.run();
+
+      expect(f.get.mock.calls.map(([route]) => route)).toEqual([SOURCE_ROUTE, REPLY_ROUTE]);
+      expect(f.get.mock.calls[1][1]?.signal).toBeInstanceOf(AbortSignal);
+      expect(f.generate.mock.calls[0][1]).toMatchObject({
+        text: "対象メッセージ\n対象\n\n返信先\n返信先の本文\n返信先の項目\n値",
+        parts: [],
+      });
+    },
+  );
+
+  test.each(["deleted", "missing history", "missing connect", "timeout"])(
+    "continues when the reply is unavailable (%s)",
+    async (failure) => {
+      setSystemTime(NOW);
+      const reply = {
+        type: MessageType.Reply,
+        content: "対象",
+        message_reference: { message_id: "quoted" },
+      };
+      const f = fixture(reply);
+      const controller = new AbortController();
+      const code = failure === "deleted" ? 10008 : 50013;
+      const status = failure === "deleted" ? 404 : 403;
+      if (failure === "timeout") {
+        spyOn(AbortSignal, "timeout").mockImplementation(() => controller.signal);
+      }
+      f.get.mockImplementation(async (route) => {
+        if (route === SOURCE_ROUTE) return reply;
+        if (failure !== "timeout") throw discordError(code, failure, status);
+        queueMicrotask(() => controller.abort());
+        return new Promise(() => {});
+      });
+
+      await f.run();
+
+      expect(f.generate.mock.calls[0][1].text).toBe("対象メッセージ\n対象");
+      expect(f.visible.get("@original")).toContain(REPLY_UNAVAILABLE);
+    },
+  );
+
+  test.each([
+    [
+      discordError(RESTJSONErrorCodes.UnknownInteraction, "Unknown Interaction", 404),
+      "Discord rejected the explanation defer",
+    ],
+    [new Error("ECONNRESET"), "Explanation defer was not confirmed"],
+  ])("stops after defer fails (%s)", async (error, expectedLog) => {
+    setSystemTime(NOW);
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const f = fixture();
+    f.deferReply.mockRejectedValueOnce(error);
+
+    await f.run();
+
+    expect(warn.mock.calls[0][0]).toContain(expectedLog);
+    expect(f.get).not.toHaveBeenCalled();
+    expect(f.generate).not.toHaveBeenCalled();
+    expect(f.editReply).not.toHaveBeenCalled();
+    expect(f.followUp).not.toHaveBeenCalled();
+  });
+
+  test("returns an ephemeral V2 error when the target REST lookup fails", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    f.get.mockRejectedValueOnce(discordError(10008, "Unknown Message", 404));
+
+    await f.run();
+
+    expect(f.generate).not.toHaveBeenCalled();
+    expect(f.editReply.mock.calls[0][0].flags).toBe(MessageFlags.IsComponentsV2);
+    expect(f.visible.get("@original")).toContain("解説中にエラーが発生しました");
+    expect(f.followUp).not.toHaveBeenCalled();
+    expect(f.channelSend).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    [{ content: "" }, true, "解説できる内容がありません"],
+    [
+      { attachments: [{ filename: "file.gz", content_type: "application/gzip" }] },
+      true,
+      "サポート外の形式です",
+    ],
+    [
+      { attachments: [{ filename: "image.png", content_type: "image/png", url: IMAGE, size: 4 }] },
+      false,
+      "モデル非対応",
+    ],
+  ] as const)(
+    "reports empty or unsupported input (%s)",
+    async (message, supportsImage, expected) => {
+      setSystemTime(NOW);
+      const f = fixture(message);
+      f.isMultimodalCapable.mockResolvedValueOnce(supportsImage);
+
+      await f.run();
+
+      expect(f.visible.get("@original")).toContain(expected);
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.followUp).not.toHaveBeenCalled();
+    },
+  );
+
+  test("rejects channels outside the allowlist and reports an unavailable payer", async () => {
+    setSystemTime(NOW);
+    const blocked = fixture(undefined, { allowedChannels: ["different"] });
+    await blocked.run();
+    expect(blocked.visible.get("@original")).toContain("このチャンネルでは解説を利用できません");
+    expect(blocked.get).not.toHaveBeenCalled();
+    expect(blocked.generate).not.toHaveBeenCalled();
+
+    const noKey = fixture();
+    spyOn(noKey.apiKeyService, "resolveForMention").mockReturnValue(null);
+    await noKey.run();
+    expect(noKey.visible.get("@original")).toContain("/connect user");
+    expect(noKey.generate).not.toHaveBeenCalled();
+  });
+
+  test("replaces a placeholder with the error page if generation produced no text", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    f.generate.mockResolvedValueOnce({
+      status: "error",
+      error: new AppError("provider error", "モデルに接続できませんでした"),
+      history: [],
+      generations: [],
+    });
+
+    await f.run();
+
+    expect(f.editReply).toHaveBeenCalledTimes(2);
+    expect(f.visible.get("@original")).toContain("モデルに接続できませんでした");
+    expect(f.visible.get("@original")).not.toContain("stop_response_request");
+    expect(f.followUp).not.toHaveBeenCalled();
+    expect(f.deleteMessage).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])(
+    "shows LLM usage only when the server setting is enabled (%s)",
+    async (showLlmDetails) => {
+      setSystemTime(NOW);
+      const f = fixture(undefined, { showLlmDetails });
+      f.generate.mockImplementationOnce(async (_guild, _input, _id, updater) => {
+        await updater.stageContent(PARTIAL);
+        return {
+          ...finalResult(),
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        };
+      });
+
+      await f.run();
+
+      expect(f.visible.get("@original")?.includes("Tokens: 10+5=15")).toBe(showLlmDetails);
+    },
+  );
+
+  test("preserves multiple partial pages and sends an ephemeral V2 error after them", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    f.generate.mockImplementationOnce(async (_guild, _input, _id, updater) => {
+      setSystemTime(NOW + 2_100);
+      await updater.stageContent(LONG_TEXT);
+      return {
+        status: "error",
+        error: new AppError("provider error", "モデルに接続できませんでした"),
+        history: [],
+        generations: [],
+      };
+    });
+
+    await f.run();
+
+    const followups = Array.from(f.visible.values()).slice(1);
+    expect(followups.length).toBeGreaterThan(1);
+    expect(followups.at(-1)).toContain("モデルに接続できませんでした");
+    expect(f.visible.get("page-1")).toContain("用語の解説");
+    expect(Array.from(f.visible.values()).join("\n")).not.toContain("stop_response_request");
+    expect(f.followUp.mock.calls.at(-1)?.[0].flags).toEqual([
+      MessageFlags.Ephemeral,
+      MessageFlags.IsComponentsV2,
+    ]);
+    expect(f.writeFollowup.mock.calls[0][0]).toBe("page-1");
+    expect(f.channelSend).not.toHaveBeenCalled();
+  });
+
+  test("handles an expired token during error reporting without trying a public response", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    f.get.mockRejectedValueOnce(new Error("reading the source failed"));
+    f.editReply.mockRejectedValueOnce(discordError(10015, "Unknown Webhook", 404));
+
+    await expect(f.run()).resolves.toBeUndefined();
+
+    expect(warning.mock.calls[0][0]).toContain("Failed to show the explanation error");
+    expect(warning.mock.calls[0][0]).not.toContain("test-interaction-token");
+    expect(f.editReply).toHaveBeenCalledTimes(1);
+    expect(f.followUp).not.toHaveBeenCalled();
+    expect(f.channelSend).not.toHaveBeenCalled();
+  });
+
+  test("cancellation after streaming rewrites the correct followups and removes their buttons", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    f.generate.mockImplementationOnce(async (_guild, _input, _id, updater) => {
+      setSystemTime(NOW + 2_100);
+      await updater.stageContent(LONG_TEXT);
+      return { status: "cancelled", history: [], generations: [] };
+    });
+
+    await f.run();
+
+    expect(f.followUp).toHaveBeenCalled();
+    const lastStreamed = f.followUp.mock.calls.at(-1)?.[0];
+    expect(lastStreamed?.flags).toEqual([MessageFlags.Ephemeral, MessageFlags.IsComponentsV2]);
+    expect(JSON.stringify(lastStreamed)).toContain("stop_response_request");
+    expect(f.writeFollowup.mock.calls[0][0]).toBe("page-1");
+    const remaining = Array.from(f.visible.values()).join("\n");
+    expect(remaining).toContain("Stopped");
+    expect(remaining).not.toContain("stop_response_request");
+    expect(f.channelSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("解説の締め切り", () => {
+  test("settles while model information is pending and never starts generation after it arrives", async () => {
+    setSystemTime(NOW);
+    const expire = useDeadline();
+    const f = fixture();
+    const model = deferred<string>();
+    f.getModelName.mockReturnValueOnce(model.promise);
+    const running = f.run();
+    await flush();
+    expect(f.getModelName).toHaveBeenCalled();
+
+    expire();
+    await running;
+    await flush();
+    expect(f.visible.get("@original")).toContain(STOP_TEXT);
+
+    model.resolve("Fixture");
+    await flush();
+    expect(f.generate).not.toHaveBeenCalled();
+    expect(f.editReply).toHaveBeenCalledTimes(1);
+    expect(f.chatService.cancelRequest).toHaveBeenCalledTimes(1);
+  });
+
+  test("waits in the display queue behind an in-flight original edit", async () => {
+    setSystemTime(NOW);
+    const expire = useDeadline();
+    const f = fixture();
+    const edit = deferred<void>();
+    f.editReply.mockImplementationOnce(async (payload) => {
+      await edit.promise;
+      f.visible.set("@original", JSON.stringify(payload));
+    });
+    const running = f.run();
+    await flush();
+    expect(f.editReply).toHaveBeenCalledTimes(1);
+
+    expire();
+    await running;
+    expect(f.editReply).toHaveBeenCalledTimes(1);
+    edit.resolve();
+    await flush();
+
+    expect(f.editReply).toHaveBeenCalledTimes(2);
+    expect(f.visible.get("@original")).toContain(STOP_TEXT);
+    expect(f.visible.get("@original")).not.toContain("stop_response_request");
+    expect(f.generate).not.toHaveBeenCalled();
+  });
+
+  test("cancels active generation by interaction ID and ignores its late error", async () => {
+    setSystemTime(NOW);
+    const expire = useDeadline();
+    const errorLog = spyOn(console, "error").mockImplementation(() => {});
+    const f = fixture();
+    const generation = deferred<Generation>();
+    f.generate.mockReturnValueOnce(generation.promise);
+    const running = f.run();
+    await flush();
+    expect(f.generate).toHaveBeenCalled();
+
+    expire();
+    await running;
+    generation.resolve({
+      status: "error",
+      history: [],
+      generations: [],
+      error: new Error("late error"),
+    });
+    await flush();
+
+    expect(f.chatService.cancelRequest).toHaveBeenCalledWith("request");
+    expect(f.visible.get("@original")).toContain(STOP_TEXT);
+    expect(f.editReply).toHaveBeenCalledTimes(2);
+    expect(f.followUp).not.toHaveBeenCalled();
+    expect(errorLog.mock.calls[0][0]).toContain("late error");
+  });
+
+  test.each(["streaming", "final"])(
+    "discards an in-flight %s followup even when deletion stalls",
+    async (phase) => {
+      setSystemTime(NOW);
+      const expire = useDeadline();
+      const f = fixture();
+      const followup = deferred<{ id: string }>();
+      const deletion = deferred<void>();
+      f.followUp.mockImplementationOnce(async (payload) => {
+        const page = await followup.promise;
+        f.visible.set(page.id, JSON.stringify(payload));
+        return page;
+      });
+      f.deleteMessage.mockImplementationOnce(async (page) => {
+        await deletion.promise;
+        f.visible.delete(page);
+      });
+      f.generate.mockImplementationOnce(async (_guild, _input, _id, updater) => {
+        if (phase === "streaming") setSystemTime(NOW + 2_100);
+        await updater.stageContent(LONG_TEXT);
+        return finalResult(LONG_TEXT);
+      });
+      const running = f.run();
+      await flush();
+      expect(f.followUp).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(f.followUp.mock.calls[0])).toContain("用語の解説");
+      expect(JSON.stringify(f.followUp.mock.calls[0]).includes("stop_response_request")).toBe(
+        phase === "streaming",
+      );
+
+      expire();
+      await running;
+      expect(f.visible.get("@original")).not.toContain(STOP_TEXT);
+      followup.resolve({ id: "late-page" });
+      await flush();
+
+      expect(f.deleteMessage).toHaveBeenCalledWith("late-page");
+      expect(f.visible.get("@original")).toContain(STOP_TEXT);
+      expect(f.followUp).toHaveBeenCalledTimes(1);
+      expect(f.writeFollowup).not.toHaveBeenCalled();
+      deletion.resolve();
+      await flush();
+      expect(Array.from(f.visible.keys())).toEqual(["@original"]);
+    },
+  );
+
+  test("expires on the last visible page without waiting for a deletion that started earlier", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    const destination = new InteractionReplyDestination(f.interaction);
+    const page = buildErrorContainer("表示中");
+    await destination.edit("@original", page);
+    await destination.send(page);
+    await destination.send(page);
+    const removal = deferred<void>();
+    f.deleteMessage.mockImplementationOnce(async (id) => {
+      await removal.promise;
+      f.visible.delete(id);
+    });
+
+    await destination.delete("page-2");
+    await flush();
+    expect(f.deleteMessage).toHaveBeenCalledWith("page-2");
+    const cancel = mock();
+    destination.expire(cancel, () => buildErrorContainer(STOP_TEXT));
+    destination.expire(cancel, () => buildErrorContainer("二重の期限表示"));
+    await destination.edit("page-2", buildErrorContainer("閉じた後の表示"));
+    await flush();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(f.writeFollowup.mock.calls.map(([pageId]) => pageId)).toEqual(["page-1"]);
+    expect(f.visible.get("page-1")).toContain(STOP_TEXT);
+    expect(f.visible.get("page-2")).toContain("表示中");
+    removal.resolve();
+    await flush();
+    expect(f.visible.has("page-2")).toBe(false);
+  });
+
+  test("removes adjacent excess pages and continues both queues after rejected requests", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    const destination = new InteractionReplyDestination(f.interaction);
+    const page = buildErrorContainer("余分なページ");
+    await destination.edit("@original", page);
+    f.followUp.mockRejectedValueOnce(new Error("send failed"));
+    await expect(destination.send(page)).rejects.toThrow("send failed");
+    await destination.send(page);
+    await destination.send(page);
+    await destination.send(page);
+    f.deleteMessage.mockRejectedValueOnce(new Error("delete failed before deadline"));
+    f.deleteMessage.mockRejectedValueOnce(new Error("delete failed after deadline"));
+
+    await updateFinalMessages(destination, "最終ページ", "model", 0, { showDetails: false });
+    destination.expire(
+      () => {},
+      () => buildErrorContainer(STOP_TEXT),
+    );
+    await flush();
+
+    expect(f.deleteMessage.mock.calls).toEqual([["page-1"], ["page-2"], ["page-3"]]);
+    expect(f.visible.has("page-3")).toBe(false);
+    expect(f.visible.get("page-1")).toContain("余分なページ");
+    expect(f.visible.get("page-2")).toContain("余分なページ");
+    expect(f.visible.get("@original")).toContain(STOP_TEXT);
+    expect(f.writeFollowup).not.toHaveBeenCalled();
+    expect(destination.messages).toEqual(["@original"]);
+  });
+});
+
+test("neutralizes the deferred original without deleting it through the webhook", async () => {
+  setSystemTime(NOW);
+  const f = fixture();
+  const destination = new InteractionReplyDestination(f.interaction);
+  await destination.edit("@original", buildErrorContainer("元応答"));
+
+  await destination.delete("@original");
+
+  expect(f.visible.get("@original")).toContain("この解説は終了しました");
+  expect(destination.messages).toEqual(["@original"]);
+  expect(f.deleteMessage).not.toHaveBeenCalled();
+});

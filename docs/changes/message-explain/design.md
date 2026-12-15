@@ -1,6 +1,6 @@
 ---
 title: "メッセージの解説（コンテキストメニュー）"
-status: planned
+status: in-progress
 priority: medium
 summary: "メッセージの右クリックメニュー「アプリ → 解説する」で、そのメッセージの専門用語や背景を本人にだけ見える返信で解説する"
 ---
@@ -65,8 +65,8 @@ summary: "メッセージの右クリックメニュー「アプリ → 解説�
 - 修正: `src/bot/events/streamingUpdater.ts`、`src/bot/events/messageCreate.ts` — Discord への書き込み（編集、追加送信、削除）を送信先の差し替え口経由にし、最終描画、停止表示、エラー時の後始末の関数を両経路から使える場所へ移す。
 - 修正: `src/utils/logger.ts` — 書き出す行から interaction と webhook の URL の token を伏せる。
 - 修正: `src/llm/toolLoop.ts` — updater の callback の例外を `console` へ直接出している箇所を logger 経由にする。
-- 修正: `scripts/generate-readme.ts` — `generateCommandTable()` に渡す前に chat input 以外を除く。
-- 修正: `src/bot/commands/handlers.ts` — `/help` の手書きのコマンド一覧に解説コマンドを 1 行足す。
+- `scripts/generate-readme.ts` のコマンド表は `flattenCommandDefinitions()` で chat input コマンドに絞る。
+- 解説コマンドは [command-redesign](../command-redesign/design.md) が定義から作る一覧に含まれる。
 - 修正: `README.md` — コマンド一覧の AUTO ブロックの外に解説コマンドの使い方を 1 行足す。
 
 ### 実装内容
@@ -74,7 +74,10 @@ summary: "メッセージの右クリックメニュー「アプリ → 解説�
 1. interaction を受けたら、3 秒以内に `deferReply({ flags: Ephemeral })` を返す。defer に失敗したら、LLM は呼ばずにログだけ残して終える。失敗には、interaction が無効か期限切れだと Discord が返した場合と、通信の失敗で Discord が受け付けたか分からない場合があり、後者では token が使える可能性もある。それでも終えるのは、受け付けられたか分からない応答の上に解説を出す手順を持たないためである。ログにはこの 2 種類を区別して残す。
 2. 材料を集める（取得元と範囲は次の小節「解説の材料」）。添付を `parseAttachments()` に通し、画像があれば既存の `isMultimodalCapable()` でモデルの対応を確かめる。
 3. テキストも添付も無ければ、「解説できる内容がありません」を返して終える。添付の拒否やモデル非対応も、通常のチャット経路と同じ文言で返す。
-4. 締め切りを過ぎていなければ、その判定に続けて同期的に、解説用のシステムプロンプトと材料を `generateChatResponse()` に渡す。requestId は `interaction.id`、5 番目の引数の `ctx` は `{ channelId: interaction.channelId, userId: interaction.user.id }` である。`conversation` は渡さないので、`read_earlier_messages` と `view_attachment` は登録されていても提示されない（両 tool の `isEnabled` が `ctx.conversation` を要求し、`generateChatResponse()` も `conversation` が無いと tool の対応を調べない）。
+4. 締め切りを過ぎていなければ、解説用のシステムプロンプトと材料をその場で `generateChatResponse()` に渡す。
+   `requestId` には `interaction.id` を使い、5 番目の引数 `ctx` には `channelId`、`userId`、`payer` を渡す。
+   支払い先はメンションと同じ `resolveForMention()` で決め、利用できるキーが無ければ接続の案内を本人にだけ表示する。
+   会話の窓を渡さないため、`read_earlier_messages` と `view_attachment` は提示されない。
 5. 描画は interaction 用の送信先を使う。1 通目は `editReply()` で Components V2 にし、2 通目以降は `followUp({ flags: Ephemeral | IsComponentsV2 })` で足し、編集と削除は interaction token の webhook 経由で行う。
 
 システムプロンプトには、対象メッセージに出てくる専門用語、略語、固有名詞、前提知識を取り出して短く説明すること、発言の意図の推測は必要な範囲にとどめること、確かでない点は確かでないと書くことを指示する。
@@ -98,7 +101,8 @@ discord.js は対象メッセージもキャッシュへ上書きで合成して
 - Components V2 のテキスト。Container と Section の内側まで辿り、TextDisplay の本文を出現順に集める。ボタンなどの操作部品は含めない。
 - embed のテキスト。title、description、各 field の name と value、footer を集める。他の bot の返信には、情報を field に置く embed があるためである。
 - 添付の画像と PDF。`attachments` に加え、Components V2 の MediaGallery、Thumbnail、File のうち `attachment_id` を持つ項目（アップロードされたファイル）を集める。Discord は `attachments` を「embed や component から参照されていないファイル」と定めている（`developers/resources/message.mdx` の Message Structure）ので、`attachments` だけでは component に表示したファイルが漏れる。`attachment_id` の無い外部 URL と、embed の画像は含めない。embed の画像はアップロードと外部 URL を区別できず、外部の任意の URL を bot が取得することになるためである。
-- 集めた添付は、既存の `parseAttachments()` に通し、通常のチャット経路と同じ形式とサイズの制限を掛ける。`parseAttachments()` は今は discord.js の `Attachment` の `Collection` を受け取るので、名前、URL、MIME、サイズだけを持つ形を受け取るように引数の型を広げる。
+- 集めた添付は名前、URL、MIME、サイズを `parseAttachments()` に渡し、通常のチャット経路と同じ形式とサイズの制限を掛ける。
+  コンポーネントに表示した PDF のサイズが API の応答に無い場合は、取得したバイト数を数え、上限を超えた時点で読み取りを打ち切る。
 
 転送メッセージ（`message_reference.type` が Forward）は snapshot の内容を使い、転送元を取りに行かない。
 返信先は、メッセージが `MessageType.Reply` で、`message_reference.type` が Default のときだけ取得する。
@@ -180,7 +184,8 @@ logger を通らない残りの `console` 出力は、エラーの名前だけ�
 管理 API のログ取得（[docs/admin-api.md](../../admin-api.md)）はこの logger が書いたログファイルを返すので、同じく伏せた後の行になる。
 
 rate limit 情報の `majorParameter` は `<application id>/<token>` だけで経路の接頭辞を持たず、この置き換えでは伏せられない。
-そのため rate limit 情報はオブジェクトごとログに渡さず、正規化済みの `route`（token は `:token` に置き換わっている）、`method`、`limit`、`retryAfter`、`global` だけを渡す。
+手動確認時は `client.rest.on("rateLimited", logger.discordRateLimit)` を一時的に登録する。
+`logger.discordRateLimit` は正規化済みの `route`、`method`、`limit`、`retryAfter`、`global` だけを書き出す。
 
 ### 送信先の差し替え口
 
@@ -239,15 +244,15 @@ interaction 版は ephemeral メッセージを返答記録に入れず、ペー
 
 ## Tasks
 
-- [ ] `ChatUserInput.systemPrompt` を追加し、`buildChatMessages()` で `system` メッセージにする
-- [ ] 送信先の差し替え口を定義し、`streamingUpdater.ts` と `messageCreate.ts` の描画をチャンネル版の送信先経由にする（挙動は変えない）
-- [ ] interaction 版の送信先を実装する
-- [ ] REST で取得した `APIMessage` からの材料の取り出し（V2、embed、component の添付、snapshot、返信先）と、`parseAttachments()` の引数の型の拡張を実装する
-- [ ] `src/bot/commands/explain.ts` と `src/bot/events/explainCommand.ts` を実装し、`interactionCreate.ts` から分岐させる
-- [ ] 締め切りとエラー処理を実装する
-- [ ] logger で interaction と webhook の URL の token を伏せ、`toolLoop.ts` の `console` 出力を logger 経由にする
-- [ ] `generate-readme.ts` で chat input 以外を除き、README と `/help` に解説コマンドを足す
-- [ ] 単体テストを追加する
+- [x] `ChatUserInput.systemPrompt` を追加し、`buildChatMessages()` で `system` メッセージにする
+- [x] 送信先の差し替え口を定義し、`streamingUpdater.ts` と `messageCreate.ts` の描画をチャンネル版の送信先経由にする
+- [x] interaction 版の送信先を実装する
+- [x] REST で取得した `APIMessage` からの材料の取り出し（V2、embed、component の添付、snapshot、返信先）と、`parseAttachments()` の引数の型の拡張を実装する
+- [x] `src/bot/commands/explain.ts` と `src/bot/events/explainCommand.ts` を実装し、`interactionCreate.ts` から分岐させる
+- [x] 締め切りとエラー処理を実装する
+- [x] logger で interaction と webhook の URL の token を伏せ、`toolLoop.ts` の送信エラーを logger 経由にする
+- [x] 生成するコマンド表から解説コマンドを除き、README の AUTO ブロックの外に使い方を記す
+- [x] 単体テストを追加する
 - [ ] `bun run e2e` で既存のチャット経路が壊れていないことを確かめる
 - [ ] 手動確認: 開発サーバーでメッセージを右クリック → アプリ → 解説する を実行し、本人にだけ見える解説がストリーミング表示され、長文なら分割され、LLM 詳細表示の設定が有効なら footer が出ることを確かめる
 - [ ] 手動確認: 2 通以上に分かれる解説の生成中に、2 通目以降に付いた停止ボタンを押し、停止表示に切り替わることを確かめる

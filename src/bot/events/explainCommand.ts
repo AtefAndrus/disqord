@@ -1,0 +1,548 @@
+import {
+  type APIMessage,
+  type APIMessageComponent,
+  type APIUnfurledMediaItem,
+  ComponentType,
+  type ContainerBuilder,
+  DiscordAPIError,
+  type MessageContextMenuCommandInteraction,
+  type MessageCreateOptions,
+  MessageFlags,
+  MessageReferenceType,
+  MessageType,
+  RESTJSONErrorCodes,
+  Routes,
+} from "discord.js";
+import { isChannelAllowed } from "../../db/repositories/cronRepository";
+import { AppError } from "../../errors";
+import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
+import type { IApiKeyService } from "../../services/apiKeyService";
+import {
+  type AttachmentParseResult,
+  type IAttachmentInput,
+  parseAttachments,
+} from "../../services/attachmentParser";
+import type { IChatService } from "../../services/chatService";
+import { untilAborted } from "../../services/conversationWindow";
+import type { IModelService } from "../../services/modelService";
+import type { ISettingsService } from "../../services/settingsService";
+import {
+  buildErrorContainer,
+  buildStoppedContainer,
+  buildStreamingContainer,
+  toComponentsV2EditPayload,
+  toComponentsV2Payload,
+} from "../../utils/chatContainerBuilder";
+import { getColorForModel } from "../../utils/embedBuilder";
+import { logger } from "../../utils/logger";
+import { EXPLAIN_SYSTEM_PROMPT } from "../commands/explain";
+import {
+  buildFinishReasonNote,
+  cleanupBotMessagesOnFatalError,
+  DiscordStreamingUpdater,
+  type IReplyDestination,
+  type IStreamingPageSend,
+  updateFinalMessages,
+  updateStoppedMessages,
+} from "./streamingUpdater";
+
+const EXPLAIN_DEADLINE_MS = 13 * 60_000;
+const REPLY_LOOKUP_TIMEOUT_MS = 3_000;
+const ORIGINAL_REPLY = "@original";
+const REPLY_UNAVAILABLE_NOTE = "返信先のメッセージは取得できませんでした。";
+
+export class InteractionReplyDestination implements IReplyDestination<string> {
+  private readonly pages = [ORIGINAL_REPLY];
+  private displayQueue = Promise.resolve();
+  private deletionQueue = Promise.resolve();
+  private closed = false;
+
+  constructor(private readonly interaction: MessageContextMenuCommandInteraction) {}
+
+  get requestId(): string {
+    return this.interaction.id;
+  }
+
+  get messages(): readonly string[] {
+    return this.pages;
+  }
+
+  private display<T>(write: () => Promise<T>): Promise<T> {
+    const result = this.displayQueue.then(write);
+    this.displayQueue = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
+
+  private writeEdit(
+    page: string,
+    container: ContainerBuilder,
+    files?: MessageCreateOptions["files"],
+  ): Promise<unknown> {
+    const payload = toComponentsV2EditPayload(container, files);
+    return page === ORIGINAL_REPLY
+      ? this.interaction.editReply(payload)
+      : this.interaction.webhook.editMessage(page, payload);
+  }
+
+  edit(
+    page: string,
+    container: ContainerBuilder,
+    files?: MessageCreateOptions["files"],
+  ): Promise<unknown> {
+    if (this.closed) return Promise.resolve();
+    return this.display(async () => {
+      if (!this.closed && this.pages.includes(page)) await this.writeEdit(page, container, files);
+    });
+  }
+
+  send(
+    container: ContainerBuilder,
+    files?: MessageCreateOptions["files"],
+    streaming?: IStreamingPageSend,
+  ): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    return this.display(async () => {
+      if (this.closed || streaming?.shouldDiscard()) return false;
+      const page = await this.interaction.followUp({
+        ...toComponentsV2Payload(container, files),
+        flags: [MessageFlags.Ephemeral, MessageFlags.IsComponentsV2],
+      });
+      if (this.closed || streaming?.shouldDiscard()) {
+        this.queueDeletion(page.id);
+        return false;
+      }
+      this.pages.push(page.id);
+      streaming?.onAdded();
+      return true;
+    });
+  }
+
+  delete(page: string): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (page === ORIGINAL_REPLY) {
+      const neutral = buildErrorContainer("この解説は終了しました。");
+      return this.edit(page, neutral).then(() => {});
+    }
+    const index = this.pages.indexOf(page);
+    if (index !== -1) {
+      this.pages.splice(index, 1);
+      this.queueDeletion(page);
+    }
+    return Promise.resolve();
+  }
+
+  private queueDeletion(page: string): void {
+    // An edit of this page may already be in flight when a later render removes it.
+    const acceptedDisplays = this.displayQueue;
+    this.deletionQueue = this.deletionQueue
+      .then(() => acceptedDisplays)
+      .then(() => this.interaction.webhook.deleteMessage(page))
+      .catch((error: unknown) => {
+        logger.warn("Failed to delete an explanation page", { error, messageId: page });
+      });
+  }
+
+  expire(cancel: () => void, stopped: (isFirst: boolean) => ContainerBuilder): void {
+    if (this.closed) return;
+    this.closed = true;
+    cancel();
+    void this.display(async () => {
+      const page = this.pages.at(-1) ?? ORIGINAL_REPLY;
+      await this.writeEdit(page, stopped(page === ORIGINAL_REPLY));
+    }).catch((error: unknown) => {
+      logger.warn("Failed to show the explanation deadline", { error, requestId: this.requestId });
+    });
+  }
+}
+
+type MessageMaterial = Pick<APIMessage, "content" | "components" | "embeds" | "attachments">;
+
+function collectMessageText(message: MessageMaterial): string {
+  const text = [message.content];
+  function collectComponent(component: APIMessageComponent): void {
+    if (component.type === ComponentType.TextDisplay) text.push(component.content);
+    if (component.type === ComponentType.Container || component.type === ComponentType.Section) {
+      for (const child of component.components) collectComponent(child);
+    }
+  }
+  for (const component of message.components ?? []) collectComponent(component);
+  for (const embed of message.embeds ?? []) {
+    text.push(
+      embed.title ?? "",
+      embed.description ?? "",
+      ...(embed.fields ?? []).flatMap((field) => [field.name, field.value]),
+      embed.footer?.text ?? "",
+    );
+  }
+  return text.filter((part) => part?.trim()).join("\n");
+}
+
+function collectAttachments(
+  message: MessageMaterial,
+  attachments: Map<string, IAttachmentInput>,
+): void {
+  function addMedia(media: APIUnfurledMediaItem, name?: string, size?: number): void {
+    if (!media.attachment_id || attachments.has(media.attachment_id)) return;
+    const url = URL.parse(media.url);
+    const cdn = url?.protocol === "attachment:" ? URL.parse(media.proxy_url ?? "") : url;
+    if (cdn?.protocol !== "https:") return;
+    attachments.set(media.attachment_id, {
+      name: name ?? cdn.pathname.split("/").at(-1) ?? media.attachment_id,
+      url: cdn.href,
+      contentType: media.content_type ?? null,
+      size,
+    });
+  }
+
+  function collectComponent(component: APIMessageComponent): void {
+    switch (component.type) {
+      case ComponentType.Container:
+        for (const child of component.components) collectComponent(child);
+        break;
+      case ComponentType.Section:
+        collectComponent(component.accessory);
+        break;
+      case ComponentType.Thumbnail:
+        addMedia(component.media);
+        break;
+      case ComponentType.MediaGallery:
+        for (const item of component.items) addMedia(item.media);
+        break;
+      case ComponentType.File:
+        addMedia(component.file, component.name, component.size);
+        break;
+    }
+  }
+
+  for (const attachment of message.attachments ?? []) {
+    attachments.set(attachment.id, {
+      name: attachment.filename,
+      url: attachment.url,
+      contentType: attachment.content_type ?? null,
+      size: attachment.size,
+    });
+  }
+  for (const component of message.components ?? []) collectComponent(component);
+}
+
+async function collectMaterials(interaction: MessageContextMenuCommandInteraction): Promise<{
+  text: string;
+  attachments: Map<string, IAttachmentInput>;
+  replyUnavailable: boolean;
+}> {
+  const rest = interaction.client.rest;
+  const target = (await rest.get(
+    Routes.channelMessage(interaction.channelId, interaction.targetId),
+  )) as APIMessage;
+  const text: string[] = [];
+  const attachments = new Map<string, IAttachmentInput>();
+  const appendText = (label: string, message: MessageMaterial): void => {
+    const body = collectMessageText(message);
+    if (body) text.push(`${label}\n${body}`);
+  };
+
+  appendText("対象メッセージ", target);
+  collectAttachments(target, attachments);
+
+  const reference = target.message_reference;
+  if (reference?.type === MessageReferenceType.Forward) {
+    for (const { message } of target.message_snapshots ?? []) {
+      appendText("転送されたメッセージ", message);
+      collectAttachments(message, attachments);
+    }
+  }
+
+  let replyUnavailable = false;
+  if (
+    target.type === MessageType.Reply &&
+    (reference?.type ?? MessageReferenceType.Default) === MessageReferenceType.Default &&
+    reference?.message_id
+  ) {
+    replyUnavailable = true;
+    const signal = AbortSignal.timeout(REPLY_LOOKUP_TIMEOUT_MS);
+    try {
+      // Discord replies reference a message in the same channel.
+      const reply = (await untilAborted(
+        rest.get(Routes.channelMessage(interaction.channelId, reference.message_id), { signal }),
+        signal,
+      )) as APIMessage | undefined;
+      if (reply) {
+        appendText("返信先", reply);
+        replyUnavailable = false;
+      }
+    } catch (error) {
+      logger.warn("Failed to read the message being replied to", {
+        error,
+        requestId: interaction.id,
+      });
+    }
+  }
+  return { text: text.join("\n\n"), attachments, replyUnavailable };
+}
+
+function rejectedAttachmentContainer(
+  rejected: AttachmentParseResult["rejected"],
+): ContainerBuilder {
+  const messages = {
+    MISSING_MIME: "MIME を判定できませんでした",
+    FETCH_FAILED: "ファイルの取得に失敗しました",
+    FILE_TOO_LARGE: "PDF のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています",
+    UNSUPPORTED_MIME: "サポート外の形式です",
+  };
+  const lines = rejected.map(({ filename, reason }) => `- ${filename}: ${messages[reason]}`);
+  return buildErrorContainer(
+    "添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n" +
+      lines.join("\n"),
+    "添付ファイルエラー",
+  );
+}
+
+export async function handleExplainCommand(
+  interaction: MessageContextMenuCommandInteraction,
+  settingsService: ISettingsService,
+  modelService: IModelService,
+  chatService: IChatService,
+  apiKeyService: IApiKeyService,
+  webSearchEngine: WebSearchEngine,
+): Promise<void> {
+  const { guildId, channelId, id: requestId } = interaction;
+  if (!guildId) return;
+  const serverId = guildId;
+  try {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  } catch (error) {
+    const rejected =
+      error instanceof DiscordAPIError &&
+      (error.code === RESTJSONErrorCodes.UnknownInteraction ||
+        error.code === RESTJSONErrorCodes.InteractionHasAlreadyBeenAcknowledged);
+    logger.warn(
+      rejected ? "Discord rejected the explanation defer" : "Explanation defer was not confirmed",
+      { error, requestId },
+    );
+    return;
+  }
+
+  const destination = new InteractionReplyDestination(interaction);
+  const deadline = interaction.createdTimestamp + EXPLAIN_DEADLINE_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let updater: DiscordStreamingUpdater<string> | undefined;
+  let modelName = "解説";
+  let color = getColorForModel(modelName);
+  let replyUnavailable = false;
+  let expired = false;
+  const expire = (): void => {
+    expired = true;
+    destination.expire(
+      () => {
+        updater?.markFinalized();
+        chatService.cancelRequest(requestId);
+      },
+      (isFirst) =>
+        buildStoppedContainer({
+          text: "解説が制限時間に達しました。",
+          modelName,
+          color,
+          isFirst,
+          isLast: true,
+          elapsedSeconds: (Date.now() - interaction.createdTimestamp) / 1_000,
+          receivedChars: Array.from(updater?.text ?? "").length,
+          reason: "deadline",
+        }),
+    );
+  };
+
+  function appendNotes(text: string, ...notes: Array<string | undefined>): string {
+    const suffix = notes.filter(Boolean).join("\n\n");
+    if (!suffix) return text;
+    const openFence = (text.match(/```/g)?.length ?? 0) % 2 === 1;
+    return `${text}${openFence ? "\n```" : ""}\n\n${suffix}`;
+  }
+
+  async function explain(): Promise<void> {
+    const settings = await settingsService.getGuildSettings(serverId);
+    const channel = interaction.channel;
+    if (
+      !isChannelAllowed(
+        settings.allowedChannels,
+        channelId,
+        channel?.isThread() ? channel.parentId : null,
+      )
+    ) {
+      await destination.edit(
+        ORIGINAL_REPLY,
+        buildErrorContainer("このチャンネルでは解説を利用できません。"),
+      );
+      return;
+    }
+
+    const payer = apiKeyService.resolveForMention(interaction.user.id, serverId);
+    if (!payer) {
+      await destination.edit(
+        ORIGINAL_REPLY,
+        buildErrorContainer("`/connect user` で OpenRouter アカウントを接続してください。"),
+      );
+      return;
+    }
+
+    const material = await collectMaterials(interaction);
+    replyUnavailable = material.replyUnavailable;
+    const attachmentResult = await parseAttachments(material.attachments);
+    if (attachmentResult.rejected.length > 0) {
+      await destination.edit(
+        ORIGINAL_REPLY,
+        rejectedAttachmentContainer(attachmentResult.rejected),
+      );
+      return;
+    }
+    if (!material.text && attachmentResult.parts.length === 0) {
+      await destination.edit(
+        ORIGINAL_REPLY,
+        buildErrorContainer("解説できる内容がありません", "入力エラー"),
+      );
+      return;
+    }
+
+    const model = settings.defaultModel;
+    modelName = (await modelService.getModelName(model)) ?? model;
+    color = getColorForModel(model);
+    if (
+      attachmentResult.hasImage &&
+      (await modelService.isMultimodalCapable(model, "image")) === false
+    ) {
+      await destination.edit(
+        ORIGINAL_REPLY,
+        buildErrorContainer(
+          `現在のモデル \`${model}\` は画像入力に対応していません。\n\`/disqord model set\` で画像対応モデルに切り替えてください。`,
+          "モデル非対応",
+        ),
+      );
+      return;
+    }
+
+    await destination.edit(
+      ORIGINAL_REPLY,
+      buildStreamingContainer({
+        text: "生成中...",
+        modelName,
+        color,
+        isFirst: true,
+        isLast: true,
+        triggerMessageId: requestId,
+      }),
+    );
+
+    if (expired || Date.now() >= deadline) {
+      expire();
+      return;
+    }
+    updater = new DiscordStreamingUpdater(destination, modelName, color);
+    const result = await chatService.generateChatResponse(
+      serverId,
+      { text: material.text, parts: attachmentResult.parts, systemPrompt: EXPLAIN_SYSTEM_PROMPT },
+      requestId,
+      updater,
+      { channelId, userId: interaction.user.id, payer },
+    );
+    updater.markFinalized();
+    if (result.status === "error") throw result.error;
+    if (expired) return;
+
+    const replyNote = replyUnavailable ? REPLY_UNAVAILABLE_NOTE : undefined;
+    if (result.status === "cancelled") {
+      await updateStoppedMessages(
+        destination,
+        appendNotes(updater.text || "（応答なし）", replyNote),
+        modelName,
+        color,
+        updater.elapsedSeconds,
+        Array.from(updater.text).length,
+        chatService.isClosing ? "shutdown" : "user",
+      );
+      return;
+    }
+    const answeredModelName =
+      result.model && result.model !== model
+        ? ((await modelService.getModelName(result.model).catch(() => null)) ?? result.model)
+        : modelName;
+    await updateFinalMessages(
+      destination,
+      appendNotes(
+        updater.text || "（応答なし）",
+        result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined,
+        replyNote,
+      ),
+      answeredModelName,
+      color,
+      {
+        showDetails: settings.showLlmDetails,
+        model: result.model,
+        provider: result.provider,
+        latency: updater.elapsedSeconds * 1_000,
+        usage: result.usage,
+        webSearchEngine,
+        note:
+          [
+            result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
+            buildFinishReasonNote(result.finishReason),
+          ]
+            .filter(Boolean)
+            .join(" / ") || undefined,
+      },
+      settings.reasoningDisplayEnabled ? result.reasoningText : undefined,
+      result.model ?? model,
+    );
+  }
+
+  async function reportFailure(error: unknown): Promise<void> {
+    const errorId = crypto.randomUUID().slice(0, 8);
+    logger.error("Failed to explain a message", { error, requestId, errorId });
+    if (expired) return;
+    updater?.markFinalized();
+    const userMessage =
+      error instanceof AppError
+        ? error.userMessage
+        : "解説中にエラーが発生しました。問題が続く場合は管理者にお問い合わせください。";
+    const container = buildErrorContainer(`${userMessage}\n\nエラーID: \`${errorId}\``);
+    try {
+      const partialText = updater?.text.trim() ? updater.text : "";
+      if (partialText) {
+        await cleanupBotMessagesOnFatalError(
+          destination,
+          appendNotes(partialText, replyUnavailable ? REPLY_UNAVAILABLE_NOTE : undefined),
+          modelName,
+          color,
+        );
+        await destination.send(container);
+      } else {
+        for (const page of destination.messages.slice(1)) await destination.delete(page);
+        await destination.edit(ORIGINAL_REPLY, container);
+      }
+    } catch (replyError) {
+      logger.warn("Failed to show the explanation error", {
+        error: replyError,
+        requestId,
+        errorId,
+      });
+    }
+  }
+
+  try {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      expire();
+      return;
+    }
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        expire();
+        resolve();
+      }, remaining);
+    });
+    await Promise.race([explain().catch(reportFailure), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

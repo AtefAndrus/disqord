@@ -493,7 +493,7 @@ export function buildFinalFooterText(
   return parts.length > 0 ? parts.join(" | ") : undefined;
 }
 
-export type StopReason = "user" | "shutdown";
+export type StopReason = "user" | "shutdown" | "deadline";
 
 /**
  * 停止時の footer 文字列（"🛑 Stopped | xx.xs | NNN字"）。
@@ -505,7 +505,11 @@ export function buildStoppedFooterText(
   receivedChars: number,
   reason: StopReason = "user",
 ): string {
-  const label = reason === "shutdown" ? "Stopped by restart" : "Stopped";
+  const label = {
+    user: "Stopped",
+    shutdown: "Stopped by restart",
+    deadline: "Stopped (interaction timed out)",
+  }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
   return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
 }

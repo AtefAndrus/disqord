@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { DiscordAPIError, HTTPError } from "discord.js";
 import { logger } from "../../../src/utils/logger";
 
 class DiscordApiError extends Error {
@@ -53,6 +54,58 @@ describe("logger", () => {
     infoSpy.mockRestore();
     warnSpy.mockRestore();
     errorSpy.mockRestore();
+  });
+
+  test("redacts callback and webhook URLs in error messages and arbitrary metadata", () => {
+    const callback = "https://discord.com/api/v10/interactions/123/callback-secret==/callback";
+    const webhook = "https://discord.com/api/v10/webhooks/456/webhook-secret/messages/@original";
+    const body = { body: undefined, files: undefined };
+    logger.error("Could not respond", {
+      apiError: new DiscordAPIError(
+        { message: "Unknown interaction", code: 10062 },
+        10062,
+        404,
+        "POST",
+        callback,
+        body,
+      ),
+      httpError: new HTTPError(503, "Service unavailable", "PATCH", webhook, body),
+      transportError: new Error(`write failed at ${webhook}`),
+      metadata: { url: `${callback}?with_response=true` },
+    });
+    const output = errorSpy.mock.calls[0][0] as string;
+    expect(output).not.toContain("callback-secret");
+    expect(output).not.toContain("webhook-secret");
+    expect(output).toContain("Unknown interaction");
+    expect(output).toContain("Service unavailable");
+    expect(output).toContain("write failed at");
+    expect(output).toContain("/interactions/123/:token/callback?with_response=true");
+    expect(output).toContain("/webhooks/456/:token/messages/@original");
+  });
+
+  test("selects the allowed fields of a Discord REST rate-limit event", () => {
+    logger.discordRateLimit({
+      route: "/webhooks/:id/:token/messages/:id",
+      method: "PATCH",
+      limit: 5,
+      retryAfter: 1_250,
+      global: false,
+      hash: "hash",
+      majorParameter: "123/webhook-secret",
+      scope: "shared",
+      sublimitTimeout: 0,
+      timeToReset: 1_250,
+      url: "https://discord.com/api/v10/webhooks/123/webhook-secret/messages/456",
+    });
+    const output = debugSpy.mock.calls[0][0] as string;
+    expect(output).not.toContain("webhook-secret");
+    expect(JSON.parse(output.slice(output.indexOf("{")))).toEqual({
+      route: "/webhooks/:id/:token/messages/:id",
+      method: "PATCH",
+      limit: 5,
+      retryAfter: 1_250,
+      global: false,
+    });
   });
 
   describe("debug", () => {

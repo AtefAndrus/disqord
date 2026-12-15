@@ -147,6 +147,7 @@ type AttachmentFixture = {
   name: string;
   url: string;
   contentType: string | null;
+  size?: number;
 };
 
 function makeAttachments(fixtures: AttachmentFixture[]): Collection<string, Attachment> {
@@ -156,6 +157,7 @@ function makeAttachments(fixtures: AttachmentFixture[]): Collection<string, Atta
       name: fixture.name,
       url: fixture.url,
       contentType: fixture.contentType,
+      size: fixture.size ?? 1024,
     } as unknown as Attachment);
   }
   return collection;
@@ -1846,6 +1848,7 @@ describe("createMessageCreateHandler", () => {
           name: "spec.pdf",
           url: "https://cdn.discord.test/spec.pdf",
           contentType: "application/pdf",
+          size: 3,
         },
       ]);
       mockFetch.mockResolvedValueOnce({

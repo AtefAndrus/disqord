@@ -58,6 +58,7 @@ const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON()
 
 export interface ChatUserInput {
   text: string;
+  systemPrompt?: string;
   parts?: ChatMessageContent[];
   authorLabel?: string;
   conversation?: ConversationWindowContext;
@@ -132,14 +133,22 @@ function raceWithAbort<T>(
   });
 }
 
+function requestSystemMessages(input: ChatUserInput): ChatMessage[] {
+  return input.systemPrompt ? [{ role: "system", content: input.systemPrompt }] : [];
+}
+
+function buildUserMessage(input: ChatUserInput, tweetParts: ChatMessageContent[]): ChatMessage {
+  const parts = [...(input.parts ?? []), ...tweetParts];
+  if (parts.length === 0) return { role: "user", content: input.text };
+  const text = input.text.length > 0 ? input.text : pickDefaultPrompt(parts);
+  return { role: "user", content: [{ type: "text", text }, ...parts] };
+}
+
 export function buildChatMessages(
   input: ChatUserInput,
   tweetParts: ChatMessageContent[] = [],
 ): ChatMessage[] {
-  const parts = [...(input.parts ?? []), ...tweetParts];
-  if (parts.length === 0) return [{ role: "user", content: input.text }];
-  const text = input.text.length > 0 ? input.text : pickDefaultPrompt(parts);
-  return [{ role: "user", content: [{ type: "text", text }, ...parts] }];
+  return [...requestSystemMessages(input), buildUserMessage(input, tweetParts)];
 }
 
 function hasFilePart(messages: readonly ChatMessage[]): boolean {
@@ -527,6 +536,7 @@ export class ChatService implements IChatService {
           : undefined;
       const tweetParts = expansion?.parts ?? [];
       const commonSystemMessages: ChatMessage[] = [
+        ...requestSystemMessages(input),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
         {
           role: "system",
@@ -555,7 +565,7 @@ export class ChatService implements IChatService {
         buildChatRequest(settings.defaultModel, input, tweetParts, [
           ...commonSystemMessages,
           ...volatileSystemMessages,
-          ...buildChatMessages(input, tweetParts),
+          buildUserMessage(input, tweetParts),
         ]);
 
       const requestBase = conversation

@@ -7,7 +7,12 @@ import {
   type MessageCreateOptions,
   type MessageEditOptions,
 } from "discord.js";
-import { DiscordStreamingUpdater } from "../../../../src/bot/events/streamingUpdater";
+import {
+  ChannelReplyDestination,
+  type DeleteOwnMessage,
+  DiscordStreamingUpdater,
+  type OnBotMessageSent,
+} from "../../../../src/bot/events/streamingUpdater";
 import {
   badgeText,
   MAX_TOTAL_CHARS_PER_MESSAGE,
@@ -19,6 +24,22 @@ import {
   type LinkedMessageText,
   linkMessageRefsWithPositions,
 } from "../../../../src/utils/messageRefLinks";
+
+function channelUpdater(
+  original: Message,
+  initial: Message,
+  model: string,
+  color: number,
+  onDelete?: DeleteOwnMessage,
+  onSend?: OnBotMessageSent,
+  transform?: (text: string) => LinkedMessageText,
+): { updater: DiscordStreamingUpdater<Message>; destination: ChannelReplyDestination } {
+  const destination = new ChannelReplyDestination(original, initial, onDelete, onSend);
+  return {
+    updater: new DiscordStreamingUpdater(destination, model, color, transform),
+    destination,
+  };
+}
 
 /** 手動で resolve タイミングを制御できる Promise。 */
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -50,7 +71,7 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
     const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
     const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     const firstBody = `${"a".repeat(3700)}\n`;
     const overflow = "b".repeat(199);
 
@@ -87,7 +108,7 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
     const nextMessage = { id: "bot-2", edit: mock(async () => {}) } as unknown as Message;
     const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     const firstBody = `${"a".repeat(3700)}\n`;
     const visible = firstBody + "b".repeat(70);
     const filledPage = visible + "b".repeat(pageSize - visible.length);
@@ -136,7 +157,7 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
     const nextMessage = { id: "bot-2", edit: nextEdit } as unknown as Message;
     const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     const overflow = "b".repeat(30);
 
     setSystemTime(Date.now() + 2100);
@@ -172,7 +193,7 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
     const nextMessage = { id: "bot-2" } as unknown as Message;
     const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     const firstBody = "a".repeat(pageSize);
     const overflow = "b".repeat(30);
 
@@ -205,7 +226,7 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
     const nextMessage = { id: "bot-2" } as unknown as Message;
     const send = mock(async (_payload: MessageCreateOptions) => nextMessage);
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     const open = "```ts\n";
     const code = "x".repeat(pageSize - open.length - 4);
     const text = `${open}${code}\n\`\`\`\n${"y".repeat(198)}`;
@@ -234,14 +255,14 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
       .mockResolvedValueOnce(nextMessage)
       .mockRejectedValueOnce(new Error("third page failed"));
     const originalMessage = { id: "trigger", channel: { send } } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater, destination } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     const secondBody = "b".repeat(pageSize);
     const text = "a".repeat(pageSize) + secondBody + "c".repeat(200);
 
     setSystemTime(Date.now() + 2100);
     await updater.stageContent(text);
     expect(send).toHaveBeenCalledTimes(2);
-    expect(updater.messages).toEqual([initialMessage, nextMessage]);
+    expect(destination.messages).toEqual([initialMessage, nextMessage]);
     const restored = componentsOf(nextEdit.mock.calls[0][0]);
     expect(restored[0]).toMatchObject({ type: ComponentType.TextDisplay, content: secondBody });
     expect(restored.at(-1)?.type).toBe(ComponentType.Section);
@@ -250,7 +271,7 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
     await updater.stageContent(`${text}d`);
     expect(edit).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(3);
-    expect(updater.messages).toEqual([initialMessage, nextMessage, lastMessage]);
+    expect(destination.messages).toEqual([initialMessage, nextMessage, lastMessage]);
     const thirdPage = componentsOf(send.mock.calls[2][0]);
     expect(thirdPage[0]).toMatchObject({
       type: ComponentType.TextDisplay,
@@ -280,7 +301,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
             }
           : undefined,
       );
-    const updater = new DiscordStreamingUpdater(
+    const { updater } = channelUpdater(
       originalMessage,
       initialMessage,
       "Model",
@@ -327,7 +348,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       // STREAM_UPDATE_INTERVAL (2秒) を経過させ、次の stageContent が実際に更新処理へ入るようにする
       setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));
@@ -381,7 +402,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
 
       const deleteOwnMessage = mock(() => Promise.resolve());
       const onBotMessageSent = mock(() => Promise.resolve());
-      const updater = new DiscordStreamingUpdater(
+      const { updater, destination } = channelUpdater(
         originalMessage,
         initialMessage,
         "Model",
@@ -411,7 +432,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       await stagePromise;
 
       // 解決後に届いたメッセージは botMessages に加わらず、Discord 上からも削除される。
-      expect(updater.messages).toEqual([initialMessage]);
+      expect(destination.messages).toEqual([initialMessage]);
       expect(deleteOwnMessage).toHaveBeenCalledWith(newMessage);
       expect(onBotMessageSent).not.toHaveBeenCalled();
     },
@@ -434,7 +455,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       id: "trigger-1",
       channel: { id: "chan-1", send: sendMock },
     } as unknown as Message;
-    const updater = new DiscordStreamingUpdater(
+    const { updater, destination } = channelUpdater(
       originalMessage,
       initialMessage,
       "Model",
@@ -449,7 +470,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
 
     expect(sendMock).toHaveBeenCalledTimes(1);
     expect(onBotMessageSent).toHaveBeenCalledWith(extraMessage);
-    expect(updater.messages).toEqual([initialMessage, extraMessage]);
+    expect(destination.messages).toEqual([initialMessage, extraMessage]);
   });
 
   test(
@@ -469,7 +490,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));
       const firstStage = updater.stageContent("first");
@@ -508,7 +529,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));
       const firstStage = updater.stageContent("first");
@@ -559,7 +580,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       // 1回目の stage: スロットル間隔を経過させて実際に reconciliation (edit #1) を開始させる。
       setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));
@@ -620,7 +641,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       // 1回目の stage: スロットル間隔を経過させて実際に reconciliation (edit #1, "first") を開始させる。
       setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));
@@ -681,7 +702,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       channel: { id: "chan-1", send: sendMock },
     } as unknown as Message;
 
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
     updater.markFinalized();
     updater.beginTurn();
@@ -701,7 +722,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       channel: { id: "chan-1", send: mock() },
     } as unknown as Message;
 
-    const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
     updater.beginTurn();
     await updater.stageContent("\n");
     await updater.commitTurn("tool_calls");
@@ -725,7 +746,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       // コンストラクタ直後（lastUpdate 初期値からスロットル間隔未経過）に stageContent する:
       // 描画は一切走らず、内部テキストだけが更新される。
@@ -769,7 +790,7 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
         channel: { id: "chan-1", send: sendMock },
       } as unknown as Message;
 
-      const updater = new DiscordStreamingUpdater(originalMessage, initialMessage, "Model", 0);
+      const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
 
       // スロットル間隔を経過させ、stageContent 自体が reconciliation を起動するようにする。
       setSystemTime(new Date(2020, 0, 1, 0, 0, 2, 100));

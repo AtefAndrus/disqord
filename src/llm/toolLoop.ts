@@ -18,6 +18,7 @@ import type {
   ToolChoice,
   WebSearchTrace,
 } from "../types";
+import { logger } from "../utils/logger";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
   CONTEXT_BUDGET_SAFETY_FACTOR,
@@ -44,9 +45,8 @@ import { ToolDispatcher } from "./tools/toolHandler";
  * Contract: after a successful `beginTurn()`, the loop calls `commitTurn()`
  * or `abortTurn()` exactly once before starting a new turn. If `beginTurn()`
  * itself was never called (e.g. the request was already cancelled), none of
- * these methods are called. A throwing/rejecting updater method never stops
- * the loop's protocol progression — the loop logs it via `console.error` and
- * continues (the commit/abort decision itself is still made exactly once).
+ * these methods are called.
+ * A throwing or rejecting updater method is logged and progression continues with the same commit or abort decision.
  * A slow/never-settling updater method also never stops progression: every
  * call is bounded by a race against the request cancel signal and a fixed
  * timeout (`UPDATER_CALL_TIMEOUT_MS`) — if the updater doesn't settle in
@@ -300,13 +300,13 @@ async function invokeUpdater(
   try {
     result = fn();
   } catch (error) {
-    console.error("[toolLoop] updater callback threw", error);
+    logger.error("[toolLoop] updater callback threw", { error });
     return;
   }
   if (result === undefined) return; // synchronous updater: already complete
 
   const settled = Promise.resolve(result).catch((error) => {
-    console.error("[toolLoop] updater callback threw", error);
+    logger.error("[toolLoop] updater callback threw", { error });
   });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -415,9 +415,8 @@ async function commitFinalOrCancelled(
  * overflow on aggregation. Usage is display-only metadata (see
  * `buildUsageDetailsText`), never something the response body's success
  * depends on, so an overflow here must degrade the number, not fail the
- * turn: it's logged via `console.warn` and the field is left at its
- * pre-addition value rather than clamped to an arbitrary cap that would
- * misrepresent the real total.
+ * turn.
+ * The loop logs a warning and preserves the previous value because capping it would misrepresent the total.
  *
  * `requireSafeInteger` additionally rejects a *finite but unsafe* sum (e.g.
  * `Number.MAX_SAFE_INTEGER + 2`, which is finite yet no longer represents an
@@ -435,7 +434,7 @@ function addFinite(
   const sum = previous + delta;
   const valid = requireSafeInteger ? Number.isSafeInteger(sum) : Number.isFinite(sum);
   if (!valid) {
-    console.warn(
+    logger.warn(
       `[toolLoop] usage aggregation for "${field}" overflowed to ` +
         `${requireSafeInteger ? "an unsafe" : "a non-finite"} value ` +
         `(${previous} + ${delta}); keeping the pre-addition total.`,
@@ -905,7 +904,7 @@ async function safeCall(fn: () => void | Promise<void>): Promise<void> {
   try {
     await fn();
   } catch (error) {
-    console.error("[toolLoop] onContent callback threw", error);
+    logger.error("[toolLoop] onContent callback threw", { error });
   }
 }
 

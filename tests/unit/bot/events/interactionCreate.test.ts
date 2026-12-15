@@ -155,6 +155,37 @@ function expectComponentsV2(callable: ReturnType<typeof mock>, ephemeral = false
 }
 
 describe("interactionCreate: 停止ボタン", () => {
+  test("routes the explanation message command through an ephemeral deferred response", async () => {
+    const keys = createMockApiKeyService();
+    const { handler } = createStatusHarness("free/model:free", true, undefined, keys);
+    const interaction = {
+      commandName: "解説する",
+      guildId: "guild-1",
+      id: "request",
+      targetId: "target",
+      channelId: "channel",
+      user: { id: "person" },
+      createdTimestamp: Date.now(),
+      client: { rest: { get: mock(async () => ({ content: "" })) } },
+      deferReply: mock(async () => {}),
+      editReply: mock(async () => {}),
+      isAutocomplete: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      isChannelSelectMenu: () => false,
+      isRoleSelectMenu: () => false,
+      isModalSubmit: () => false,
+      isMessageContextMenuCommand: () => true,
+      isChatInputCommand: () => false,
+    };
+
+    await handler(interaction as never);
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(responseText(interaction.editReply)).toContain("解説できる内容がありません");
+    expectComponentsV2(interaction.editReply);
+  });
+
   test("routes inspection before testing for a chat-input command", async () => {
     const inspect = mock(async () => {});
     const { handler } = createStatusHarness("free/model:free", true, inspect);
