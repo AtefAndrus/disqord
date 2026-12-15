@@ -17,6 +17,7 @@ const EMPTY_STATS: UsageStats = {
     requests: 0,
     stopped: 0,
     failed: 0,
+    incompleteCompleted: 0,
     promptTokens: null,
     completionTokens: null,
     totalTokens: null,
@@ -129,9 +130,10 @@ test("keeps all model rows when the private comparison spans messages", async ()
   });
   const totals = {
     ...EMPTY_STATS.totals,
-    requests: 1,
+    requests: 2,
     stopped: 1,
-    unknownCost: 1,
+    incompleteCompleted: 1,
+    unknownCost: 2,
   };
   const models = Array.from({ length: 50 }, (_, index) => ({
     ...totals,
@@ -143,8 +145,31 @@ test("keeps all model rows when the private comparison spans messages", async ()
   expect(replies.length).toBeGreaterThan(1);
   const combined = replies.map((payload) => text(payload)).join("\n");
   expect(combined.match(/### provider\/model-\d+/g)).toHaveLength(50);
-  expect(combined).toContain("停止・失敗 1 件の使用量は含みません。");
   for (const payload of replies) {
     expect(payload.flags).toBe(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
   }
 });
+
+test.each([
+  [1, 2, 4],
+  [0, 0, 1],
+])(
+  "reports exclusions separately with %d stops, %d failures, and %d incomplete completed replies",
+  async (stopped, failed, incompleteCompleted) => {
+    const { interaction, settings, getStats, reply } = fixture();
+    getStats.mockReturnValueOnce({
+      ...EMPTY_STATS,
+      totals: {
+        ...EMPTY_STATS.totals,
+        requests: stopped + failed + incompleteCompleted + 1,
+        stopped,
+        failed,
+        incompleteCompleted,
+      },
+    });
+    await createStatsHandler(settings, { getStats })(interaction);
+    expect(text(reply.mock.calls[0]?.[0])).toContain(
+      `停止・失敗 ${stopped + failed} 件と報告が不完全な完了分 ${incompleteCompleted} 件は、トークンとコストの合計に含みません。`,
+    );
+  },
+);

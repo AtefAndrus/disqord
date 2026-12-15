@@ -41,7 +41,7 @@ summary: "サーバー/ユーザー/モデル別の使用量とコストを記�
 | 統計の保存先 | SQLite の新テーブル `usage_logs` | 既存の DB を使える。`reply_records` は Discord 上のページ管理のための表で、スケジュール実行のように返答ページを持たない実行を載せられない |
 | メッセージ内容の保存 | 保存しない | 個人情報保護 |
 | ログの保持期間 | 永続（削除機能は将来検討） | 長期トレンド分析を可能にする |
-| 記録する箇所 | チャットは `chatService.generateChatResponse` が再試行を含めた最終の結果を決めた直後に 1 回だけ記録する。Web 検索やツイート画像の失敗でループ全体をやり直すと 1 回の応答に複数の tool ループの結果ができ、現在のコードは各試行の usage を `addUsage` で合算して最終の結果に載せている（失敗した試行の費用も含む）。ターン数と `cost` を報告したターン数も同じく全試行で合算する。スケジュール実行は [cron](https://github.com/AtefAndrus/disqord/blob/860bd5bdbc5aa78f2259aa35dec0f49f1d06af37/docs/changes/cron/design.md) の `chatService.generateScheduledResponse` が OpenRouter の応答を受け取った直後 | tool ループの結果（`ToolLoopResult`）は完了・停止・エラーのどれでも `usage` を持つ。Discord への描画や配信が後で失敗してもクレジットは消費済みなので、描画結果を待つ `messageCreate` 側ではなくここで記録する。cron と本 change のどちらが後に実装されても、後の側が `generateScheduledResponse` の記録を実装する |
+| 記録する箇所 | チャットは `chatService.generateChatResponse` が再試行を含めた最終の結果を決めた直後に 1 回だけ記録する。Web 検索やツイート画像の失敗でループ全体をやり直す場合は、失敗した試行の費用も含めて、各試行の usage を `addUsage` で合算する。ターン数と `cost` を報告したターン数も全試行で合算する。生成も使用量の報告もなく却下された要求はターン数に含めない。LLM を一度も呼び出さずに終わった応答は記録しない。スケジュール実行は [cron](https://github.com/AtefAndrus/disqord/blob/860bd5bdbc5aa78f2259aa35dec0f49f1d06af37/docs/changes/cron/design.md) の `chatService.generateScheduledResponse` が OpenRouter の応答を受け取った直後に記録する | tool ループの結果（`ToolLoopResult`）は完了・停止・エラーのいずれでも、報告された `usage` を保持する。Discord への描画や配信が後で失敗してもクレジットは消費済みなので、LLM の実行結果が確定した時点で記録する |
 | トークン列の名前 | `prompt_tokens` / `completion_tokens` | 内部の usage 型は Chat Completions の名前を使う（`src/types/index.ts` の `ChatCompletionResponse.usage`）。Responses API の `input_tokens` / `output_tokens` はクライアントの境界で変換済みであり、列名を内部型に揃えると変換が要らない |
 | 不明な値 | NULL で保存する | 内部の usage 型では、報告されなかった項目は欠落しており、0 とは区別される。`cost` を 0 で埋めると「無料だった」と「不明」が見分けられない |
 | 停止・失敗した応答 | 行は記録し、`usage_complete = 0` を付けてトークンとコストの合計から除く | 停止時は進行中のターンの usage が届かない（`src/bot/events/messageCreate.ts:417` のコメント）。記録される値は完了済みのターンの分だけで、実際の消費より少ない。合計に混ぜると過少になり、捨てると停止率が出せない |
@@ -92,7 +92,7 @@ CREATE INDEX idx_usage_model ON usage_logs(model, created_at);
 
 - 記録する値は tool ループが全ターンを合算した `AggregatedUsage`（`src/llm/toolLoop.ts`）から取る。
 - `server_tool_use_details` は server tool が一度も起動しなかったリクエストでは usage から省かれる。この場合 `web_search_requests` は NULL（未起動）とし、0 回と区別する。
-- `usage_complete` は `outcome = 'completed'` で、かつ全ターンが usage と `cost` を報告したときだけ 1 にする。
+- `usage_complete` は `outcome = 'completed'` で、かつ全ターンが usage と `cost` を報告したときだけ 1 にする。生成も使用量の報告もなく却下された要求は、この判定の対象から除く。
 - `AggregatedUsage` は、どれか 1 ターンでも報告した項目を残す（`src/llm/toolLoop.ts` の型の説明）。0.10 ドルを報告したターンと `cost` の無いターンを合算すると `cost: 0.10` になり、合計が完全かどうかは合算値から分からない。そこで `runToolLoop()` が、ターン数と `cost` を報告したターン数を `ToolLoopResult` に返すようにし、両者が一致しないときは `usage_complete = 0` にする（`cost` は報告された分の合計として保存し、合計の集計からは除く）。
 - tool ループの外で別に課金される呼び出し（[画像生成](../image-generation/design.md) の Images API）も同じ扱いにする。呼び出し数と費用を報告した呼び出し数を数え、報告された費用を `cost` に足してから 1 回で記録する。1 件でも費用が報告されなければ `usage_complete = 0` にする。
 
@@ -125,7 +125,7 @@ period: today | week | month | all（既定: month）
 
 - 集計は SQL の `GROUP BY` と集約関数で行い、期間は `created_at` で絞る。
 - ストレージ見積もり: 1 レコード約 200 バイト。月 10,000 リクエストで約 2MB、年約 24MB で、SQLite の運用上問題にならない。
-- 合計値の下に「停止・失敗 N 件の使用量は含まない」と表示し、合計が全消費ではないことを読み手に伝える。
+- トークンとコストの合計から除いた行がある場合は、停止・失敗の件数と、完了した応答のうち使用量の報告が不完全な件数を併記する。
 
 **参照**:
 

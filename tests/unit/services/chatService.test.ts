@@ -486,11 +486,12 @@ describe("ChatService", () => {
     expect(result.generations.map((generation) => generation.id)).toEqual(["started"]);
   });
 
-  test.each(["web search", "tweet images"] as const)(
+  test.each(["web search", "web search without usage", "tweet images"] as const)(
     "collects IDs before and after retrying %s",
     async (retry) => {
+      const search = retry !== "tweet images";
       const fixture = createFixture({
-        webSearchEnabled: retry === "web search",
+        webSearchEnabled: search,
         twitterExpandEnabled: true,
       });
       if (retry === "tweet images") {
@@ -514,23 +515,20 @@ describe("ChatService", () => {
         onGenerationId?: (id: string) => void,
       ) {
         turn += 1;
-        onGenerationId?.("first");
-        onGenerationId?.(turn === 1 ? "first" : "retry");
         if (turn === 1) {
-          yield {
-            heartbeat: true,
-            done: false,
-            usage: {
-              prompt_tokens: 1,
-              completion_tokens: 2,
-              total_tokens: 3,
-              ...(retry === "web search" && { cost: 0.125 }),
-            },
-          } satisfies StreamHeartbeatChunk;
-          throw retry === "web search"
-            ? new WebSearchFailedError("search failed")
-            : new BadRequestError("image rejected");
+          if (!search) throw new BadRequestError("image rejected");
+          onGenerationId?.("first");
+          onGenerationId?.("first");
+          if (retry === "web search") {
+            yield {
+              heartbeat: true,
+              done: false,
+              usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.125 },
+            } satisfies StreamHeartbeatChunk;
+          }
+          throw new WebSearchFailedError("search failed");
         }
+        onGenerationId?.("retry");
         yield { content: "answer", done: false } satisfies StreamChunk;
         yield {
           done: true,
@@ -558,22 +556,20 @@ describe("ChatService", () => {
         keySource: "default",
         model: "actual-model",
         outcome: "completed",
-        usageComplete: retry === "web search",
-        usage: {
-          prompt_tokens: 4,
-          completion_tokens: 4,
-          total_tokens: 8,
-          cost: retry === "web search" ? 0.375 : 0.25,
-        },
+        usageComplete: retry !== "web search without usage",
+        usage:
+          retry === "web search"
+            ? { prompt_tokens: 4, completion_tokens: 4, total_tokens: 8, cost: 0.375 }
+            : { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, cost: 0.25 },
       });
       // Only the web search request carried a server tool; its retry runs without one.
       expect(result.generations).toEqual([
-        { id: "first", serverTools: retry === "web search", keySource: "default" },
+        ...(search ? [{ id: "first", serverTools: true, keySource: "default" as const }] : []),
         { id: "retry", serverTools: false, keySource: "default" as const },
       ]);
       const firstRequest = fixture.llmClient.chatStream.mock.calls[0]?.[0] as ChatCompletionRequest;
       const retryRequest = fixture.llmClient.chatStream.mock.calls[1]?.[0] as ChatCompletionRequest;
-      if (retry === "web search") {
+      if (search) {
         expect(firstRequest.tools).toBeDefined();
         expect(retryRequest.tools).toBeUndefined();
       } else {
@@ -734,6 +730,7 @@ describe("ChatService", () => {
     expect(fixture.chatService.cancelRequest("reply-cancel")).toBe(true);
     expect((await pending).status).toBe("cancelled");
     expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
+    expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
   test("combined current and reply URLs share the real TweetService post and image limits", async () => {
@@ -1061,6 +1058,7 @@ describe("ChatService", () => {
 
     expect(result.status).toBe("cancelled");
     expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
+    expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
   test("multimodal request (content 配列 + plugins) を chatStream に渡す", async () => {
@@ -1785,6 +1783,25 @@ describe("ChatService", () => {
 
     expect(result.status).toBe("cancelled");
     expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
+    expect(fixture.recordUsage).not.toHaveBeenCalled();
+  });
+
+  test("does not record usage if reply preparation throws before opening a model stream", async () => {
+    const fixture = createFixture({ twitterExpandEnabled: true });
+    const error = new Error("tweet lookup preparation failed");
+    fixture.tweetService.extractTweetIds = mock(() => {
+      throw error;
+    });
+    const result = await fixture.chatService.generateChatResponse(
+      "guild",
+      { text: "request" },
+      "preparation-failure",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    expect(result).toMatchObject({ status: "error", error });
+    expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
+    expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
   test("getGuildSettings が pending のままでも cancelRequest 後は settings を待たず解決する", async () => {

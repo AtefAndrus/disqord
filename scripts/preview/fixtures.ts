@@ -370,6 +370,7 @@ export function buildFixtures(): IFixture[] {
             requests: 24,
             stopped: 1,
             failed: 1,
+            incompleteCompleted: 1,
             promptTokens: 45_791,
             completionTokens: 6_452,
             totalTokens: 52_243,

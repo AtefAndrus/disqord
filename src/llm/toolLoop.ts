@@ -1,4 +1,9 @@
-import { BadRequestError, ContextLengthExceededError, ToolProtocolError } from "../errors";
+import {
+  BadRequestError,
+  ContextLengthExceededError,
+  ToolProtocolError,
+  WebSearchFailedError,
+} from "../errors";
 import type {
   AssistantChatMessage,
   ChatCompletionRequest,
@@ -545,6 +550,7 @@ interface RunTurnParams {
   idleMs: number;
   wallMs: number;
   onContent: (fullContentSoFar: string) => void | Promise<void>;
+  onGeneratedOutput: () => void;
 }
 
 /**
@@ -554,7 +560,8 @@ interface RunTurnParams {
  * variant so the caller can classify cancel > timeout > other deterministically.
  */
 async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
-  const { llmClient, request, requestSignal, idleMs, wallMs, onContent } = params;
+  const { llmClient, request, requestSignal, idleMs, wallMs, onContent, onGeneratedOutput } =
+    params;
 
   const transportController = new AbortController();
   const combinedSignal = requestSignal
@@ -696,6 +703,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         continue;
       }
 
+      onGeneratedOutput();
       if (isReasoningItemChunk(chunk)) {
         // Charged like content: each item is under the per-frame limit, but
         // many of them would otherwise grow the turn (and reasoning.md)
@@ -1242,6 +1250,7 @@ async function runTurns(
     }
 
     let textReceived = false;
+    let generatedOutput = false;
     const turnResult = await runTurn({
       llmClient,
       request,
@@ -1252,10 +1261,21 @@ async function runTurns(
         textReceived = true;
         return invokeUpdater(() => updater.stageContent(full), requestSignal, updaterCallMs);
       },
+      onGeneratedOutput: () => {
+        generatedOutput = true;
+      },
     });
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
     aggregatedUsage = addUsage(aggregatedUsage, turnUsage);
-    accounting.turnCount++;
+    // A failed server tool can incur charges before returning any usage or generated output.
+    if (
+      turnResult.kind === "completed" ||
+      turnUsage !== undefined ||
+      generatedOutput ||
+      (turnResult.kind === "transport-error" && turnResult.error instanceof WebSearchFailedError)
+    ) {
+      accounting.turnCount++;
+    }
     if (Number.isFinite(turnUsage?.cost)) accounting.costReportedTurnCount++;
     if (turnResult.kind === "completed" && turnResult.final.model !== undefined) {
       accounting.model = turnResult.final.model;

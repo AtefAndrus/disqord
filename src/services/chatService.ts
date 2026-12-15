@@ -423,6 +423,7 @@ export class ChatService implements IChatService {
     const payerClient = this.apiKeyService.clientFor(ctx.payer);
     const generations: ReplyGeneration[] = [];
     const seenGenerationIds = new Set<string>();
+    let requestedModel: string | undefined;
     const onGenerationId =
       (request: ChatCompletionRequest) =>
       (id: string): void => {
@@ -435,9 +436,14 @@ export class ChatService implements IChatService {
         });
       };
     const llmClient: ILLMClient = {
-      chat: (request, signal) => payerClient.chat(request, signal, onGenerationId(request)),
-      chatStream: (request, signal) =>
-        payerClient.chatStream(request, signal, onGenerationId(request)),
+      chat: (request, signal) => {
+        requestedModel = request.model;
+        return payerClient.chat(request, signal, onGenerationId(request));
+      },
+      chatStream: (request, signal) => {
+        requestedModel = request.model;
+        return payerClient.chatStream(request, signal, onGenerationId(request));
+      },
       listModels: () => this.llmClient.listModels(),
       listModelsWithPricing: () => this.llmClient.listModelsWithPricing(),
       getCredits: () => this.llmClient.getCredits(),
@@ -448,7 +454,6 @@ export class ChatService implements IChatService {
     if (this.closing) return { ...cancelled, generations };
     const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
-    let requestedModel: string | undefined;
     let model: string | undefined;
     let usage: ToolLoopResult["usage"];
     let turnCount = 0;
@@ -488,7 +493,6 @@ export class ChatService implements IChatService {
       );
       if (!settingsResult.ok) return { ...cancelled, generations };
       const settings = settingsResult.value;
-      requestedModel = settings.defaultModel;
       const conversation = settings.historyEnabled ? input.conversation : undefined;
       const replyTarget =
         conversation?.replyTarget ??
