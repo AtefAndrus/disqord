@@ -96,9 +96,10 @@ async function judge(set: string, c: ReactionGateCase): Promise<Run> {
     const needsText = value("needs_text", "noul");
     const accepts = value("accepts", "noul");
     const emoji = value("emoji", "choice");
+    const isNoul = (x: unknown): x is number => typeof x === "number" && x >= 0 && x <= 1;
     const valid =
-      typeof needsText === "number" &&
-      typeof accepts === "number" &&
+      isNoul(needsText) &&
+      isNoul(accepts) &&
       typeof emoji === "string" &&
       Object.hasOwn(questions.emoji.criteria, emoji);
     return {
