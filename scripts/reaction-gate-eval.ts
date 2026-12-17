@@ -5,7 +5,11 @@
  * and at others for `accepts`. The questions and state come from the bot's own
  * code, so a run measures what the bot would send.
  *
- * Usage: bun scripts/reaction-gate-eval.ts [--runs N] [--per-case]
+ * Usage: bun scripts/reaction-gate-eval.ts [--runs N] [--per-case] [model]
+ *
+ * Defaults to `REPLY_GATE_MODEL`. Judgments time out at the production
+ * `REACTION_GATE_TIMEOUT_MS`, and a timed-out, failed, or invalid judgment
+ * counts as answering in text, as it does in production.
  *
  * Reads OPENROUTER_API_KEY from the environment; Bun loads `.env`. Three runs
  * cost about $0.05.
@@ -15,6 +19,7 @@ import {
   ACCEPTS_THRESHOLD,
   buildReactionGateQuestions,
   NEEDS_TEXT_THRESHOLD,
+  REACTION_GATE_TIMEOUT_MS,
   withBotMessageEnd,
 } from "../src/services/reactionGateService";
 import { buildReplyGateState, REPLY_GATE_MODEL } from "../src/services/replyGateService";
@@ -48,6 +53,7 @@ interface Run {
   emoji: string;
   ms: number;
   cost: number;
+  error?: string;
 }
 
 const apiKey = process.env.OPENROUTER_API_KEY;
@@ -57,6 +63,8 @@ const args = process.argv.slice(2);
 const runsAt = args.indexOf("--runs");
 const runs = runsAt >= 0 ? Number(args[runsAt + 1]) : 3;
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a positive integer");
+const model =
+  args.find((arg, i) => !arg.startsWith("--") && args[i - 1] !== "--runs") ?? REPLY_GATE_MODEL;
 const questions = buildReactionGateQuestions(BOT_NAME, []);
 
 async function judge(set: string, c: ReactionGateCase): Promise<Run> {
@@ -78,18 +86,45 @@ async function judge(set: string, c: ReactionGateCase): Promise<Run> {
     conversation,
   );
   const startedAt = Date.now();
-  const { answers, cost } = await client.decide({ model: REPLY_GATE_MODEL, state, questions });
-  const value = (key: string, field: string): unknown =>
-    (answers[key] as Record<string, unknown> | undefined)?.[field];
-  return {
-    set,
-    c,
-    needsText: value("needs_text", "noul") as number,
-    accepts: value("accepts", "noul") as number,
-    emoji: value("emoji", "choice") as string,
-    ms: Date.now() - startedAt,
-    cost: cost ?? 0,
-  };
+  try {
+    const { answers, cost } = await client.decide(
+      { model, state, questions },
+      AbortSignal.timeout(REACTION_GATE_TIMEOUT_MS),
+    );
+    const value = (key: string, field: string): unknown =>
+      (answers[key] as Record<string, unknown> | undefined)?.[field];
+    const needsText = value("needs_text", "noul");
+    const accepts = value("accepts", "noul");
+    const emoji = value("emoji", "choice");
+    const valid =
+      typeof needsText === "number" &&
+      typeof accepts === "number" &&
+      typeof emoji === "string" &&
+      Object.hasOwn(questions.emoji.criteria, emoji);
+    return {
+      set,
+      c,
+      // An invalid answer makes production answer in text, as needsText 1 does here.
+      needsText: valid ? needsText : 1,
+      accepts: valid ? accepts : 1,
+      emoji: valid ? emoji : "invalid",
+      ms: Date.now() - startedAt,
+      cost: cost ?? 0,
+      ...(!valid && { error: "invalid answer" }),
+    };
+  } catch (error) {
+    // A timeout or error makes production answer in text.
+    return {
+      set,
+      c,
+      needsText: 1,
+      accepts: 1,
+      emoji: "error",
+      ms: Date.now() - startedAt,
+      cost: 0,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 const jobs = Object.entries(REACTION_GATE_SETS).flatMap(([set, cases]) =>
@@ -132,6 +167,10 @@ if (args.includes("--per-case")) {
       `${run.c.label.padEnd(8)} ${run.c.id.padEnd(18)} needs ${run.needsText.toFixed(2)} accepts ${run.accepts.toFixed(2)} ${run.emoji}`,
     );
 }
+const failed = results.filter((run) => run.error !== undefined);
+console.log(
+  `model ${model}; failed (timeout, error, or invalid answer; answered in text) ${failed.length}/${results.length}${failed[0] ? `: ${failed[0].error}` : ""}`,
+);
 const times = results.map((run) => run.ms).sort((a, b) => a - b);
 console.log(
   `latency p50 ${times[Math.floor(times.length / 2)]}ms, p90 ${times[Math.floor(times.length * 0.9)]}ms; cost $${results.reduce((sum, run) => sum + run.cost, 0).toFixed(4)}`,

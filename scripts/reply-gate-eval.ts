@@ -13,9 +13,11 @@
  *
  * Usage:
  *   bun scripts/reply-gate-eval.ts [--runs N] [--thresholds 0.3,0.4,0.5]
- *     [--originals <file>] [--sets hand,production,original] [--only id,id]
- *     [--per-case] [model ...]
+ *     [--originals <file>] [--extra <file>] [--sets hand,production,original,extra]
+ *     [--only id,id] [--per-case] [model ...]
  *
+ * - `--extra` reads more cases, a JSON array of `ReplyGateCase`, as the set
+ *   `extra`, for cases kept outside the repository.
  * - `--originals` reads the original lines of the production thread from a
  *   JSON array of `<author>: <text>` strings kept outside the repository; they
  *   use the judgments of `scripts/reply-gate-thread-cases.ts`.
@@ -39,7 +41,7 @@ import { authorNames, type NormalizedMessage } from "../src/utils/discordMessage
 import { BOT_NAME, casesFromThread, type ReplyGateCase, replyGateCases } from "./reply-gate-cases";
 import { productionThread } from "./reply-gate-thread-cases";
 
-type SetName = "hand" | "production" | "original";
+type SetName = "hand" | "production" | "original" | "extra";
 
 interface Judgment {
   set: SetName;
@@ -245,7 +247,7 @@ function option(args: string[], name: string): string | undefined {
 }
 
 const args = process.argv.slice(2);
-const valued = new Set(["--runs", "--thresholds", "--originals", "--sets", "--only"]);
+const valued = new Set(["--runs", "--thresholds", "--originals", "--sets", "--only", "--extra"]);
 const models = args.filter((arg, i) => !arg.startsWith("--") && !valued.has(args[i - 1] ?? ""));
 const runs = Number(option(args, "--runs") ?? "3");
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a positive integer");
@@ -271,6 +273,12 @@ if (sets.includes("production"))
   cases.push(
     ...casesFromThread(productionThread, "p").map((c) => ({ set: "production" as const, c })),
   );
+const extraPath = option(args, "--extra");
+if (sets.includes("extra")) {
+  if (!extraPath) throw new Error("--sets extra needs --extra <file>");
+  const extra = JSON.parse(readFileSync(extraPath, "utf8")) as ReplyGateCase[];
+  cases.push(...extra.map((c) => ({ set: "extra" as const, c })));
+}
 if (sets.includes("original")) {
   if (!originalsPath) throw new Error("--sets original needs --originals <file>");
   const lines: unknown = JSON.parse(readFileSync(originalsPath, "utf8"));
