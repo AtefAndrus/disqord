@@ -105,18 +105,15 @@ describe("プレビュー fixture", () => {
     }
   });
 
-  test("model details のタイトルリンクと全フィールドを描画する", () => {
+  test("モデル変更のカードのタイトルリンクと価格の差分を描画する", () => {
     const fixture = findFixture("model-set");
     const text = textsOf(fixture, 0)[0] ?? "";
     const markup = messagesToMarkup(fixture.messages);
 
-    expect(text).toContain(
-      "## [モデル変更](https://openrouter.ai/demo/preview-model%3Aplaceholder)",
-    );
-    expect(text).toContain("**モデル名** Demo Preview Model");
-    expect(text).toContain("**対応モダリティ** 入力: text, image / 出力: text");
+    expect(text).toContain("**変更前** Demo Small Model `demo/small-model`");
+    expect(text).toContain("- 入力 $1.00/1M → **$3.00/1M**（+200%）");
     expect(markup).toContain(
-      '<discord-link href="https://openrouter.ai/demo/preview-model%3Aplaceholder">モデル変更</discord-link>',
+      '<discord-link href="https://openrouter.ai/demo/large-model">モデル変更</discord-link>',
     );
   });
 

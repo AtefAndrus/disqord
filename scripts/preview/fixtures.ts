@@ -42,7 +42,7 @@ import { buildCronDetail, buildCronList, buildCronProposalCard } from "../../src
 import { getColorForModel } from "../../src/utils/embedBuilder";
 import {
   buildCurrentModelContainer,
-  buildModelDetailsContainer,
+  buildModelChangeContainer,
 } from "../../src/utils/modelDetailsContainer";
 import { buildStatusMessage } from "../../src/utils/statusMessage";
 import type { IRenderMessage } from "./payloadToMarkup";
@@ -474,15 +474,30 @@ export function buildFixtures(): IFixture[] {
     supportedParameters: [],
     supportsTools: false,
   };
+  const cheapDetails: ModelDetails = {
+    ...details,
+    id: "demo/small-model",
+    name: "Demo Small Model",
+    pricing: { prompt: "0.000001", completion: "0.000005" },
+    isFree: false,
+  };
+  const paidDetails: ModelDetails = {
+    ...details,
+    id: "demo/large-model",
+    name: "Demo Large Model",
+    contextLength: 1_000_000,
+    pricing: { prompt: "0.000003", completion: "0.000005" },
+    isFree: false,
+    inputModalities: ["text", "image", "file"],
+  };
   fixtures.push({
     id: "model-set",
     title: "/model の変更結果",
-    note: "buildModelDetailsContainer: OpenRouter へのタイトルリンクとモデル詳細の TextDisplay",
+    note: "buildModelChangeContainer: 有料同士、無料から有料、変更前の情報なし",
     messages: packContainers([
-      buildModelDetailsContainer(details, {
-        title: "モデル変更",
-        description: `モデルを \`${DEMO_MODEL}\` に変更しました。`,
-      }),
+      buildModelChangeContainer(paidDetails, cheapDetails.id, cheapDetails),
+      buildModelChangeContainer(paidDetails, details.id, details),
+      buildModelChangeContainer(paidDetails, "demo/removed-model", null),
     ]),
   });
 
