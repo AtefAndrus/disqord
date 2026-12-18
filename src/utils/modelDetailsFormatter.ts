@@ -67,7 +67,8 @@ export function formatPriceChange(previous: string, current: string): string {
   const before = Number.parseFloat(previous);
   const after = Number.parseFloat(current);
   if (before === after) {
-    return `${formatPrice(current)}（変更なし）`;
+    // どちらも変動なら、一覧の値が同じでも実際の価格が同じとは限らない
+    return before < 0 ? formatPrice(current) : `${formatPrice(current)}（変更なし）`;
   }
   const change = `${formatPrice(previous)} → **${formatPrice(current)}**`;
   return before > 0 && after > 0
