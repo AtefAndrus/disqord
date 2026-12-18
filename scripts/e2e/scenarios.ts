@@ -1177,6 +1177,8 @@ export const SCENARIOS: Scenario[] = [
     // encrypted reasoning, which fails the check without a code fault.
     // Observed 2026-10-10: z-ai/glm-5.3-flash passed again, while
     // anthropic/claude-haiku-5.5 and google/gemini-3.8-flash showed no reasoning.
+    // Observed 2026-12-19: deepseek/deepseek-v4.1-flash-1214 passed, while
+    // meta/muse-ember-1.1 returned only encrypted reasoning.
     name: "reasoning",
     manual: true,
     toolName: "read_earlier_messages",
