@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.22.0] - 2026-12-18
+
+
+### Added
+
+- モデル変更のカードに変更前のモデルとの差分を表示する ([#292](https://github.com/AtefAndrus/disqord/pull/292))
+
+
+### Fixed
+
+- OpenRouter の 404 でモデルの変更が必要だと分かる文を出す ([#291](https://github.com/AtefAndrus/disqord/pull/291))
+
+
 ## [1.21.0] - 2026-12-15
 
 
@@ -481,6 +494,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.22.0]: https://github.com/AtefAndrus/disqord/compare/v1.21.0...v1.22.0
 [1.21.0]: https://github.com/AtefAndrus/disqord/compare/v1.20.1...v1.21.0
 [1.20.1]: https://github.com/AtefAndrus/disqord/compare/v1.20.0...v1.20.1
 [1.20.0]: https://github.com/AtefAndrus/disqord/compare/v1.19.0...v1.20.0
