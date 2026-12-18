@@ -5,6 +5,7 @@ import {
   ContextLengthExceededError,
   InsufficientCreditsError,
   InvalidModelError,
+  ModelNotServedError,
   ModelUnavailableError,
   ModerationError,
   RateLimitError,
@@ -1056,6 +1057,27 @@ describe("OpenRouterClient", () => {
       };
 
       await expect(client.chat(request)).rejects.toBeInstanceOf(ModerationError);
+    });
+
+    test.each([
+      ["chat", () => client.chat(REQUEST)],
+      ["chatStream", () => drain(client.chatStream(REQUEST))],
+    ] as const)("404エラーは %s で ModelNotServedError をスローする", async (_name, call) => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        headers: new Headers(),
+        json: () =>
+          Promise.resolve({
+            error: {
+              message:
+                "This model is unavailable for free. The paid version is available now - use this slug instead: meta/muse-ember-1.1",
+              code: 404,
+            },
+          }),
+      });
+
+      await expect(call()).rejects.toBeInstanceOf(ModelNotServedError);
     });
 
     test("408エラーはTimeoutErrorをスローする", async () => {

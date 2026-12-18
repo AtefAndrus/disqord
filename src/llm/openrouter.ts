@@ -7,6 +7,7 @@ import {
   ContextLengthExceededError,
   InsufficientCreditsError,
   InvalidModelError,
+  ModelNotServedError,
   ModelUnavailableError,
   ModerationError,
   RateLimitError,
@@ -1643,6 +1644,9 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
               ? "このサーバーの OpenRouter の制限（入力の検査、workspace の予算、モデルの許可）で拒否されました。管理者にお問い合わせいただくか、表現を変えてお試しください。"
               : undefined,
         );
+
+      case 404:
+        return new ModelNotServedError(message);
 
       case 408:
         return new TimeoutError(message);
