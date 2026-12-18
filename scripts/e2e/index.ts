@@ -8,7 +8,7 @@
  * clicking a button (see `stop`, which waits for a human to click).
  *
  * Usage:
- *   bun run e2e                 run the default scenarios (chat, long, image, pdf)
+ *   bun run e2e                 run the default scenarios (chat, tweet, long, image, pdf)
  *   bun run e2e chat pdf        run the named scenarios
  *   bun run e2e stop            post a long request and wait for someone to press 停止
  *   bun run e2e --no-spawn ...  use a bot that is already running instead of starting one
