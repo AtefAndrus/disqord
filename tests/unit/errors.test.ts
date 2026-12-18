@@ -5,6 +5,7 @@ import {
   BadRequestError,
   InsufficientCreditsError,
   InvalidModelError,
+  ModelNotServedError,
   ModelUnavailableError,
   ModerationError,
   RateLimitError,
@@ -92,6 +93,33 @@ describe("InvalidModelError", () => {
     expect(error.statusCode).toBe(400);
     expect(error.name).toBe("InvalidModelError");
     expect(error).toBeInstanceOf(AppError);
+  });
+});
+
+describe("ModelNotServedError", () => {
+  it("should say the model is no longer free when its free version ended", () => {
+    const error = new ModelNotServedError(
+      "This model is unavailable for free. The paid version is available now - use this slug instead: meta/muse-ember-1.1",
+    );
+
+    expect(error.userMessage).toBe(
+      "選択中のモデルは無料では使えなくなりました。管理者は `/model` でモデルを変更できます。変更できない場合は管理者に頼んでください。",
+    );
+    expect(error.statusCode).toBe(404);
+    expect(error.name).toBe("ModelNotServedError");
+    expect(error).toBeInstanceOf(AppError);
+  });
+
+  it.each([
+    "No endpoints found that support image input",
+    "No allowed providers are available for the selected model.",
+  ])("should not claim the model is gone for: %s", (message) => {
+    const error = new ModelNotServedError(message);
+
+    expect(error.message).toBe(message);
+    expect(error.userMessage).toBe(
+      "このモデルは使えないか、画像などの入力か OpenRouter の設定に対応しません。入力や設定を直すか、管理者に `/model` での変更を頼んでください。",
+    );
   });
 });
 

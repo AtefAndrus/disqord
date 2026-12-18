@@ -75,6 +75,24 @@ export class InvalidModelError extends AppError {
   }
 }
 
+/**
+ * OpenRouter answered 404: no endpoint can serve the selected model. Besides a
+ * model whose free version ended, this covers one that does not take the input
+ * (an image) and one whose providers the account's settings exclude, so only
+ * the first is reported as a model that is gone.
+ */
+export class ModelNotServedError extends AppError {
+  constructor(message: string) {
+    super(
+      message,
+      message.includes("unavailable for free")
+        ? "選択中のモデルは無料では使えなくなりました。管理者は `/model` でモデルを変更できます。変更できない場合は管理者に頼んでください。"
+        : "このモデルは使えないか、画像などの入力か OpenRouter の設定に対応しません。入力や設定を直すか、管理者に `/model` での変更を頼んでください。",
+      404,
+    );
+  }
+}
+
 export class ModelUnavailableError extends AppError {
   constructor(message: string, statusCode: 500 | 502 | 503 = 502) {
     super(
