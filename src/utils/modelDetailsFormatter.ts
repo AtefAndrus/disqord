@@ -10,19 +10,22 @@ export function formatContextLength(length: number): string {
   return length.toString();
 }
 
+/** 空配列は "不明" を返す（メタデータ欠落 / architecture フィールド未提供のケース） */
+export function formatModalityList(modalities: string[]): string {
+  return modalities.length === 0 ? "不明" : modalities.join(", ");
+}
+
 /**
  * モダリティ配列を「入力: text, image / 出力: text」形式にフォーマット
- * 空配列は "不明" を返す（メタデータ欠落 / architecture フィールド未提供のケース）
  */
 export function formatModalities(input: string[], output: string[]): string {
-  const formatSide = (m: string[]): string => (m.length === 0 ? "不明" : m.join(", "));
-  return `入力: ${formatSide(input)} / 出力: ${formatSide(output)}`;
+  return `入力: ${formatModalityList(input)} / 出力: ${formatModalityList(output)}`;
 }
 
 /**
  * 価格を"$X.XX/1M"形式にフォーマット
  * OpenRouter APIは「1トークンあたりのUSD」で返すため100万倍して表示
- * "0"の場合は"無料"と表示
+ * "0"の場合は"無料"、負の値（openrouter/auto など、実際に使うモデルで価格が決まるもの）は"変動"と表示
  * 動的精度: $0.01以上は2桁、$0.0001以上は有効数字維持、それ未満は最大6桁
  */
 export function formatPrice(price: string): string {
@@ -31,6 +34,9 @@ export function formatPrice(price: string): string {
   }
 
   const perToken = Number.parseFloat(price);
+  if (perToken < 0) {
+    return "変動";
+  }
   const perMillion = perToken * 1_000_000;
 
   let formatted: string;
@@ -45,4 +51,26 @@ export function formatPrice(price: string): string {
   }
 
   return `$${formatted}/1M`;
+}
+
+const PRICE_CHANGE_FORMAT = new Intl.NumberFormat("en-US", {
+  style: "percent",
+  signDisplay: "always",
+  maximumFractionDigits: 1,
+});
+
+/**
+ * 変更前後の価格を「$1.00/1M → **$3.00/1M**（+200%）」形式にフォーマットし、変更後の価格を太字にする
+ * 無料や変動を含む組は比率を計算できないため、前後の価格だけを並べる
+ */
+export function formatPriceChange(previous: string, current: string): string {
+  const before = Number.parseFloat(previous);
+  const after = Number.parseFloat(current);
+  if (before === after) {
+    return `${formatPrice(current)}（変更なし）`;
+  }
+  const change = `${formatPrice(previous)} → **${formatPrice(current)}**`;
+  return before > 0 && after > 0
+    ? `${change}（${PRICE_CHANGE_FORMAT.format(after / before - 1)}）`
+    : change;
 }

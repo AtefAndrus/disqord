@@ -3,6 +3,7 @@ import {
   formatContextLength,
   formatModalities,
   formatPrice,
+  formatPriceChange,
 } from "../../../src/utils/modelDetailsFormatter";
 
 describe("formatContextLength", () => {
@@ -99,5 +100,26 @@ describe("formatModalities", () => {
 
   it("両方空配列は両方不明", () => {
     expect(formatModalities([], [])).toBe("入力: 不明 / 出力: 不明");
+  });
+});
+
+describe("formatPrice: 実際に使うモデルで価格が決まるモデル", () => {
+  it("負の価格は変動と表示する", () => {
+    expect(formatPrice("-1")).toBe("変動");
+  });
+});
+
+describe("formatPriceChange", () => {
+  it.each([
+    ["0.000001", "0.000003", "$1.00/1M → **$3.00/1M**（+200%）"],
+    ["0.000003", "0.000001", "$3.00/1M → **$1.00/1M**（-66.7%）"],
+    ["0.000001", "0.0000010", "$1.00/1M（変更なし）"],
+    ["0", "0", "無料（変更なし）"],
+    ["0", "0.000003", "無料 → **$3.00/1M**"],
+    ["0.000003", "0", "$3.00/1M → **無料**"],
+    ["-1", "0.000003", "変動 → **$3.00/1M**"],
+    ["0.000003", "-1", "$3.00/1M → **変動**"],
+  ])("%s から %s への変更を表示する", (previous, current, expected) => {
+    expect(formatPriceChange(previous, current)).toBe(expected);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ComponentType } from "discord.js";
 import type { ModelDetails } from "../../../src/services/modelService";
 import {
+  buildModelChangeContainer,
   buildModelDetailsContainer,
   getOpenRouterModelUrl,
 } from "../../../src/utils/modelDetailsContainer";
@@ -59,5 +60,63 @@ describe("modelDetailsContainer", () => {
     expect(container.accent_color).toBeDefined();
     expect(text?.type).toBe(ComponentType.TextDisplay);
     expect(text?.content).toBe(expectedContent);
+  });
+});
+
+describe("buildModelChangeContainer", () => {
+  const paid: ModelDetails = {
+    ...details,
+    id: "demo/paid",
+    name: "Demo Paid",
+    contextLength: 200000,
+    pricing: { prompt: "0.000003", completion: "0.000015" },
+    isFree: false,
+  };
+  const content = (previousId: string, previous: ModelDetails | null): string => {
+    const [text] = buildModelChangeContainer(paid, previousId, previous).toJSON().components;
+    if (text?.type !== ComponentType.TextDisplay) throw new Error("expected a TextDisplay");
+    return text.content;
+  };
+
+  test("変わった項目を変更前と変更後で並べ、同じ項目は変更なしと表示する", () => {
+    const previous = {
+      ...paid,
+      id: "demo/old",
+      name: "Demo Old",
+      contextLength: 128000,
+      pricing: { prompt: "0.000001", completion: "0.000015" },
+    };
+    const text = content(previous.id, previous);
+    expect(text).toBe(
+      [
+        "## [モデル変更](https://openrouter.ai/demo/paid)",
+        [
+          "**変更前** Demo Old `demo/old`",
+          "**変更後** Demo Paid `demo/paid`",
+          "### 価格",
+          "- 入力 $1.00/1M → **$3.00/1M**（+200%）",
+          "- 出力 $15.00/1M（変更なし）",
+          "### 仕様",
+          "- コンテキスト長 128K (128,000) → **200K (200,000)**",
+          "- 入力できる形式 text, image（変更なし）",
+          "- 出力できる形式 text（変更なし）",
+        ].join("\n"),
+        "**OpenRouter** <https://openrouter.ai/demo/paid>",
+      ].join("\n\n"),
+    );
+  });
+
+  test("変更前のモデルの情報が無ければ、差分を出せないことと変更後の値を表示する", () => {
+    const text = content("demo/removed", null);
+    expect(text).toContain("`demo/removed` から `demo/paid` に変更しました。");
+    expect(text).toContain("差分は表示できません");
+    expect(text).toContain("**入力価格** $3.00/1M\n");
+  });
+
+  test("同じモデルを選んだときは差分を表示しない", () => {
+    const text = content(paid.id, paid);
+    expect(text).toContain("変更前と同じ `demo/paid` です。");
+    expect(text).not.toContain("→");
+    expect(text).not.toContain("変更なし");
   });
 });

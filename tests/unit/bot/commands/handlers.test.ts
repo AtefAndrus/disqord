@@ -285,6 +285,30 @@ describe("/model", () => {
     expect(c.deleteReply).not.toHaveBeenCalled();
   });
 
+  test("compares the new model with the previous one from a single model list request", async () => {
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () => createMockGuildSettings({ defaultModel: "old" }));
+    const client = createMockLLMClient();
+    const model = (id: string, prompt: string): OpenRouterModel => ({
+      id,
+      name: id,
+      created: 0,
+      contextLength: 100,
+      pricing: { prompt, completion: "0.000005" },
+      inputModalities: [],
+      outputModalities: [],
+    });
+    client.listModelsWithPricing = mock(async () => [
+      model("old", "0.000001"),
+      model("new", "0.000003"),
+    ]);
+    const c = command("new");
+    await createCommandHandlers(settings, new ModelService(client)).model(c.interaction);
+    expect(repliedText(c.editReply)).toContain("**変更前** old");
+    expect(repliedText(c.editReply)).toContain("$1.00/1M → **$3.00/1M**（+200%）");
+    expect(client.listModelsWithPricing).toHaveBeenCalledTimes(1);
+  });
+
   test.each(["missing", "empty", "offline"] as const)(
     "distinguishes a %s fresh model list from stale metadata",
     async (condition) => {

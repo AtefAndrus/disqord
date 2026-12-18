@@ -33,7 +33,7 @@ import { buildConfigPanel } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
 import {
   buildCurrentModelContainer,
-  buildModelDetailsContainer,
+  buildModelChangeContainer,
 } from "../../utils/modelDetailsContainer";
 import { buildStatusMessage, type GuildPayer } from "../../utils/statusMessage";
 import type { CommandHandlers } from "../events/interactionCreate";
@@ -119,8 +119,10 @@ export function createCommandHandlers(
         return;
       }
       let details: ModelDetails | null;
+      let previous: ModelDetails | null;
       try {
         details = await modelService.getFreshModelDetails(model);
+        previous = await modelService.getModelDetails(settings.defaultModel);
       } catch (error) {
         logger.warn("Failed to fetch models for model change", { error });
         await rejectChange(
@@ -155,12 +157,7 @@ export function createCommandHandlers(
         return;
       }
       await interaction.editReply(
-        toNoticeEditPayload(
-          buildModelDetailsContainer(details, {
-            title: "モデル変更",
-            description: `モデルを \`${model}\` に変更しました。`,
-          }),
-        ),
+        toNoticeEditPayload(buildModelChangeContainer(details, settings.defaultModel, previous)),
       );
     },
 
