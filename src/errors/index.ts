@@ -83,12 +83,11 @@ export class InvalidModelError extends AppError {
  */
 export class ModelNotServedError extends AppError {
   constructor(message: string) {
-    const reason = message.includes("unavailable for free")
-      ? "選択中のモデルは無料では使えなくなりました。"
-      : "選択中のモデルでは応答できません。モデルが使えなくなったか、画像などの入力または OpenRouter の設定に対応していません。";
     super(
       message,
-      `${reason}管理者は \`/model\` でモデルを変更できます。変更できない場合は管理者に頼んでください。`,
+      message.includes("unavailable for free")
+        ? "選択中のモデルは無料では使えなくなりました。管理者は `/model` でモデルを変更できます。変更できない場合は管理者に頼んでください。"
+        : "このモデルは使えないか、画像などの入力か OpenRouter の設定に対応しません。入力を変えるか、管理者に `/model` や設定の変更を頼んでください。",
       404,
     );
   }

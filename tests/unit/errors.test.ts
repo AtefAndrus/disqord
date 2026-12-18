@@ -118,7 +118,7 @@ describe("ModelNotServedError", () => {
 
     expect(error.message).toBe(message);
     expect(error.userMessage).toBe(
-      "選択中のモデルでは応答できません。モデルが使えなくなったか、画像などの入力または OpenRouter の設定に対応していません。管理者は `/model` でモデルを変更できます。変更できない場合は管理者に頼んでください。",
+      "このモデルは使えないか、画像などの入力か OpenRouter の設定に対応しません。入力を変えるか、管理者に `/model` や設定の変更を頼んでください。",
     );
   });
 });
