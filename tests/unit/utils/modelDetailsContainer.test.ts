@@ -90,33 +90,47 @@ describe("buildModelChangeContainer", () => {
     expect(text).toBe(
       [
         "## [モデル変更](https://openrouter.ai/demo/paid)",
-        [
-          "**変更前** Demo Old `demo/old`",
-          "**変更後** Demo Paid `demo/paid`",
-          "### 価格",
-          "- 入力 $1.00/1M → **$3.00/1M**（+200%）",
-          "- 出力 $15.00/1M（変更なし）",
-          "### 仕様",
-          "- コンテキスト長 128K (128,000) → **200K (200,000)**",
-          "- 入力できる形式 text, image（変更なし）",
-          "- 出力できる形式 text（変更なし）",
-        ].join("\n"),
-        "**OpenRouter** <https://openrouter.ai/demo/paid>",
-      ].join("\n\n"),
+        "```diff",
+        "- Demo Old",
+        "-   demo/old",
+        "+ Demo Paid",
+        "+   demo/paid",
+        "```",
+        "OpenRouter で見る: [変更前のモデル](https://openrouter.ai/demo/old) / [変更後のモデル](https://openrouter.ai/demo/paid)",
+        "### 価格",
+        "```diff",
+        "  入力（+200%）",
+        "- $1.00/1M",
+        "+ $3.00/1M",
+        "  出力",
+        "  $15.00/1M（変更なし）",
+        "```",
+        "### 仕様",
+        "```diff",
+        "  コンテキスト長",
+        "- 128K (128,000)",
+        "+ 200K (200,000)",
+        "  入力できる形式",
+        "  text, image（変更なし）",
+        "  出力できる形式",
+        "  text（変更なし）",
+        "```",
+      ].join("\n"),
     );
   });
 
   test("変更前のモデルの情報が無ければ、差分を出せないことと変更後の値を表示する", () => {
     const text = content("demo/removed", null);
-    expect(text).toContain("`demo/removed` から `demo/paid` に変更しました。");
-    expect(text).toContain("差分は表示できません");
+    expect(text).toContain("```diff\n- demo/removed\n+ demo/paid\n```\n");
+    expect(text).toContain("[変更前のモデル](https://openrouter.ai/demo/removed)");
+    expect(text).toContain("価格と仕様の差分は表示できません");
     expect(text).toContain("**入力価格** $3.00/1M\n");
   });
 
   test("同じモデルを選んだときは差分を表示しない", () => {
     const text = content(paid.id, paid);
     expect(text).toContain("変更前と同じ `demo/paid` です。");
-    expect(text).not.toContain("→");
+    expect(text).not.toContain("```diff");
     expect(text).not.toContain("変更なし");
   });
 });

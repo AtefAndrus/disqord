@@ -59,19 +59,24 @@ const PRICE_CHANGE_FORMAT = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 1,
 });
 
+/** 変更前後の値を、`diff` のコードブロックに入れる行にする。 */
+export function formatDiff(label: string, before: string, after: string): string[] {
+  return before === after
+    ? [`  ${label}`, `  ${after}（変更なし）`]
+    : [`  ${label}`, `- ${before}`, `+ ${after}`];
+}
+
 /**
- * 変更前後の価格を「$1.00/1M → **$3.00/1M**（+200%）」形式にフォーマットし、変更後の価格を太字にする
- * 無料や変動を含む組は比率を計算できないため、前後の価格だけを並べる
+ * 変更前後の価格を `diff` の行にし、項目名に「入力（+200%）」のように増減率を添える
+ * 無料や変動を含む組は比率を計算できないため、増減率を付けない
  */
-export function formatPriceChange(previous: string, current: string): string {
+export function formatPriceDiff(label: string, previous: string, current: string): string[] {
   const before = Number.parseFloat(previous);
   const after = Number.parseFloat(current);
-  if (before === after) {
-    // どちらも変動なら、一覧の値が同じでも実際の価格が同じとは限らない
-    return before < 0 ? formatPrice(current) : `${formatPrice(current)}（変更なし）`;
-  }
-  const change = `${formatPrice(previous)} → **${formatPrice(current)}**`;
-  return before > 0 && after > 0
-    ? `${change}（${PRICE_CHANGE_FORMAT.format(after / before - 1)}）`
-    : change;
+  // どちらも変動なら、一覧の値が同じでも実際の価格が同じとは限らない
+  if (before < 0 && after < 0) return [`  ${label}`, `  ${formatPrice(current)}`];
+  if (before === after) return formatDiff(label, formatPrice(previous), formatPrice(current));
+  const rate =
+    before > 0 && after > 0 ? `（${PRICE_CHANGE_FORMAT.format(after / before - 1)}）` : "";
+  return [`  ${label}${rate}`, `- ${formatPrice(previous)}`, `+ ${formatPrice(current)}`];
 }

@@ -110,8 +110,8 @@ describe("プレビュー fixture", () => {
     const text = textsOf(fixture, 0)[0] ?? "";
     const markup = messagesToMarkup(fixture.messages);
 
-    expect(text).toContain("**変更前** Demo Small Model `demo/small-model`");
-    expect(text).toContain("- 入力 $1.00/1M → **$3.00/1M**（+200%）");
+    expect(text).toContain("- Demo Small Model\n-   demo/small-model\n+ Demo Large Model");
+    expect(text).toContain("  入力（+200%）\n- $1.00/1M\n+ $3.00/1M");
     expect(markup).toContain(
       '<discord-link href="https://openrouter.ai/demo/large-model">モデル変更</discord-link>',
     );

@@ -493,11 +493,12 @@ export function buildFixtures(): IFixture[] {
   fixtures.push({
     id: "model-set",
     title: "/model の変更結果",
-    note: "buildModelChangeContainer: 有料同士、無料から有料、変更前の情報なし",
+    note: "buildModelChangeContainer: 有料同士、無料から有料、変更前の情報なし、同じモデル",
     messages: packContainers([
       buildModelChangeContainer(paidDetails, cheapDetails.id, cheapDetails),
       buildModelChangeContainer(paidDetails, details.id, details),
       buildModelChangeContainer(paidDetails, "demo/removed-model", null),
+      buildModelChangeContainer(paidDetails, paidDetails.id, paidDetails),
     ]),
   });
 

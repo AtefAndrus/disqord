@@ -280,7 +280,7 @@ describe("/model", () => {
     expect(c.fetchMember).toHaveBeenCalledWith({ user: "actor-1", force: true, cache: false });
     expect(c.editReply).toHaveBeenCalledTimes(1);
     expect(repliedText(c.editReply)).toContain("## [モデル変更](https://openrouter.ai/model-1)");
-    expect(repliedText(c.editReply)).toContain("変更しました");
+    expect(repliedText(c.editReply)).toContain("+ model-1\n");
     expect(c.followUp).not.toHaveBeenCalled();
     expect(c.deleteReply).not.toHaveBeenCalled();
   });
@@ -304,8 +304,8 @@ describe("/model", () => {
     ]);
     const c = command("new");
     await createCommandHandlers(settings, new ModelService(client)).model(c.interaction);
-    expect(repliedText(c.editReply)).toContain("**変更前** old");
-    expect(repliedText(c.editReply)).toContain("$1.00/1M → **$3.00/1M**（+200%）");
+    expect(repliedText(c.editReply)).toContain("-   old\n");
+    expect(repliedText(c.editReply)).toContain("  入力（+200%）\n- $1.00/1M\n+ $3.00/1M");
     expect(client.listModelsWithPricing).toHaveBeenCalledTimes(1);
   });
 

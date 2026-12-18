@@ -4,10 +4,11 @@ import { EmbedColors } from "../types/embed";
 import { buildSuccessNoticeContainer } from "./chatContainerBuilder";
 import {
   formatContextLength,
+  formatDiff,
   formatModalities,
   formatModalityList,
   formatPrice,
-  formatPriceChange,
+  formatPriceDiff,
 } from "./modelDetailsFormatter";
 
 const OPENROUTER_MODEL_BASE_URL = "https://openrouter.ai/";
@@ -53,33 +54,48 @@ export function buildModelChangeContainer(
       description: `モデルは変更前と同じ \`${details.id}\` です。`,
     });
   }
+  const modelUrl = getOpenRouterModelUrl(details.id);
+  // コードブロックの中ではリンクにならないので、差分の外に置く
+  const links = `OpenRouter で見る: [変更前のモデル](${getOpenRouterModelUrl(previousId)}) / [変更後のモデル](${modelUrl})`;
   if (!previous) {
     return buildModelDetailsContainer(details, {
       title,
-      description: `モデルを \`${previousId}\` から \`${details.id}\` に変更しました。\n変更前のモデルの情報を取得できないため、差分は表示できません。`,
+      description: [
+        diffBlock([`- ${previousId}`, `+ ${details.id}`]),
+        links,
+        "変更前のモデルの情報を取得できないため、価格と仕様の差分は表示できません。",
+      ].join("\n"),
     });
   }
-  const change = (format: (model: ModelDetails) => string): string => {
-    const before = format(previous);
-    const after = format(details);
-    return before === after ? `${after}（変更なし）` : `${before} → **${after}**`;
-  };
-  const modelUrl = getOpenRouterModelUrl(details.id);
+  const diff = (label: string, format: (model: ModelDetails) => string): string[] =>
+    formatDiff(label, format(previous), format(details));
   return buildModelCard([
-    `## [${title}](${modelUrl})`,
     [
-      `**変更前** ${previous.name} \`${previous.id}\``,
-      `**変更後** ${details.name} \`${details.id}\``,
+      `## [${title}](${modelUrl})`,
+      diffBlock([
+        `- ${previous.name}`,
+        `-   ${previous.id}`,
+        `+ ${details.name}`,
+        `+   ${details.id}`,
+      ]),
+      links,
       "### 価格",
-      `- 入力 ${formatPriceChange(previous.pricing.prompt, details.pricing.prompt)}`,
-      `- 出力 ${formatPriceChange(previous.pricing.completion, details.pricing.completion)}`,
+      diffBlock([
+        ...formatPriceDiff("入力", previous.pricing.prompt, details.pricing.prompt),
+        ...formatPriceDiff("出力", previous.pricing.completion, details.pricing.completion),
+      ]),
       "### 仕様",
-      `- コンテキスト長 ${change((model) => formatContextLength(model.contextLength))}`,
-      `- 入力できる形式 ${change((model) => formatModalityList(model.inputModalities))}`,
-      `- 出力できる形式 ${change((model) => formatModalityList(model.outputModalities))}`,
+      diffBlock([
+        ...diff("コンテキスト長", (model) => formatContextLength(model.contextLength)),
+        ...diff("入力できる形式", (model) => formatModalityList(model.inputModalities)),
+        ...diff("出力できる形式", (model) => formatModalityList(model.outputModalities)),
+      ]),
     ].join("\n"),
-    `**OpenRouter** <${modelUrl}>`,
   ]);
+}
+
+function diffBlock(lines: string[]): string {
+  return ["```diff", ...lines, "```"].join("\n");
 }
 
 export function buildModelDetailsContainer(
