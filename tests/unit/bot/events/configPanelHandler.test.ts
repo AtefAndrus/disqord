@@ -50,7 +50,10 @@ function interaction(
     roles: new Map<string, { managed: boolean }>(),
     member: { roles },
     memberPermissions,
-    client: { guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) } },
+    client: {
+      user: { id: "bot" },
+      guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) },
+    },
     fetchMember,
     isAutocomplete: () => false,
     isButton: () => kind === "button",
@@ -535,21 +538,23 @@ describe("config panel interactions", () => {
     type Channel = {
       name: string;
       isThread: () => boolean;
-      permissionsFor: () => { has: () => boolean };
+      permissionsFor: (subject: string) => { has: () => boolean };
     };
-    const channel = (id: string, canView: boolean): Channel => ({
-      name: id,
+    const channel = (id: string, viewers: string[], name = id): Channel => ({
+      name,
       isThread: () => false,
-      permissionsFor: () => ({ has: () => canView }),
+      permissionsFor: (subject) => ({ has: () => viewers.includes(subject) }),
     });
     function withGuild(
       press: ReturnType<typeof interaction>,
       visible: string[],
       hidden: string[] = [],
+      obfuscated: string[] = [],
     ) {
       const cache = new Map<string, Channel>();
-      for (const id of visible) cache.set(id, channel(id, true));
-      for (const id of hidden) cache.set(id, channel(id, false));
+      for (const id of visible) cache.set(id, channel(id, ["bot", "actor"]));
+      for (const id of hidden) cache.set(id, channel(id, ["bot"]));
+      for (const id of obfuscated) cache.set(id, channel(id, [], "___hidden___"));
       press.guild = {
         channels: {
           cache,
@@ -615,6 +620,29 @@ describe("config panel interactions", () => {
         "secret",
         "c",
       ]);
+    });
+    test("a channel the bot cannot view stays when unchecked and can be removed on its own", async () => {
+      await service.changeChannelList("guild", "allowed", { added: ["a", "secret"], removed: [] });
+      const press = withGuild(await edit("allowed", ["a"]), ["a"], [], ["secret"]);
+      await handler(press as unknown as Interaction);
+      expect((await service.getGuildSettings("guild")).allowedChannels).toEqual(["a", "secret"]);
+      const panel = JSON.stringify(press.editReply.mock.calls[0]?.[0]);
+      expect(panel).toContain("<#secret> — Bot が閲覧できないチャンネル");
+      expect(panel).toContain('"label":"ID: secret"');
+      expect(panel).not.toContain("___hidden___");
+      const customId = /cfg:channels:remove:allowed[:\d]*/.exec(panel)?.[0] ?? "";
+      const removal = withGuild(
+        interaction(customId, "string", ["secret"], false, ["admin"]),
+        ["a"],
+        [],
+        ["secret"],
+      );
+      await service.setAdminRoleId("guild", "admin", "owner");
+      await handler(removal as unknown as Interaction);
+      expect((await service.getGuildSettings("guild")).allowedChannels).toEqual(["a"]);
+      expect(JSON.stringify(removal.update.mock.calls[0]?.[0])).not.toContain(
+        "cfg:channels:remove:",
+      );
     });
     test("a deleted channel goes when it is missing from the values", async () => {
       await service.changeChannelList("guild", "auto", { added: ["a", "gone"], removed: [] });

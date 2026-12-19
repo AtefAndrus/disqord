@@ -255,7 +255,8 @@ export function parseConfigCustomId(value: string): ConfigAction | undefined {
 export interface IConfigPanelOptions {
   autoPage?: number;
   allowedPage?: number;
-  channel?: (id: string) => { name: string; parentId: string | null } | undefined;
+  /** `name` is null for a channel the bot cannot view, whose name Discord withholds. */
+  channel?: (id: string) => { name: string | null; parentId: string | null } | undefined;
   guildConnection?: ConnectionStatus;
 }
 
@@ -326,6 +327,7 @@ export function buildConfigPanel(
       const visible = channels.slice(index * 25, (index + 1) * 25);
       const lines = visible.map((id) => {
         const channel = options.channel?.(id);
+        if (channel?.name === null) return `<#${id}> — Bot が閲覧できないチャンネル`;
         const parentId = channel?.parentId;
         const outside =
           list === "auto" &&
@@ -339,6 +341,27 @@ export function buildConfigPanel(
           `### ${label}（${channels.length} 件）\n${lines.join("\n") || (list === "auto" ? "自動応答なし" : "全チャンネルで応答")}\n${list === "allowed" ? "最後の 1 件を削除すると全チャンネルで応答します。" : "メンションがなくても応答します。"}`,
         ),
       );
+      const addRemoveSelect = (ids: string[], placeholder: string): void => {
+        if (ids.length === 0) return;
+        container.addActionRowComponents(
+          new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+            new StringSelectMenuBuilder()
+              .setCustomId(configCustomId({ page, action: "remove", list, ...positions }))
+              .setPlaceholder(placeholder)
+              .addOptions(
+                ids.map((id) => {
+                  const name = options.channel?.(id)?.name;
+                  return {
+                    label: (name ?? `ID: ${id}`).slice(0, 100),
+                    value: id,
+                    // An ID alone does not tell the presser which line of the list it is.
+                    ...(!name && { description: `上の一覧の ${visible.indexOf(id) + 1} 番目` }),
+                  };
+                }),
+              ),
+          ),
+        );
+      };
       if (channels.length < CHANNEL_SELECT_LIMIT) {
         // One select holds the whole list: checking adds a channel, unchecking removes it.
         // A full select (25 preselected) leaves no room to check one more, so from 25 on
@@ -356,6 +379,12 @@ export function buildConfigPanel(
               .setMaxValues(CHANNEL_SELECT_LIMIT),
           ),
         );
+        // Unchecking such a channel above is not enough to remove it: the bot cannot tell
+        // whether the presser sees it, so the handler keeps it unless they are an administrator.
+        addRemoveSelect(
+          visible.filter((id) => options.channel?.(id)?.name === null),
+          `Bot が閲覧できない${label}を削除`,
+        );
         continue;
       }
       container.addActionRowComponents(
@@ -368,21 +397,7 @@ export function buildConfigPanel(
             .setMaxValues(1),
         ),
       );
-      if (visible.length) {
-        container.addActionRowComponents(
-          new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
-            new StringSelectMenuBuilder()
-              .setCustomId(configCustomId({ page, action: "remove", list, ...positions }))
-              .setPlaceholder(`${label}を削除`)
-              .addOptions(
-                visible.map((id) => ({
-                  label: (options.channel?.(id)?.name ?? `ID: ${id}`).slice(0, 100),
-                  value: id,
-                })),
-              ),
-          ),
-        );
-      }
+      addRemoveSelect(visible, `${label}を削除`);
       if (maxPage > 0) {
         container.addActionRowComponents(
           new ActionRowBuilder<ButtonBuilder>().addComponents(

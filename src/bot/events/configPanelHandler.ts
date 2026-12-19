@@ -36,6 +36,8 @@ import { logger } from "../../utils/logger";
  * Whether unchecking this channel can be taken as the presser's choice. The
  * client cannot show a channel the presser is not allowed to see, so it drops
  * out of the submitted values without anyone removing it; such a channel stays.
+ * So does one the bot cannot view, unless the presser is an administrator: Discord
+ * withholds its overwrites, and the panel has a separate select to remove it.
  * A deleted channel has nothing to keep and goes.
  */
 async function removableBy(
@@ -100,9 +102,18 @@ export async function handleConfigPanelInteraction(
     const options: IConfigPanelOptions = {
       channel: (id) => {
         const channel = interaction.guild?.channels.cache.get(id);
-        return channel
-          ? { name: channel.name, parentId: channel.isThread() ? channel.parentId : null }
-          : undefined;
+        if (!channel) return undefined;
+        // Not the CHANNEL_OBFUSCATED flag: a channel object in an interaction is not
+        // obfuscated and carries no overwrites, so caching it clears the flag and
+        // restores the name while the bot still cannot view the channel.
+        const hidden =
+          channel
+            .permissionsFor(interaction.client.user.id)
+            ?.has(PermissionFlagsBits.ViewChannel) === false;
+        return {
+          name: hidden ? null : channel.name,
+          parentId: channel.isThread() ? channel.parentId : null,
+        };
       },
     };
     const settings = await settingsService.getGuildSettings(guildId);
