@@ -376,6 +376,9 @@ export const LONG_NUMBER_COUNT = 1200;
 /** Several numbers per line so that the reply is not 1200 lines tall in the channel. */
 export const LONG_NUMBERS_PER_LINE = 20;
 
+const SETTINGS_REMEDY =
+  "In a linked worktree, `mise run setup` copies the main worktree's data/disqord.db to the same path with the sqlite3 command; it keeps an existing file, so delete that first. Elsewhere, start the bot and choose a model with /model in the guild.";
+
 /**
  * Throws before the bot is started on a database without the guild's settings.
  * The bot would create a missing file itself and answer with DEFAULT_MODEL,
@@ -387,9 +390,7 @@ export async function requireGuildSettings(
   databasePath: string,
 ): Promise<void> {
   if (!existsSync(databasePath)) {
-    throw new Error(
-      `No database at ${databasePath}. In a linked worktree, run \`mise run setup\`, which copies the main worktree's database to data/disqord.db.`,
-    );
+    throw new Error(`No database at ${databasePath}. ${SETTINGS_REMEDY}`);
   }
   const guildId = await guildOf(channelId, request);
   const db = new Database(databasePath, { readonly: true });
@@ -403,9 +404,7 @@ export async function requireGuildSettings(
     db.close();
   }
   if (!found) {
-    throw new Error(
-      `No settings for guild ${guildId} in ${databasePath}. In a linked worktree, delete that database and run \`mise run setup\`, which does not replace an existing one. Elsewhere, choose a model with /model in the guild.`,
-    );
+    throw new Error(`No settings for guild ${guildId} in ${databasePath}. ${SETTINGS_REMEDY}`);
   }
 }
 
