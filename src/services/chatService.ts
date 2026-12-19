@@ -64,8 +64,8 @@ export interface ChatUserInput {
   parts?: ChatMessageContent[];
   /**
    * Reference text sent as its own user message before `text`, so that neither can pass for the
-   * other, and the system instruction on how to use it. X posts in it are not expanded. Like `conversation`, dropped when the guild has history
-   * off; not sent together with it.
+   * other, and the system instruction on how to use it. X posts in it are not expanded.
+   * Like `conversation`, dropped when the guild has history off; not sent together with it.
    */
   background?: { text: string; instruction: string };
   customEmojiNames?: readonly string[];
