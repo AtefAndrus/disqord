@@ -27,7 +27,7 @@ import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import { handleConfigPanelInteraction } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
-import { handleExplainCommand } from "./explainCommand";
+import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
 
 /**
@@ -62,6 +62,7 @@ export function createInteractionCreateHandler(
   inspectInput?: (interaction: InspectInputInteraction) => Promise<void>,
   apiKeyService?: IApiKeyService,
   tracker?: IInFlightTracker,
+  explainConversation?: IExplainConversation,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
@@ -145,6 +146,7 @@ export function createInteractionCreateHandler(
           chatService,
           apiKeyService,
           webSearchEngine,
+          explainConversation,
         );
         tracker?.track(explanation);
         await explanation;

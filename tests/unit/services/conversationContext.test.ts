@@ -740,6 +740,86 @@ test("anchored windows shrink to the compact limits and rebuild after sixty minu
   expect(second?.sessionId).not.toBe(firstSessionId);
 });
 
+test("a detached build reads the conversation as of an old message", async () => {
+  const targetTime = NOW - 3 * 24 * 60 * 60 * 1000;
+  const reader = new FakeReader();
+  reader.listResponses.push({
+    status: "ok",
+    messages: Array.from({ length: 25 }, (_, index) =>
+      message(String(200 + index), new Date(targetTime - 60_000 + index * 1_000).toISOString()),
+    ),
+  });
+  const service = new ConversationWindowService(reader, records(), () => NOW);
+
+  const context = await service.build({
+    ...input(message("500", new Date(targetTime).toISOString())),
+    detached: true,
+  });
+
+  expect(reader.listQueries).toEqual([{ before: "500", limit: 100 }]);
+  expect(context?.messages.map((entry) => entry.id)).toEqual(
+    Array.from({ length: 20 }, (_, index) => String(205 + index)),
+  );
+});
+
+test("a detached build leaves out messages older than the window's age limit", async () => {
+  const targetTime = NOW - 24 * 60 * 60 * 1000;
+  const reader = new FakeReader();
+  reader.listResponses.push({
+    status: "ok",
+    messages: [
+      message("100", new Date(targetTime - WINDOW_SHRUNK_AGE_MS - 1).toISOString()),
+      message("200", new Date(targetTime - WINDOW_SHRUNK_AGE_MS).toISOString()),
+    ],
+  });
+  const context = await new ConversationWindowService(reader, records(), () => NOW).build({
+    ...input(message("500", new Date(targetTime).toISOString())),
+    detached: true,
+  });
+
+  expect(context?.messages.map((entry) => entry.id)).toEqual(["200"]);
+});
+
+test.each(["50", "103"])(
+  "a detached build of message %s leaves the stored window as it was",
+  async (targetId) => {
+    const reader = new FakeReader();
+    reader.listResponses.push({ status: "ok", messages: [message("100")] });
+    const service = new ConversationWindowService(reader, records(), () => NOW);
+    const first = await service.build(input(message("101", new Date(NOW).toISOString())));
+
+    reader.listResponses.push({ status: "ok", messages: [message("40")] });
+    const detached = await service.build({
+      ...input(message(targetId, new Date(NOW).toISOString())),
+      detached: true,
+    });
+    expect(detached?.messages.map((entry) => entry.id)).toEqual(["40"]);
+    expect(reader.listQueries[1]).toEqual({ before: targetId, limit: 100 });
+    expect(reader.fetchQueries).toEqual([]);
+
+    reader.fetchResponses.push({ status: "found", message: message("100") });
+    reader.listResponses.push({ status: "ok", messages: [message("101")] });
+    const next = await service.build(input(message("104", new Date(NOW).toISOString())));
+    expect(next?.sessionId).toBe(first?.sessionId);
+    expect(next?.windowStartMessageId).toBe("100");
+    expect(reader.listQueries[2]).toEqual({ after: "100", limit: 100 });
+  },
+);
+
+test("a detached build stores no window for a channel without one", async () => {
+  const reader = new FakeReader();
+  const service = new ConversationWindowService(reader, records(), () => NOW);
+  reader.listResponses.push({ status: "ok", messages: [message("40")] });
+  await service.build({
+    ...input(message("50", new Date(NOW).toISOString())),
+    detached: true,
+  });
+
+  reader.listResponses.push({ status: "ok", messages: [message("100")] });
+  await service.build(input(message("101", new Date(NOW).toISOString())));
+  expect(reader.listQueries[1]).toEqual({ before: "101", limit: 100 });
+});
+
 test("extends from the same anchor with an after-only query and preserves chronological order", async () => {
   const reader = new FakeReader();
   reader.listResponses.push({ status: "ok", messages: [message("100")] });

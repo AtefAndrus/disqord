@@ -16,6 +16,7 @@ import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createAddReactionTool } from "../../../src/llm/tools/discord/addReaction";
 import { createCreateEventTool } from "../../../src/llm/tools/discord/createEvent";
 import { createProposeCronJobTool } from "../../../src/llm/tools/proposeCronJob";
+import { ReadEarlierMessagesTool } from "../../../src/llm/tools/readEarlierMessages";
 import type { CronToolContext, DiscordToolContext } from "../../../src/llm/tools/registry";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
 import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
@@ -522,6 +523,46 @@ describe("ChatService", () => {
       expect(request.tools?.map((tool) => tool.type)).toEqual(["openrouter:web_search"]);
     },
   );
+
+  test("sends the background as its own message without expanding its X posts or offering tools", async () => {
+    const { chatService, llmClient, tweetService, toolRegistry } = createFixture({
+      historyEnabled: true,
+      twitterExpandEnabled: true,
+    });
+    toolRegistry.register(new ReadEarlierMessagesTool());
+
+    await chatService.generateChatResponse(
+      "guild-123",
+      {
+        text: "対象の本文",
+        background: "前の会話 https://x.com/example/status/20",
+        systemPrompt: "解説の指示",
+        parts: [{ type: "image_url", image_url: { url: "https://cdn.example.invalid/a.png" } }],
+      },
+      "req-background",
+      createUpdater(),
+      {
+        channelId: "channel-1",
+        userId: "user-1",
+        payer: { key: "test-default", source: "default" },
+      },
+    );
+
+    const [request] = llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.filter(({ role }) => role !== "system")).toEqual([
+      { role: "user", content: "前の会話 https://x.com/example/status/20" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "対象の本文" },
+          { type: "image_url", image_url: { url: "https://cdn.example.invalid/a.png" } },
+        ],
+      },
+    ]);
+    expect(request.tools ?? []).toEqual([]);
+    expect(tweetService.extractTweetIds).toHaveBeenCalledTimes(1);
+    expect(tweetService.extractTweetIds).toHaveBeenCalledWith("対象の本文");
+  });
 
   test("collects generation IDs across two tool turns in order without duplicates", async () => {
     const fixture = createFixture({ discordToolsEnabled: true });

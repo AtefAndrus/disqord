@@ -11,13 +11,19 @@ import {
   MessageFlags,
   MessageReferenceType,
   MessageType,
+  PermissionFlagsBits,
+  PermissionsBitField,
   RESTJSONErrorCodes,
   Routes,
 } from "discord.js";
-import { EXPLAIN_SYSTEM_PROMPT } from "../../../../src/bot/commands/explain";
+import {
+  EXPLAIN_BACKGROUND_PROMPT,
+  EXPLAIN_SYSTEM_PROMPT,
+} from "../../../../src/bot/commands/explain";
 import { commandDefinitions } from "../../../../src/bot/commands/index";
 import {
   handleExplainCommand,
+  type IExplainConversation,
   InteractionReplyDestination,
 } from "../../../../src/bot/events/explainCommand";
 import {
@@ -28,7 +34,9 @@ import { updateFinalMessages } from "../../../../src/bot/events/streamingUpdater
 import { AppError } from "../../../../src/errors";
 import { MAX_PDF_BYTES } from "../../../../src/services/attachmentParser";
 import type { IChatService } from "../../../../src/services/chatService";
+import { ConversationWindowService } from "../../../../src/services/conversationWindow";
 import type { ICronService } from "../../../../src/services/cronService";
+import { DiscordMessageReader } from "../../../../src/services/discordMessageReader";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { GuildSettings } from "../../../../src/types";
 import { buildErrorContainer } from "../../../../src/utils/chatContainerBuilder";
@@ -46,6 +54,7 @@ const SOURCE_ROUTE = Routes.channelMessage("channel", "target");
 const REPLY_ROUTE = Routes.channelMessage("channel", "quoted");
 const IMAGE = "https://cdn.discordapp.com/attachments/channel/id/image.png";
 const PDF = "https://cdn.discordapp.com/attachments/channel/id/test.pdf";
+const READ_HISTORY = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ReadMessageHistory;
 const STOP_TEXT = "解説が制限時間に達しました。";
 const REPLY_UNAVAILABLE = "返信先のメッセージは取得できませんでした。";
 const PARTIAL = "受信済みの解説。";
@@ -84,6 +93,7 @@ function finalResult(text = PARTIAL): Generation {
 function fixture(
   message: object = { type: MessageType.Default, content: "API について" },
   settings: Partial<GuildSettings> = {},
+  conversation?: IExplainConversation,
 ) {
   const visible = new Map<string, string>();
   const reply = mock(async (_options: InteractionReplyOptions) => {});
@@ -104,10 +114,12 @@ function fixture(
     visible.delete(page);
   });
   const channelSend = mock();
+  const permissions: Record<string, bigint> = { person: READ_HISTORY, bot: READ_HISTORY };
   const fetchChannel = mock(async (_channelId: string): Promise<unknown> => null);
   const channel = {
     send: channelSend,
     isThread: () => false,
+    permissionsFor: (subject: { id: string }) => new PermissionsBitField(permissions[subject.id]),
     messages: { cache: new Map<string, { content: string }>() },
   };
   const get = mock(async (_route: string, _options?: { signal: AbortSignal }) => message);
@@ -118,8 +130,9 @@ function fixture(
     targetId: "target",
     createdTimestamp: NOW,
     user: { id: "person" },
+    member: { id: "person" },
     channel,
-    client: { rest: { get }, channels: { fetch: fetchChannel } },
+    client: { user: { id: "bot" }, rest: { get }, channels: { fetch: fetchChannel } },
     deferReply,
     reply,
     editReply,
@@ -155,6 +168,7 @@ function fixture(
   return {
     interaction,
     channel,
+    permissions,
     fetchChannel,
     apiKeyService,
     chatService,
@@ -166,6 +180,7 @@ function fixture(
         chatService,
         apiKeyService,
         "perplexity",
+        conversation,
       ),
     dispatch(tracker: IInFlightTracker): Promise<void> {
       const handler = createInteractionCreateHandler(
@@ -178,6 +193,7 @@ function fixture(
         undefined,
         apiKeyService,
         tracker,
+        conversation,
       );
       return handler(
         Object.assign(interaction, {
@@ -806,6 +822,140 @@ describe("解説する", () => {
     expect(remaining).toContain("Stopped");
     expect(remaining).not.toContain("stop_response_request");
     expect(f.channelSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("対象より前の会話", () => {
+  const TARGET_TIME = NOW - 3 * 24 * 60 * 60_000;
+  const TARGET = {
+    ...rawMessage("500", "それは無理そう", TARGET_TIME),
+    type: MessageType.Reply,
+    message_reference: { type: MessageReferenceType.Default, message_id: "quoted" },
+  };
+  const TEXT = "対象メッセージ\nそれは無理そう\n\n返信先\n返信先の本文";
+  const WITHOUT_BACKGROUND = { text: TEXT, parts: [], systemPrompt: EXPLAIN_SYSTEM_PROMPT };
+
+  function rawMessage(id: string, content: string, time: number, bot = false) {
+    return {
+      id,
+      channel_id: "channel",
+      type: MessageType.Default,
+      content,
+      timestamp: new Date(time).toISOString(),
+      author: { id: `user-${id}`, username: `name-${id}`, bot },
+      attachments: [] as object[],
+      components: [],
+      embeds: [],
+    };
+  }
+
+  const LISTED = [
+    rawMessage("100", "古すぎる発言", TARGET_TIME - 31 * 60_000),
+    rawMessage("200", "別の Bot の発言", TARGET_TIME - 3 * 60_000, true),
+    {
+      ...rawMessage("300", "k8s の HPA を\n入れたい", TARGET_TIME - 2 * 60_000),
+      attachments: [
+        { id: "1", filename: "graph.png", url: IMAGE, content_type: "image/png", size: 4 },
+      ],
+    },
+  ];
+
+  function conversationFixture(listed: object[] = LISTED, historyEnabled = true) {
+    const list = mock(async (_route: string, _options?: object): Promise<unknown> => listed);
+    const records = {
+      findByTrigger: () => null,
+      findByPage: () => null,
+      listPages: () => [],
+    } as unknown as ConstructorParameters<typeof ConversationWindowService>[1];
+    const window = new ConversationWindowService(
+      new DiscordMessageReader({ get: list }),
+      records,
+      () => NOW,
+    );
+    const build = spyOn(window, "build");
+    const f = fixture(TARGET, { historyEnabled }, { window });
+    f.get.mockImplementation(async (route) =>
+      route === REPLY_ROUTE ? { content: "返信先の本文" } : TARGET,
+    );
+    return { ...f, list, build };
+  }
+
+  test("is sent as background, apart from the target and the message it replies to", async () => {
+    setSystemTime(NOW);
+    const f = conversationFixture();
+
+    await f.run();
+
+    expect(f.generate.mock.calls[0][1]).toEqual({
+      text: TEXT,
+      parts: [],
+      systemPrompt: `${EXPLAIN_SYSTEM_PROMPT}\n${EXPLAIN_BACKGROUND_PROMPT}`,
+      background:
+        '対象メッセージより前の会話\n{"author":"name-300 (@name-300)","text":"k8s の HPA を\\n入れたい","attachments":["graph.png"]}',
+    });
+    expect(f.list.mock.calls.map(([route]) => route)).toEqual([Routes.channelMessages("channel")]);
+    expect(f.list.mock.calls[0][1]).toMatchObject({ query: { before: "500", limit: 100 } });
+    expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  test("is not read when the server turned the conversation history off", async () => {
+    setSystemTime(NOW);
+    const f = conversationFixture(LISTED, false);
+
+    await f.run();
+
+    expect(f.build).not.toHaveBeenCalled();
+    expect(f.generate.mock.calls[0][1]).toEqual(WITHOUT_BACKGROUND);
+  });
+
+  test.each(["person", "bot"])("is not read when %s lacks the history permission", async (id) => {
+    setSystemTime(NOW);
+    const f = conversationFixture();
+    f.permissions[id] = PermissionFlagsBits.ViewChannel;
+
+    await f.run();
+
+    expect(f.list).not.toHaveBeenCalled();
+    expect(f.generate.mock.calls[0][1]).toEqual(WITHOUT_BACKGROUND);
+    expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  test.each(["nothing before it", "a failed list", "a throwing build"])(
+    "leaves the explanation to the target's own materials with %s",
+    async (cause) => {
+      setSystemTime(NOW);
+      spyOn(console, "warn").mockImplementation(() => {});
+      const f = conversationFixture(cause === "nothing before it" ? [] : LISTED);
+      if (cause === "a failed list") f.list.mockRejectedValueOnce(new Error("ECONNRESET"));
+      if (cause === "a throwing build") f.build.mockRejectedValueOnce(new Error("unexpected"));
+
+      await f.run();
+
+      expect(f.build).toHaveBeenCalledTimes(1);
+      expect(f.generate.mock.calls[0][1]).toEqual(WITHOUT_BACKGROUND);
+      expect(f.visible.get("@original")).toContain(PARTIAL);
+    },
+  );
+
+  test("checks the permissions of a channel missing from the interaction cache", async () => {
+    setSystemTime(NOW);
+    const f = conversationFixture();
+    Object.defineProperty(f.interaction, "channel", { value: null });
+    f.fetchChannel.mockResolvedValueOnce(f.channel);
+
+    await f.run();
+
+    expect(f.fetchChannel).toHaveBeenCalledWith("channel");
+    expect(f.generate.mock.calls[0][1].background).toContain("HPA");
+  });
+
+  test("reaches the explanation through the interaction handler", async () => {
+    setSystemTime(NOW);
+    const f = conversationFixture();
+
+    await f.dispatch(createInFlightTracker());
+
+    expect(f.generate.mock.calls[0][1].background).toContain("HPA");
   });
 });
 

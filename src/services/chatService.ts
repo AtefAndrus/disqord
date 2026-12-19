@@ -62,6 +62,11 @@ export interface ChatUserInput {
   text: string;
   systemPrompt?: string;
   parts?: ChatMessageContent[];
+  /**
+   * Reference text sent as its own user message before `text`, so that neither can pass for the
+   * other. X posts in it are not expanded. Not sent together with `conversation`.
+   */
+  background?: string;
   customEmojiNames?: readonly string[];
   authorLabel?: string;
   conversation?: ConversationWindowContext;
@@ -140,18 +145,21 @@ function requestSystemMessages(input: ChatUserInput): ChatMessage[] {
   return input.systemPrompt ? [{ role: "system", content: input.systemPrompt }] : [];
 }
 
-function buildUserMessage(input: ChatUserInput, tweetParts: ChatMessageContent[]): ChatMessage {
+function buildUserMessages(input: ChatUserInput, tweetParts: ChatMessageContent[]): ChatMessage[] {
+  const background: ChatMessage[] = input.background
+    ? [{ role: "user", content: input.background }]
+    : [];
   const parts = [...(input.parts ?? []), ...tweetParts];
-  if (parts.length === 0) return { role: "user", content: input.text };
+  if (parts.length === 0) return [...background, { role: "user", content: input.text }];
   const text = input.text.length > 0 ? input.text : pickDefaultPrompt(parts);
-  return { role: "user", content: [{ type: "text", text }, ...parts] };
+  return [...background, { role: "user", content: [{ type: "text", text }, ...parts] }];
 }
 
 export function buildChatMessages(
   input: ChatUserInput,
   tweetParts: ChatMessageContent[] = [],
 ): ChatMessage[] {
-  return [...requestSystemMessages(input), buildUserMessage(input, tweetParts)];
+  return [...requestSystemMessages(input), ...buildUserMessages(input, tweetParts)];
 }
 
 function hasFilePart(messages: readonly ChatMessage[]): boolean {
@@ -604,7 +612,7 @@ export class ChatService implements IChatService {
         buildChatRequest(settings.defaultModel, input, tweetParts, [
           ...commonSystemMessages,
           ...volatileSystemMessages,
-          buildUserMessage(input, tweetParts),
+          ...buildUserMessages(input, tweetParts),
         ]);
 
       const requestBase = conversation

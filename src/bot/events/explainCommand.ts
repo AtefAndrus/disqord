@@ -25,7 +25,8 @@ import {
   SUPPORTED_IMAGE_MIME,
 } from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
-import { untilAborted } from "../../services/conversationWindow";
+import { type ConversationWindowService, untilAborted } from "../../services/conversationWindow";
+import type { AuthorizationChannelLike } from "../../services/messageAuthorization";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
 import {
@@ -36,9 +37,15 @@ import {
   toComponentsV2EditPayload,
   toComponentsV2Payload,
 } from "../../utils/chatContainerBuilder";
+import {
+  formatExpression,
+  messageBody,
+  type NormalizedMessage,
+  type RawDiscordMessage,
+} from "../../utils/discordMessageNormalizer";
 import { getColorForModel } from "../../utils/embedBuilder";
 import { logger } from "../../utils/logger";
-import { EXPLAIN_SYSTEM_PROMPT } from "../commands/explain";
+import { EXPLAIN_BACKGROUND_PROMPT, EXPLAIN_SYSTEM_PROMPT } from "../commands/explain";
 import {
   buildFinishReasonNote,
   cleanupBotMessagesOnFatalError,
@@ -51,6 +58,7 @@ import {
 
 const EXPLAIN_DEADLINE_MS = 13 * 60_000;
 const REPLY_LOOKUP_TIMEOUT_MS = 3_000;
+const CHANNEL_LOOKUP_TIMEOUT_MS = 3_000;
 const ORIGINAL_REPLY = "@original";
 const REPLY_UNAVAILABLE_NOTE = "返信先のメッセージは取得できませんでした。";
 
@@ -241,6 +249,7 @@ function collectAttachments(
 }
 
 async function collectMaterials(interaction: MessageContextMenuCommandInteraction): Promise<{
+  target: APIMessage;
   text: string;
   attachments: Map<string, IAttachmentInput>;
   replyUnavailable: boolean;
@@ -308,7 +317,72 @@ async function collectMaterials(interaction: MessageContextMenuCommandInteractio
       });
     }
   }
-  return { text: text.join("\n\n"), attachments, replyUnavailable };
+  return { target, text: text.join("\n\n"), attachments, replyUnavailable };
+}
+
+/** What reading the conversation before the target needs; without it only the target is explained. */
+export interface IExplainConversation {
+  window: Pick<ConversationWindowService, "build">;
+  e2eTesterBotId?: string;
+}
+
+// One JSON object per line, so that a message holding line breaks cannot pass for another speaker's.
+function formatBackground(messages: readonly NormalizedMessage[]): string {
+  const lines = messages.map((message) =>
+    JSON.stringify({
+      author: message.kind === "assistant" ? "この Bot" : message.author,
+      text: messageBody(message),
+      ...(message.attachments.length > 0 && {
+        attachments: message.attachments.map((attachment) =>
+          attachment.expression ? formatExpression(attachment) : attachment.filename,
+        ),
+      }),
+    }),
+  );
+  return ["対象メッセージより前の会話", ...lines].join("\n");
+}
+
+/** The conversation before the target, or undefined when there is none or it cannot be read. */
+async function readBackground(
+  interaction: MessageContextMenuCommandInteraction,
+  guildId: string,
+  target: APIMessage,
+  conversation: IExplainConversation,
+): Promise<string | undefined> {
+  try {
+    const signal = AbortSignal.timeout(CHANNEL_LOOKUP_TIMEOUT_MS);
+    const channel =
+      interaction.channel ??
+      (await untilAborted(interaction.client.channels.fetch(interaction.channelId), signal));
+    if (!channel) return undefined;
+    const authorizationChannel = channel as unknown as AuthorizationChannelLike;
+    const context = await conversation.window.build({
+      // The message being replied to is already in the materials, so the window does not look it up.
+      current: { ...target, message_reference: null } as RawDiscordMessage,
+      guildId,
+      userId: interaction.user.id,
+      botUserId: interaction.client.user.id,
+      botUser: interaction.client.user,
+      channel: authorizationChannel,
+      authorizationMessage: {
+        channel: authorizationChannel,
+        author: interaction.user,
+        member: interaction.member,
+        client: { user: interaction.client.user },
+      },
+      historyEnabled: true,
+      detached: true,
+      e2eTesterBotId: conversation.e2eTesterBotId,
+      nodeEnv: process.env.NODE_ENV,
+    });
+    return context && context.messages.length > 0 ? formatBackground(context.messages) : undefined;
+  } catch (error) {
+    logger.warn("Failed to read the conversation before the explained message", {
+      error,
+      requestId: interaction.id,
+    });
+    return undefined;
+  }
 }
 
 function rejectedAttachmentContainer(
@@ -335,6 +409,7 @@ export async function handleExplainCommand(
   chatService: IChatService,
   apiKeyService: IApiKeyService,
   webSearchEngine: WebSearchEngine,
+  conversation?: IExplainConversation,
 ): Promise<void> {
   const { guildId, channelId, id: requestId } = interaction;
   if (!guildId) return;
@@ -447,6 +522,11 @@ export async function handleExplainCommand(
       return;
     }
 
+    const background =
+      settings.historyEnabled && conversation
+        ? await readBackground(interaction, serverId, material.target, conversation)
+        : undefined;
+
     await destination.edit(
       ORIGINAL_REPLY,
       buildStreamingContainer({
@@ -466,7 +546,16 @@ export async function handleExplainCommand(
     updater = new DiscordStreamingUpdater(destination, modelName, color);
     const result = await chatService.generateChatResponse(
       serverId,
-      { text: material.text, parts: attachmentResult.parts, systemPrompt: EXPLAIN_SYSTEM_PROMPT },
+      // Passed as text rather than as a conversation, which would offer the client tools: with them a
+      // response can take several turns and outlast the deadline.
+      {
+        text: material.text,
+        parts: attachmentResult.parts,
+        systemPrompt: background
+          ? `${EXPLAIN_SYSTEM_PROMPT}\n${EXPLAIN_BACKGROUND_PROMPT}`
+          : EXPLAIN_SYSTEM_PROMPT,
+        ...(background && { background }),
+      },
       requestId,
       updater,
       { channelId, userId: interaction.user.id, payer },
