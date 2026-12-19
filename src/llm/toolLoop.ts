@@ -1085,9 +1085,9 @@ async function dispatchCalls(
  * one, when the context budget is down to the finishing reserve, after a
  * `result_too_large`, and when recovering from a context overflow. If the
  * provider rejects that turn, it is resent once with `tool_choice:"auto"`
- * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. A
- * turn no endpoint can serve is resent once without the reasoning items of
- * the earlier turns. See
+ * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. If no
+ * endpoint can serve a turn whose history holds encrypted reasoning, that
+ * turn is resent once without the reasoning items. See
  * `docs/changes/tool-calling-foundation/design.md` for the full protocol
  * this implements.
  */
@@ -1692,7 +1692,7 @@ async function runTurns(
 
   // Unreachable: every branch above either `return`s or `continue`s, and
   // `continue` only happens on a turn that is not final (whose successor is
-  // at most MAX_TURNS), to enter the one recovery turn, to enter the one
+  // within the bound), to enter the one recovery turn, to enter the one
   // resend of a rejected final turn, or to enter the one resend without
   // reasoning items, and the last three each extend the bound by one. Kept
   // for type-safety.
