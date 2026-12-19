@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.24.0] - 2026-12-19
+
+
+### Added
+
+- 「解説する」に、選んだメッセージより前の会話も渡す ([#297](https://github.com/AtefAndrus/disqord/pull/297))
+
+
+### Fixed
+
+- 設定パネルで、Bot が閲覧できないチャンネルを見分けて外せるようにする ([#299](https://github.com/AtefAndrus/disqord/pull/299))
+
+
 ## [1.23.1] - 2026-12-19
 
 
@@ -510,6 +523,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.24.0]: https://github.com/AtefAndrus/disqord/compare/v1.23.1...v1.24.0
 [1.23.1]: https://github.com/AtefAndrus/disqord/compare/v1.23.0...v1.23.1
 [1.23.0]: https://github.com/AtefAndrus/disqord/compare/v1.22.0...v1.23.0
 [1.22.0]: https://github.com/AtefAndrus/disqord/compare/v1.21.0...v1.22.0
