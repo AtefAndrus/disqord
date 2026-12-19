@@ -528,7 +528,21 @@ describe("ChatService", () => {
     const { chatService, llmClient, tweetService, toolRegistry } = createFixture({
       historyEnabled: true,
       twitterExpandEnabled: true,
+      // Makes the service look up the model, so that only the missing conversation withholds the tool.
+      discordToolsEnabled: true,
     });
+    llmClient.listModelsWithPricing = mock(async () => [
+      {
+        id: "test-model:fixture",
+        name: "Fixture",
+        created: 0,
+        contextLength: 128_000,
+        pricing: { prompt: "0", completion: "0" },
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportedParameters: ["tools"],
+      },
+    ]);
     toolRegistry.register(new ReadEarlierMessagesTool());
 
     await chatService.generateChatResponse(
@@ -562,6 +576,27 @@ describe("ChatService", () => {
     expect(request.tools ?? []).toEqual([]);
     expect(tweetService.extractTweetIds).toHaveBeenCalledTimes(1);
     expect(tweetService.extractTweetIds).toHaveBeenCalledWith("対象の本文");
+  });
+
+  test("drops the background when the guild has history off", async () => {
+    const { chatService, llmClient } = createFixture({ historyEnabled: false });
+
+    await chatService.generateChatResponse(
+      "guild-123",
+      { text: "対象の本文", background: "前の会話" },
+      "req-background-off",
+      createUpdater(),
+      {
+        channelId: "channel-1",
+        userId: "user-1",
+        payer: { key: "test-default", source: "default" },
+      },
+    );
+
+    const [request] = llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.filter(({ role }) => role !== "system")).toEqual([
+      { role: "user", content: "対象の本文" },
+    ]);
   });
 
   test("collects generation IDs across two tool turns in order without duplicates", async () => {

@@ -937,17 +937,22 @@ describe("対象より前の会話", () => {
     },
   );
 
-  test("checks the permissions of a channel missing from the interaction cache", async () => {
-    setSystemTime(NOW);
-    const f = conversationFixture();
-    Object.defineProperty(f.interaction, "channel", { value: null });
-    f.fetchChannel.mockResolvedValueOnce(f.channel);
+  test.each([true, false])(
+    "checks the permissions of a channel missing from the interaction cache (allowed: %p)",
+    async (allowed) => {
+      setSystemTime(NOW);
+      const f = conversationFixture();
+      if (!allowed) f.permissions.person = PermissionFlagsBits.ViewChannel;
+      Object.defineProperty(f.interaction, "channel", { value: null });
+      f.fetchChannel.mockResolvedValueOnce(f.channel);
 
-    await f.run();
+      await f.run();
 
-    expect(f.fetchChannel).toHaveBeenCalledWith("channel");
-    expect(f.generate.mock.calls[0][1].background).toContain("HPA");
-  });
+      expect(f.fetchChannel).toHaveBeenCalledWith("channel");
+      expect(f.list).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect(f.generate.mock.calls[0][1].background !== undefined).toBe(allowed);
+    },
+  );
 
   test("reaches the explanation through the interaction handler", async () => {
     setSystemTime(NOW);

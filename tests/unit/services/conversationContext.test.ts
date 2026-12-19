@@ -780,17 +780,24 @@ test("a detached build leaves out messages older than the window's age limit", a
   expect(context?.messages.map((entry) => entry.id)).toEqual(["200"]);
 });
 
-test.each(["50", "103"])(
-  "a detached build of message %s leaves the stored window as it was",
-  async (targetId) => {
+test.each([
+  ["50", 3 * 24 * 60 * 60 * 1000],
+  ["103", 0],
+])(
+  "a detached build of message %s from %i ms ago leaves the stored window as it was",
+  async (targetId, age) => {
+    const targetTime = NOW - age;
     const reader = new FakeReader();
     reader.listResponses.push({ status: "ok", messages: [message("100")] });
     const service = new ConversationWindowService(reader, records(), () => NOW);
     const first = await service.build(input(message("101", new Date(NOW).toISOString())));
 
-    reader.listResponses.push({ status: "ok", messages: [message("40")] });
+    reader.listResponses.push({
+      status: "ok",
+      messages: [message("40", new Date(targetTime - 1_000).toISOString())],
+    });
     const detached = await service.build({
-      ...input(message(targetId, new Date(NOW).toISOString())),
+      ...input(message(targetId, new Date(targetTime).toISOString())),
       detached: true,
     });
     expect(detached?.messages.map((entry) => entry.id)).toEqual(["40"]);
