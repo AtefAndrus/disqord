@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DiscordAPIError, HTTPError } from "discord.js";
-import { StreamProtocolError, ToolProtocolError } from "../../../src/errors";
+import { ModelNotServedError, StreamProtocolError, ToolProtocolError } from "../../../src/errors";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import { MAX_TOOL_CALL_INDEX, OpenRouterClient } from "../../../src/llm/openrouter";
 import type { IToolLoopParams, IToolLoopUpdater, ToolLoopResult } from "../../../src/llm/toolLoop";
@@ -1004,6 +1004,143 @@ describe("runToolLoop: tool_choice across turns / MAX_TURNS", () => {
     expect(updater.commitCount + updater.abortCount).toBe(MAX_TURNS);
     expect(updater.abortCount).toBe(1);
     expect(updater.commits).toEqual(["tool_calls", "tool_calls", "tool_calls", "tool_calls"]);
+  });
+});
+
+describe("runToolLoop: a turn no endpoint can serve", () => {
+  const reasoning: ResponsesReasoningItem = {
+    type: "reasoning",
+    id: "rs-1",
+    summary: [{ type: "summary_text", text: "添付を開く" }],
+    encrypted_content: "opaque",
+  };
+  const notServed = (...before: StreamYield[]): TurnScript =>
+    async function* () {
+      yield* before;
+      throw new ModelNotServedError("No endpoints found that support file input");
+    };
+  const toolTurn = (n: number, item?: ResponsesReasoningItem): TurnScript =>
+    scripted(
+      ...(item ? [reasoningItem(item)] : []),
+      toolCall({ index: 0, id: `call_${n}`, name: "echo_tool", argumentsDelta: "{}" }),
+      final({ fullText: "", finishReason: "tool_calls" }),
+    );
+  const answer = scripted(
+    content("KIWI"),
+    final({ fullText: "KIWI", finishReason: "stop", provider: "Meta" }),
+  );
+  const run = async (
+    scripts: TurnScript[],
+  ): Promise<{
+    result: ToolLoopResult;
+    requests: ChatCompletionRequest[];
+    updater: RecordedUpdater;
+    handlerCalls: number;
+  }> => {
+    let handlerCalls = 0;
+    const registry = new ToolRegistry();
+    registry.register(
+      makeEchoTool({
+        handler: async () => {
+          handlerCalls++;
+          return { llmResult: "ok" };
+        },
+      }),
+    );
+    const { client, requests } = makeClient(scripts);
+    const updater = new RecordedUpdater();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await runToolLoop(baseParams({ llmClient: client, registry, updater }));
+      return { result, requests, updater, handlerCalls };
+    } finally {
+      warn.mockRestore();
+    }
+  };
+  const reasoningCounts = (requests: ChatCompletionRequest[]): number[] =>
+    requests.map(
+      (request) =>
+        request.messages.filter((message) => message.role === "assistant" && message.reasoningItems)
+          .length,
+    );
+
+  test("is resent once without the reasoning items, and no tool runs again", async () => {
+    const { result, requests, updater, handlerCalls } = await run([
+      toolTurn(1, reasoning),
+      notServed(),
+      answer,
+    ]);
+
+    expectFinal(result);
+    expect(result.text).toBe("KIWI");
+    expect(result.provider).toBe("Meta");
+    expect(result.reasoningText).toContain("添付を開く");
+    expect(handlerCalls).toBe(1);
+    expect(reasoningCounts(requests)).toEqual([0, 1, 0]);
+    expect(requests[2]?.tool_choice).toBe("auto");
+    expect(requests[2]?.messages).toEqual(
+      (requests[1]?.messages ?? []).map((message) => {
+        if (message.role !== "assistant") return message;
+        const { reasoningItems: _reasoningItems, ...rest } = message;
+        return rest;
+      }),
+    );
+    expect(updater.commits).toEqual(["tool_calls", "final"]);
+    expect(updater.abortCount).toBe(1);
+  });
+
+  test("the resend does not use up one of MAX_TURNS", async () => {
+    const { result, requests } = await run([
+      toolTurn(1, reasoning),
+      notServed(),
+      toolTurn(2),
+      toolTurn(3),
+      toolTurn(4),
+      answer,
+    ]);
+
+    expectFinal(result);
+    expect(requests.map((request) => request.tool_choice)).toEqual([
+      "auto",
+      "auto",
+      "auto",
+      "auto",
+      "auto",
+      "none",
+    ]);
+  });
+
+  test("the last of MAX_TURNS is resent too, still as a final turn", async () => {
+    const { result, requests } = await run([
+      toolTurn(1, reasoning),
+      toolTurn(2),
+      toolTurn(3),
+      toolTurn(4),
+      notServed(),
+      answer,
+    ]);
+
+    expectFinal(result);
+    expect(requests.slice(-2).map((request) => request.tool_choice)).toEqual(["none", "none"]);
+    expect(reasoningCounts(requests).slice(-2)).toEqual([1, 0]);
+  });
+
+  test.each([
+    ["the resend is refused too", [toolTurn(1, reasoning), notServed(), notServed()], 3],
+    [
+      "a turn after the resend is refused",
+      [toolTurn(1, reasoning), notServed(), toolTurn(2, reasoning), notServed()],
+      4,
+    ],
+    ["no reasoning item was sent", [toolTurn(1), notServed()], 2],
+    ["the refusal comes after text", [toolTurn(1, reasoning), notServed(content("途中"))], 2],
+  ])("ends with the refusal when %s", async (_name, scripts, requestCount) => {
+    const { result, requests, updater } = await run(scripts);
+
+    expectError(result);
+    expect(result.error).toBeInstanceOf(ModelNotServedError);
+    expect(requests).toHaveLength(requestCount);
+    expect(updater.commitCount + updater.abortCount).toBe(updater.beginCount);
   });
 });
 

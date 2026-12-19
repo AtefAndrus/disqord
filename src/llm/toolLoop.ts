@@ -1,6 +1,7 @@
 import {
   BadRequestError,
   ContextLengthExceededError,
+  ModelNotServedError,
   ToolProtocolError,
   WebSearchFailedError,
 } from "../errors";
@@ -1084,7 +1085,9 @@ async function dispatchCalls(
  * one, when the context budget is down to the finishing reserve, after a
  * `result_too_large`, and when recovering from a context overflow. If the
  * provider rejects that turn, it is resent once with `tool_choice:"auto"`
- * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. See
+ * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. A
+ * turn no endpoint can serve is resent once without the reasoning items of
+ * the earlier turns. See
  * `docs/changes/tool-calling-foundation/design.md` for the full protocol
  * this implements.
  */
@@ -1209,9 +1212,16 @@ async function runTurns(
   // Set once a final turn sent with `tool_choice:"none"` was rejected.
   let noneRejected = false;
 
+  // Set once a turn was resent without the earlier turns' reasoning items.
+  let reasoningDropped = false;
+
   // Neither the recovery turn after a context overflow nor the resend of a
-  // rejected final turn counts toward MAX_TURNS.
-  for (let turn = 1; turn <= MAX_TURNS + (recovering ? 1 : 0) + (noneRejected ? 1 : 0); turn++) {
+  // rejected turn counts toward MAX_TURNS.
+  for (
+    let turn = 1;
+    turn <= MAX_TURNS + (recovering ? 1 : 0) + (noneRejected ? 1 : 0) + (reasoningDropped ? 1 : 0);
+    turn++
+  ) {
     // Covers both "before the first request" and "before the next model
     // request after a turn's tool dispatch" — in both cases `beginTurn()`
     // for the *new* turn has not been called yet, so no updater call is made.
@@ -1220,7 +1230,7 @@ async function runTurns(
     }
 
     const finalTurn =
-      turn >= MAX_TURNS ||
+      turn >= MAX_TURNS + (reasoningDropped ? 1 : 0) ||
       recovering ||
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);
@@ -1369,6 +1379,31 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         noneRejected = true;
+        continue;
+      }
+      // OpenRouter routes a request that carries encrypted reasoning only to
+      // the endpoint that wrote it, and answers 404 when that endpoint does
+      // not take an input a tool has added since (meta/muse-ember-1.1 on
+      // Google takes no PDF, on Meta it does; 2026-12-19). Without the
+      // reasoning every endpoint of the model is open again. It is not left
+      // out from the start because the model loses its earlier reasoning.
+      if (
+        turnResult.error instanceof ModelNotServedError &&
+        !reasoningDropped &&
+        !textReceived &&
+        history.some((message) => message.role === "assistant" && message.reasoningItems)
+      ) {
+        for (const [index, message] of history.entries()) {
+          if (message.role !== "assistant" || !message.reasoningItems) continue;
+          const { reasoningItems: _dropped, ...rest } = message;
+          history[index] = rest;
+        }
+        console.warn("[toolLoop] no endpoint for the turn; resending without reasoning items");
+        await decideAbort(updater, "no endpoint for the turn", requestSignal, updaterCallMs);
+        if (requestSignal?.aborted) {
+          return { status: "cancelled", history, usage: aggregatedUsage };
+        }
+        reasoningDropped = true;
         continue;
       }
       return await abortToErrorOrCancelled(
@@ -1652,8 +1687,9 @@ async function runTurns(
 
   // Unreachable: every branch above either `return`s or `continue`s, and
   // `continue` only happens on a turn that is not final (whose successor is
-  // at most MAX_TURNS), to enter the one recovery turn, or to enter the one
-  // resend of a rejected final turn, and the last two each extend the bound
-  // by one. Kept for type-safety.
+  // at most MAX_TURNS), to enter the one recovery turn, to enter the one
+  // resend of a rejected final turn, or to enter the one resend without
+  // reasoning items, and the last three each extend the bound by one. Kept
+  // for type-safety.
   throw new ToolProtocolError("Tool loop exited without producing a result.");
 }
