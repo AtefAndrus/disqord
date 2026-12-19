@@ -549,7 +549,10 @@ describe("ChatService", () => {
       "guild-123",
       {
         text: "対象の本文",
-        background: "前の会話 https://x.com/example/status/20",
+        background: {
+          text: "前の会話 https://x.com/example/status/20",
+          instruction: "前の会話の使い方",
+        },
         systemPrompt: "解説の指示",
         parts: [{ type: "image_url", image_url: { url: "https://cdn.example.invalid/a.png" } }],
       },
@@ -573,30 +576,32 @@ describe("ChatService", () => {
         ],
       },
     ]);
+    expect(request.messages.slice(0, 2)).toEqual([
+      { role: "system", content: "解説の指示" },
+      { role: "system", content: "前の会話の使い方" },
+    ]);
     expect(request.tools ?? []).toEqual([]);
     expect(tweetService.extractTweetIds).toHaveBeenCalledTimes(1);
     expect(tweetService.extractTweetIds).toHaveBeenCalledWith("対象の本文");
   });
 
-  test("drops the background when the guild has history off", async () => {
+  test("sends the same request with and without a background when the guild has history off", async () => {
+    setSystemTime(new Date("2026-09-22T05:00:00Z"));
     const { chatService, llmClient } = createFixture({ historyEnabled: false });
+    const input = { text: "対象の本文", systemPrompt: "解説の指示" };
+    const background = { text: "前の会話", instruction: "前の会話の使い方" };
 
-    await chatService.generateChatResponse(
-      "guild-123",
-      { text: "対象の本文", background: "前の会話" },
-      "req-background-off",
-      createUpdater(),
-      {
+    for (const sent of [input, { ...input, background }]) {
+      await chatService.generateChatResponse("guild-123", sent, "req-off", createUpdater(), {
         channelId: "channel-1",
         userId: "user-1",
         payer: { key: "test-default", source: "default" },
-      },
-    );
+      });
+    }
 
-    const [request] = llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-    expect(request.messages.filter(({ role }) => role !== "system")).toEqual([
-      { role: "user", content: "対象の本文" },
-    ]);
+    const [without, withBackground] = llmClient.chatStream.mock.calls.map(([request]) => request);
+    expect(without).toBeDefined();
+    expect(withBackground).toEqual(without);
   });
 
   test("collects generation IDs across two tool turns in order without duplicates", async () => {

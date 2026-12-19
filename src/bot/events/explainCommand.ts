@@ -551,10 +551,10 @@ export async function handleExplainCommand(
       {
         text: material.text,
         parts: attachmentResult.parts,
-        systemPrompt: background
-          ? `${EXPLAIN_SYSTEM_PROMPT}\n${EXPLAIN_BACKGROUND_PROMPT}`
-          : EXPLAIN_SYSTEM_PROMPT,
-        ...(background && { background }),
+        systemPrompt: EXPLAIN_SYSTEM_PROMPT,
+        ...(background && {
+          background: { text: background, instruction: EXPLAIN_BACKGROUND_PROMPT },
+        }),
       },
       requestId,
       updater,

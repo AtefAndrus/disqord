@@ -889,9 +889,11 @@ describe("対象より前の会話", () => {
     expect(f.generate.mock.calls[0][1]).toEqual({
       text: TEXT,
       parts: [],
-      systemPrompt: `${EXPLAIN_SYSTEM_PROMPT}\n${EXPLAIN_BACKGROUND_PROMPT}`,
-      background:
-        '対象メッセージより前の会話\n{"author":"name-300 (@name-300)","text":"k8s の HPA を\\n入れたい","attachments":["graph.png"]}',
+      systemPrompt: EXPLAIN_SYSTEM_PROMPT,
+      background: {
+        text: '対象メッセージより前の会話\n{"author":"name-300 (@name-300)","text":"k8s の HPA を\\n入れたい","attachments":["graph.png"]}',
+        instruction: EXPLAIN_BACKGROUND_PROMPT,
+      },
     });
     expect(f.list.mock.calls.map(([route]) => route)).toEqual([Routes.channelMessages("channel")]);
     expect(f.list.mock.calls[0][1]).toMatchObject({ query: { before: "500", limit: 100 } });
@@ -960,7 +962,7 @@ describe("対象より前の会話", () => {
 
     await f.dispatch(createInFlightTracker());
 
-    expect(f.generate.mock.calls[0][1].background).toContain("HPA");
+    expect(f.generate.mock.calls[0][1].background?.text).toContain("HPA");
   });
 });
 

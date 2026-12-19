@@ -50,8 +50,8 @@ summary: "「解説する」で、選んだメッセージより前の会話を�
 ### 変更対象ファイル
 
 - 修正: `src/services/conversationWindow.ts` — `build()` に `detached` を足す。選んだメッセージの投稿時刻を基準に窓を作り、チャンネルの窓の状態を使わず、変えない。
-- 修正: `src/services/chatService.ts` — `ChatUserInput.background` を足し、`text` の前に独立した user メッセージとして送る。会話と同じく、送る直前に読み直した設定で会話履歴がオフなら落とす。X の投稿の展開は `text` だけを見るので、前の会話のリンクは展開しない。
-- 修正: `src/bot/events/explainCommand.ts` — 会話履歴がオンなら窓を作り、`background` と追加の指示文を渡す。
+- 修正: `src/services/chatService.ts` — `ChatUserInput.background`（会話の文章と、その使い方の指示文）を足し、文章を `text` の前に独立した user メッセージとして送る。会話と同じく、送る直前に読み直した設定で会話履歴がオフなら、文章と指示文の両方を落とす。X の投稿の展開は `text` だけを見るので、前の会話のリンクは展開しない。
+- 修正: `src/bot/events/explainCommand.ts` — 会話履歴がオンなら窓を作り、`background` を渡す。
 - 修正: `src/bot/commands/explain.ts` — 前の会話を背景として使わせる指示文を足す。
 - 修正: `src/bot/events/interactionCreate.ts`、`src/index.ts` — 会話の窓を解説へ渡す。
 - 修正: `README.md` — 解説で会話を送ることを記す。

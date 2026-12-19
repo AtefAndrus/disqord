@@ -64,10 +64,10 @@ export interface ChatUserInput {
   parts?: ChatMessageContent[];
   /**
    * Reference text sent as its own user message before `text`, so that neither can pass for the
-   * other. X posts in it are not expanded. Like `conversation`, dropped when the guild has history
+   * other, and the system instruction on how to use it. X posts in it are not expanded. Like `conversation`, dropped when the guild has history
    * off; not sent together with it.
    */
-  background?: string;
+  background?: { text: string; instruction: string };
   customEmojiNames?: readonly string[];
   authorLabel?: string;
   conversation?: ConversationWindowContext;
@@ -143,12 +143,14 @@ function raceWithAbort<T>(
 }
 
 function requestSystemMessages(input: ChatUserInput): ChatMessage[] {
-  return input.systemPrompt ? [{ role: "system", content: input.systemPrompt }] : [];
+  return [input.systemPrompt, input.background?.instruction].flatMap((content) =>
+    content ? [{ role: "system" as const, content }] : [],
+  );
 }
 
 function buildUserMessages(input: ChatUserInput, tweetParts: ChatMessageContent[]): ChatMessage[] {
   const background: ChatMessage[] = input.background
-    ? [{ role: "user", content: input.background }]
+    ? [{ role: "user", content: input.background.text }]
     : [];
   const parts = [...(input.parts ?? []), ...tweetParts];
   if (parts.length === 0) return [...background, { role: "user", content: input.text }];
@@ -486,6 +488,7 @@ export class ChatService implements IChatService {
       );
       if (!settingsResult.ok) return { ...cancelled, generations };
       const settings = settingsResult.value;
+      const shownInput = settings.historyEnabled ? input : { ...input, background: undefined };
       const conversation = settings.historyEnabled ? input.conversation : undefined;
       const replyTarget =
         conversation?.replyTarget ??
@@ -572,7 +575,7 @@ export class ChatService implements IChatService {
           : undefined;
       const tweetParts = expansion?.parts ?? [];
       const commonSystemMessages: ChatMessage[] = [
-        ...requestSystemMessages(input),
+        ...requestSystemMessages(shownInput),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
       ];
       if (!input.systemPrompt) {
@@ -613,10 +616,7 @@ export class ChatService implements IChatService {
         buildChatRequest(settings.defaultModel, input, tweetParts, [
           ...commonSystemMessages,
           ...volatileSystemMessages,
-          ...buildUserMessages(
-            settings.historyEnabled ? input : { ...input, background: undefined },
-            tweetParts,
-          ),
+          ...buildUserMessages(shownInput, tweetParts),
         ]);
 
       const requestBase = conversation
