@@ -169,6 +169,11 @@ export interface BuildConversationWindowInput {
   authorize?: () => Promise<boolean>;
   reauthorize?: (budget: DiscordRestBudget, signal: AbortSignal) => Promise<ConversationAccess>;
   historyEnabled: boolean;
+  /**
+   * Reads the conversation as it stood when `current` was posted, however old it is, and neither
+   * uses nor changes the channel's stored window, which belongs to replies to new messages.
+   */
+  detached?: boolean;
   e2eTesterBotId?: string;
   nodeEnv?: string;
 }
@@ -400,6 +405,7 @@ export class ConversationWindowService {
     this.sweepStaleChannels(now);
     if (!input.historyEnabled) return null;
     const currentTime = messageTime(input.current) || now;
+    const windowNow = input.detached ? currentTime : now;
     const budget = new RestBudget(CONVERSATION_REST_LIMIT);
     const toolBudget = new RestBudget(TOOL_REST_LIMIT);
     const verificationCache: MessageEligibilityCache = new Map();
@@ -439,7 +445,7 @@ export class ConversationWindowService {
         (async () => {
           if (!(await authorize())) return null;
           if (controller.signal.aborted) return null;
-          const state = this.states.get(input.current.channel_id);
+          const state = input.detached ? undefined : this.states.get(input.current.channel_id);
           const needsRebuild =
             state === undefined || now - state.lastUsedAt > WINDOW_REBUILD_AFTER_MS;
           const stateIsAhead =
@@ -464,13 +470,14 @@ export class ConversationWindowService {
               ? this.rebuild(
                   input,
                   currentTime,
-                  now,
+                  windowNow,
                   budget,
                   verificationCache,
                   externalDeletions,
                   controller.signal,
                   fetchedMessages,
                   generation,
+                  !input.detached,
                 )
               : this.extend(
                   input,
