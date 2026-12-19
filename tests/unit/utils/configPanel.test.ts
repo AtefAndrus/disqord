@@ -219,8 +219,21 @@ describe("config pages", () => {
     );
     expect(json).toContain("<#outside> — 許可チャンネル外のため応答しない");
     expect(json).not.toContain("<#thread> —");
+    expect(json).not.toContain("cfg:channels:remove:");
     expect(JSON.stringify(buildConfigPanel("admin", settings).components[0].toJSON())).toContain(
       "の持ち主だけが変更できる",
     );
+  });
+  test("a long list names no channel the bot cannot view and says which line it is", () => {
+    const ids = Array.from({ length: 27 }, (_, i) => `c${i}`);
+    const json = JSON.stringify(
+      buildConfigPanel("channels", createMockGuildSettings({ allowedChannels: ids }), {
+        allowedPage: 1,
+        channel: (id) => ({ name: id === "c26" ? null : `name-${id}`, parentId: null }),
+      }).components[0].toJSON(),
+    );
+    expect(json).toContain('{"label":"name-c25","value":"c25"}');
+    expect(json).toContain('{"label":"ID: c26","value":"c26","description":"上の一覧の 2 番目"}');
+    expect(json).toContain("<#c26> — Bot が閲覧できないチャンネル");
   });
 });
