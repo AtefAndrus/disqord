@@ -212,6 +212,7 @@ async function bootstrap(): Promise<void> {
     ),
     apiKeyService,
     tracker,
+    { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(

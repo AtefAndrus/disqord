@@ -16,6 +16,7 @@ import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createAddReactionTool } from "../../../src/llm/tools/discord/addReaction";
 import { createCreateEventTool } from "../../../src/llm/tools/discord/createEvent";
 import { createProposeCronJobTool } from "../../../src/llm/tools/proposeCronJob";
+import { ReadEarlierMessagesTool } from "../../../src/llm/tools/readEarlierMessages";
 import type { CronToolContext, DiscordToolContext } from "../../../src/llm/tools/registry";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
 import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
@@ -522,6 +523,86 @@ describe("ChatService", () => {
       expect(request.tools?.map((tool) => tool.type)).toEqual(["openrouter:web_search"]);
     },
   );
+
+  test("sends the background as its own message without expanding its X posts or offering tools", async () => {
+    const { chatService, llmClient, tweetService, toolRegistry } = createFixture({
+      historyEnabled: true,
+      twitterExpandEnabled: true,
+      // Makes the service look up the model, so that only the missing conversation withholds the tool.
+      discordToolsEnabled: true,
+    });
+    llmClient.listModelsWithPricing = mock(async () => [
+      {
+        id: "test-model:fixture",
+        name: "Fixture",
+        created: 0,
+        contextLength: 128_000,
+        pricing: { prompt: "0", completion: "0" },
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportedParameters: ["tools"],
+      },
+    ]);
+    toolRegistry.register(new ReadEarlierMessagesTool());
+
+    await chatService.generateChatResponse(
+      "guild-123",
+      {
+        text: "対象の本文",
+        background: {
+          text: "前の会話 https://x.com/example/status/20",
+          instruction: "前の会話の使い方",
+        },
+        systemPrompt: "解説の指示",
+        parts: [{ type: "image_url", image_url: { url: "https://cdn.example.invalid/a.png" } }],
+      },
+      "req-background",
+      createUpdater(),
+      {
+        channelId: "channel-1",
+        userId: "user-1",
+        payer: { key: "test-default", source: "default" },
+      },
+    );
+
+    const [request] = llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.filter(({ role }) => role !== "system")).toEqual([
+      { role: "user", content: "前の会話 https://x.com/example/status/20" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "対象の本文" },
+          { type: "image_url", image_url: { url: "https://cdn.example.invalid/a.png" } },
+        ],
+      },
+    ]);
+    expect(request.messages.slice(0, 2)).toEqual([
+      { role: "system", content: "解説の指示" },
+      { role: "system", content: "前の会話の使い方" },
+    ]);
+    expect(request.tools ?? []).toEqual([]);
+    expect(tweetService.extractTweetIds).toHaveBeenCalledTimes(1);
+    expect(tweetService.extractTweetIds).toHaveBeenCalledWith("対象の本文");
+  });
+
+  test("sends the same request with and without a background when the guild has history off", async () => {
+    setSystemTime(new Date("2026-09-22T05:00:00Z"));
+    const { chatService, llmClient } = createFixture({ historyEnabled: false });
+    const input = { text: "対象の本文", systemPrompt: "解説の指示" };
+    const background = { text: "前の会話", instruction: "前の会話の使い方" };
+
+    for (const sent of [input, { ...input, background }]) {
+      await chatService.generateChatResponse("guild-123", sent, "req-off", createUpdater(), {
+        channelId: "channel-1",
+        userId: "user-1",
+        payer: { key: "test-default", source: "default" },
+      });
+    }
+
+    const [without, withBackground] = llmClient.chatStream.mock.calls.map(([request]) => request);
+    expect(without).toBeDefined();
+    expect(withBackground).toEqual(without);
+  });
 
   test("collects generation IDs across two tool turns in order without duplicates", async () => {
     const fixture = createFixture({ discordToolsEnabled: true });
