@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { existsSync, statSync } from "node:fs";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
@@ -13,6 +14,7 @@ import {
   cleanupCron,
   cronPreconditions,
   cronSearchPreconditions,
+  guildOf,
   isProposalCard,
   type ScenarioEnv,
   verifyCron,
@@ -373,6 +375,38 @@ const DISCORD_EVENT_END = new Date(DISCORD_EVENT_BASE + 3_600_000).toISOString()
 export const LONG_NUMBER_COUNT = 1200;
 /** Several numbers per line so that the reply is not 1200 lines tall in the channel. */
 export const LONG_NUMBERS_PER_LINE = 20;
+
+const SETTINGS_REMEDY =
+  "In a linked worktree, `mise run setup` copies the main worktree's data/disqord.db to the same path with the sqlite3 command; it keeps an existing file, so delete that first. Elsewhere, start the bot and choose a model with /model in the guild.";
+
+/**
+ * Throws before the bot is started on a database without the guild's settings.
+ * The bot would create a missing file itself and answer with DEFAULT_MODEL,
+ * which fails every scenario for a reason that does not point at the database.
+ */
+export async function requireGuildSettings(
+  channelId: string,
+  request: (path: string, init?: RequestInit) => Promise<Response>,
+  databasePath: string,
+): Promise<void> {
+  if (!existsSync(databasePath)) {
+    throw new Error(`No database at ${databasePath}. ${SETTINGS_REMEDY}`);
+  }
+  const guildId = await guildOf(channelId, request);
+  const db = new Database(databasePath, { readonly: true });
+  let found: boolean;
+  try {
+    // The sqlite3 command run on a missing path leaves a zero-byte file, which has no tables to query.
+    found =
+      statSync(databasePath).size > 0 &&
+      db.query("SELECT 1 FROM guild_settings WHERE guild_id=?").get(guildId) !== null;
+  } finally {
+    db.close();
+  }
+  if (!found) {
+    throw new Error(`No settings for guild ${guildId} in ${databasePath}. ${SETTINGS_REMEDY}`);
+  }
+}
 
 /** Read the settings the running bot reads; never silently skip a disabled path. */
 export async function inputPreconditions(

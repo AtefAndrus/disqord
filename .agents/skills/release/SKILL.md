@@ -13,10 +13,10 @@ When it cannot be read, follow this file alone, including the preparation at the
 
 ## Pre-flight Checks
 
-1. Confirm the working tree is clean: `git status`
+1. Confirm the working tree is clean (`git status`) and that `HEAD` is the fetched `origin/main`: after `git fetch origin`, `git rev-parse HEAD origin/main` prints the same commit twice. If not, stop and bring the checkout to `origin/main` first.
 2. Confirm lint passes: `bun run lint`
 3. Confirm typecheck and the test suite pass: `bun run test`
-4. Run the default end-to-end scenarios once against the real bot: `bun run e2e`. Skip them when the bot's behaviour has not changed since the previous release, that is, when `git diff "$(git describe --tags --abbrev=0)" HEAD -- src package.json bun.lock mise.toml` prints nothing or only changes to comments, types, development dependencies, or tools other than bun; when that is not clear from the diff, run them. `Dockerfile` is not in the list because the run starts the bot with the local bun, so it cannot show the effect of an image change. When they are skipped, say so and why in the final report. A failure caused by the model or the network (a 429 from a free model, for example) is not a release blocker by itself; rerun, and report what failed.
+4. Run the default end-to-end scenarios once against the real bot: `bun run e2e` (in a linked worktree, after `mise run setup`). Skip them when the bot's behaviour has not changed since the previous release, that is, when `git diff "$(git describe --tags --abbrev=0)" HEAD -- src package.json bun.lock mise.toml` prints nothing or only changes to comments, types, development dependencies, or tools other than bun; when that is not clear from the diff, run them. `Dockerfile` is not in the list because the run starts the bot with the local bun, so it cannot show the effect of an image change. When they are skipped, say so and why in the final report. A failure caused by the model or the network (a 429 from a free model, for example) is not a release blocker by itself; rerun, and report what failed.
 5. List the open manual checks of implemented-but-unreleased work, which lives in `status: in-progress` designs: `grep -l '^status: in-progress' docs/changes/*/design.md | xargs -r grep -n -- '- \[ \] 手動確認'`. A `planned` or `investigating` design's manual checks belong to work that is not in this release. If any exist, stop and ask the user to do them (each task says how; `bun run e2e stop` covers the stop button). Tick the task and move the design to `status: implemented` once its other tasks are done. Do not release past an open manual check unless the user says to.
 
 ## Step 1: Update package.json
@@ -71,8 +71,8 @@ bun run lint:md
 
 ## Step 5: Commit and Tag
 
-リリースコミットは main 上で作る（この手順に限り意図的）。
-pre-commit のブランチガードが main への直コミットを止めるので `LEFTHOOK=0` で明示的にバイパスする。
+リリースコミットは `origin/main` の先頭に直接積む（この手順に限り意図的）。main の checkout でも、detached の worktree でもよい。
+main の checkout では pre-commit のブランチガードが直コミットを止めるので `LEFTHOOK=0` で明示的にバイパスする。
 対象は `package.json` / `CHANGELOG.md` / `docs/progress.md`、`docs/changes/` 配下の削除、Step 3 のスクリプトがリンクを書き換えた Markdown に限定する。
 pre-flight で作業ツリーがクリーンなことを確かめているので、`git add -u` で追跡済みファイルの変更と削除をまとめて入れれば、この範囲に収まる。コミット前に `git status` で想定外のファイルが無いことを確かめる。
 lint / typecheck / test は pre-flight で完了しているため、リリースコミットでは再実行しない。
@@ -81,7 +81,7 @@ lint / typecheck / test は pre-flight で完了しているため、リリー�
 git add -u
 LEFTHOOK=0 git commit -m "[release] bump version to v<version>"
 git tag v<version>
-git push && git push --tags
+git push --atomic origin HEAD:refs/heads/main refs/tags/v<version>
 ```
 
 ## Step 6: Create GitHub Release

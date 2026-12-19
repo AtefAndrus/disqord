@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { botContextMarker } from "../../../scripts/e2e/input";
 import {
   type DiscordMessage,
   inputPreconditions,
+  requireGuildSettings,
   SCENARIOS,
   type Scenario,
   type ScenarioPost,
@@ -162,6 +163,40 @@ describe("actual Bot reply fixtures", () => {
       "pdf",
     ]);
   });
+});
+
+test("a run is refused without a database, which is not created, or without the guild's settings", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "disqord-e2e-settings-"));
+  const databasePath = join(dir, "bot.db");
+  const request = mock(async (): Promise<Response> => Response.json({ guild_id: "guild" }));
+  try {
+    await expect(requireGuildSettings("channel", request, databasePath)).rejects.toThrow(
+      "mise run setup",
+    );
+    expect(existsSync(databasePath)).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+
+    writeFileSync(databasePath, "");
+    await expect(requireGuildSettings("channel", request, databasePath)).rejects.toThrow(
+      "No settings for guild guild",
+    );
+
+    const db = new Database(databasePath);
+    try {
+      db.run("PRAGMA synchronous = OFF");
+      applyMigrations(db);
+      db.run("INSERT INTO guild_settings (guild_id, default_model) VALUES ('other', 'm')");
+      await expect(requireGuildSettings("channel", request, databasePath)).rejects.toThrow(
+        "No settings for guild guild",
+      );
+      db.run("INSERT INTO guild_settings (guild_id, default_model) VALUES ('guild', 'm')");
+      await requireGuildSettings("channel", request, databasePath);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });
 
 test("input preconditions identify disabled history, tweet expansion, and reply footer without changing settings", async () => {
