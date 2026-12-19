@@ -1014,6 +1014,12 @@ describe("runToolLoop: a turn no endpoint can serve", () => {
     summary: [{ type: "summary_text", text: "添付を開く" }],
     encrypted_content: "opaque",
   };
+  const readableReasoning: ResponsesReasoningItem = {
+    type: "reasoning",
+    id: "rs-2",
+    summary: [],
+    content: [{ type: "reasoning_text", text: "添付を開く" }],
+  };
   const notServed = (...before: StreamYield[]): TurnScript =>
     async function* () {
       yield* before;
@@ -1067,6 +1073,7 @@ describe("runToolLoop: a turn no endpoint can serve", () => {
   test("is resent once without the reasoning items, and no tool runs again", async () => {
     const { result, requests, updater, handlerCalls } = await run([
       toolTurn(1, reasoning),
+      toolTurn(2, reasoning),
       notServed(),
       answer,
     ]);
@@ -1075,17 +1082,23 @@ describe("runToolLoop: a turn no endpoint can serve", () => {
     expect(result.text).toBe("KIWI");
     expect(result.provider).toBe("Meta");
     expect(result.reasoningText).toContain("添付を開く");
-    expect(handlerCalls).toBe(1);
-    expect(reasoningCounts(requests)).toEqual([0, 1, 0]);
-    expect(requests[2]?.tool_choice).toBe("auto");
-    expect(requests[2]?.messages).toEqual(
-      (requests[1]?.messages ?? []).map((message) => {
-        if (message.role !== "assistant") return message;
-        const { reasoningItems: _reasoningItems, ...rest } = message;
-        return rest;
-      }),
-    );
-    expect(updater.commits).toEqual(["tool_calls", "final"]);
+    expect(handlerCalls).toBe(2);
+    expect(reasoningCounts(requests)).toEqual([0, 1, 2, 0]);
+    expect(requests[3]?.tool_choice).toBe("auto");
+    const turn = (id: string): ChatMessage[] => [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id, type: "function", function: { name: "echo_tool", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: id, content: "ok" },
+    ];
+    expect(requests[3]?.messages).toEqual([
+      { role: "user", content: "hi" },
+      ...turn("call_1"),
+      ...turn("call_2"),
+    ]);
+    expect(updater.commits).toEqual(["tool_calls", "tool_calls", "final"]);
     expect(updater.abortCount).toBe(1);
   });
 
@@ -1133,6 +1146,7 @@ describe("runToolLoop: a turn no endpoint can serve", () => {
       4,
     ],
     ["no reasoning item was sent", [toolTurn(1), notServed()], 2],
+    ["the reasoning sent is not encrypted", [toolTurn(1, readableReasoning), notServed()], 2],
     ["the refusal comes after text", [toolTurn(1, reasoning), notServed(content("途中"))], 2],
   ])("ends with the refusal when %s", async (_name, scripts, requestCount) => {
     const { result, requests, updater } = await run(scripts);

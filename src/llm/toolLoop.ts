@@ -1215,8 +1215,9 @@ async function runTurns(
   // Set once a turn was resent without the earlier turns' reasoning items.
   let reasoningDropped = false;
 
-  // Neither the recovery turn after a context overflow nor the resend of a
-  // rejected turn counts toward MAX_TURNS.
+  // None of the recovery turn after a context overflow, the resend of a
+  // rejected final turn, and the resend without reasoning items counts
+  // toward MAX_TURNS.
   for (
     let turn = 1;
     turn <= MAX_TURNS + (recovering ? 1 : 0) + (noneRejected ? 1 : 0) + (reasoningDropped ? 1 : 0);
@@ -1391,7 +1392,11 @@ async function runTurns(
         turnResult.error instanceof ModelNotServedError &&
         !reasoningDropped &&
         !textReceived &&
-        history.some((message) => message.role === "assistant" && message.reasoningItems)
+        history.some(
+          (message) =>
+            message.role === "assistant" &&
+            message.reasoningItems?.some((item) => typeof item.encrypted_content === "string"),
+        )
       ) {
         for (const [index, message] of history.entries()) {
           if (message.role !== "assistant" || !message.reasoningItems) continue;
