@@ -39,7 +39,7 @@ export function isProposalCard(message: { components?: unknown[] }): boolean {
   return customIds(message.components).some((id) => APPROVE_ID.test(id));
 }
 
-async function guildOf(channelId: string, request: Request): Promise<string> {
+export async function guildOf(channelId: string, request: Request): Promise<string> {
   const response = await request(`/channels/${channelId}`);
   if (!response.ok) throw new Error(`cannot read the channel: HTTP ${response.status}`);
   const guildId = ((await response.json()) as { guild_id?: string }).guild_id;

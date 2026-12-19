@@ -52,6 +52,7 @@ import {
   type DiscordMessage,
   modelOf,
   type Reply,
+  requireGuildSettings,
   SCENARIOS,
   type Scenario,
   type ScenarioPost,
@@ -330,6 +331,15 @@ async function main(): Promise<number> {
     return 1;
   }
   requireEnv();
+  // A bot that is already running may use another database, so --no-spawn skips this.
+  if (spawn && channelId) {
+    const deadline = Date.now() + REPLY_TIMEOUT_MS;
+    await requireGuildSettings(
+      channelId,
+      (path, init) => discord(path, deadline, init),
+      config.databasePath,
+    );
+  }
 
   const usageBefore = await readKeyUsage(config.openRouterApiKey).catch((error: unknown) => {
     console.log(
