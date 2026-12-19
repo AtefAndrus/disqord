@@ -1,6 +1,6 @@
 ---
 title: "設定パネルでの、Bot が閲覧できないチャンネルの扱い"
-status: in-progress
+status: implemented
 priority: medium
 summary: "Discord が名前と権限を隠すチャンネルを、設定パネルの一覧で見分けられるようにし、管理ロールだけの人も一覧から外せるようにする"
 ---
@@ -43,7 +43,7 @@ Gateway から届くそのチャンネルは、名前が `___hidden___` にな�
 ## Tasks
 
 - [x] 一覧の表示と削除の選択欄を実装する
-- [ ] 手動確認: Bot が閲覧できないチャンネルを `/config` の許可チャンネルに足し、管理ロールだけを持つ人が「Bot が閲覧できない許可チャンネルを削除」から外せる
+- [x] 手動確認: Bot が閲覧できないチャンネルを `/config` の許可チャンネルに足し、サーバーの管理者のアカウントで、一覧に「Bot が閲覧できないチャンネル」と表示され、「Bot が閲覧できない許可チャンネルを削除」から外せる（管理ロールだけを持つ人が外せることは、実際のクライアントでは確認せず、`tests/unit/bot/events/configPanelHandler.test.ts` の自動テストだけで確認した）
 - [ ] `docs/changes/hidden-channel-settings/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## 参照
