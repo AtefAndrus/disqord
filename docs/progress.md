@@ -19,6 +19,7 @@
 | [数式を画像で表示する](changes/math-rendering/design.md) | 中 | investigating | 返答の別行立ての数式を PNG にして本文の該当位置に差し込み、文中の数式はコードの表記にする |
 | [サーバー内のメッセージ検索ツール](changes/message-search-tool/design.md) | 中 | investigating | Discord の Search Guild Messages をクライアントツールにし、会話の窓より前やほかのチャンネルの発言を、依頼した人が読める範囲で探せるようにする |
 | [返答への不満の記録と本番の監査](changes/quality-feedback/design.md) | 中 | investigating | 利用者が返答への不満を伝える手段と、運営者が返答とその前後の会話を DisQord 自身で監査する手段を、扱う発言の範囲と保存の有無を決めてから作る |
+| [推論を折りたたみで表示する](changes/reasoning-collapsible/design.md) | 中 | planned | 返答の推論を、黒塗りの文字の代わりに Discord の折りたたみコンポーネント（Collapsible）で表示する |
 | [設定階層化 + LLMパラメータ + カスタムプロンプト](changes/settings-hierarchy/design.md) | 中 | investigating | guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト |
 | [会話の分岐 (fork)](changes/fork/design.md) | 低 | investigating | 指定した発言からスレッドを作り、そのスレッドの会話が親チャンネルの発言以前まで遡って読めるようにする |
 | [サーバーツール付きの返答の LLM 入力を見る](changes/llm-input-server-tools/design.md) | 低 | investigating | Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない。見られるようにする方法を決める |
