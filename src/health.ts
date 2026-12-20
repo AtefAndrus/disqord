@@ -1,4 +1,4 @@
-import { type Client, Events, Status } from "discord.js";
+import { type Client, Events } from "discord.js";
 import packageJson from "../package.json";
 import { createAdminHandlers } from "./http/adminEndpoints";
 import type { LogFileWriter } from "./utils/logFile";
@@ -22,23 +22,44 @@ export interface HealthStatus {
   now: string;
 }
 
+/**
+ * Follows each shard's Gateway connection from its events, because neither
+ * `isReady()` nor a shard's `status` tells: the manager's status never leaves
+ * Ready after the first ready, and a guild-wait timer started by a shard's last
+ * READY sets the shard's status back to Ready after the connection has closed,
+ * whether discord.js reconnects it or gives it up. The timer sends no packet, so
+ * a shard counts as connected again only on a READY or RESUMED dispatch.
+ * Call it before `login()`, or events of the first connection are missed.
+ */
+export function trackGatewayConnection(client: Client): () => boolean {
+  const connected = new Map<number, boolean>();
+  client.on(Events.Raw, (packet: { t?: string | null }, shardId: number) => {
+    if (packet.t === "READY" || packet.t === "RESUMED") connected.set(shardId, true);
+  });
+  const lose = (shardId: number): void => {
+    connected.set(shardId, false);
+  };
+  client.on(Events.ShardReconnecting, lose);
+  client.on(Events.ShardDisconnect, (_event, shardId) => lose(shardId));
+  return () =>
+    client.isReady() &&
+    client.ws.shards.size > 0 &&
+    client.ws.shards.every((shard) => connected.get(shard.id) === true);
+}
+
 export interface HttpServerOptions {
   oauthCallback?: (request: Request) => Promise<Response>;
   client: Client;
+  /** From `trackGatewayConnection`, called before `login()`. */
+  isGatewayConnected: () => boolean;
   port: number;
   adminApiSecret?: string;
   logFileWriter?: LogFileWriter;
 }
 
 export function startHttpServer(options: HttpServerOptions): ReturnType<typeof Bun.serve> {
-  const { client, port, adminApiSecret, logFileWriter } = options;
+  const { client, port, adminApiSecret, logFileWriter, isGatewayConnected } = options;
   const startTime = Date.now();
-  // discord.js never reconnects a shard closed with an unrecoverable code, yet a
-  // guild-wait timer started by its last READY can still set its status back to Ready.
-  const disconnectedShards = new Set<number>();
-  client.on(Events.ShardDisconnect, (_event, shardId) => {
-    disconnectedShards.add(shardId);
-  });
 
   const adminHandlers = createAdminHandlers({ adminApiSecret, logFileWriter });
   const routes: Bun.Serve.Routes<unknown, string> = {
@@ -61,12 +82,7 @@ export function startHttpServer(options: HttpServerOptions): ReturnType<typeof B
       const url = new URL(req.url);
 
       if (url.pathname === "/health") {
-        // `isReady()` reads the manager's status, which stays Ready after the first
-        // ready while a shard reconnects or is disconnected for good.
-        const isConnected =
-          client.isReady() &&
-          disconnectedShards.size === 0 &&
-          client.ws.shards.every((shard) => shard.status === Status.Ready);
+        const isConnected = isGatewayConnected();
         const ping = client.ws.ping;
 
         const healthStatus: HealthStatus = {
@@ -99,5 +115,5 @@ export function startHttpServer(options: HttpServerOptions): ReturnType<typeof B
  * @deprecated Use startHttpServer instead
  */
 export function startHealthServer(client: Client, port: number): ReturnType<typeof Bun.serve> {
-  return startHttpServer({ client, port });
+  return startHttpServer({ client, port, isGatewayConnected: trackGatewayConnection(client) });
 }

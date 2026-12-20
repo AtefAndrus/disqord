@@ -94,9 +94,8 @@ Gateway の接続が切れた場合、Discord が取りこぼしたイベント�
 
 プロセスは一定の間隔（案: 30 秒）で、Gateway に接続できていると判定できたときだけ、現在時刻を `bot_state` に書く。
 終了処理の始まり（`shuttingDown` を立てたとき）にも、同じ判定を満たすときだけ書く。
-判定は [gateway-health-check](../gateway-health-check/design.md) の規則と同じにし、すべての shard の `status` が `Status.Ready` で、heartbeat の ACK（shard の `lastPingTimestamp`）が古すぎないことを条件にする。
-`client.isReady()` は使わない。
-`isReady()` が見る `WebSocketManager` の `status` は、最初に `Ready` になった後に戻らない（`WebSocketManager.js` で `status` に代入するのは初期化と `triggerClientReady` だけである）ので、切断の間も true のままである。
+判定は [gateway-health-check](../gateway-health-check/design.md) の規則と同じにし、`/health` と同じ `trackGatewayConnection`（`src/health.ts`）がすべての shard をつながっているとし、heartbeat の ACK（shard の `lastPingTimestamp`）が古すぎないことを条件にする。
+`client.isReady()` と shard の `status` は、切断の間も Ready のままのことがあるので使わない（理由は gateway-health-check の「現在の動作」）。
 判定を満たさない間に書かないのは、切断や無応答で取りこぼしている間の時刻で、取りこぼし始めた時刻を上書きしないためである。
 無応答を検出して再起動するときも、終了処理は判定を満たさないので書かず、無応答になる前の時刻が残る。
 

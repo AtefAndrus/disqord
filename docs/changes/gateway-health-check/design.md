@@ -48,17 +48,23 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 
 ### 現在の動作
 
-`src/health.ts` の `startHttpServer` は、`/health` で `client.isReady()` が true で、かつ `client.ws.shards` のすべての shard の `status` が `Status.Ready` なら 200、そうでなければ 503 を返す。
-`isReady()` だけでは足りない理由は次のとおりである。
+`src/health.ts` の `startHttpServer` は、`/health` で `trackGatewayConnection`（`src/index.ts` が `login()` の前に呼ぶ）の判定を読み、つながっていれば 200、そうでなければ 503 を返す。
+`trackGatewayConnection` は shard ごとの接続を discord.js のイベントから持つ。
+Gateway から `READY` か `RESUMED` の dispatch が届いた（`Events.Raw`）shard をつながっているとし、`Events.ShardReconnecting` か `Events.ShardDisconnect` を受けた shard を切れているとする。
+`client.isReady()` が true で、`client.ws.shards` のすべての shard がつながっていれば、つながっていると判定する。
+
+discord.js の状態の値を直接読まない理由は次のとおりである。
 
 discord.js 14.28.1 の `Client#isReady()`（`node_modules/discord.js/src/client/Client.js`）は `!this.ws.destroyed && this.ws.status === Status.Ready` である。
 `WebSocketManager` の `status`（`node_modules/discord.js/src/client/websocket/WebSocketManager.js`）に代入する箇所は、初期値の `Idle` と、すべての shard が揃った時の `triggerClientReady()` の `Ready` の 2 つだけである。
 再接続を始めた時（`Closed` を受けて `ShardReconnecting` を出す処理）も、回復できない切断（`UNRECOVERABLE_CLOSE_CODES`、認証の失敗や intent の不許可）の時も、変わるのは shard の `status` だけである。
 `destroyed` が true になるのは `destroy()` の時だけである。
-したがって、`isReady()` は最初に Ready になった後、プロセスが `client.destroy()` を呼ぶまで true のままであり、再接続の間と回復できない切断の後は shard の `status` で見分ける。
-shard の `status` は再接続の間 `Connecting`、`Resuming`、`Identifying` に、回復できない切断では `Disconnected` に変わる。
-ただし、READY を受けて guild を待つ間（`WaitingForGuilds`）に回復できない切断が起きると、その READY で始まった待ち時間 `waitGuildTimeout` のタイマーが、切断の後に shard の `status` を `Ready` に戻す（`WebSocketShard.js` の `checkReady`）。
-discord.js はその shard に接続し直さないので、`startHttpServer` は `Events.ShardDisconnect` を受けた shard を覚えておき、1 つでもあれば 503 を返す。
+したがって、`isReady()` は最初に Ready になった後、プロセスが `client.destroy()` を呼ぶまで true のままである。
+
+shard の `status` は再接続の間 `Connecting`、`Resuming`、`Identifying` に、回復できない切断では `Disconnected` に変わるが、これも当てにならない。
+READY を受けて guild を待つ間（`WaitingForGuilds`）に接続が閉じると、その READY で始まった待ち時間 `waitGuildTimeout` のタイマーが、閉じた後に shard の `status` を `Ready` に戻し、`Events.ShardReady` も出す（`WebSocketShard.js` の `checkReady`）。
+再接続の途中でも、回復できない切断の後でも同じことが起きる。
+このタイマーは Gateway の packet を出さないので、`READY` と `RESUMED` の dispatch だけを接続の回復とみなせば、タイマーに引きずられない。
 
 `ping` は、shard ごとの最後の heartbeat の往復時間の平均である。
 再接続の間も最後の値が残るので、接続が切れていることは `ping` からは分からない。
@@ -86,12 +92,13 @@ ACK が 1 回欠けると、次の送信の時刻に接続を閉じるので、A
 `/health` は、次のどれかに当たれば 503 を返し、そうでなければ 200 を返す。
 
 1. `client.isReady()` が false（最初に接続し終える前、または `destroy()` の後）。今の動作のまま。
-2. Ready でない shard、または `Events.ShardDisconnect` を受けた shard がある。今の動作のまま。
+2. つながっていない shard がある（`trackGatewayConnection`）。今の動作のまま。
 3. ACK の経過時間が閾値を超えている shard がある。本 change で足す。
 
 ACK の経過時間は、`Date.now()` から、shard の `lastPingTimestamp` と、その shard が最後に接続し終えた時刻の遅い方を引いた値とする。
 `lastPingTimestamp` は ACK を受け取った時刻ではなく、ACK が返った heartbeat を送った時刻（`@discordjs/ws` の `HeartbeatComplete` の `heartbeatAt`）なので、この値は実際の ACK からの時間より往復の時間の分だけ長い。
-最後に接続し終えた時刻は、`src/index.ts` が `Events.ShardReady`（shard の `status` が Ready になった時に shard ごとに出る。guild がすべて届いた時のほか、届かない guild を待つ時間 `waitGuildTimeout` が切れた時にも出る。この判定は時刻の基準に使うだけで、guild が揃ったことには頼らない）と `Events.ShardResume`（再開が終わった時に出る）で shard ごとに記録する。
+最後に接続し終えた時刻は、`trackGatewayConnection` が `READY` か `RESUMED` の dispatch を受けた時刻を shard ごとに記録する。
+`Events.ShardReady` は guild 待ちのタイマーでも出るので、基準には使わない。
 
 接続し終えた時刻を基準に加えるのは、次の 2 つの場合のためである。
 
@@ -138,8 +145,8 @@ Docker Engine だけで動かす場合、unhealthy になったコンテナを D
 
 ### 変更対象ファイル
 
-- 修正: `src/health.ts` — 判定の規則と JSON のフィールド。`HttpServerOptions` に、最後のイベントの時刻と、shard ごとに最後に接続し終えた時刻を読む関数を足す
-- 修正: `src/index.ts` — `Events.Raw` で最後のイベントの時刻を、`Events.ShardReady` と `Events.ShardResume` で shard ごとに接続し終えた時刻を記録し、shard のイベントをログに出す
+- 修正: `src/health.ts` — 判定の規則と JSON のフィールド。`trackGatewayConnection` が、shard ごとに最後に接続し終えた時刻と最後のイベントの時刻も持つ
+- 修正: `src/index.ts` — shard のイベントをログに出す
 - 修正: `tests/unit/health.test.ts` — shard の状態、ACK の経過時間、`-1` の扱い、JSON のフィールドのテスト。`createMockClient` の shard に `lastPingTimestamp` を足す
 - 修正: `README.md` — 「本番へのデプロイ」節の `/health` の説明
 - 修正: `docs/admin-api.md` — `/health` の応答の説明があれば合わせる

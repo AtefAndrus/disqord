@@ -147,6 +147,60 @@ describe("message create reply-record funnel", () => {
     },
   );
 
+  test.each([
+    { finalized: true, deleted: true },
+    { finalized: false, deleted: false },
+  ])(
+    "deletes an unrecorded page only when the record was finalized (finalized: $finalized)",
+    async ({ finalized, deleted }) => {
+      const page = { id: "page", edit: mock(async () => {}), delete: mock(async () => {}) };
+      const channel = { id: "channel", isThread: () => false, send: mock(async () => page) };
+      const message = {
+        id: "trigger",
+        content: "<@bot> request",
+        type: MessageType.Default,
+        channel,
+        mentions: { has: mock(() => true) },
+        author: { id: "user", username: "user", bot: false },
+        member: null,
+        client: { user: { id: "bot" } },
+        guild: { id: "guild", members: { me: null } },
+        attachments: { values: () => [] },
+        reply: mock(async () => {}),
+      } as unknown as Message;
+      const settingsService = {
+        getGuildSettings: mock(async () => createMockGuildSettings({ historyEnabled: false })),
+      } as unknown as ISettingsService;
+      const modelService = { getModelName: mock(async () => "model") } as unknown as IModelService;
+      const chatService = {
+        isClosing: false,
+        generateChatResponse: mock(async () => ({
+          status: "final" as const,
+          text: "answer",
+          finishReason: "stop" as const,
+          history: [],
+          generations: [],
+        })),
+      } as unknown as IChatService;
+      const replyRecordService = {
+        ...createReplyRecordService([]),
+        appendPage: mock(async () => ({ recorded: false, finalized })),
+      };
+
+      await createMessageCreateHandler(
+        chatService,
+        settingsService,
+        modelService,
+        createMockApiKeyService(),
+        { replyRecordService },
+      )(message);
+
+      expect(channel.send).toHaveBeenCalledTimes(1);
+      if (deleted) expect(page.delete).toHaveBeenCalled();
+      else expect(page.delete).not.toHaveBeenCalled();
+    },
+  );
+
   test("removes a page record before deleting the Discord message", async () => {
     const events: string[] = [];
     const botMessage = {
