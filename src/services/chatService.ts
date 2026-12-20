@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
@@ -258,6 +258,7 @@ export class ChatService implements IChatService {
     private readonly modelService: IModelService,
     private readonly apiKeyService: IApiKeyService,
     private readonly usageRepository?: Pick<UsageRepository, "insert">,
+    private readonly safetyIdentifierKey?: string,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -909,7 +910,9 @@ export class ChatService implements IChatService {
       messages: request.messages,
       ...(request.plugins && { plugins: request.plugins }),
       requestFields: {
-        safety_identifier: safetyIdentifier(ctx.userId),
+        ...(this.safetyIdentifierKey !== undefined && {
+          safety_identifier: safetyIdentifier(this.safetyIdentifierKey, ctx.userId),
+        }),
         ...(sessionId && { session_id: sessionId }),
         ...(request.reasoning && { reasoning: request.reasoning }),
         ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
@@ -946,6 +949,18 @@ export class ChatService implements IChatService {
   }
 }
 
+/**
+ * Without a per-user identifier, OpenRouter applies a provider's policy block
+ * to the whole account (`safety_identifier` in openapi.json), so one user's
+ * requests could stop the bot for every guild. A plain hash of the Discord
+ * user ID would be the same value in every deployment, letting OpenRouter link
+ * one person across bots; keying it with a secret OpenRouter never receives
+ * keeps it stable per user within one deployment only.
+ */
+function safetyIdentifier(key: string, userId: string): string {
+  return createHmac("sha256", key).update(userId).digest("hex");
+}
+
 const dateTimeFormat = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo",
   year: "numeric",
@@ -976,16 +991,6 @@ const dateTimeFormat = new Intl.DateTimeFormat("ja-JP", {
  * anything newer than what they knew instead. It is not sent with search, where it would argue against
  * trusting newer search results.
  */
-/**
- * Without a per-user identifier, OpenRouter applies a provider's policy block
- * to the whole account (`safety_identifier` in openapi.json), so one user's
- * requests could stop the bot for every guild. The Discord user ID is hashed
- * rather than sent as is: the identifier only has to be stable per user.
- */
-function safetyIdentifier(userId: string): string {
-  return createHash("sha256").update(`discord-user:${userId}`).digest("hex");
-}
-
 function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatMessage {
   return {
     role: "system",

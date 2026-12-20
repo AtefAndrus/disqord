@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
 import type { CronJob } from "../../../src/db/repositories/cronRepository";
 import { type UsageLog, UsageRepository } from "../../../src/db/repositories/usageRepository";
@@ -94,6 +93,7 @@ function createFixture(overrides: Partial<GuildSettings> = {}): ChatFixture {
     new ModelService(llmClient),
     apiKeyService,
     { insert: recordUsage },
+    "fixture-key",
   );
   return {
     apiKeyService,
@@ -1155,6 +1155,28 @@ describe("ChatService", () => {
     },
   );
 
+  test("sends each requester's own safety_identifier, keyed with the deployment secret", async () => {
+    const fixture = createFixture();
+    for (const userId of ["user-1", "user-2"]) {
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "question" },
+        `req-${userId}`,
+        createUpdater(),
+        { channelId: "channel", userId, payer: { key: "test-default", source: "default" } },
+      );
+    }
+
+    const identifiers = fixture.llmClient.chatStream.mock.calls.map(
+      ([request]) => (request as ChatCompletionRequest).safety_identifier,
+    );
+    // HMAC-SHA256 with the key "fixture-key", computed outside the code under test.
+    expect(identifiers).toEqual([
+      "7501ba9809ea9bd223044a720f05854c44def61e62f6966981c348f546188be9",
+      "1b7e94093a8832601fe32c0afc7b5d0255b4cb7632d5afc28b19c2842179a168",
+    ]);
+  });
+
   test("history places static systems first, prefixes authors, and sends session_id", async () => {
     const fixture = createFixture({
       historyEnabled: true,
@@ -1179,9 +1201,6 @@ describe("ChatService", () => {
 
     const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
     expect(request.session_id).toBe("opaque-session-id");
-    expect(request.safety_identifier).toBe(
-      createHash("sha256").update("discord-user:user-1").digest("hex"),
-    );
     expect(request.messages.map((message) => message.role)).toEqual([
       "system",
       "system",

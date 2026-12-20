@@ -125,6 +125,8 @@ async function bootstrap(): Promise<void> {
     modelService,
     apiKeyService,
     usageRepository,
+    // A secret of this deployment that OpenRouter never receives, unlike the API keys.
+    config.discordToken,
   );
 
   const releaseNotes = await loadReleaseNotes();
