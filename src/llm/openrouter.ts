@@ -729,7 +729,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
   }
 
   async decide(request: DecisionsRequest, signal?: AbortSignal): Promise<DecisionsResult> {
-    const response = await fetch("https://openrouter.ai/api/alpha/decisions", {
+    const response = await fetch("https://openrouter.ai/api/v1/decisions", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
