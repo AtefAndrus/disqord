@@ -17,17 +17,17 @@ OpenRouter の `stop_server_tools_when` は、server tool の実行を費用や 
 
 ## 依存 / 関連 change
 
-- 連携: [コード実行](../code-execution/design.md) — `runToolLoop()` に server tool の実行回数の予算を持たせ、残りを毎ターン `max_tool_calls` として送り、`stop_server_tools_when` は呼び出し側から指定させない設計である。本 change は同じ予算を `stop_server_tools_when` の `step_count_is` として送り、費用の条件 `max_cost` を加える。どちらが先に実装されても予算は 1 つにする（Design の「コード実行の予算との関係」）
-- 連携: [openrouter:web_fetch の server tool](../web-fetch-tool/design.md) — server tool を 1 つ増やす change であり、本 change の上限を共有する
+- 連携: [コード実行](../code-execution/design.md) — `runToolLoop()` に server tool の実行回数の予算を持たせ、残りを毎ターン `max_tool_calls` として送り、`stop_server_tools_when` は呼び出し側から指定させない設計である。本 change は同じ予算を `stop_server_tools_when` の `step_count_is` として送り、費用の条件 `max_cost` を加えることを検討する。`step_count_is` が `max_tool_calls` と同じ回数の上限になるかは未確認である。どちらが先に実装されても予算は 1 つにする（Design の「コード実行の予算との関係」）
+- 連携: [URL の先のページと PDF を読む](../web-fetch-tool/design.md) — `openrouter:web_fetch`（以下、Web 取得）を server tool に足す change であり、本 change の上限を共有する。同 change は Web 検索を外す再試行でも Web 取得を残すとしており、予算が尽きた場合は本 change の規則が優先する（Decisions の「予算が尽きた後と、Web 取得の再試行の規則」）
 - 連携: [プロンプトキャッシュの指定](../prompt-caching/design.md) — 予算が尽きたターンから server tool を `tools` から外すと、Anthropic ではツール定義の変更としてキャッシュ全体が無効になる
-- 連携: [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) — 定期実行の Web 検索のリクエストにも本 change の上限を載せる
+- 連携: [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) — 同 change の tier の再送で、Web 検索を載せた試行が 1 回の実行で 2 回になりうる。実行ごとの予算は本 change が持ち、再送に Web 検索を残すかは本 change の規則で決まる（Decisions の「定期実行」の行）
 - 関連: [画像生成](../image-generation/design.md) — 画像の生成は Images API を client tool から呼ぶので、server tool の上限の対象にならない。同 change は画像の費用を自分で数える
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- 1 回の応答（`runToolLoop` 1 回と、`generateChatResponse` の再試行を合わせたもの）で server tool に使う費用と step の数に上限を掛ける。
+- 1 回の応答（`generateChatResponse` が送るすべてのリクエスト。再試行で始め直す `runToolLoop` と、loop の中の再送を含む）で server tool に使う費用と step の数に上限を掛ける。
 - 定期実行の 1 回の実行にも同じ上限を掛ける。
 - [コード実行](../code-execution/design.md) の実行回数の予算と、1 つの予算として扱う。
 
@@ -42,16 +42,17 @@ OpenRouter の `stop_server_tools_when` は、server tool の実行を費用や 
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
 | 上限を掛ける単位 | 1 回の応答。定期実行は 1 回の実行 | 払う側が費用を意識するのは 1 回の応答である。リクエスト単位の上限を全ターンへ同じ値で送ると、1 回の応答の上限はリクエストの数だけ倍になる |
-| 予算を持つ場所 | `runToolLoop()`。毎ターン、残りの予算から `stop_server_tools_when` を作って載せ、ターンの usage から使った分を引く | `requestFields` は全ターンへ同じ値を送る仕組みなので、減っていく値には使えない。上限は server tool の全種類で共有されるので、tool ごとではなく loop が持つ |
+| 予算を持つ場所 | `generateChatResponse` が 1 回の応答につき 1 つの予算を作り、試行ごとの `runToolLoop()` に同じものを渡す。`runToolLoop()` は毎ターン、残りの予算から `stop_server_tools_when` を作って載せ、ターンの usage から使った分を引く | `generateChatResponse` は、ツイートの画像を外す再試行と Web 検索を外す再試行で、新しい `runToolLoop()` を始める（`runChatLoop` を呼び直す）。予算が `runToolLoop()` の中で生まれると、再試行のたびに満額に戻る。`requestFields` は全ターンへ同じ値を送る仕組みなので、減っていく値には使えない。上限は server tool の全種類で共有されるので、tool ごとではなく応答が持つ |
 | 送るフィールド | `stop_server_tools_when` に `step_count_is` と `max_cost` の 2 つの条件を入れる。`max_tool_calls` は送らない。両方を loop が所有するフィールド（`LOOP_OWNED_REQUEST_FIELDS`）に加え、`requestFields` から取り除く | `stop_server_tools_when` を送ると `max_tool_calls` は無視される（OpenAPI 定義）。`max_cost` だけを送ったとき、既定の 30 step の上限が残るかは文書に無いので、step の上限を `step_count_is` で明示する |
-| step の上限の値 | [コード実行](../code-execution/design.md) の実行回数の予算と同じ値と同じ数え方を使う | 2 つの change で別々の回数の上限を持つと、どちらが先に効いたかが分からなくなる。ただし、`step_count_is` の 1 step が `max_tool_calls` と同じく server tool の呼び出し 1 回にあたるかは未確認であり、Phase 0 で確認する |
+| step の上限の値 | [コード実行](../code-execution/design.md) の実行回数の予算と同じ値と同じ数え方を使う。ただし `step_count_is` で送った値が、`max_tool_calls` で送った値と同じ回数の上限になるとは見なさない | 2 つの change で別々の回数の上限を持つと、どちらが先に効いたかが分からなくなる。一方、`StopServerToolsWhen` は、条件が成り立った時点でモデルが出していた呼び出しを実行すると定めているので、`step_count_is` は並列の呼び出しの分だけ値を超えうる。`max_tool_calls` が同じ場面で超えた呼び出しを実行するかは文書に無い。`step_count_is` の 1 step が呼び出し 1 回にあたるかも未確認である。どちらも Phase 0 で確認し、`step_count_is` だけが超えるなら、回数の上限を保つか費用の上限を足すかを**要判断**とする（Design の「コード実行の予算との関係」） |
 | 費用の上限の値 | **要判断**（運営者が決める） | 上限が低すぎると、検索の結果が足りないまま答えることになり、高すぎると上限の意味が無い。払う側は既定の鍵ではサービスの運営者、接続した鍵ではサーバーか利用者であり、どの水準にするかは運営の方針で決まる |
 | 使った分の数え方 | ターンの usage が報告した費用を引く。引く値（`usage.cost` か `usage.cost_details.server_tool_cost`）は、Phase 0 で確認した `max_cost` の数える範囲に合わせる。費用が報告されないターンは、そのターンに送った残りの全額を使ったものとして扱う | 報告の無いターンを 0 と見なすと、実行したのに予算が減らない。コード実行の予算と同じく安全側に倒す |
-| 上限を超えた分 | 受け入れる。1 リクエストあたり、上限を超えた step の費用と、ツールを使わない最後の 1 回の推論の分だけ超えうる | `max_cost` は、累計が上限を超えた後に止まる。止まるときにモデルが出していた呼び出しは実行され、ツールを使えない最後の 1 回で答えを書かせる（OpenAPI 定義の `StopServerToolsWhen`）。超える分は、上限を超えた後のターンで server tool を外すことで、1 回の応答の中で 1 回分に抑える |
+| 上限を超えた分 | 費用は超えることを受け入れる。1 リクエストあたり、上限を超えた step の費用と、ツールを使わない最後の 1 回の推論の分だけ超えうる。回数も、条件が成り立った時点で出ていた呼び出しの数だけ超えうる | `max_cost` は、累計が上限を超えた後に止まる。止まるときにモデルが出していた呼び出しは実行され、ツールを使えない最後の 1 回で答えを書かせる（OpenAPI 定義の `StopServerToolsWhen`）。この規則は `step_count_is` にも同じく掛かる。超える分は、上限を超えた後のターンで server tool を外すことで、1 回の応答の中で 1 リクエスト分に抑える。回数の超過を受け入れるかは「step の上限の値」の行の**要判断**に含める |
 | 予算が尽きた後のターン | server tool を `tools` から外す | 残りを 0 にした条件（`step_count: 0` や `max_cost_in_dollars: 0`）の扱いは文書に無い。外す方法は、コード実行の予算と同じである。外したターンでは Anthropic のキャッシュ全体が無効になる |
 | Web 検索の `max_uses` | 残す | `max_uses` は、OpenRouter のエンジンと Anthropic の native 検索で検索の回数を確実に止め、超えた呼び出しは課金されない。費用の上限は超えた後に効くので、回数の上限の代わりにならない |
-| Web 検索を外した再試行 | `generateChatResponse` が Web 検索の失敗の後に検索なしで答え直すとき、失敗した試行は、送った残りの全額を使ったものとして予算から引く | 失敗した試行の usage は得られない。失敗した検索に課金があるかも分からないので、安全側に倒す |
-| 定期実行 | `generateScheduledResponse` の 1 回のリクエストに、同じ上限をそのまま載せる | 定期実行は loop を使わず、server tool を載せるリクエストは 1 回の実行に 1 回だけである（検索なしの再送には server tool が無い） |
+| 再送と再試行の数え方 | loop の中の再送（文脈の溢れからの回復、`tool_choice: "none"` が拒否されたときの再送、推論の item を除いた再送）と、`generateChatResponse` の再試行（ツイートの画像を外す、Web 検索を外す）を区別しない。送ったリクエストごとに、報告された費用を引き、報告が無ければそのリクエストに送った残りの全額を引く | どの再送も server tool を載せたリクエストを OpenRouter へもう一度送るので、費用が掛かりうる点は通常のターンと同じである。失敗したリクエストの usage は得られないことがあり、失敗した検索に課金があるかも分からないので、安全側に倒す |
+| 予算が尽きた後と、Web 取得の再試行の規則 | 予算が尽きたら、Web 取得を含むすべての server tool を外す。[URL の先のページと PDF を読む](../web-fetch-tool/design.md) の「Web 検索を外す再試行（`dropWebSearch`）では取得を外さない」という規則は予算が残っている間に限って成り立ち、2 つが食い違うときは本 change の規則が優先する | 予算は払う側を守るための上限で、どの server tool にも同じく効かなければ上限にならない。この規則では、費用が報告されないまま Web 検索で失敗した試行が残りの全額を使うので、検索を外した再試行は取得も載せずに送られる。再試行のために予算の一部を残しておくかは**要判断** |
+| 定期実行 | `generateScheduledResponse` が 1 回の実行につき 1 つの予算を持ち、Web 検索を載せる試行ごとに残りを載せ、上と同じ規則で引く | [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) は、flex の試行が 429 か 403 で拒否されたとき、Web 検索を残したまま tier だけを外して送り直す。そのため Web 検索を載せた試行は 1 回の実行で 2 回になりうる。拒否された試行は usage を返さないので、この規則では残りの全額を使ったと見なし、tier の再送は Web 検索を外して送ることになる。応答が始まる前に HTTP のエラーで拒否された試行を、費用を使わなかったものとして扱ってよいかは**要判断**であり、同 change の Phase 0 で拒否された試行の課金を確認してから決める。扱ってよければ、tier の再送は Web 検索を残したまま残りの予算で送る |
 
 ## Design
 
@@ -99,10 +100,15 @@ native の検索の費用と回数を `max_cost` や `step_count_is` が止め�
 - 同じ配列に費用の予算の `max_cost` を足す。
 - `max_tool_calls` と `stop_server_tools_when` の両方を、loop が所有するフィールドとして `requestFields` から取り除く。呼び出し側から指定させないという同 change の決定は、そのまま保たれる。
 - 予算が尽きたら server tool を外すことも同じである。
+- 予算の入れ物は `runToolLoop()` の中ではなく `generateChatResponse` で 1 回の応答につき 1 つ作り、試行ごとの `runToolLoop()` に渡す。同 change も、失敗した試行の分を予算から引くとしており、再試行をまたいで予算が続くことを前提にしている。
 
-この置き換えは、`step_count_is` の 1 step が `max_tool_calls` の 1 step と同じ数え方であるときに限って成り立つ。
-`step_count_is` が数えるのがモデルの 1 回の応答（並列の呼び出しを複数含みうる）であれば、回数の予算は `step_count_is` で表せず、費用の条件と回数の条件のどちらかを諦めることになる。
-Phase 0 でこれを確認してから `status` を進める。
+この置き換えで回数の予算が同じ上限として働くには、2 つの条件が要る。
+
+- `step_count_is` の 1 step が、`max_tool_calls` の 1 step と同じく server tool の呼び出し 1 回にあたること。モデルの 1 回の応答（並列の呼び出しを複数含みうる）を数えるのであれば、回数の予算は `step_count_is` で表せない。
+- 上限に達した時点で出ていた呼び出しの扱いが、2 つで同じであること。`StopServerToolsWhen` はそれらを実行すると定めており、`step_count_is` は並列の呼び出しの分だけ値を超えうる。`max_tool_calls` が上限を超えた呼び出しを実行するかは、Server Tools のガイドにも OpenAPI 定義にも書かれていない。
+
+どちらかが成り立たなければ、`stop_server_tools_when` と `max_tool_calls` は同時に効かない（前者があると後者は無視される）ので、回数の上限を `max_tool_calls` で保つか、回数を超えうることを受け入れて費用の上限を足すかを選ぶことになる。
+この選択は**要判断**であり、Phase 0 で 2 つの条件を確認してから決め、`status` を進める。
 
 先に実装される change が loop の予算を作り、後の change がそれを広げる。
 本 change が先なら、回数の予算も本 change で作る。
@@ -111,8 +117,8 @@ Phase 0 でこれを確認してから `status` を進める。
 ### 変更対象ファイル
 
 - 修正: `src/types/index.ts` — `ChatCompletionRequest` に `stop_server_tools_when` を足す
-- 修正: `src/llm/toolLoop.ts` — 回数と費用の予算を持ち、毎ターン `stop_server_tools_when` を作る。`LOOP_OWNED_REQUEST_FIELDS` に `max_tool_calls` と `stop_server_tools_when` を足す。予算が尽きたターンから server tool を外す
-- 修正: `src/services/chatService.ts` — Web 検索を外した再試行の前に、失敗した試行の分を予算から引く。`generateScheduledResponse` のリクエストに上限を載せる
+- 修正: `src/llm/toolLoop.ts` — `IToolLoopParams` で回数と費用の予算を受け取り、毎ターン `stop_server_tools_when` を作り、loop の中の再送を含むすべてのターンで使った分を引く。`LOOP_OWNED_REQUEST_FIELDS` に `max_tool_calls` と `stop_server_tools_when` を足す。予算が尽きたターンから server tool を外す
+- 修正: `src/services/chatService.ts` — `generateChatResponse` で 1 回の応答の予算を作り、試行ごとの `runChatLoop` に渡す。`runChatLoop` が組み立てる `serverTools` は、予算が尽きていれば空にする。`generateScheduledResponse` は 1 回の実行の予算を持ち、試行ごとに上限を載せる
 - 修正: `src/llm/tools/webSearch.ts` — `describeSearchBilling` の説明に、1 回の応答あたりの費用の上限を足す。`max_uses` の説明は今のまま 1 リクエストあたりとする
 
 ## Tasks
@@ -120,6 +126,7 @@ Phase 0 でこれを確認してから `status` を進める。
 ### Phase 0: 実測（有料）
 
 - [ ] 並列で複数回検索させる質問を `step_count_is: 1` で送り、`tool_calls_requested` と `web_search_requests` から、1 step が呼び出し 1 回か、モデルの応答 1 回かを確認する
+- [ ] 同じ質問を `max_tool_calls: 1` でも送り、`tool_calls_executed` を `step_count_is: 1` のときと比べて、上限に達した時点で出ていた呼び出しがそれぞれ実行されるかを確認する
 - [ ] 1 回の検索より低い `max_cost` を、推論の高いモデルと安いモデルで送り、検索が実行されるか、止まったときの `cost` と `server_tool_cost` から、`max_cost` の累計が推論の費用を含むかを確認する
 - [ ] `max_cost` だけを送ったとき、既定の 30 step の上限が残るかを確認する
 - [ ] Anthropic 以外のモデルで `engine: "native"` の検索に `max_cost` を送り、止まるかを確認する
@@ -129,7 +136,8 @@ Phase 0 でこれを確認してから `status` を進める。
 ### Phase 1: 実装
 
 - [ ] `runToolLoop()` の予算を実装し、毎ターンの `stop_server_tools_when` が残りの予算から作られること、報告の無いターンで全額が引かれること、尽きた後のターンで server tool が外れること、`requestFields` に入れた `max_tool_calls` と `stop_server_tools_when` が送られないことをテストで固定する
-- [ ] Web 検索を外した再試行で、失敗した試行の分が予算から引かれることと、定期実行のリクエストに上限が載ることをテストで固定する
+- [ ] ツイートの画像を外す再試行と Web 検索を外す再試行で予算が満額に戻らないこと、loop の中の再送でも使った分が引かれること、予算が尽きた再試行に Web 取得を含む server tool が載らないことをテストで固定する
+- [ ] 定期実行で、試行ごとに残りの予算が載ること、usage の無い拒否された試行の後の再送が Decisions の「定期実行」の行のとおりに組み立てられることをテストで固定する
 - [ ] [コード実行](../code-execution/design.md) の design が残っていれば、Decisions の「1 発言あたりの実行回数」の行と Tasks の該当項目を、送るフィールドに合わせて書き換える
 - [ ] Web 検索を有効にして `bun run e2e search` を、Web 検索と会話履歴を有効にして `bun run e2e read-earlier` を（server tool を載せた複数ターンの応答を通る）、定期実行と Web 検索を有効にして `bun run e2e cron-search` を実行する
 - [ ] `docs/changes/server-tool-cost-limit/` 削除（リリース完了時、git 履歴がアーカイブ）

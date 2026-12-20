@@ -46,6 +46,7 @@ Anthropic のモデルは指定が無ければキャッシュしないので（O
 | 観測の手段 | Phase 0 で、`cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足す。`Cached:` と同じく、値が 0 か報告されないときは出さない | 今は書き込みの量が footer にも記録にも残らないので、指定によって費用が増えたかを確認できない。値はすでに `mapResponsesUsage` が読み、`addUsage` がターンをまたいで合計している |
 | リクエスト直下の自動キャッシュ（`cache_control`）を送るモデル | 採る場合も、Anthropic のモデル（ID が `anthropic/` で始まるもの）に限る | ガイドが自動キャッシュに対応すると書くのは、Anthropic のモデルを出すプロバイダー（Anthropic、Google Vertex AI、Azure、Amazon Bedrock）だけである。ほかのモデルに送ったときの扱いは文書に無く、未確認である。Gemini で明示のキャッシュとして扱われれば、書き込みと保存の費用がかかる |
 | 会話の窓の終わりに置く明示の区切り（`prompt_cache_breakpoint`） | **要判断**（Phase 0 の実測で決める） | 自動キャッシュは最後のブロックにだけ書き込むので、それだけでは応答をまたいで読み込めない（Design の「自動キャッシュと応答の形」）。窓の最後の発言に区切りを置けば、次の応答が前の応答の書き込みを読める可能性があるが、それが実際に起きるかは OpenRouter が入力をどう変換するかに依存する |
+| Bot の発言に区切りを付ける方法 | 区切りを採る場合の**要判断**（Phase 0 の列 B' で決める）。候補は、`assistant` の発言を `input_text` のパートの配列にして区切りを付けるか、区切りをその前の `user` の発言に付けるかである | 窓の最後の発言や返信先は、Bot 自身の返答（`assistant`）になりうる。続けて Bot に話しかける会話では、前の返答が窓の最後になる。今の `toResponsesInput` は `assistant` の内容を文字列のまま送り、`toResponsesContentPart` を通さないので、区切りを付ける経路が無い。OpenAPI 定義の `EasyInputMessage` は `assistant` の役割でも `InputText` の配列を内容に取れるが、OpenRouter がそれを各プロバイダーへ渡せるかは未確認である。前の `user` の発言に付ければ今の型のまま送れるが、Bot の返答の分はキャッシュの先頭に入らない |
 | TTL | 採る場合は既定（Anthropic は 5 分、OpenAI は 30 分）にする。Anthropic の 1 時間と OpenAI の 12 時間は**要判断** | 長い TTL の書き込みは、Anthropic で入力の 2 倍、OpenAI で 2.5 倍かかる。元が取れるかは、同じチャンネルで応答が続く間隔の分布で決まる |
 | `prompt_cache_key` | 送らない | 会話履歴を読む応答には、会話の窓ごとの UUID を `session_id` として送っている（`chatService.ts` の `runChatLoop`）。OpenRouter は `session_id` があればそれを sticky routing の鍵にし、`prompt_cache_key` は `session_id` が無いときの代わりの鍵である（ガイドの Provider Sticky Routing）。OpenAI のプロバイダーへこの値がそのまま渡るかは文書に無く、未確認である |
 | `prompt_cache_options` | 送らない。GPT-5.6 以降で書き込みを止めるかは**要判断** | GPT-5.6 以降は、指定しなくても自動キャッシュの書き込みを入力の 1.25 倍で課金する。`mode: "explicit"` にして区切りを置かなければ書き込みは止まるが、同じ応答の 2 ターン目以降の読み込みも無くなる。1 ターンで終わる応答と複数ターンの応答の割合と、ターンどうしの読み込み量の実測で決める |
@@ -160,30 +161,48 @@ Phase 0 で、次の 2 つを測る。
 
 1 つ目は、有料の計測スクリプト `scripts/prompt-cache-eval.ts` である。
 `buildHistoryMessages` を export し、`ChatService` が組み立てるのと同じ並びのリクエストを、固定の会話から作って OpenRouter へ送る。
-送るリクエストの列は次の 3 つである。
+送るリクエストの列は次の 4 つである。
 
 - 列 A（1 回の応答の中のターン）: 窓と今回の発言を送り、その結果に function call と tool の結果を足して `tool_choice: "auto"` で送り、さらに足して `tool_choice: "none"` で送る。
-- 列 B（続けての 2 応答）: 窓と今回の発言を送り、窓に 2 発言を足して、現在日時を 1 分進めたものを送る。
+- 列 B（続けての 2 応答）: 窓と今回の発言を送り、窓に 2 発言を足して、現在日時を 1 分進めたものを送る。2 つ目の窓は、実際の続けての応答と同じく Bot の返答（`assistant` の発言）で終わる。
+- 列 B'（Bot の発言への区切り）: 列 B の区切りありの指定で、`assistant` の発言を `input_text` のパートの配列にして区切りを付けたものと、区切りをその前の `user` の発言に付けたものを送り、前者が拒否されないかと、両者の読み込み量を比べる。
 - 列 C（途中のシステムメッセージの扱い）: 列 B の 2 つ目から、窓と今回の発言を変えずに毎回変わるシステムメッセージだけを変えたものを送る。読み込み量が窓の終わりまで届くかで、OpenRouter が途中のシステムメッセージを動かすかが分かる。
 
 それぞれを、指定なし、リクエスト直下の `cache_control` だけ、それに加えて窓の終わりの `prompt_cache_breakpoint`、の 3 つの指定で送る。
+GPT-5.6 以降のモデルには、さらに 2 つの指定を足す。
+`prompt_cache_options.mode` が既定の `"implicit"` のままでは、区切りを付けても OpenAI の自動の区切りが残り、自動の書き込みは止まらない（Prompt Caching のガイドの `prompt_cache_options`）。
+
+- `prompt_cache_options.mode: "explicit"` で区切りを付けない。書き込みも読み込みも起きない指定であり（同ガイドの Disabling prompt caching）、Decisions の「`prompt_cache_options`」の行で書き込みを止める案の費用にあたる。
+- `prompt_cache_options.mode: "explicit"` で窓の終わりにだけ区切りを付ける。自動の書き込みを止め、区切りの位置だけに書き込む指定である。
+
 モデルは、Anthropic の現行の Haiku と Sonnet、Gemini の Flash、e2e の既定の `z-ai/glm-5.3-flash`、GPT-5.6 以降の OpenAI のモデルから、実測の時点で `GET https://openrouter.ai/api/v1/models` を読んで選ぶ。
 リクエストごとに `input_tokens`、`cached_tokens`、`cache_write_tokens`、`cost` を記録し、列ごとの `cost` の合計を指定なしと比べる。
 列の間は TTL より長く空け、前の列の書き込みを読まないようにする。
 
-2 つ目は、本番の使用量の記録である。
+2 つ目は、本番の使用量の記録とログである。
 `usage_logs` の `created_at` を `channel_id` ごとに並べると、同じチャンネルで応答が続く間隔の分布が分かる。
 この分布を TTL と比べ、列 B の形がどのくらいの割合で起きるかを見積もる。
+`usage_logs` は応答ごとに 1 行で、ターンの数を保存せず、`cached_tokens` もターンの合計である。
+そのため、1 ターンで終わる応答の割合は `usage_logs` からは出せない。
+client tool の呼び出しごとのログ（`src/llm/tools/toolHandler.ts` の `ToolDispatcher.logCall` が出す `Tool call`、`messageId` を持つ）に現れる応答の数を `usage_logs` の会話の応答の数と比べて、複数ターンの応答の割合の粗い目安にする。
+この目安は下限にも上限にもならない。
+client tool を呼ばずに再送したターン（文脈の溢れからの回復など）を数え落とす一方で、client tool の呼び出しで止まった 1 ターンの応答を数え過ぎる。
+後者は、取り消しで次のターンへ進まなかった応答であり、`toolLoop.ts` の `dispatchCalls` は未実行の呼び出しも `Tool call` として記録する。
+取り消された呼び出しの行は `status` で見分けられるが、呼び出しを実行し終えた後に取り消された応答は見分けられない。
 Phase 0 の観測の変更を入れた後は、モデルごとの `cached_tokens` と `cache_write_tokens` の合計を `prompt_tokens` の合計と比べる。
+この比は、同じ応答の中の読み込みと応答をまたいだ読み込みを分けない。
 本番で測った値は、公開のリポジトリに書かない。
 
 指定を採るのは、列 A と列 B の費用の合計を、本番の間隔の分布で重み付けしたとき、指定なしより下がるモデルの系統だけである。
+GPT-5.6 以降では、指定なしに加えて 2 つの `"explicit"` の指定も比べ、合計がいちばん低い指定を採る。
+書き込みを止める指定がいちばん低ければ、Decisions の「`prompt_cache_options`」の行で書き込みを止める案を採る。
 
 ### 変更対象ファイル（採る場合）
 
 - 修正: `src/types/index.ts` — `ChatCompletionRequest` に `cache_control` を、テキストのパート（`ChatMessageContent` の `text`）に区切りの目印を足す
 - 修正: `src/llm/openrouter.ts` — `toResponsesContentPart` で区切りの目印を `input_text` の `prompt_cache_breakpoint` にする。リクエスト直下の `cache_control` は `...rest` で載るので変えない
-- 修正: `src/services/chatService.ts` — `runChatLoop` の `requestFields` に、Anthropic のモデルのときだけ `cache_control` を足す。区切りを採るなら、`buildHistoryMessages` で窓の最後の発言（返信先があれば返信先）に目印を付ける。文字列の内容は、目印を付けるためにテキストのパートの配列にする
+- 修正: `src/services/chatService.ts` — `runChatLoop` の `requestFields` に、Anthropic のモデルのときだけ `cache_control` を足す。区切りを採るなら、`buildHistoryMessages` で窓の最後の発言（返信先があれば返信先）に目印を付ける。文字列の内容は、目印を付けるためにテキストのパートの配列にする。その発言が Bot の返答（`assistant`）のときの扱いは Decisions の「Bot の発言に区切りを付ける方法」の行に従う
+- 修正（Bot の発言に区切りを付ける場合）: `src/types/index.ts` の `AssistantChatMessage` と `ResponsesInputItem` の `assistant`、`src/llm/openrouter.ts` の `toResponsesInput` の `assistant` の分岐 — 今の `assistant` の内容は文字列だけで、`toResponsesContentPart` を通らないので、区切りを付けたテキストのパートを送れるようにする
 - 修正: `src/utils/chatContainerBuilder.ts` — `buildUsageDetailsText` に `Cache write:` を足す（Phase 0）
 - 修正: `src/db/schema.ts`、`src/db/repositories/usageRepository.ts` — `usage_logs` に `cache_write_tokens` の列を足す移行と保存（Phase 0）
 - 新規: `scripts/prompt-cache-eval.ts` — 実測のスクリプト（Phase 0）
@@ -196,8 +215,8 @@ Phase 0 の観測の変更を入れた後は、モデルごとの `cached_tokens
 
 - [ ] `cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足し、0 か報告が無いときに出さないこと、移行が既存の行を残すことをテストで固定する
 - [ ] `leadingSystemMessages` の大きさを `estimateTextTokens` で見積もり、各プロバイダーの最短のキャッシュ対象の長さと比べる（費用はかからない）
-- [ ] `usage_logs` から、同じチャンネルで応答が続く間隔の分布と、1 ターンで終わる応答の割合を調べる（値はリポジトリに書かない）
-- [ ] `scripts/prompt-cache-eval.ts` を足し、列 A、列 B、列 C を 3 つの指定とモデルの系統ごとに実行する（有料）
+- [ ] `usage_logs` から同じチャンネルで応答が続く間隔の分布を、`Tool call` のログと `usage_logs` から複数ターンの応答の割合の目安を調べる（値はリポジトリに書かない）
+- [ ] `scripts/prompt-cache-eval.ts` を足し、列 A、列 B、列 B'、列 C を 3 つの指定（GPT-5.6 以降は `"explicit"` の 2 つを足した 5 つ）とモデルの系統ごとに実行する（有料）
 - [ ] 実測の結果で Decisions の**要判断**の行を決め、`status` を `planned` にする
 
 ### Phase 1: 指定の実装（Phase 0 で採ると決めた場合）

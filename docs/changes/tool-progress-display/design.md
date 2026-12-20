@@ -15,8 +15,8 @@ summary: "返答の生成中に、停止ボタンの横の「生成中...」を�
 
 ## 依存 / 関連 change
 
-- 連携: [コード実行](../code-execution/design.md) — OpenRouter のサーバーツールの開始と終了を、ストリームの `response.output_item.added` と `done` から `StreamServerToolChunk` として取り出し、updater の `beginServerToolBlock` / `endServerToolBlock` で進捗を出す設計がある。本 change のサーバーツールの表示（Design の第 2 段階）はこの仕組みに載せる。どちらが先に実装されても、チャンクと hook は一つにする
-- 連携: [画像生成](../image-generation/design.md) — 生成中に「画像を生成中」の進捗だけを出す設計がある。その文言は本 change のサーバーツールの表示の文言の一つになる
+- 連携: [コード実行](../code-execution/design.md) — OpenRouter のサーバーツールの開始と終了を、ストリームの `response.output_item.added` と `done` から `StreamServerToolChunk` として取り出し、updater の `beginServerToolBlock` / `endServerToolBlock` で進捗を出す設計がある。本 change のサーバーツールの表示（Design の第 2 段階）はこの仕組みに載せる。どちらが先に実装されても、チャンクと hook は一つにする。あちらは `done` で「完了（n コマンド、うち失敗 m）」に変える設計だが、本 change の Section の文は実行中のツールだけを表すので、完了の件数は Section に出さない（Decisions の「完了したツールの表示」）。完了の件数をどこに出すかは、あちらで決め直す
+- 連携: [画像生成](../image-generation/design.md) — 画像はクライアントツール `generate_image` で作り、生成中に「画像を生成中」の進捗だけを出す設計がある。その文言は、本 change の第 1 段階で `generate_image` の `progressLabel` になる
 - 連携: [openrouter:web_fetch サーバーツール](../web-fetch-tool/design.md) — 加わるサーバーツールに表示の文言が要る
 - 連携: [Web 検索の前後の文章の区切り](../search-text-break/design.md) — 検索の前後でストリームに何が届くかを調べる点が重なる
 
@@ -45,9 +45,11 @@ summary: "返答の生成中に、停止ボタンの横の「生成中...」を�
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
 | 文言の置き場所 | クライアントツールは `IClientTool` に必須の `progressLabel` を足し、各ツールのファイルに書く。サーバーツールは item の `type` から文言を引く表を一つ持つ | ツールを足す人が、そのツールのファイルで文言も決める。必須にすれば、文言の無いツールを足すと型の検査で分かる。サーバーツールは `src/llm/tools/` のクラスを持たないので、表を別に持つ |
-| 文言の形 | 「過去の発言を読んでいます」のような日本語の動作の文。末尾に「...」を付けて「生成中...」と同じ形にする。長さは `ToolRegistry.register()` で上限を検査する | 停止ボタンの横の文が、同じ大きさと形のまま中身だけ替わるので、表示が跳ねない。上限があれば、分割の計算で予約する文字数を固定できる |
+| 文言の形 | 「過去の発言を読んでいます」のような日本語の動作の文。末尾に「...」を付けて「生成中...」と同じ形にする。長さは `ToolRegistry.register()` で上限を検査する | 停止ボタンの横の文が、同じ大きさと形のまま中身だけ替わるので、表示が跳ねない。上限があれば、生成中の分割で上限の長さを予約する案（「分割の予約」）も取れる |
 | 引数を表示するか | 表示しない | 引数はモデルが書いた文字列で、会話にあった個人の情報や、メンションや Markdown の記法を含みうる。表示の前に整える規則が要り、ツールごとに意味のある部分も違う。待っている理由を伝えるには、ツールの種類だけで足りる。OpenClaw の Discord も、既定（`commandText: "status"`）ではツールの名前だけを出す |
-| 表示する場所 | 最後のページの Section（停止ボタンの横）の文。`buildStreamingContainer` の `STREAMING_LABEL` を差し替える | 今「生成中...」がある場所で、ページの数も行の数も変わらない。本文のページに進捗の行を足す方式は、本文の分割の計算に入り、本文の途中に進捗が挟まって見える |
+| 表示する場所 | 最後のページの Section（停止ボタンの横）の文。`buildStreamingContainer` の `STREAMING_LABEL` を差し替える | 今「生成中...」がある場所の文を替えるだけで、メッセージも行も増えない。本文のページに進捗の行を足す方式は、本文の途中に進捗が挟まって見える。ただし、生成中の分割は Section の文の長さを本文の予算から引く（`updateStreamingMessages` の `measureTextBudget(STREAMING_LABEL)`）ので、文言が長くなる分だけ、生成中のページの区切りは今より早く来うる（「分割の予約」は **要判断**） |
+| 分割の予約 | **要判断**。文言の上限の長さの分を常に予約する案と、その時点の文の長さだけを予約する案がある | 上限を常に予約すると、生成中のページの区切りが文言の変化で動かないが、今ちょうど 1 ページに収まる本文が、生成中には 2 ページ目へ送られうる。その時点の文だけを予約すると、ツールが始まった時に区切りが前へ動きうるが、確定済みのページ（`pageState.fixed`）は動かないので、影響は最後のページに限られる。どちらでも確定した返答の分割は変わらない。確定の分割（`updateFinalMessages`）は Section の文を予約に使わないからである |
+| 完了したツールの表示 | 出さない。ツールが終わったら、続けて実行中のツールの文言か「生成中...」に戻す。サーバーツールとクライアントツールで同じ規則にする | Section の文は、今なぜ待っているかを示す 1 行である。完了の件数を残すと、次のツールが始まるか本文が届くまでの短い間だけ表示されて消え、ツールの種類によって文の意味が変わる |
 | 確定した返答から消す方法 | 何もしない。確定、停止、エラーの描画は Section を持たないので、文言は残らない | `buildFinalContainer` は Section を置かず、`buildStoppedContainer` と `cleanupBotMessagesOnFatalError` も停止ボタンを置かない |
 | Discord への書き込みの頻度 | 文言の変化も本文と同じ更新の間隔（`STREAM_UPDATE_INTERVAL`）に従わせる。間隔の中に始まって終わったツールは表示しない | ツールの開始のたびに編集すると、短いツールが続く応答で編集が連続し、rate limit を早く使う。更新の時点で実行中のツールだけを出せば、一瞬で終わるツールの文言が点滅することもない |
 | 表示の設定 | 設けない（常に表示する）。hermes-agent の `display.tool_progress` や OpenClaw の `streaming.progress.toolProgress` は表示の有無を選べる | 両者が既定で表示を絞るのは、進捗を別のメッセージや行として足すからである。本 change は既にある「生成中...」の文を替えるだけで、メッセージも行も増やさない |
@@ -103,7 +105,7 @@ updater は registry を持たないので、`dispatchCalls()` が `dispatcher` 
 - 今の reconciliation の直列化（`updateInFlight`、`dirty`）はそのまま使う。
 
 `buildStreamingContainer` は、Section の文を引数で受け取る。
-分割の予約は、`STREAMING_LABEL` ではなく、文言の上限の長さの分にする。
+分割で予約する長さは、Decisions の「分割の予約」で決める。
 
 ### 第 2 段階: サーバーツール
 
@@ -133,7 +135,7 @@ updater は registry を持たないので、`dispatchCalls()` が `dispatcher` 
 ## Tasks
 
 - [ ] 第 2 段階の前提として、Web 検索を使う応答のストリームを記録し、`openrouter:web_search` の `added` が検索の前に届くかを調べる（[Web 検索の前後の文章の区切り](../search-text-break/design.md) の調査と同じ記録を使える）
-- [ ] 文言の一覧と上限の長さを決め、`status` を `planned` にする
+- [ ] 文言の一覧と上限の長さ、分割の予約を決め、`status` を `planned` にする
 - [ ] 第 1 段階を実装し、単体テストとプレビューを足す
 - [ ] `bun run e2e chat` と、`AGENTS.md` の End-to-end 節が `read_earlier_messages` と `view_attachment` に挙げる履歴のシナリオを実行する（ツールを使う応答の描画の変更を通す）
 - [ ] 第 2 段階を実装し、`bun run e2e search` を実行する
