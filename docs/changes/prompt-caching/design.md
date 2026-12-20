@@ -199,9 +199,9 @@ GPT-5.6 以降では、指定なしに加えて 2 つの `"explicit"` の指定�
 
 ### 変更対象ファイル（採る場合）
 
-- 修正: `src/types/index.ts` — `ChatCompletionRequest` に `cache_control` を、テキストのパート（`ChatMessageContent` の `text`）に区切りの目印を足す
-- 修正: `src/llm/openrouter.ts` — `toResponsesContentPart` で区切りの目印を `input_text` の `prompt_cache_breakpoint` にする。リクエスト直下の `cache_control` は `...rest` で載るので変えない
-- 修正: `src/services/chatService.ts` — `runChatLoop` の `requestFields` に、Anthropic のモデルのときだけ `cache_control` を足す。区切りを採るなら、`buildHistoryMessages` で窓の最後の発言（返信先があれば返信先）に目印を付ける。文字列の内容は、目印を付けるためにテキストのパートの配列にする。その発言が Bot の返答（`assistant`）のときの扱いは Decisions の「Bot の発言に区切りを付ける方法」の行に従う
+- 修正: `src/types/index.ts` — `ChatCompletionRequest` に `cache_control` を、テキストのパート（`ChatMessageContent` の `text`）に区切りの目印を足す。GPT-5.6 以降で `"explicit"` の指定を採るなら、`prompt_cache_options` も足す
+- 修正: `src/llm/openrouter.ts` — `toResponsesContentPart` で区切りの目印を `input_text` の `prompt_cache_breakpoint` にする。リクエスト直下の `cache_control` と `prompt_cache_options` は `toResponsesBody` の `...rest` で載るので変えない
+- 修正: `src/services/chatService.ts` — `runChatLoop` の `requestFields` に、Anthropic のモデルのときだけ `cache_control` を足す。GPT-5.6 以降で `"explicit"` の指定を採るなら、そのモデルのときだけ `prompt_cache_options: { mode: "explicit" }` を足す。どのモデルが GPT-5.6 以降かの判定の仕方は、採ると決めたときに決める。区切りを採るなら、`buildHistoryMessages` で窓の最後の発言（返信先があれば返信先）に目印を付ける。文字列の内容は、目印を付けるためにテキストのパートの配列にする。その発言が Bot の返答（`assistant`）のときの扱いは Decisions の「Bot の発言に区切りを付ける方法」の行に従う
 - 修正（Bot の発言に区切りを付ける場合）: `src/types/index.ts` の `AssistantChatMessage` と `ResponsesInputItem` の `assistant`、`src/llm/openrouter.ts` の `toResponsesInput` の `assistant` の分岐 — 今の `assistant` の内容は文字列だけで、`toResponsesContentPart` を通らないので、区切りを付けたテキストのパートを送れるようにする
 - 修正: `src/utils/chatContainerBuilder.ts` — `buildUsageDetailsText` に `Cache write:` を足す（Phase 0）
 - 修正: `src/db/schema.ts`、`src/db/repositories/usageRepository.ts` — `usage_logs` に `cache_write_tokens` の列を足す移行と保存（Phase 0）

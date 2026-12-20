@@ -33,13 +33,13 @@ OpenRouter の `openrouter:web_fetch` サーバーツール（beta）は、モ�
 
 **Non-Goals:**
 
-- Web 検索で見つけたページを続けて読むこと。理由は Decisions の「取得できるドメイン」にある。
+- Web 検索で見つけた、最初のリクエストに無いホストのページを読むこと。理由は Decisions の「取得できるドメイン」にある。検索で見つけたページでも、ホストが最初のリクエストにあれば読める。bot の過去の返答に付けた検索結果のリンクも最初のリクエストに含まれるので、そのホストは許される（Design の「取得できる URL の集め方」）。
 - 定期実行（`/cron`）のプロンプトに書かれた URL を読むこと。`generateScheduledResponse`（`src/services/chatService.ts`）は通常の返答と別にリクエストを組み立てるので、別に設計する。
 - X のポストを `openrouter:web_fetch` で読むこと。X のポストはツイート展開（`src/services/tweetService.ts`）が扱う。
 
 **将来別 change 候補:**
 
-- 検索結果のページの取得 → 取得できるドメインを検索結果から足す方法を決めてから、別 change として扱う。
+- 最初のリクエストに無いホストの検索結果のページの取得 → 取得できるドメインを検索結果から足す方法を決めてから、別 change として扱う。
 - 定期実行での取得 → 別 change として扱う。
 
 ## Decisions
@@ -49,7 +49,7 @@ OpenRouter の `openrouter:web_fetch` サーバーツール（beta）は、モ�
 | 取得の手段 | `openrouter:web_fetch` を `runToolLoop()` の `serverTools` に載せる。client tool は作らない | 取得は OpenRouter の側で完結し、bot のホストから外部の URL へ接続しない（Design の「取得を行う場所」）。client tool として bot が取得すると、内部のアドレスへの接続を防ぐ検査、リダイレクトの追跡、HTML と PDF の本文抽出を bot が持つことになる |
 | 有効化の設定 | `/config` の「機能」に「URL の読み取り」を足し、`guild_settings.web_fetch_enabled`（既定 0）で切り替える。Web 検索とは別の設定にする（**要判断**） | Web 検索の設定は検索 1 回ごとの課金があるため既定で無効にしている（`src/db/schema.ts` の `web_search_enabled` の注記）。取得は engine によっては無料で、費用の多くは本文のトークンである。費用の性質が違うので、URL を読みたいだけのサーバーに検索の課金を強いない。既定を無効にするのは、貼られた URL を第三者の取得サービスへ送るという、今は無いデータの流れが加わるからである |
 | ツールを渡す条件 | 設定が有効で、最初のリクエストに取得できる URL が 1 つ以上あるときだけ渡す。モデルが tool に対応するかでは分けない | URL の無い発言に渡しても使われず、渡すだけで「LLM 入力を見る」で入力が見えなくなる（[llm-input-server-tools](../llm-input-server-tools/design.md)）。Web 検索の server tool も、モデルが tool に対応するかによらず渡している（`runChatLoop`） |
-| 取得できるドメイン | 最初のリクエストに含まれる URL のホストを `allowed_domains` に入れる（**要判断**） | 目的は利用者が示した URL を読むことである。ドメインを限らないと、取得したページや発言に書かれた指示に従ったモデルが、攻撃者のサーバーの URL に会話の内容を載せて取得し、外へ送ることができる。限っても、貼られたページと同じドメインへの送信は防げない（Design の「取得先を信頼できない URL に限らないこと」）。検索で見つけたページを読めなくなる不便は受け入れる |
+| 取得できるドメイン | 最初のリクエストに含まれる URL のホストを `allowed_domains` に入れる（**要判断**） | 目的は利用者が示した URL を読むことである。ドメインを限らないと、取得したページや発言に書かれた指示に従ったモデルが、攻撃者のサーバーの URL に会話の内容を載せて取得し、外へ送ることができる。限っても、貼られたページと同じドメインへの送信は防げない（Design の「取得先を信頼できない URL に限らないこと」）。この制限が防ぐのは、最初のリクエストに無いホストへの取得だけである。許されたホストなら、同じリクエストの Web 検索で新しく見つけたページも、bot の過去の返答にある検索結果のリンクも取得できる。最初のリクエストに無いホストの検索結果を読めなくなる不便は受け入れる |
 | 取得しないドメイン | X（`tweetService.ts` の `TWEET_URL_PATTERN` が扱うドメイン）と Discord のドメインを `blocked_domains` に入れる | X のポストはツイート展開と `read_x_post` が扱う。ツイート展開を無効にしたサーバーで、その設定を取得で迂回させない。Discord のメッセージのリンクと添付の URL は、会話の窓、`read_earlier_messages`、`view_attachment` が、依頼した人が読める範囲を確認してから読む（`src/services/messageAuthorization.ts`）。`allowed_domains` と両方を指定したときの扱いは文書に無いので、`allowed_domains` から先に除いたうえで両方を送る |
 | engine | 固定する。`auto` と `native` は使わない。`openrouter` と `exa` のどちらにするかは測定で決める（**要判断**） | `auto` はプロバイダーの native 取得を優先し、その料金はプロバイダーが決めるので、bot は事前に費用を知れない。Web 検索で `auto` を避けた理由と同じである（`src/llm/tools/webSearch.ts` の `buildWebSearchServerTool` の注記）。native 取得ではドメインの絞り込みが効くかがプロバイダーごとに違い（Web Fetch の guide の Engine Capabilities）、上の 2 行の制限が保証されない。`firecrawl` は ZDR を強制したアカウントで拒否される |
 | `max_uses` | 固定の小さな値を送る。値は測定で決める（**要判断**） | 1 リクエストで取得できる回数の上限である。server tool は 1 返答のすべてのリクエストに同じものを載せるので、1 返答の上限はこの値にリクエストの数を掛けたものになる。リクエストの数は、`runToolLoop()` の `MAX_TURNS`（5）に、文脈超過からの回復、`tool_choice: "none"` を拒否された最後のリクエストの再送、推論の item を外した再送の分が加わり（`src/llm/toolLoop.ts` の turn の上限の式）、さらに `generateChatResponse` がツイートの画像か Web 検索を外して `runToolLoop()` をやり直すと、その分も加わる。1 返答の合計の上限は [サーバーツールの費用の上限](../server-tool-cost-limit/design.md) が扱う |

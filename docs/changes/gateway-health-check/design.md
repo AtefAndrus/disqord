@@ -130,7 +130,7 @@ README の「本番へのデプロイ」節に、次を一般的な形で書く�
 
 - readiness probe に加えて liveness probe に `/health` を使うと、Gateway の接続が戻らないプロセスを起動し直せる。
 - liveness probe の失敗の回数と間隔の積は、普段の再開にかかる時間と、ACK の閾値の判定が戻るまでの時間より長くする。短いと、普段の再接続のたびに起動し直す。
-- 起動し直すと、応答中の返答は `🛑 Stopped by restart` で閉じられ、止まっていた間のメンションには答えない（[missed-mention-recovery](../missed-mention-recovery/design.md) が無い場合）。
+- 起動し直すと、応答中の返答は打ち切られ、止まっていた間のメンションには答えない（[missed-mention-recovery](../missed-mention-recovery/design.md) が無い場合）。打ち切った返答に `🛑 Stopped by restart` を付ける書き込みは REST で行い、終了処理はその完了を `CHAT_SHUTDOWN_TIMEOUT_MS` までしか待たない（`src/index.ts` の `shutdown`）。Gateway の障害と同時に REST への書き込みも失敗していると、この表示は付かず、返答は最後に書けた生成中の表示のまま残りうる。
 
 `Dockerfile` の `HEALTHCHECK` は `/health` が 200 以外なら失敗とするので、本 change の後は再接続の間も unhealthy になる。
 Docker Engine だけで動かす場合、unhealthy になったコンテナを Docker が自動で起動し直すかは確認していない（**未確認**）。
