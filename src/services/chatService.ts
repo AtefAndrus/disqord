@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
@@ -907,13 +908,12 @@ export class ChatService implements IChatService {
       model: request.model,
       messages: request.messages,
       ...(request.plugins && { plugins: request.plugins }),
-      ...((sessionId || request.reasoning || maxOutputTokens !== undefined) && {
-        requestFields: {
-          ...(sessionId && { session_id: sessionId }),
-          ...(request.reasoning && { reasoning: request.reasoning }),
-          ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
-        },
-      }),
+      requestFields: {
+        safety_identifier: safetyIdentifier(ctx.userId),
+        ...(sessionId && { session_id: sessionId }),
+        ...(request.reasoning && { reasoning: request.reasoning }),
+        ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
+      },
       contextLength,
       registry: this.toolRegistry,
       ...(webSearchEnabled
@@ -976,6 +976,16 @@ const dateTimeFormat = new Intl.DateTimeFormat("ja-JP", {
  * anything newer than what they knew instead. It is not sent with search, where it would argue against
  * trusting newer search results.
  */
+/**
+ * Without a per-user identifier, OpenRouter applies a provider's policy block
+ * to the whole account (`safety_identifier` in openapi.json), so one user's
+ * requests could stop the bot for every guild. The Discord user ID is hashed
+ * rather than sent as is: the identifier only has to be stable per user.
+ */
+function safetyIdentifier(userId: string): string {
+  return createHash("sha256").update(`discord-user:${userId}`).digest("hex");
+}
+
 function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatMessage {
   return {
     role: "system",

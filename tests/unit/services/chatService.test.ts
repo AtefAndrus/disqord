@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
 import type { CronJob } from "../../../src/db/repositories/cronRepository";
 import { type UsageLog, UsageRepository } from "../../../src/db/repositories/usageRepository";
@@ -1178,6 +1179,9 @@ describe("ChatService", () => {
 
     const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
     expect(request.session_id).toBe("opaque-session-id");
+    expect(request.safety_identifier).toBe(
+      createHash("sha256").update("discord-user:user-1").digest("hex"),
+    );
     expect(request.messages.map((message) => message.role)).toEqual([
       "system",
       "system",
@@ -1300,6 +1304,7 @@ describe("ChatService", () => {
     expect(fixture.llmClient.chatStream).toHaveBeenCalledWith(
       {
         model: "test-model:fixture",
+        safety_identifier: expect.any(String),
         messages: [
           { role: "system", content: expect.stringContaining("Markdown の表") },
           { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
@@ -1512,6 +1517,7 @@ describe("ChatService", () => {
     expect(fixture.tweetService.expandTweets).not.toHaveBeenCalled();
     expect(fixture.llmClient.chatStream.mock.calls[0]?.[0]).toEqual({
       model: "test-model:fixture",
+      safety_identifier: expect.any(String),
       messages: [
         { role: "system", content: expect.stringContaining("Markdown の表") },
         { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
@@ -1696,6 +1702,7 @@ describe("ChatService", () => {
     expect(fixture.tweetService.expandTweets).not.toHaveBeenCalled();
     expect(fixture.llmClient.chatStream.mock.calls[0]?.[0]).toEqual({
       model: "test-model:fixture",
+      safety_identifier: expect.any(String),
       messages: [
         { role: "system", content: expect.stringContaining("Markdown の表") },
         { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },

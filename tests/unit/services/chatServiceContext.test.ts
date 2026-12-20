@@ -348,6 +348,7 @@ describe("conversation-context request construction", () => {
     const expected = buildChatRequest("test-model:fixture", { text: "question" });
     expect(request).toEqual({
       ...expected,
+      safety_identifier: expect.any(String),
       messages: [
         { role: "system", content: expect.stringContaining("Markdown の表") },
         { role: "system", content: expect.stringContaining("Discord の Bot「DisQord」") },
