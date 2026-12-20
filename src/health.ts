@@ -1,4 +1,4 @@
-import type { Client } from "discord.js";
+import { type Client, Events } from "discord.js";
 import packageJson from "../package.json";
 import { createAdminHandlers } from "./http/adminEndpoints";
 import type { LogFileWriter } from "./utils/logFile";
@@ -22,16 +22,43 @@ export interface HealthStatus {
   now: string;
 }
 
+/**
+ * Follows each shard's Gateway connection from its events, because neither
+ * `isReady()` nor a shard's `status` tells: the manager's status never leaves
+ * Ready after the first ready, and a guild-wait timer started by a shard's last
+ * READY sets the shard's status back to Ready after the connection has closed,
+ * whether discord.js reconnects it or gives it up. The timer sends no packet, so
+ * a shard counts as connected again only on a READY or RESUMED dispatch.
+ * Call it before `login()`, or events of the first connection are missed.
+ */
+export function trackGatewayConnection(client: Client): () => boolean {
+  const connected = new Map<number, boolean>();
+  client.on(Events.Raw, (packet: { t?: string | null }, shardId: number) => {
+    if (packet.t === "READY" || packet.t === "RESUMED") connected.set(shardId, true);
+  });
+  const lose = (shardId: number): void => {
+    connected.set(shardId, false);
+  };
+  client.on(Events.ShardReconnecting, lose);
+  client.on(Events.ShardDisconnect, (_event, shardId) => lose(shardId));
+  return () =>
+    client.isReady() &&
+    client.ws.shards.size > 0 &&
+    client.ws.shards.every((shard) => connected.get(shard.id) === true);
+}
+
 export interface HttpServerOptions {
   oauthCallback?: (request: Request) => Promise<Response>;
   client: Client;
+  /** From `trackGatewayConnection`, called before `login()`. */
+  isGatewayConnected: () => boolean;
   port: number;
   adminApiSecret?: string;
   logFileWriter?: LogFileWriter;
 }
 
 export function startHttpServer(options: HttpServerOptions): ReturnType<typeof Bun.serve> {
-  const { client, port, adminApiSecret, logFileWriter } = options;
+  const { client, port, adminApiSecret, logFileWriter, isGatewayConnected } = options;
   const startTime = Date.now();
 
   const adminHandlers = createAdminHandlers({ adminApiSecret, logFileWriter });
@@ -55,7 +82,7 @@ export function startHttpServer(options: HttpServerOptions): ReturnType<typeof B
       const url = new URL(req.url);
 
       if (url.pathname === "/health") {
-        const isConnected = client.isReady();
+        const isConnected = isGatewayConnected();
         const ping = client.ws.ping;
 
         const healthStatus: HealthStatus = {
@@ -82,11 +109,4 @@ export function startHttpServer(options: HttpServerOptions): ReturnType<typeof B
 
   logger.info("HTTP server started", { port });
   return server;
-}
-
-/**
- * @deprecated Use startHttpServer instead
- */
-export function startHealthServer(client: Client, port: number): ReturnType<typeof Bun.serve> {
-  return startHttpServer({ client, port });
 }

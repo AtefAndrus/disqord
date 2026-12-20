@@ -466,8 +466,8 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   if (usage.completion_tokens_details?.reasoning_tokens) {
     details.push(`Reasoning: ${usage.completion_tokens_details.reasoning_tokens}`);
   }
-  // Calls the model made, including those refused past `max_uses`, so this
-  // can exceed the number of searches billed in Cost.
+  // Billed searches only: openapi.json's `web_search_requests` leaves out calls
+  // refused past `max_uses` or the key spend limit and calls that failed.
   if (usage.server_tool_use_details?.web_search_requests) {
     const engine = metadata.webSearchEngine ? ` (${metadata.webSearchEngine})` : "";
     details.push(`Searches: ${usage.server_tool_use_details.web_search_requests}${engine}`);

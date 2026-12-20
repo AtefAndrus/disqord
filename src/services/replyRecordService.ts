@@ -38,6 +38,15 @@ function operationError(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
 }
 
+/**
+ * Only `finalize` sets `finalizedAt`; a startup's `markPendingFailed` leaves it null.
+ * A record failed that way may belong to another process still streaming into the
+ * same database, so its late pages are left in Discord instead of being deleted.
+ */
+function isFinalized(record: ReplyRecord | null): boolean {
+  return record !== null && record.status !== "pending" && record.finalizedAt !== null;
+}
+
 export class ReplyRecordService implements IReplyRecordService {
   constructor(private readonly repository: IReplyRecordRepository) {}
 
@@ -63,12 +72,14 @@ export class ReplyRecordService implements IReplyRecordService {
     try {
       const record = this.repository.findByTrigger(triggerMsgId);
       if (record?.status !== "pending") {
-        return { recorded: false, finalized: record !== null };
+        return { recorded: false, finalized: isFinalized(record) };
       }
       const recorded = this.repository.appendPage(triggerMsgId, pageMsgId);
       if (!recorded) {
-        const current = this.repository.findByTrigger(triggerMsgId);
-        return { recorded: false, finalized: current !== null && current.status !== "pending" };
+        return {
+          recorded: false,
+          finalized: isFinalized(this.repository.findByTrigger(triggerMsgId)),
+        };
       }
       return {
         recorded: true,

@@ -9,6 +9,7 @@ import type {
 } from "../../../src/services/discordMessageReader";
 import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
 import { MessageEligibilityService } from "../../../src/services/messageEligibility";
+import { ReplyRecordService } from "../../../src/services/replyRecordService";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
 describe("ReplyRecordRepository", () => {
@@ -99,6 +100,65 @@ describe("ReplyRecordRepository", () => {
     expect(repository.findByTrigger("completed-old")).not.toBeNull();
     expect(repository.listPages("completed-old")).toHaveLength(1);
   });
+
+  test("reports a late page for deletion only when this process finalized the record", async () => {
+    const service = new ReplyRecordService(repository);
+    const finalStatuses = { completed: "completed", stopped: "stopped", failed: "failed" } as const;
+    for (const triggerMsgId of [...Object.keys(finalStatuses), "other-process"]) {
+      repository.createPending({ triggerMsgId, channelId: "channel", guildId: "guild" });
+      expect(await service.appendPage(triggerMsgId, `${triggerMsgId}-1`)).toEqual({
+        recorded: true,
+        finalized: false,
+      });
+    }
+    for (const [triggerMsgId, status] of Object.entries(finalStatuses)) {
+      expect(repository.finalize(triggerMsgId, status, 1)).toBe(true);
+    }
+    // A process starting on the same database while "other-process" is still streaming.
+    expect(repository.markPendingFailed()).toBe(1);
+
+    for (const triggerMsgId of Object.keys(finalStatuses)) {
+      expect(await service.appendPage(triggerMsgId, `${triggerMsgId}-2`)).toEqual({
+        recorded: false,
+        finalized: true,
+      });
+    }
+    expect(await service.appendPage("other-process", "other-process-2")).toEqual({
+      recorded: false,
+      finalized: false,
+    });
+    expect(repository.listPages("other-process")).toHaveLength(1);
+  });
+
+  test.each([
+    { between: "another process's startup", finalized: false, status: "failed" },
+    { between: "this process's finalize", finalized: true, status: "completed" },
+  ])(
+    "judges a page by the record left by $between between lookup and insert",
+    async ({ between, finalized, status }) => {
+      repository.createPending({ triggerMsgId: "racing", channelId: "channel", guildId: "guild" });
+      let insertReturned = false;
+      const inBetween = Object.assign(Object.create(repository), {
+        appendPage: (triggerMsgId: string, pageMsgId: string): boolean => {
+          if (between === "this process's finalize")
+            repository.finalize(triggerMsgId, "completed", 0);
+          else repository.markPendingFailed();
+          const inserted = repository.appendPage(triggerMsgId, pageMsgId);
+          insertReturned = true;
+          return inserted;
+        },
+      }) as ReplyRecordRepository;
+
+      expect(await new ReplyRecordService(inBetween).appendPage("racing", "racing-1")).toEqual({
+        recorded: false,
+        finalized,
+      });
+      // A thrown write also reports `finalized: false`; this path must not be that one.
+      expect(insertReturned).toBe(true);
+      expect(repository.findByTrigger("racing")?.status).toBe(status);
+      expect(repository.listPages("racing")).toHaveLength(0);
+    },
+  );
 
   test("deletes records and pages only within the guild, channel, or guilds left", () => {
     // foreign_keys を切った接続でも、ページの行が記録と一緒に消えること。

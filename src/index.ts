@@ -17,7 +17,7 @@ import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
 import { UsageRepository } from "./db/repositories/usageRepository";
 import { assertEncryptionKeyConfigured } from "./db/schema";
-import { startHttpServer } from "./health";
+import { startHttpServer, trackGatewayConnection } from "./health";
 import { createOAuthCallbackHandler } from "./http/oauthCallback";
 import { OpenRouterGenerationLogClient } from "./llm/generationLog";
 import { OpenRouterClient } from "./llm/openrouter";
@@ -255,11 +255,13 @@ async function bootstrap(): Promise<void> {
   await registerCommands(config.applicationId, config.discordToken);
   logger.info("Slash commands registered");
 
+  const isGatewayConnected = trackGatewayConnection(client);
   await client.login(config.discordToken);
   logger.info("Bot logged in");
 
   const httpServer = startHttpServer({
     client,
+    isGatewayConnected,
     port: config.healthPort,
     adminApiSecret: config.adminApiSecret,
     logFileWriter,
