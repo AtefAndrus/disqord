@@ -1,12 +1,7 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { type Client, Collection, Events, Status } from "discord.js";
-import {
-  type HealthStatus,
-  startHealthServer,
-  startHttpServer,
-  trackGatewayConnection,
-} from "../../src/health";
+import { type HealthStatus, startHttpServer, trackGatewayConnection } from "../../src/health";
 import { canonicalizeQuery } from "../../src/http/adminAuth";
 import { hmacSha256Hex } from "../../src/http/hmac";
 import { createOAuthCallbackHandler } from "../../src/http/oauthCallback";
@@ -27,9 +22,13 @@ function dispatch(client: Client, t: string, shardId = 0): void {
   client.emit(Events.Raw, { op: 0, t, s: 1, d: {} }, shardId);
 }
 
+function startHealthServer(client: Client): ReturnType<typeof Bun.serve> {
+  return startHttpServer({ client, port: 0, isGatewayConnected: trackGatewayConnection(client) });
+}
+
 /** A health server whose shards have all received READY. */
 function startConnectedServer(client: Client): ReturnType<typeof Bun.serve> {
-  const started = startHealthServer(client, 0);
+  const started = startHealthServer(client);
   for (const id of client.ws.shards.keys()) dispatch(client, "READY", id);
   return started;
 }
@@ -55,11 +54,13 @@ describe("trackGatewayConnection", () => {
     expect(isConnected()).toBe(true);
   });
 
-  test("stays disconnected after an unrecoverable close", () => {
+  test("stays disconnected after an unrecoverable close, even when the guild-wait timer fires", () => {
     const client = createMockClient(true, 42);
     const isConnected = trackGatewayConnection(client);
     dispatch(client, "READY");
     client.emit(Events.ShardDisconnect, { code: 4004 } as never, 0);
+    // What the timer of the last READY emits after the close, with no packet.
+    client.emit(Events.ShardReady, 0, new Set());
     expect(isConnected()).toBe(false);
   });
 
@@ -72,7 +73,7 @@ describe("trackGatewayConnection", () => {
 });
 
 describe("Health Server", () => {
-  let server: ReturnType<typeof startHealthServer>;
+  let server: ReturnType<typeof Bun.serve>;
 
   afterEach(() => {
     if (server) {
@@ -154,7 +155,7 @@ describe("Health Server", () => {
 
     test("returns 503 Service Unavailable when Discord client is not connected", async () => {
       const mockClient = createMockClient(false, -1);
-      server = startHealthServer(mockClient, 0);
+      server = startHealthServer(mockClient);
 
       const response = await fetch(`http://localhost:${server.port}/health`);
       const body = (await response.json()) as HealthStatus;
@@ -192,7 +193,7 @@ describe("Health Server", () => {
   describe("Other endpoints", () => {
     test("returns 404 Not Found for unknown paths", async () => {
       const mockClient = createMockClient(true, 42);
-      server = startHealthServer(mockClient, 0);
+      server = startHealthServer(mockClient);
 
       const response = await fetch(`http://localhost:${server.port}/unknown`);
 
@@ -202,7 +203,7 @@ describe("Health Server", () => {
 
     test("returns 404 for root path", async () => {
       const mockClient = createMockClient(true, 42);
-      server = startHealthServer(mockClient, 0);
+      server = startHealthServer(mockClient);
 
       const response = await fetch(`http://localhost:${server.port}/`);
 
@@ -211,7 +212,7 @@ describe("Health Server", () => {
 
     test("POST /webhook/github returns 404 after the release endpoint is removed", async () => {
       const mockClient = createMockClient(true, 42);
-      server = startHealthServer(mockClient, 0);
+      server = startHealthServer(mockClient);
 
       const response = await fetch(`http://localhost:${server.port}/webhook/github`, {
         method: "POST",

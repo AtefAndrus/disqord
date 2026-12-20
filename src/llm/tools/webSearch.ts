@@ -27,7 +27,8 @@ const FIRECRAWL_COST_PER_SEARCH = 0.005 + RESULTS_PER_SEARCH * 0.0125;
  * provider's native search, whose price the bot cannot know in advance
  * (Gemini's cost $0.03-0.06 per reply in the same check).
  *
- * `max_uses` bounds the billed searches per request. The model can still
+ * `max_uses` bounds the billed searches per request, on the engines it reaches
+ * (below for native search). The model can still
  * issue more calls; those return an error result, are not billed, and are
  * left out of `web_search_requests` (openapi.json). `max_total_results` is derived
  * from it: once a request has collected that many results, later searches

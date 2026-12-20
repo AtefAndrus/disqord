@@ -110,10 +110,3 @@ export function startHttpServer(options: HttpServerOptions): ReturnType<typeof B
   logger.info("HTTP server started", { port });
   return server;
 }
-
-/**
- * @deprecated Use startHttpServer instead
- */
-export function startHealthServer(client: Client, port: number): ReturnType<typeof Bun.serve> {
-  return startHttpServer({ client, port, isGatewayConnected: trackGatewayConnection(client) });
-}

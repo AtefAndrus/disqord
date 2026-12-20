@@ -102,7 +102,7 @@ Gateway の接続が切れた場合、Discord が取りこぼしたイベント�
 読み直しが使う値は、書き込みに上書きされる前に取る。
 起動では、定期の書き込みを始める前に `bot_state` から読んでメモリに写し、その後で書き込みを始める。
 セッションの作り直しでは、その shard の READY を受け取った時点で、メモリにある最後の時刻を写す。
-READY を受け取ってから guild がそろうまで、shard の `status` は `Ready` ではない（`WebSocketShard.js` の `onReadyPacket` が `WaitingForGuilds` にする）ので、その間に書き込みは起きない。
+`trackGatewayConnection` は READY を受け取った時点で shard をつながっているとするので、guild がそろう前でも、READY を受け取った後は書き込みが起きうる。読み直しの値を READY の時点で写すのは、この書き込みより前に取るためである。
 
 読み直しの期間は、この時刻から一定の幅だけ前を始まりにする。
 幅は、書き込みの間隔と処理の遅れに、reply-message-batching が待つ時間の上限を足したものより長くする。

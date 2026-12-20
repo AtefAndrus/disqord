@@ -10,8 +10,8 @@ summary: "/health が、接続が Ready でない間に加えて heartbeat の A
 ## Why
 
 Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベントを受け取り、それを契機に答える。
-`/health` は今、`client.isReady()` とすべての shard の `status` が Ready であることを見て、再接続の間と回復できない切断の後に 503 を返す（Design の「現在の動作」）。
-一方で、shard の `status` が Ready のまま heartbeat の ACK が返らなくなった場合と、つながったままイベントが届かなくなった場合は 200 を返し続けるので、Bot が黙ったままでもデプロイ先は再起動しない。
+`/health` は今、shard ごとの接続を discord.js のイベントから持ち、再接続の間と回復できない切断の後に 503 を返す（Design の「現在の動作」）。
+一方で、discord.js が再接続を始めないまま heartbeat の ACK が返らなくなった場合と、つながったままイベントが届かなくなった場合は 200 を返し続けるので、Bot が黙ったままでもデプロイ先は再起動しない。
 本 change は、heartbeat の ACK が途絶えた間にも `/health` が 503 を返すようにし、liveness probe がそれを使って Bot を起動し直せるようにする。
 つながったままイベントだけが届かない状態は、最後のイベントからの時間を `/health` に示すだけで、503 にはしない（理由は Decisions）。
 
@@ -85,7 +85,7 @@ ACK が 1 回欠けると、次の送信の時刻に接続を閉じるので、A
 次の 2 つは確認していない（**未確認**）。
 
 - discord.js が、ACK を返しながらイベントだけを届けない状態や、再接続が終わらない状態に実際に陥るか。他の実装（hermes-agent の Discord の adapter、Python の discord.py を使う）は、heartbeat の ACK が返り続けるのにイベントが届かない状態を、運用で観測したと文書に書いている。discord.js で同じことが起きるかは分からない。
-- Bun の上での `ws` の close の動作。`@discordjs/ws` は `ws` の package を使うが、Bun はこれを自分の実装に置き換える。相手が応答しない接続で `close()` の後に `onclose` が呼ばれるまでの時間に上限があるかを確認していない。上限が無ければ、`destroy()` が `onclose` を待ったまま止まり、再接続が始まらない可能性がある。ACK の古さによる検出は、この場合も働く。
+- Bun の上での `ws` の close の動作。`@discordjs/ws` は `ws` の package を使うが、Bun はこれを自分の実装に置き換える。相手が応答しない接続で `close()` の後に `onclose` が呼ばれるまでの時間に上限があるかを確認していない。上限が無ければ、`destroy()` が `onclose` を待ったまま止まり、再接続が始まらない可能性がある。discord.js は close が終わってから `ShardReconnecting` を出すので、close を待つ間の `/health` は今は 200 のままである。ACK の古さによる検出は、この場合も働く。
 
 ### 判定の規則
 
@@ -165,7 +165,7 @@ Docker Engine だけで動かす場合、unhealthy になったコンテナを D
 
 - **ACK の閾値**: Hello の間隔は Discord が決め、discord.js は shard の側にこの値を公開していない。固定の値にするか、間隔を読み取る方法を探すかを決める。固定の値なら、文書の例の 45000 ミリ秒の 2 回分と再開の時間に余裕を足した値になる。
 - **イベントの途絶を検出するか**: 経過時間で 503 にしない限り、ACK が返るのにイベントだけが届かない状態は検出できない。検出するなら、静かなサーバーでの再起動を許せる長い上限（hermes-agent の既定は 4 時間）にするか、Bot が自分で dispatch のイベントを起こして届くかを調べる方式にするかを比べる。後者は、発言の投稿のように利用者に見える操作を使わずにできる方法を見つけていない。
-- **再接続の間の readiness**: readiness probe も `/health` を使うデプロイ先では、再接続の間、Bot は Service から外れる。外部から届く経路は OAuth の callback（`/auth/callback`）だけなので、影響は再接続の間に `/account` の接続を終えようとした利用者に限られる。
+- **再接続の間の readiness**: readiness probe も `/health` を使うデプロイ先では、再接続の間、Bot は Service から外れる。外部から届く経路は OAuth の callback（`/auth/callback`）だけなので、利用者への影響は再接続の間に `/account` の接続を終えようとした人に限られる。管理 API（`/admin/logs`、`/admin/metrics`）を同じ Service で通すデプロイ先では、Gateway の障害を調べたい間に管理 API にも届かなくなる。
 - **Bot が実際に黙る状態の再現**: discord.js でイベントが届かなくなる状態を観測していないので、本 change の効果は確認できていない。ログを足した後に、Bot が黙った時刻の Gateway のログを読み、どの状態だったかを調べる。
 
 ## 参照
