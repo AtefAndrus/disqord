@@ -1173,8 +1173,8 @@ export const SCENARIOS: Scenario[] = [
     // bun-v1.4.0 was published 2026-08-20T14:07:21Z: a fixed answer, unlike
     // a "latest version" that moves with every release. Naming the tag and
     // UTC keeps the model from answering a patch release or an announcement
-    // date. `Searches: N` in the footer counts the searches that ran,
-    // and one can return no results, so it alone does not show that a search returned
+    // date. `Searches: N` in the footer counts billed searches, which
+    // says nothing about their results, so it alone does not show that a search returned
     // anything, and the result-link check is a text match
     // on the body, which a model writing the same heading and list itself
     // would also pass. Together they catch the common failures (search off,

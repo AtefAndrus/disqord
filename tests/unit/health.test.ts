@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { type Client, Collection, Status } from "discord.js";
+import { EventEmitter } from "node:events";
+import { type Client, Collection, Events, Status } from "discord.js";
 import { type HealthStatus, startHealthServer, startHttpServer } from "../../src/health";
 import { canonicalizeQuery } from "../../src/http/adminAuth";
 import { hmacSha256Hex } from "../../src/http/hmac";
@@ -12,10 +13,10 @@ function createMockClient(
   shardStatuses: readonly Status[] = [Status.Ready],
 ): Client {
   const shards = new Collection(shardStatuses.map((status, id) => [id, { id, status }] as const));
-  return {
+  return Object.assign(new EventEmitter(), {
     isReady: () => isReady,
     ws: { ping, shards },
-  } as unknown as Client;
+  }) as unknown as Client;
 }
 
 describe("Health Server", () => {
@@ -118,6 +119,19 @@ describe("Health Server", () => {
         expect(body.discord.connected).toBe(false);
         server.stop();
       }
+    });
+
+    test("returns 503 after a shard is disconnected for good, even once its status is Ready", async () => {
+      const mockClient = createMockClient(true, 42, [Status.Ready, Status.Ready]);
+      server = startHealthServer(mockClient, 0);
+      expect((await fetch(`http://localhost:${server.port}/health`)).status).toBe(200);
+
+      // The guild-wait timer of the shard's last READY sets it back to Ready after the close.
+      mockClient.emit(Events.ShardDisconnect, { code: 4004 } as never, 1);
+
+      const response = await fetch(`http://localhost:${server.port}/health`);
+      expect(response.status).toBe(503);
+      expect(((await response.json()) as HealthStatus).discord.connected).toBe(false);
     });
 
     test("returns null ping when ping is negative", async () => {

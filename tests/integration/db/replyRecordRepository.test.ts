@@ -103,23 +103,47 @@ describe("ReplyRecordRepository", () => {
 
   test("reports a late page for deletion only when this process finalized the record", async () => {
     const service = new ReplyRecordService(repository);
-    for (const triggerMsgId of ["own", "other-process"]) {
+    const finalStatuses = { completed: "completed", stopped: "stopped", failed: "failed" } as const;
+    for (const triggerMsgId of [...Object.keys(finalStatuses), "other-process"]) {
       repository.createPending({ triggerMsgId, channelId: "channel", guildId: "guild" });
       expect(await service.appendPage(triggerMsgId, `${triggerMsgId}-1`)).toEqual({
         recorded: true,
         finalized: false,
       });
     }
-    expect(repository.finalize("own", "completed", 1)).toBe(true);
+    for (const [triggerMsgId, status] of Object.entries(finalStatuses)) {
+      expect(repository.finalize(triggerMsgId, status, 1)).toBe(true);
+    }
     // A process starting on the same database while "other-process" is still streaming.
     expect(repository.markPendingFailed()).toBe(1);
 
-    expect(await service.appendPage("own", "own-2")).toEqual({ recorded: false, finalized: true });
+    for (const triggerMsgId of Object.keys(finalStatuses)) {
+      expect(await service.appendPage(triggerMsgId, `${triggerMsgId}-2`)).toEqual({
+        recorded: false,
+        finalized: true,
+      });
+    }
     expect(await service.appendPage("other-process", "other-process-2")).toEqual({
       recorded: false,
       finalized: false,
     });
     expect(repository.listPages("other-process")).toHaveLength(1);
+  });
+
+  test("keeps a page when another process's startup fails the record between lookup and insert", async () => {
+    repository.createPending({ triggerMsgId: "racing", channelId: "channel", guildId: "guild" });
+    const startupInBetween = Object.assign(Object.create(repository), {
+      appendPage: (triggerMsgId: string, pageMsgId: string): boolean => {
+        repository.markPendingFailed();
+        return repository.appendPage(triggerMsgId, pageMsgId);
+      },
+    }) as ReplyRecordRepository;
+    const service = new ReplyRecordService(startupInBetween);
+
+    expect(await service.appendPage("racing", "racing-1")).toEqual({
+      recorded: false,
+      finalized: false,
+    });
   });
 
   test("deletes records and pages only within the guild, channel, or guilds left", () => {

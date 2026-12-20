@@ -57,6 +57,8 @@ discord.js 14.28.1 の `Client#isReady()`（`node_modules/discord.js/src/client/
 `destroyed` が true になるのは `destroy()` の時だけである。
 したがって、`isReady()` は最初に Ready になった後、プロセスが `client.destroy()` を呼ぶまで true のままであり、再接続の間と回復できない切断の後は shard の `status` で見分ける。
 shard の `status` は再接続の間 `Connecting`、`Resuming`、`Identifying` に、回復できない切断では `Disconnected` に変わる。
+ただし、READY を受けて guild を待つ間（`WaitingForGuilds`）に回復できない切断が起きると、その READY で始まった待ち時間 `waitGuildTimeout` のタイマーが、切断の後に shard の `status` を `Ready` に戻す（`WebSocketShard.js` の `checkReady`）。
+discord.js はその shard に接続し直さないので、`startHttpServer` は `Events.ShardDisconnect` を受けた shard を覚えておき、1 つでもあれば 503 を返す。
 
 `ping` は、shard ごとの最後の heartbeat の往復時間の平均である。
 再接続の間も最後の値が残るので、接続が切れていることは `ping` からは分からない。
@@ -84,7 +86,7 @@ ACK が 1 回欠けると、次の送信の時刻に接続を閉じるので、A
 `/health` は、次のどれかに当たれば 503 を返し、そうでなければ 200 を返す。
 
 1. `client.isReady()` が false（最初に接続し終える前、または `destroy()` の後）。今の動作のまま。
-2. Ready でない shard がある。今の動作のまま。
+2. Ready でない shard、または `Events.ShardDisconnect` を受けた shard がある。今の動作のまま。
 3. ACK の経過時間が閾値を超えている shard がある。本 change で足す。
 
 ACK の経過時間は、`Date.now()` から、shard の `lastPingTimestamp` と、その shard が最後に接続し終えた時刻の遅い方を引いた値とする。
