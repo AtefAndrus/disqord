@@ -65,7 +65,7 @@ describe("OpenRouterClient.decideNoul", () => {
       provider: "TypeSafe",
       cost: 0.000021462,
     });
-    expect(fetchMock).toHaveBeenCalledWith("https://openrouter.ai/api/alpha/decisions", {
+    expect(fetchMock).toHaveBeenCalledWith("https://openrouter.ai/api/v1/decisions", {
       method: "POST",
       headers: {
         Authorization: "Bearer key",
