@@ -30,7 +30,7 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 - 連携: [画像生成](../image-generation/design.md) — 添付、component 数、合計バイト数の予算をまとめて配分する planner（`ResponseLayoutPlanner`）と、検証済みのバイト列を渡す生成物の型を同 change が定義する。本 change はそれを再利用し、本 change が先に実装される場合は、同 change の仕様どおりに planner を実装する
 - 先行: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) — 2 つのトグルの変更は、同 change の共通認可関数で判定する
 - 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 2 つのトグルは同 change の「機能」ページの項目として足し、有効化は同 change の確認の 2 段で行う
-- 連携: [回答の再生成と取り消し](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。生成が失効したときの公開の停止と、結果メッセージの扱いは同 change に従う（後述）
+- 連携: [回答の再生成](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。生成が失効したときの公開の停止と、結果メッセージの扱いは同 change に従う（後述）
 - 連携: [使用統計](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/usage-stats/design.md) — サンドボックス課金（`server_tool_cost`）を保存対象に含める
 - 関連: [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) — コンテナは API キーの workspace に scope されるので、利用者の鍵で生成した場合のファイル取得は、生成に使ったのと同じ鍵で行う必要がある
 
@@ -324,7 +324,7 @@ function calling に対応しないモデルで shell が実際に動くかは�
 - ファイルの取得は 1 件ずつ順に行い、1 件あたりの期限（`CODE_EXECUTION_FILE_DEADLINE_MS`）と、公開全体の期限（`CODE_EXECUTION_PUBLISH_DEADLINE_MS`）を置く。全体の期限に達したら、送信済みのメッセージを残し、残りは「表示を打ち切りました」と示して終える
 - 公開は本文の確定のあとに始まるので、finalization が結果メッセージを書き換えたり削除したりすることは無い。結果メッセージは updater の本文の列（`messages`）には入れない
 - 結果メッセージは、回答と同じ生成に属するものとして、送信のたびにメッセージ ID を生成の記録へ足す。publisher は 1 メッセージを送る前ごとに、その生成がまだ有効かを確認し、失効していれば残りを送らずに終える
-- 元の発言の削除では、結果メッセージを削除する。[回答の再生成と取り消し](../conversation-regeneration/design.md) の再生成と取り消しでも、置き換えられる生成の結果メッセージを回答のページと同じく削除する。実行結果はコンテナのファイルを取り直しても公開時と同じ内容になる保証が無いので、一度取り消した結果を復元する操作は提供しない。同 change が未実装の間に失効させうるのは元の発言の削除だけであり、その場合の削除は本 change が実装する。送信の途中で失効した場合、送信が完了したメッセージは完了の時点でもう一度有効性を確認し、失効していれば削除する（一時的に見えることまでは防げない）
+- 元の発言の削除では、結果メッセージを削除する。[回答の再生成](../conversation-regeneration/design.md) でも、置き換えられる生成の結果メッセージを回答のページと同じく削除する。実行結果はコンテナのファイルを取り直しても公開時と同じ内容になる保証が無いので、一度削除した結果を復元する操作は提供しない。同 change が未実装の間に失効させうるのは元の発言の削除だけであり、その場合の削除は本 change が実装する。送信の途中で失効した場合、送信が完了したメッセージは完了の時点でもう一度有効性を確認し、失効していれば削除する（一時的に見えることまでは防げない）
 
 ### 環境変数
 
@@ -442,7 +442,7 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 - **コンテナの sleep**: コンテナは 5 分の idle で sleep し、再開時に復元されるのは home 配下のファイルだけである。1 発言の途中で client tool が 5 分以上かかった場合、インストール済みのパッケージやプロセスは失われる
 - **生成ファイルは取得した時点の内容になる**: ある実行が作ったファイルを後の実行が上書きした場合、表示されるのは上書き後の内容だけである。実行ごとの版を取得する手段は API に無い
 - **実行結果は回答のあとに出る**: 生成中に見えるのは進捗だけで、コマンドや出力は回答が完了してから表示される。長い実行では、ユーザは結果を見ないまま回答を読み始めることになる
-- **再生成と取り消しとの対応づけ**: 結果メッセージを回答と同じ生成に属するものとして記録する方法は、[回答の再生成と取り消し](../conversation-regeneration/design.md) の設計と合わせて決める。同 change は取り消しを外部削除と同じ判定で窓から外すので、結果メッセージの削除も窓の判定を乱さない形にする
+- **再生成との対応づけ**: 結果メッセージを回答と同じ生成に属するものとして記録する方法は、[回答の再生成](../conversation-regeneration/design.md) の設計と合わせて決める。窓の判定は、記録に登録されたページが見つからないやり取りを外部削除として外すので、再生成で削除した結果メッセージの ID が記録に残ると、答え直したやり取りまで窓から外れる。削除と記録の更新を合わせる形にする
 - **履歴に実行結果が残らない**: 次の発言でモデルが参照できるのは前回の本文だけである。「さっきのスクリプトを直して」のような依頼では、モデルは本文に書かれた範囲でしか前回を知らない。会話単位の持続コンテナ（将来別 change）と合わせて扱う
 
 ## 参照

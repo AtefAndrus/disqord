@@ -18,11 +18,15 @@ Discord が 2026-12-17 に公開した Collapsible は、見出しだけを表�
 
 Collapsible に対応した discord.js v14 のリリースが公開されていることを、実装を始める条件とする。
 公開されていれば、Renovate の PR を待たず、本 change の PR で discord.js を上げてよい。
-本リポジトリが使う 14.28.1 は対応していない。
-v14 へ対応を入れる PR は [discordjs/discord.js#11758](https://github.com/discordjs/discord.js/pull/11758) で、2026-12-19 の時点ではマージされていない。
+本リポジトリが使う 14.28.1 と、それが依存する `@discordjs/builders` 1.15.0 は対応していない。
+v14 へ対応を入れる [discordjs/discord.js#11758](https://github.com/discordjs/discord.js/pull/11758) は 2026-12-19 に v14 の枝へマージされたが、2026-12-20 の時点で、それを含むリリースはまだ無い。
+Collapsible の型は `discord-api-types` 0.38.64 に入っており、#11758 は依存をこのバージョンへ上げる。
+
+#11758 では、`@discordjs/builders` に `CollapsibleBuilder`（`addItems`、`setId`）と `CollapsibleItemBuilder`（`setLabel`、`setDescription`、`setExpanded`、`addTextDisplayComponents`、`addFileComponents` など）が加わり、`ContainerBuilder` に `addCollapsibleComponents` が加わる。
+`CollapsibleBuilder` は項目を 1〜10 個、`CollapsibleItemBuilder` は中のコンポーネントを 1〜39 個と検査し、`label` と `description` は 1〜100 字である。
+受け取ったメッセージの側では、`discord.js` に `CollapsibleComponent` と `CollapsibleItem` が加わる。
 
 対応しているかどうかは、そのリリースを入れて、型の検査で `ContainerBuilder` の `addCollapsibleComponents` が見つかるかで判断する。
-メソッドの名前は #11758 の差分によるもので、リリースまでに変わることがある。
 
 - 連携: [画像生成](../image-generation/design.md) — 1 メッセージのコンポーネントを 40 個までに収める計算で、推論の分を Text Display と File の 2 個までと数えている。本 change で Collapsible が加わり、3 個までになる。編集で残す添付の列挙も、`reasoning.md` の File が Container の直下から Collapsible の `items` の中へ移る影響を受ける
 
