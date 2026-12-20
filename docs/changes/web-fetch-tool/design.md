@@ -29,7 +29,7 @@ OpenRouter の `openrouter:web_fetch` サーバーツール（beta）は、モ�
 
 - 今回の発言、その返信先、会話の窓に貼られた URL のページか PDF を、モデルが必要なときに読める。
 - 取得の回数、1 回の取得で返る本文の長さ、取得先のドメインに上限を掛ける。
-- 取得したことと失敗したことを、本番の調査で追えるようにログに残す。ログには URL の全体を書かない（Decisions の「ログに書く内容」）。
+- 取得したことと失敗したことを、本番の調査で追えるようにログに残す。取得の item から書くログには URL の全体を書かない（Decisions の「ログに書く内容」）。OpenRouter のエラーの応答をそのまま書く既存のログは、この規則の外にある（Open Questions の「エラーのログに残る URL」）。
 
 **Non-Goals:**
 
@@ -57,7 +57,7 @@ OpenRouter の `openrouter:web_fetch` サーバーツール（beta）は、モ�
 | `max_tool_calls` | 送らない | 全 server tool の合計の上限で、既定と最大はどちらも 30 である（openapi.json の `ResponsesRequest`）。検索の `MAX_SEARCHES`（4）と取得の `max_uses` の和はそれより小さい。1 返答あたりの予算は [コード実行](../code-execution/design.md) と [サーバーツールの費用の上限](../server-tool-cost-limit/design.md) が扱う |
 | 返答に取得先を並べるか | 並べない | 検索結果のリンク（`formatSearchResultLinks`）は、利用者が知らないページを示すために付けている。取得先は利用者が自分で貼った URL なので、並べても新しい情報が無い |
 | footer の表示 | 「LLM 詳細表示」の footer に `Fetches: N` を足す。N は完了した `openrouter:web_fetch` の item の数である | `usage.server_tool_use_details` で道具ごとの回数があるのは `web_search_requests` だけで、`tool_calls_requested` は全 server tool の合計である（Server Tools の guide の Usage Tracking）。取得の回数は stream の item から数えるしかない |
-| ログに書く内容 | 取得ごとに、ホスト、`status`、`httpStatus` だけを書く。パス、クエリ、フラグメント、`title`、`error` の文字列は書かない | 貼られた URL には、署名付きの URL や、クエリにトークンを含む URL がありうる（Open Questions の「貼られた URL を第三者へ送ること」）。logger が伏せるのは Discord の interaction と webhook のトークンを含むパスだけで（`src/utils/logger.ts` の `INTERACTION_TOKEN_PATH`）、任意の URL のクエリは伏せない。`error` は OpenRouter が組み立てる文字列で、URL を含むかが分からない。ホストと状態があれば、どのサイトの取得が失敗したかは追える |
+| ログに書く内容 | 取得の item から書くログには、取得ごとに、ホスト、`status`、`httpStatus` だけを書く。パス、クエリ、フラグメント、`title`、`error` の文字列は書かない | 貼られた URL には、署名付きの URL や、クエリにトークンを含む URL がありうる（Open Questions の「貼られた URL を第三者へ送ること」）。logger が伏せるのは Discord の interaction と webhook のトークンを含むパスだけで（`src/utils/logger.ts` の `INTERACTION_TOKEN_PATH`）、任意の URL のクエリは伏せない。`error` は OpenRouter が組み立てる文字列で、URL を含むかが分からない。ホストと状態があれば、どのサイトの取得が失敗したかは追える |
 | 使用量の記録 | `usage_logs` に列を足さない | server tool の料金は `usage.cost` に含まれる（Server Tools の guide の Usage Tracking）ので、今の `cost` の列に入る（`src/db/repositories/usageRepository.ts`）。取得の料金が `cost_details.server_tool_cost` にも入るかは未確認である。取得の回数と取得先のホストはログで追う |
 | 取得の失敗 | 取得を外した再試行を作らない | 失敗した取得は、`status: "failed"` と `error` を持つ結果としてモデルに返り（Web Fetch の guide の Response Format）、リクエストは続く。Web 検索の失敗のようにリクエスト全体が失敗するか（`WebSearchFailedError`）は確認していない。観測されてから扱う |
 
@@ -167,6 +167,7 @@ default の実行に入れないのは、サーバーの設定を切り替えら
 - **最後のリクエストでの取得**: `runToolLoop()` の最後のリクエストは `tool_choice: "none"` で送るが、`tools` は載る。このリクエストで server tool が動くかは OpenRouter の文書に無く、未確認である（[コード実行](../code-execution/design.md) の Decisions と同じ論点）。
 - **client tool の後の再取得**: 取得した本文は次のリクエストへ送り返されないので、同じ返答の中で `read_earlier_messages` などを呼んだ後、モデルが同じ URL を取得し直すことがある。取得し直すのは次のリクエストで、`max_uses` はリクエストごとに数えられるので、取得し直しは `max_uses` の上限を減らさず、取得の料金とトークンの料金がそのたびに掛かる。1 返答の回数の上限は、`max_uses` とリクエストの数の積までである（Decisions の `max_uses` の行）。item を `Inputs` として送り返せば避けられるが、本文がそのまま履歴の予算に入るので、取得し直しがどれだけ起きるかを本番のログで見てから扱う。
 - **貼られた URL を第三者へ送ること**: 署名付きの URL や、クエリにトークンを含む URL が貼られると、それが取得の engine の事業者へ送られる。engine の事業者のデータの扱いは事業者ごとに違い、ZDR の設定の対象外である（Server Tools の guide の ZDR enforcement）。設定を有効にするときの案内に書く。
+- **エラーのログに残る URL**: OpenRouter がエラーを返すと、`handleErrorResponse`（`src/llm/openrouter.ts`）はその `message` と `metadata` をそのままログに書き、stream の途中のエラー（`throwForStreamErrorPayload`）も同じである。取得の失敗や 403 の応答の `message` か `metadata` に取得先の URL が入るなら、署名付きの URL もログに残る。エラーの応答に URL が入るかは確認していない。入ると分かったら、このログの扱いを決める。
 - **beta の仕様の変化**: server tool は beta であり、パラメーターや料金が変わりうる。
 
 ## 参照

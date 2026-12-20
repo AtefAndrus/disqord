@@ -21,7 +21,7 @@ Anthropic のモデルは指定が無ければキャッシュしないので（O
 - 連携: [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) — 定期実行のリクエストは本 change の対象外である（理由は Non-Goals）。同じ `generateScheduledResponse` のリクエストに手を入れるので、両方を実装するときは片方の変更をもう片方の前提にしない
 - 連携: [サーバーツールの費用の上限](../server-tool-cost-limit/design.md) — 予算が尽きたターンから server tool を `tools` から外すと、Anthropic ではツール定義の変更としてキャッシュ全体が無効になる
 - 連携: [コード実行](../code-execution/design.md) — 同じく、server tool の実行回数の予算が尽きたターンから server tool を外す設計である。shell の item を同じ生成の後続ターンへ再送するのは、先頭を保ったまま末尾に足す形なのでキャッシュを妨げない
-- 関連: [回答の再生成](../conversation-regeneration/design.md) — 同じ発言に答え直すリクエストは、前の生成とほぼ同じ先頭を持つので、TTL の間ならキャッシュを読める
+- 関連: [回答の再生成](../conversation-regeneration/design.md) — 同じ発言に答え直すリクエストは、再生成の時点の窓の規則で組み直され、現在日時のシステムメッセージ（毎回変わるシステムメッセージの 1 つ）も作り直される。そのため読めるのは、先頭のシステムメッセージと窓が前の生成から変わらず、TTL の間であるときの、窓の終わりまでに書き込まれたキャッシュだけである。今回の発言までを書き込む自動キャッシュは、現在日時の分が変われば読めない
 - 関連: [設定階層化 + LLMパラメータ + カスタムプロンプト](../settings-hierarchy/design.md) — チャンネルや利用者ごとのカスタムプロンプトは先頭のシステムメッセージに入るので、応答どうしで共有できる先頭がその単位に分かれる
 
 ## Goals / Non-Goals
