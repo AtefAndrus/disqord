@@ -66,6 +66,14 @@ READY を受けて guild を待つ間（`WaitingForGuilds`）に接続が閉じ�
 再接続の途中でも、回復できない切断の後でも同じことが起きる。
 このタイマーは Gateway の packet を出さないので、`READY` と `RESUMED` の dispatch だけを接続の回復とみなせば、タイマーに引きずられない。
 
+`trackGatewayConnection` が切れたと分かるのは、discord.js がイベントで知らせた時だけである。
+次の 2 つの間は、イベントが出ないので 200 のままである。
+
+- 切断の close の応答を待つ間。`@discordjs/ws` の `destroy()` は close が終わってから `Closed` を出し、discord.js はそこで `ShardReconnecting` を出す。
+- Discord が再開できる `INVALID_SESSION` を送り、`@discordjs/ws` が同じ接続のまま `RESUME` を送り直してから `RESUMED` が届くまで。
+
+どちらも、heartbeat の ACK が途絶えれば判定の規則の 3 で 503 になるが、ACK が返り続ける間は検出できない。
+
 `ping` は、shard ごとの最後の heartbeat の往復時間の平均である。
 再接続の間も最後の値が残るので、接続が切れていることは `ping` からは分からない。
 
