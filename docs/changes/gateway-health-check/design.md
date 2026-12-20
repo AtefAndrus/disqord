@@ -2,7 +2,7 @@
 title: "/health で Gateway の無応答を検出する"
 status: investigating
 priority: low
-summary: "/health が、Gateway の接続が Ready でない間と heartbeat の ACK が途絶えた間に 503 を返し、デプロイ先の liveness probe が再起動できるようにする。つながったままイベントだけが届かない状態は、最後のイベントからの時間を示すだけにとどめる"
+summary: "/health が、接続が Ready でない間に加えて heartbeat の ACK が途絶えた間にも 503 を返し、デプロイ先の liveness probe が再起動できるようにする。つながったままイベントだけが届かない状態は、最後のイベントからの時間を示すだけにとどめる"
 ---
 
 # /health で Gateway の無応答を検出する
@@ -10,9 +10,9 @@ summary: "/health が、Gateway の接続が Ready でない間と heartbeat の
 ## Why
 
 Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベントを受け取り、それを契機に答える。
-`/health` は今、discord.js の `client.isReady()` だけで状態を返すが、この値は最初に接続し終えた後、プロセスが終わるまで true のままである（Design の「現在の動作」）。
-そのため、Gateway の再接続が終わらない間も、つながったままイベントが届かなくなった場合も、`/health` は 200 を返し続け、Bot が黙ったままでもデプロイ先は再起動しない。
-本 change は、接続が Ready でない間と heartbeat の ACK が途絶えた間に `/health` が 503 を返すようにし、liveness probe がそれを使って Bot を起動し直せるようにする。
+`/health` は今、`client.isReady()` とすべての shard の `status` が Ready であることを見て、再接続の間と回復できない切断の後に 503 を返す（Design の「現在の動作」）。
+一方で、shard の `status` が Ready のまま heartbeat の ACK が返らなくなった場合と、つながったままイベントが届かなくなった場合は 200 を返し続けるので、Bot が黙ったままでもデプロイ先は再起動しない。
+本 change は、heartbeat の ACK が途絶えた間にも `/health` が 503 を返すようにし、liveness probe がそれを使って Bot を起動し直せるようにする。
 つながったままイベントだけが届かない状態は、最後のイベントからの時間を `/health` に示すだけで、503 にはしない（理由は Decisions）。
 
 ## 依存 / 関連 change
@@ -23,7 +23,6 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 
 **Goals:**
 
-- Gateway の接続が Ready でない間、`/health` が 503 を返す。
 - 最後の heartbeat の ACK から時間が経ちすぎたとき、`/health` が 503 を返す。
 - `/health` の JSON に、接続の状態、最後の heartbeat の ACK からの経過時間、最後のイベントからの経過時間を出し、運用者が状態を読めるようにする。
 - Gateway の切断、再接続、再開をログに残す。今はどれも記録していないので、Bot が黙った時刻に Gateway で何が起きたかを後から調べられない。
@@ -39,7 +38,6 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
-| 接続しているかの判定 | すべての shard の `status` が `Status.Ready` であること（`client.ws.shards`） | `client.isReady()` が見る `WebSocketManager` の `status` は、最初の Ready で `Ready` になった後に戻らない。shard の `status` は再接続の間 `Connecting`、`Resuming`、`Identifying` に、回復できない切断では `Disconnected` に変わる（Design の「現在の動作」） |
 | heartbeat の ACK の古さ | shard の `lastPingTimestamp` と、その shard が最後に接続し終えた時刻の遅い方からの経過時間が閾値を超えたら 503 にする（Design の「判定の規則」）。閾値の値は **要判断** | discord.js は ACK を受け取るたびに、その heartbeat を送った時刻を `lastPingTimestamp` に入れ、再接続の間も値を消さない。ACK が届かない状態が続けば経過時間が伸びるので、再接続が終わらない場合も検出できる。接続し終えた時刻も基準にすれば、最初の ACK が一度も届かない shard も検出でき、再接続の直後に古い値で誤って 503 にすることもない。閾値は、正常な間隔の 2 回分（ACK が 1 回欠けて、ライブラリが次の送信の時に接続を閉じるまで）と再開にかかる時間より長くする必要がある |
 | 最後のイベントからの経過時間 | JSON には出すが、503 の判定には使わない（**要判断**） | 本 Bot が購読するイベント（`Guilds`、`GuildMessages`、`MessageContent` の intent）は、サーバーで誰も発言しなければ何時間も届かないのが普通である。この経過時間で 503 にすると、静かなサーバーだけに入っている Bot が、正常なまま一定時間ごとに再起動を繰り返す。heartbeat の ACK が返るのにイベントだけが届かない状態は、ACK の古さでは検出できないので、この判断はその状態を検出しないことを受け入れる |
 | 回復の手段 | `/health` が 503 を返し、再起動はデプロイ先の liveness probe に任せる | 同じ token で 2 つのプロセスを接続させないため、デプロイ先は古いプロセスを止めてから新しいプロセスを起動する（README の「本番へのデプロイ」節）。再起動をこの順序を守る側に寄せれば、Bot の中に同じ規則を持たなくてよい。プロセスの中で `client.destroy()` と `client.login()` をやり直す方式は、discord.js が自分で再接続している途中の状態に重なり、`messageCreate` の処理や定期実行が動いている間に接続を差し替えることになるので採らない。異常を検出したプロセスが自分で終了する方式は、probe の無いデプロイ先でも回復するが、SIGTERM の時の終了処理（応答中の返答を閉じる処理）を通らずに終わるので採らない |
@@ -50,14 +48,15 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 
 ### 現在の動作
 
-`src/health.ts` の `startHttpServer` は、`/health` で `client.isReady()` と `client.ws.ping` を読み、`isReady()` が true なら 200、false なら 503 を返す。
+`src/health.ts` の `startHttpServer` は、`/health` で `client.isReady()` が true で、かつ `client.ws.shards` のすべての shard の `status` が `Status.Ready` なら 200、そうでなければ 503 を返す。
+`isReady()` だけでは足りない理由は次のとおりである。
 
 discord.js 14.28.1 の `Client#isReady()`（`node_modules/discord.js/src/client/Client.js`）は `!this.ws.destroyed && this.ws.status === Status.Ready` である。
 `WebSocketManager` の `status`（`node_modules/discord.js/src/client/websocket/WebSocketManager.js`）に代入する箇所は、初期値の `Idle` と、すべての shard が揃った時の `triggerClientReady()` の `Ready` の 2 つだけである。
 再接続を始めた時（`Closed` を受けて `ShardReconnecting` を出す処理）も、回復できない切断（`UNRECOVERABLE_CLOSE_CODES`、認証の失敗や intent の不許可）の時も、変わるのは shard の `status` だけである。
 `destroyed` が true になるのは `destroy()` の時だけである。
-したがって、最初に Ready になった後の `/health` は、プロセスが `client.destroy()` を呼ぶまで 200 を返す。
-README の「bot は Discord との接続が切れている間 `/health` に 503 を返す」は、最初に接続し終えるまでの間にしか当てはまらない。
+したがって、`isReady()` は最初に Ready になった後、プロセスが `client.destroy()` を呼ぶまで true のままであり、再接続の間と回復できない切断の後は shard の `status` で見分ける。
+shard の `status` は再接続の間 `Connecting`、`Resuming`、`Identifying` に、回復できない切断では `Disconnected` に変わる。
 
 `ping` は、shard ごとの最後の heartbeat の往復時間の平均である。
 再接続の間も最後の値が残るので、接続が切れていることは `ping` からは分からない。
@@ -84,9 +83,9 @@ ACK が 1 回欠けると、次の送信の時刻に接続を閉じるので、A
 
 `/health` は、次のどれかに当たれば 503 を返し、そうでなければ 200 を返す。
 
-1. `client.isReady()` が false（最初に接続し終える前、または `destroy()` の後）。
-2. Ready でない shard がある。
-3. ACK の経過時間が閾値を超えている shard がある。
+1. `client.isReady()` が false（最初に接続し終える前、または `destroy()` の後）。今の動作のまま。
+2. Ready でない shard がある。今の動作のまま。
+3. ACK の経過時間が閾値を超えている shard がある。本 change で足す。
 
 ACK の経過時間は、`Date.now()` から、shard の `lastPingTimestamp` と、その shard が最後に接続し終えた時刻の遅い方を引いた値とする。
 `lastPingTimestamp` は ACK を受け取った時刻ではなく、ACK が返った heartbeat を送った時刻（`@discordjs/ws` の `HeartbeatComplete` の `heartbeatAt`）なので、この値は実際の ACK からの時間より往復の時間の分だけ長い。
@@ -132,14 +131,14 @@ README の「本番へのデプロイ」節に、次を一般的な形で書く�
 - liveness probe の失敗の回数と間隔の積は、普段の再開にかかる時間と、ACK の閾値の判定が戻るまでの時間より長くする。短いと、普段の再接続のたびに起動し直す。
 - 起動し直すと、応答中の返答は打ち切られ、止まっていた間のメンションには答えない（[missed-mention-recovery](../missed-mention-recovery/design.md) が無い場合）。打ち切った返答に `🛑 Stopped by restart` を付ける書き込みは REST で行い、終了処理はその完了を `CHAT_SHUTDOWN_TIMEOUT_MS` までしか待たない（`src/index.ts` の `shutdown`）。Gateway の障害と同時に REST への書き込みも失敗していると、この表示は付かず、返答は最後に書けた生成中の表示のまま残りうる。
 
-`Dockerfile` の `HEALTHCHECK` は `/health` が 200 以外なら失敗とするので、本 change の後は再接続の間も unhealthy になる。
+`Dockerfile` の `HEALTHCHECK` は `/health` が 200 以外なら失敗とするので、再接続の間に加え、本 change の後は ACK が途絶えた間も unhealthy になる。
 Docker Engine だけで動かす場合、unhealthy になったコンテナを Docker が自動で起動し直すかは確認していない（**未確認**）。
 
 ### 変更対象ファイル
 
 - 修正: `src/health.ts` — 判定の規則と JSON のフィールド。`HttpServerOptions` に、最後のイベントの時刻と、shard ごとに最後に接続し終えた時刻を読む関数を足す
 - 修正: `src/index.ts` — `Events.Raw` で最後のイベントの時刻を、`Events.ShardReady` と `Events.ShardResume` で shard ごとに接続し終えた時刻を記録し、shard のイベントをログに出す
-- 修正: `tests/unit/health.test.ts` — shard の状態、ACK の経過時間、`-1` の扱い、JSON のフィールドのテスト。`createMockClient` は `isReady` と `ws.ping` しか持たないので、`ws.shards` を足す
+- 修正: `tests/unit/health.test.ts` — shard の状態、ACK の経過時間、`-1` の扱い、JSON のフィールドのテスト。`createMockClient` の shard に `lastPingTimestamp` を足す
 - 修正: `README.md` — 「本番へのデプロイ」節の `/health` の説明
 - 修正: `docs/admin-api.md` — `/health` の応答の説明があれば合わせる
 

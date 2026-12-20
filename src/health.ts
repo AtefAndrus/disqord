@@ -1,4 +1,4 @@
-import type { Client } from "discord.js";
+import { type Client, Status } from "discord.js";
 import packageJson from "../package.json";
 import { createAdminHandlers } from "./http/adminEndpoints";
 import type { LogFileWriter } from "./utils/logFile";
@@ -55,7 +55,10 @@ export function startHttpServer(options: HttpServerOptions): ReturnType<typeof B
       const url = new URL(req.url);
 
       if (url.pathname === "/health") {
-        const isConnected = client.isReady();
+        // `isReady()` reads the manager's status, which stays Ready after the first
+        // ready while a shard reconnects or is disconnected for good.
+        const isConnected =
+          client.isReady() && client.ws.shards.every((shard) => shard.status === Status.Ready);
         const ping = client.ws.ping;
 
         const healthStatus: HealthStatus = {

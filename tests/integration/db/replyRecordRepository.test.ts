@@ -9,6 +9,7 @@ import type {
 } from "../../../src/services/discordMessageReader";
 import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
 import { MessageEligibilityService } from "../../../src/services/messageEligibility";
+import { ReplyRecordService } from "../../../src/services/replyRecordService";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
 describe("ReplyRecordRepository", () => {
@@ -98,6 +99,27 @@ describe("ReplyRecordRepository", () => {
 
     expect(repository.findByTrigger("completed-old")).not.toBeNull();
     expect(repository.listPages("completed-old")).toHaveLength(1);
+  });
+
+  test("reports a late page for deletion only when this process finalized the record", async () => {
+    const service = new ReplyRecordService(repository);
+    for (const triggerMsgId of ["own", "other-process"]) {
+      repository.createPending({ triggerMsgId, channelId: "channel", guildId: "guild" });
+      expect(await service.appendPage(triggerMsgId, `${triggerMsgId}-1`)).toEqual({
+        recorded: true,
+        finalized: false,
+      });
+    }
+    expect(repository.finalize("own", "completed", 1)).toBe(true);
+    // A process starting on the same database while "other-process" is still streaming.
+    expect(repository.markPendingFailed()).toBe(1);
+
+    expect(await service.appendPage("own", "own-2")).toEqual({ recorded: false, finalized: true });
+    expect(await service.appendPage("other-process", "other-process-2")).toEqual({
+      recorded: false,
+      finalized: false,
+    });
+    expect(repository.listPages("other-process")).toHaveLength(1);
   });
 
   test("deletes records and pages only within the guild, channel, or guilds left", () => {

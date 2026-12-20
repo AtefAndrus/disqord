@@ -1,15 +1,20 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { Client } from "discord.js";
+import { type Client, Collection, Status } from "discord.js";
 import { type HealthStatus, startHealthServer, startHttpServer } from "../../src/health";
 import { canonicalizeQuery } from "../../src/http/adminAuth";
 import { hmacSha256Hex } from "../../src/http/hmac";
 import { createOAuthCallbackHandler } from "../../src/http/oauthCallback";
 import { createMockApiKeyService } from "../helpers/mockFactories";
 
-function createMockClient(isReady: boolean, ping: number): Client {
+function createMockClient(
+  isReady: boolean,
+  ping: number,
+  shardStatuses: readonly Status[] = [Status.Ready],
+): Client {
+  const shards = new Collection(shardStatuses.map((status, id) => [id, { id, status }] as const));
   return {
     isReady: () => isReady,
-    ws: { ping },
+    ws: { ping, shards },
   } as unknown as Client;
 }
 
@@ -99,6 +104,20 @@ describe("Health Server", () => {
       expect(body.status).toBe("unhealthy");
       expect(body.discord.connected).toBe(false);
       expect(body.discord.ping).toBe(null);
+    });
+
+    test("returns 503 while a shard reconnects after the first ready", async () => {
+      for (const status of [Status.Connecting, Status.Resuming, Status.Disconnected]) {
+        server = startHealthServer(createMockClient(true, 42, [Status.Ready, status]), 0);
+
+        const response = await fetch(`http://localhost:${server.port}/health`);
+        const body = (await response.json()) as HealthStatus;
+
+        expect(response.status).toBe(503);
+        expect(body.status).toBe("unhealthy");
+        expect(body.discord.connected).toBe(false);
+        server.stop();
+      }
     });
 
     test("returns null ping when ping is negative", async () => {
