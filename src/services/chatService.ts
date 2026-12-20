@@ -950,8 +950,8 @@ export class ChatService implements IChatService {
 }
 
 /**
- * Without a per-user identifier, OpenRouter applies a provider's policy block
- * to the whole account (`safety_identifier` in openapi.json), so one user's
+ * Without a per-user identifier, a provider's policy block can reach the
+ * whole account (`safety_identifier` in openapi.json), so one user's
  * requests could stop the bot for every guild. A plain hash of the Discord
  * user ID would be the same value in every deployment, letting OpenRouter link
  * one person across bots; keying it with a secret OpenRouter never receives
