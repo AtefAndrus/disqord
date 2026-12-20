@@ -480,13 +480,18 @@ describe("OpenRouterClient", () => {
     test("ChatCompletionRequest に後から足されたフィールドは body へそのまま透過する", async () => {
       mockFetch.mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({}) });
 
-      await client.chat({ ...REQUEST, session_id: "s-1" } as ChatCompletionRequest);
+      await client.chat({
+        ...REQUEST,
+        session_id: "s-1",
+        safety_identifier: "id-1",
+      } as ChatCompletionRequest);
 
       const body = JSON.parse((mockFetch.mock.calls[0][1] as RequestInit).body as string) as Record<
         string,
         unknown
       >;
       expect(body.session_id).toBe("s-1");
+      expect(body.safety_identifier).toBe("id-1");
     });
 
     test("assistant の tool_calls と tool メッセージは function_call / function_call_output item になる", async () => {

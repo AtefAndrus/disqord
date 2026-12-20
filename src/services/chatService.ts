@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
@@ -257,6 +258,7 @@ export class ChatService implements IChatService {
     private readonly modelService: IModelService,
     private readonly apiKeyService: IApiKeyService,
     private readonly usageRepository?: Pick<UsageRepository, "insert">,
+    private readonly safetyIdentifierKey?: string,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -907,13 +909,14 @@ export class ChatService implements IChatService {
       model: request.model,
       messages: request.messages,
       ...(request.plugins && { plugins: request.plugins }),
-      ...((sessionId || request.reasoning || maxOutputTokens !== undefined) && {
-        requestFields: {
-          ...(sessionId && { session_id: sessionId }),
-          ...(request.reasoning && { reasoning: request.reasoning }),
-          ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
-        },
-      }),
+      requestFields: {
+        ...(this.safetyIdentifierKey !== undefined && {
+          safety_identifier: safetyIdentifier(this.safetyIdentifierKey, ctx.userId),
+        }),
+        ...(sessionId && { session_id: sessionId }),
+        ...(request.reasoning && { reasoning: request.reasoning }),
+        ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
+      },
       contextLength,
       registry: this.toolRegistry,
       ...(webSearchEnabled
@@ -944,6 +947,18 @@ export class ChatService implements IChatService {
     this.activeRequests.delete(requestId);
     return true;
   }
+}
+
+/**
+ * Without a per-user identifier, a provider's policy block can reach the
+ * whole account (`safety_identifier` in openapi.json), so one user's
+ * requests could stop the bot for every guild. A plain hash of the Discord
+ * user ID would be the same value in every deployment, letting OpenRouter link
+ * one person across bots; keying it with a secret OpenRouter never receives
+ * keeps it stable per user within one deployment only.
+ */
+function safetyIdentifier(key: string, userId: string): string {
+  return createHmac("sha256", key).update(userId).digest("hex");
 }
 
 const dateTimeFormat = new Intl.DateTimeFormat("ja-JP", {

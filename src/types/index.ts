@@ -149,6 +149,7 @@ export interface ChatCompletionRequest {
   tool_choice?: ToolChoice;
   parallel_tool_calls?: boolean;
   session_id?: string;
+  safety_identifier?: string;
   max_output_tokens?: number;
 }
 
