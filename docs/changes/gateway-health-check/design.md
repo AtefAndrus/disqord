@@ -51,7 +51,7 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 `src/health.ts` の `startHttpServer` は、`/health` で `trackGatewayConnection`（`src/index.ts` が `login()` の前に呼ぶ）の判定を読み、つながっていれば 200、そうでなければ 503 を返す。
 `trackGatewayConnection` は shard ごとの接続を discord.js のイベントから持つ。
 Gateway から `READY` か `RESUMED` の dispatch が届いた（`Events.Raw`）shard をつながっているとし、`Events.ShardReconnecting` か `Events.ShardDisconnect` を受けた shard を切れているとする。
-`client.isReady()` が true で、`client.ws.shards` のすべての shard がつながっていれば、つながっていると判定する。
+`client.isReady()` が true で、`client.ws.shards` に shard が 1 つ以上あり、そのすべてがつながっていれば、つながっていると判定する。
 
 discord.js の状態の値を直接読まない理由は次のとおりである。
 
@@ -72,7 +72,7 @@ READY を受けて guild を待つ間（`WaitingForGuilds`）に接続が閉じ�
 - 切断の close の応答を待つ間。`@discordjs/ws` の `destroy()` は close が終わってから `Closed` を出し、discord.js はそこで `ShardReconnecting` を出す。
 - Discord が再開できる `INVALID_SESSION` を送り、`@discordjs/ws` が同じ接続のまま `RESUME` を送り直してから `RESUMED` が届くまで。
 
-どちらも、heartbeat の ACK が途絶えれば判定の規則の 3 で 503 になるが、ACK が返り続ける間は検出できない。
+close を待つ間は、`@discordjs/ws` が close の前に heartbeat を止めるので、ACK が古くなり判定の規則の 3 で 503 になる。同じ接続で `RESUME` を送り直す間は ACK が返り続けうるので、規則の 3 でも検出できない。
 
 `ping` は、shard ごとの最後の heartbeat の往復時間の平均である。
 再接続の間も最後の値が残るので、接続が切れていることは `ping` からは分からない。
@@ -100,7 +100,7 @@ ACK が 1 回欠けると、次の送信の時刻に接続を閉じるので、A
 `/health` は、次のどれかに当たれば 503 を返し、そうでなければ 200 を返す。
 
 1. `client.isReady()` が false（最初に接続し終える前、または `destroy()` の後）。今の動作のまま。
-2. つながっていない shard がある（`trackGatewayConnection`）。今の動作のまま。
+2. `client.ws.shards` に shard が 1 つも無いか、つながっていない shard がある（`trackGatewayConnection`）。今の動作のまま。
 3. ACK の経過時間が閾値を超えている shard がある。本 change で足す。
 
 ACK の経過時間は、`Date.now()` から、shard の `lastPingTimestamp` と、その shard が最後に接続し終えた時刻の遅い方を引いた値とする。
