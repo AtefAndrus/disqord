@@ -348,14 +348,9 @@ async function readBackground(
   guildId: string,
   target: APIMessage,
   conversation: IExplainConversation,
+  channel: AuthorizationChannelLike,
 ): Promise<string | undefined> {
   try {
-    const signal = AbortSignal.timeout(CHANNEL_LOOKUP_TIMEOUT_MS);
-    const channel =
-      interaction.channel ??
-      (await untilAborted(interaction.client.channels.fetch(interaction.channelId), signal));
-    if (!channel) return undefined;
-    const authorizationChannel = channel as unknown as AuthorizationChannelLike;
     const context = await conversation.window.build({
       // The message being replied to is already in the materials, so the window does not look it up.
       current: { ...target, message_reference: null } as RawDiscordMessage,
@@ -363,9 +358,9 @@ async function readBackground(
       userId: interaction.user.id,
       botUserId: interaction.client.user.id,
       botUser: interaction.client.user,
-      channel: authorizationChannel,
+      channel,
       authorizationMessage: {
-        channel: authorizationChannel,
+        channel,
         author: interaction.user,
         member: interaction.member,
         client: { user: interaction.client.user },
@@ -461,9 +456,13 @@ export async function handleExplainCommand(
     const settings = await settingsService.getGuildSettings(serverId);
     const channel =
       interaction.channel ??
-      (isChannelAllowed(settings.allowedChannels, channelId, null)
-        ? null
-        : await interaction.client.channels.fetch(channelId));
+      (await untilAborted(
+        interaction.client.channels.fetch(channelId),
+        AbortSignal.timeout(CHANNEL_LOOKUP_TIMEOUT_MS),
+      ).catch((error: unknown) => {
+        logger.warn("Failed to read the channel of the explained message", { error, requestId });
+        return undefined;
+      }));
     if (
       !isChannelAllowed(
         settings.allowedChannels,
@@ -505,7 +504,15 @@ export async function handleExplainCommand(
       return;
     }
 
-    const model = settings.defaultModel;
+    const parentChannelId = channel?.isThread() ? (channel.parentId ?? undefined) : undefined;
+    const resolved = await settingsService.resolveSettings(
+      settings,
+      { channelId, parentChannelId, userId: interaction.user.id, keySource: payer.source },
+      modelService,
+    );
+    if (resolved.modelError)
+      throw new AppError("No eligible model for explanation", resolved.modelError);
+    const model = resolved.model.value;
     modelName = (await modelService.getModelName(model)) ?? model;
     color = getColorForModel(model);
     if (
@@ -523,8 +530,14 @@ export async function handleExplainCommand(
     }
 
     const background =
-      settings.historyEnabled && conversation
-        ? await readBackground(interaction, serverId, material.target, conversation)
+      settings.historyEnabled && conversation && channel
+        ? await readBackground(
+            interaction,
+            serverId,
+            material.target,
+            conversation,
+            channel as unknown as AuthorizationChannelLike,
+          )
         : undefined;
 
     await destination.edit(
@@ -558,7 +571,13 @@ export async function handleExplainCommand(
       },
       requestId,
       updater,
-      { channelId, userId: interaction.user.id, payer },
+      {
+        channelId,
+        parentChannelId,
+        userId: interaction.user.id,
+        payer,
+        settings: { guild: settings, resolved },
+      },
     );
     updater.markFinalized();
     if (result.status === "error") throw result.error;

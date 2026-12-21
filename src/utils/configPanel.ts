@@ -5,12 +5,25 @@ import {
   ChannelSelectMenuBuilder,
   ChannelType,
   ContainerBuilder,
+  escapeMarkdown,
+  LabelBuilder,
   MessageFlags,
+  ModalBuilder,
   RoleSelectMenuBuilder,
   StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } from "discord.js";
+import { supportsLlmParameter } from "../llm/parameters";
 import type { ConnectionStatus, ConnectionTarget } from "../services/apiKeyService";
 import type { GuildSettings } from "../types";
+import type {
+  ResolvedLlmParameters,
+  ResolvedSettings,
+  ScopedSettings,
+  ScopedSettingsTarget,
+  SettingsSource,
+} from "../types/settings";
 
 const USER_PAYER_DESCRIPTION =
   "Bot への直接のメンションと、Bot の発言への通知付きの返信（ロールへのメンションを添えていても）には、自分の接続が使われます。";
@@ -40,7 +53,7 @@ function addConnectionSection(
       );
     }
     lines.push(
-      `-# ${USER_PAYER_DESCRIPTION}サーバーで設定されたモデルで、自分のクレジットから支払われます。ロールだけへのメンション、自動応答、定期実行には使われません。`,
+      `-# ${USER_PAYER_DESCRIPTION}実際に使うモデルは \`/config\` の「自分の設定」で確認できます。ロールだけへのメンション、自動応答、定期実行には使われません。`,
     );
   }
   container.addTextDisplayComponents((text) => text.setContent(lines.join("\n")));
@@ -85,6 +98,7 @@ export const CONFIG_PAGES = {
   features: "機能",
   channels: "チャンネル",
   admin: "管理",
+  prompts: "プロンプトとパラメータ",
 } as const;
 export type ConfigPage = keyof typeof CONFIG_PAGES;
 export const CONFIG_SWITCHES = {
@@ -258,6 +272,7 @@ export interface IConfigPanelOptions {
   /** `name` is null for a channel the bot cannot view, whose name Discord withholds. */
   channel?: (id: string) => { name: string | null; parentId: string | null } | undefined;
   guildConnection?: ConnectionStatus;
+  scopedSettings?: ScopedSettingsView;
 }
 
 export function buildConfigPanel(
@@ -476,6 +491,231 @@ export function buildConfigPanel(
     );
     addConnectionSection(container, "guild", options.guildConnection);
   }
+  if (page === "prompts") addScopedSettings(container, options.scopedSettings);
+  container.addActionRowComponents(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId("cfg:personal")
+        .setLabel("自分の設定")
+        .setStyle(ButtonStyle.Secondary),
+    ),
+  );
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] },
+  };
+}
+
+const SETTING_LABELS = {
+  model: "モデル",
+  llmParams: "LLM パラメータ",
+  systemPrompt: "システムプロンプト",
+} as const;
+const SOURCE_LABELS: Record<SettingsSource, string> = {
+  guild: "サーバー",
+  channel: "チャンネル",
+  parent_channel: "親チャンネル",
+  user: "自分",
+  model_default: "モデル既定値",
+};
+type SettingItem = keyof typeof SETTING_LABELS;
+export type EditableSettingItem = Exclude<SettingItem, "model">;
+type PersonalTarget = Extract<ScopedSettingsTarget, { scope: "user" }>;
+
+export interface ScopedSettingsView {
+  target: ScopedSettingsTarget;
+  stored: ScopedSettings;
+  resolved: ResolvedSettings;
+  payerNote?: string;
+  supportedParameters?: readonly string[];
+}
+export type ScopedConfigAction =
+  | { action: "personal" }
+  | { action: "scope" | "channel" }
+  | { action: "draft"; id: string }
+  | { action: "edit"; item: EditableSettingItem; target: ScopedSettingsTarget }
+  | { action: "remove"; item: SettingItem; target: ScopedSettingsTarget }
+  | { action: "submit"; item: EditableSettingItem; target: ScopedSettingsTarget; version: number };
+
+function targetId(target: ScopedSettingsTarget): string {
+  if (target.scope === "guild") return target.scope;
+  const id = target.scope === "channel" ? target.channelId : target.userId;
+  return `${target.scope}:${id}`;
+}
+
+export function parseScopedConfigId(
+  value: string,
+  actorId: string,
+): ScopedConfigAction | undefined {
+  if (value.length > 100) return undefined;
+  if (value === "cfg:personal") return { action: "personal" };
+  if (value === "cfg:prompts:scope") return { action: "scope" };
+  if (value === "cfg:prompts:channel") return { action: "channel" };
+  const draft = /^cfg:draft:([\w-]{12})$/.exec(value);
+  if (draft) return { action: "draft", id: draft[1] };
+  const match =
+    /^cfg:(modal:|prompts:(?:edit|remove):)(model|llmParams|systemPrompt):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
+      value,
+    );
+  if (!match) return undefined;
+  const [, prefix, item, rawTarget, argument] = match;
+  const [scope, id] = rawTarget.split(":");
+  const target: ScopedSettingsTarget =
+    scope === "channel"
+      ? { scope, channelId: id }
+      : scope === "user"
+        ? { scope, userId: prefix === "modal:" ? actorId : argument }
+        : { scope: "guild" };
+  if (prefix === "modal:") {
+    if (item === "model" || argument === undefined || !Number.isSafeInteger(Number(argument)))
+      return undefined;
+    return {
+      action: "submit",
+      item: item as EditableSettingItem,
+      target,
+      version: Number(argument),
+    };
+  }
+  if ((scope === "user") !== (argument !== undefined)) return undefined;
+  if (prefix === "prompts:remove:" && (item !== "model" || target.scope !== "guild"))
+    return { action: "remove", item: item as SettingItem, target };
+  if (prefix === "prompts:edit:" && item !== "model")
+    return { action: "edit", item: item as EditableSettingItem, target };
+  return undefined;
+}
+
+export function scopedEditId(item: EditableSettingItem, target: ScopedSettingsTarget): string {
+  return `cfg:prompts:edit:${item}:${targetId(target)}`;
+}
+
+export function buildSettingsModal(
+  item: EditableSettingItem,
+  target: ScopedSettingsTarget,
+  version: number,
+  value: string | null,
+): ModalBuilder {
+  const label = SETTING_LABELS[item];
+  const input = new TextInputBuilder()
+    .setCustomId("value")
+    .setStyle(TextInputStyle.Paragraph)
+    .setMaxLength(2000)
+    .setRequired(item === "llmParams");
+  if (item === "llmParams") input.setPlaceholder('{"temperature":0.7}');
+  if (value) input.setValue(value);
+  const scope = target.scope === "user" ? "user" : targetId(target);
+  return new ModalBuilder()
+    .setCustomId(`cfg:modal:${item}:${scope}:${version}`)
+    .setTitle(`${label}を編集`)
+    .addLabelComponents(new LabelBuilder().setLabel(label).setTextInputComponent(input));
+}
+
+function settingsPreview(value: string | null): string {
+  if (value === null) return "未設定";
+  const head = Array.from(value).slice(0, 140).join("");
+  return (
+    escapeMarkdown(head.replace(/\s+/g, " ").trim() || "（空白）") +
+    (head.length < value.length ? "…" : "")
+  );
+}
+
+function addScopedSettings(container: ContainerBuilder, view?: ScopedSettingsView): void {
+  const scope = view?.target.scope ?? "channel";
+  if (scope !== "user") {
+    container.addActionRowComponents(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId("cfg:prompts:scope")
+          .setPlaceholder("設定する範囲を選択")
+          .addOptions(
+            { label: "サーバー", value: "guild", default: scope === "guild" },
+            { label: "チャンネル", value: "channel", default: scope === "channel" },
+          ),
+      ),
+    );
+    if (scope === "channel") {
+      const selected = view?.target.scope === "channel" ? [view.target.channelId] : [];
+      container.addActionRowComponents(
+        new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
+          new ChannelSelectMenuBuilder()
+            .setCustomId("cfg:prompts:channel")
+            .setPlaceholder("対象のチャンネルを選択")
+            .setChannelTypes(
+              ChannelType.GuildText,
+              ChannelType.GuildAnnouncement,
+              ChannelType.GuildForum,
+              ChannelType.GuildMedia,
+              ChannelType.PublicThread,
+              ChannelType.PrivateThread,
+              ChannelType.AnnouncementThread,
+            )
+            .setDefaultChannels(selected)
+            .setMinValues(1)
+            .setMaxValues(1),
+        ),
+      );
+    }
+  }
+  if (!view) return;
+  const { target, stored, resolved, payerNote, supportedParameters } = view;
+  if (target.scope === "channel") {
+    container.addTextDisplayComponents((text) => text.setContent(`対象 <#${target.channelId}>`));
+  }
+  if (payerNote) container.addTextDisplayComponents((text) => text.setContent(`-# ${payerNote}`));
+  const params = Object.entries(resolved.llmParams).map(([name, { value, source }]) => {
+    const unavailable =
+      source !== "model_default" &&
+      supportedParameters &&
+      !supportsLlmParameter(name as keyof ResolvedLlmParameters, supportedParameters);
+    return `\`${name}\` ${value}（${SOURCE_LABELS[source]}${unavailable ? "、モデル非対応" : ""}）`;
+  });
+  const effective = {
+    model:
+      resolved.modelError ??
+      `\`${resolved.model.value}\`（${SOURCE_LABELS[resolved.model.source]}）`,
+    llmParams: params.length ? params.join("\n") : "未設定",
+    systemPrompt: resolved.systemPrompt
+      ? `${settingsPreview(resolved.systemPrompt.value)}（${SOURCE_LABELS[resolved.systemPrompt.source]}）`
+      : "未設定",
+  };
+  for (const item of ["model", "llmParams", "systemPrompt"] as const) {
+    const saved = stored[item];
+    const savedText =
+      item === "systemPrompt" || saved === null ? settingsPreview(saved) : `\`${saved}\``;
+    container.addTextDisplayComponents((text) =>
+      text.setContent(
+        `### ${SETTING_LABELS[item]}\n**保存値** ${savedText}\n**実効値** ${item === "llmParams" && params.length ? "\n" : ""}${effective[item]}${item === "model" ? "\n-# 変更するには `/model` を使います。" : ""}`,
+      ),
+    );
+    const buttons = new ActionRowBuilder<ButtonBuilder>();
+    if (item !== "model") {
+      buttons.addComponents(
+        new ButtonBuilder()
+          .setCustomId(scopedEditId(item, target))
+          .setLabel("編集")
+          .setStyle(ButtonStyle.Primary),
+      );
+    }
+    if (item !== "model" || target.scope !== "guild") {
+      buttons.addComponents(
+        new ButtonBuilder()
+          .setCustomId(`cfg:prompts:remove:${item}:${targetId(target)}`)
+          .setLabel("上書きを削除")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(stored[item] === null),
+      );
+    }
+    if (buttons.components.length) container.addActionRowComponents(buttons);
+  }
+}
+
+export function buildPersonalSettingsPanel(
+  view: ScopedSettingsView & { target: PersonalTarget },
+): ReturnType<typeof buildConfigPanel> {
+  const container = new ContainerBuilder().addTextDisplayComponents((text) =>
+    text.setContent("## 自分の設定"),
+  );
+  addScopedSettings(container, view);
   return {
     components: [container],
     flags: MessageFlags.IsComponentsV2,

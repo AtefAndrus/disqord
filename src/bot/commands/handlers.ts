@@ -1,8 +1,9 @@
-import type {
-  AutocompleteInteraction,
-  ChatInputCommandInteraction,
-  ContainerBuilder,
-  InteractionReplyOptions,
+import {
+  type AutocompleteInteraction,
+  type ChatInputCommandInteraction,
+  type ContainerBuilder,
+  type InteractionReplyOptions,
+  MessageFlags,
 } from "discord.js";
 import packageJson from "../../../package.json";
 import { ApiKeyUnreadableError, isSettingsRejection } from "../../errors";
@@ -23,6 +24,7 @@ import {
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
 import type { StatsService } from "../../services/statsService";
+import type { ScopedSettingsTarget } from "../../types/settings";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
@@ -52,7 +54,7 @@ export function buildHelpContainer(): ContainerBuilder {
       "**使い方**",
       "- `@DisQord` のように Bot にメンションして話しかけてください。",
       "- 自動応答が設定されたチャンネルでは、メンションがない発言にも返答します。",
-      "- 設定の変更には「サーバーの管理」権限か管理ロールが必要です。管理ロールの変更には「サーバーの管理」権限が必要です。",
+      "- サーバーとチャンネルの設定を変更するには「サーバーの管理」権限か管理ロールが必要です。管理ロールの変更には「サーバーの管理」権限が必要です。",
       "- メッセージを右クリックして「アプリ」を開くと、そのメッセージに使える操作が表示されます。「解説する」は、そのメッセージの用語や背景の解説を、自分にだけ見える返信で出します。",
       "",
       "**コマンド**",
@@ -86,43 +88,68 @@ export function createCommandHandlers(
       }
 
       const model = interaction.options.getString("model");
+      const scope = interaction.options.getString("scope");
+      const target: ScopedSettingsTarget =
+        scope === "user"
+          ? { scope, userId: interaction.user.id }
+          : scope === "channel"
+            ? { scope, channelId: interaction.channelId }
+            : { scope: "guild" };
+      if (target.scope === "user") await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      else await interaction.deferReply();
+      const settings = await settingsService.getGuildSettings(guildId);
       if (model === null) {
-        await interaction.deferReply();
-        const settings = await settingsService.getGuildSettings(guildId);
+        const currentModel =
+          target.scope === "guild"
+            ? settings.defaultModel
+            : (await settingsService.getScopedSettings(guildId, target)).model;
+        if (!currentModel) {
+          await interaction.editReply(
+            toNoticeEditPayload(
+              buildSuccessNoticeContainer(
+                "この範囲ではモデルを継承しています。実際に使うモデルは `/config` で確認できます。",
+                "モデル設定",
+              ),
+            ),
+          );
+          return;
+        }
         let details: ModelDetails | null = null;
         try {
-          details = await modelService.getModelDetails(settings.defaultModel);
+          details = await modelService.getModelDetails(currentModel);
         } catch (error) {
           logger.warn("Failed to fetch current model details", {
             error,
-            model: settings.defaultModel,
+            model: currentModel,
           });
         }
         await interaction.editReply(
-          toNoticeEditPayload(buildCurrentModelContainer(settings.defaultModel, details)),
+          toNoticeEditPayload(buildCurrentModelContainer(currentModel, details)),
         );
         return;
       }
 
-      // Public from the start: Discord fixes the visibility with the first response, and a private
-      // start would need a separate public announcement whose private confirmation flashes before
-      // removal. A refusal is therefore visible to the channel too.
-      await interaction.deferReply();
       const rejectChange = async (message: string): Promise<void> => {
         await interaction.editReply(
           toNoticeEditPayload(buildErrorContainer(message, "モデル設定エラー")),
         );
       };
-      const settings = await settingsService.getGuildSettings(guildId);
-      if (!canManageGuildSettings(settingsActorFromInteraction(interaction), settings)) {
+      if (
+        target.scope !== "user" &&
+        !canManageGuildSettings(settingsActorFromInteraction(interaction), settings)
+      ) {
         await rejectChange(settingsPermissionDeniedMessage(settings));
         return;
       }
       let details: ModelDetails | null;
       let previous: ModelDetails | null;
+      const previousModel =
+        target.scope === "guild"
+          ? settings.defaultModel
+          : (await settingsService.getScopedSettings(guildId, target)).model;
       try {
         details = await modelService.getFreshModelDetails(model);
-        previous = await modelService.getModelDetails(settings.defaultModel);
+        previous = previousModel ? await modelService.getModelDetails(previousModel) : null;
       } catch (error) {
         logger.warn("Failed to fetch models for model change", { error });
         await rejectChange(
@@ -136,28 +163,43 @@ export function createCommandHandlers(
         );
         return;
       }
-      let actor: SettingsActor;
+      let actor: SettingsActor | undefined;
       try {
-        actor = await fetchSettingsActor(interaction.client, guildId, interaction.user.id);
+        if (target.scope !== "user")
+          actor = await fetchSettingsActor(interaction.client, guildId, interaction.user.id);
       } catch (error) {
         logger.warn("Failed to verify model change permissions", { error });
         await rejectChange("サーバーを管理する権限を確認できませんでした。");
         return;
       }
       try {
-        await settingsService.setGuildModel(
-          guildId,
-          { model, isFree: details.isFree },
-          interaction.user.id,
-          actor,
-        );
+        const check = { model, isFree: details.isFree };
+        if (target.scope === "guild") {
+          await settingsService.setGuildModel(guildId, check, interaction.user.id, actor);
+        } else {
+          const userPays =
+            target.scope === "user" && hasPersonalKey(apiKeyService, target.userId, guildId);
+          await settingsService.writeScopedSetting(
+            guildId,
+            target,
+            { item: "model", value: check },
+            { userId: interaction.user.id, actor, ...(userPays && { keySource: "user" }) },
+          );
+        }
       } catch (error) {
         if (!isSettingsRejection(error)) throw error;
         await rejectChange(error.userMessage);
         return;
       }
       await interaction.editReply(
-        toNoticeEditPayload(buildModelChangeContainer(details, settings.defaultModel, previous)),
+        toNoticeEditPayload(
+          previousModel
+            ? buildModelChangeContainer(details, previousModel, previous)
+            : buildSuccessNoticeContainer(
+                `モデルを \`${details.id}\` に変更しました。`,
+                "モデル変更",
+              ),
+        ),
       );
     },
 
@@ -201,6 +243,10 @@ export function createCommandHandlers(
           settings,
           channelId: interaction.channelId,
           parentChannelId: channel.isThread() ? channel.parentId : null,
+          channelOverride: await settingsService.getScopedSettings(guildId, {
+            scope: "channel",
+            channelId: interaction.channelId,
+          }),
           payer,
         },
       });
@@ -280,10 +326,24 @@ export function createCommandHandlers(
   };
 }
 
+function hasPersonalKey(
+  apiKeys: IApiKeyService | undefined,
+  userId: string,
+  guildId: string,
+): boolean {
+  try {
+    return apiKeys?.resolveForMention(userId, guildId)?.source === "user";
+  } catch (error) {
+    if (error instanceof ApiKeyUnreadableError) return false;
+    throw error;
+  }
+}
+
 export async function handleAutocomplete(
   interaction: AutocompleteInteraction,
   settingsService: ISettingsService,
   modelService: IModelService,
+  apiKeys?: IApiKeyService,
 ): Promise<void> {
   try {
     const guildId = interaction.guildId;
@@ -294,7 +354,10 @@ export async function handleAutocomplete(
 
     const focusedValue = interaction.options.getFocused().toLowerCase();
     const settings = await settingsService.getGuildSettings(guildId);
-    const models = modelService.getAutocompleteModels(settings.freeModelsOnly);
+    const userPays =
+      interaction.options.getString("scope") === "user" &&
+      hasPersonalKey(apiKeys, interaction.user.id, guildId);
+    const models = modelService.getAutocompleteModels(settings.freeModelsOnly && !userPays);
     const filtered = models
       .filter(
         (model) =>

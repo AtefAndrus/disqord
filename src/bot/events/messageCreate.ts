@@ -364,11 +364,13 @@ export function createMessageCreateHandler(
 
     if (gated && !inputText && message.attachments.size === 0) return;
 
+    const guildId = message.guild.id;
     const prepareInput = async (): Promise<
       | {
           parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
           modelName: string;
           color: number;
+          resolved: Awaited<ReturnType<ISettingsService["resolveSettings"]>>;
         }
       | undefined
     > => {
@@ -408,10 +410,23 @@ export function createMessageCreateHandler(
         return;
       }
 
-      // 事前にモデル情報を取得
-      const modelName =
-        (await modelService.getModelName(settings.defaultModel)) ?? settings.defaultModel;
-      const color = getColorForModel(settings.defaultModel);
+      const resolved = await settingsService.resolveSettings(
+        settings,
+        {
+          channelId: message.channel.id,
+          parentChannelId,
+          userId: message.author.id,
+          keySource: payer.source,
+        },
+        modelService,
+      );
+      if (resolved.modelError) {
+        await message.reply(toComponentsV2ReplyPayload(buildErrorContainer(resolved.modelError)));
+        return;
+      }
+      const model = resolved.model.value;
+      const modelName = (await modelService.getModelName(model)) ?? model;
+      const color = getColorForModel(model);
 
       // 画像添付がある場合、モデルが画像入力に対応するかを事前判定
       // null（メタ取得不可 / architecture 欠落）は判定不能のため透過し OpenRouter 側に委ねる
@@ -419,10 +434,10 @@ export function createMessageCreateHandler(
         isMention && expressions.attachments.some(({ kind }) => kind === "image");
       const parts = [...attachmentResult.parts];
       if (attachmentResult.hasImage || hasExpressionImages) {
-        const capable = await modelService.isMultimodalCapable(settings.defaultModel, "image");
+        const capable = await modelService.isMultimodalCapable(model, "image");
         if (attachmentResult.hasImage && capable === false) {
           const errorContainer = buildErrorContainer(
-            `現在のモデル \`${settings.defaultModel}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
+            `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
           );
           await message.reply(toComponentsV2ReplyPayload(errorContainer));
@@ -432,7 +447,7 @@ export function createMessageCreateHandler(
           parts.push(...(await parseExpressionImages(expressions.attachments)));
         }
       }
-      return { parts, modelName, color };
+      return { parts, modelName, color, resolved };
     };
 
     let prepared = gated ? undefined : await prepareInput();
@@ -440,7 +455,6 @@ export function createMessageCreateHandler(
 
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
-    const guildId = message.guild.id;
     let replyRecordCreated = false;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
     // when the first one ends and deletes its record, and that can also land while this awaits, after
@@ -552,7 +566,8 @@ export function createMessageCreateHandler(
       if (!prepared) return;
     }
     if (!prepared || !("send" in message.channel)) return;
-    const { parts, modelName, color } = prepared;
+    const { parts, modelName, color, resolved } = prepared;
+    const selectedModel = resolved.model.value;
 
     const resolveRef = conversation
       ? createMessageRefResolver(guildId, conversation.toolContext, botName, {
@@ -747,6 +762,7 @@ export function createMessageCreateHandler(
           ...(parentChannelId && { parentChannelId }),
           userId: message.author.id,
           payer,
+          settings: { guild: settings, resolved },
         },
       );
       generations = result.generations;
@@ -790,7 +806,7 @@ export function createMessageCreateHandler(
       // footer does. A failed name lookup must not turn the finished answer
       // into an error, so it falls back to the id.
       const answeredModelName =
-        result.model && result.model !== settings.defaultModel
+        result.model && result.model !== selectedModel
           ? ((await modelService.getModelName(result.model).catch(() => null)) ?? result.model)
           : modelName;
 
@@ -845,7 +861,7 @@ export function createMessageCreateHandler(
         color,
         metadata,
         reasoningText,
-        result.model ?? settings.defaultModel,
+        result.model ?? selectedModel,
       );
       if (replyRecordCreated) {
         await options.replyRecordService?.finalize(message.id, "completed", renderedPageCount);
@@ -862,7 +878,7 @@ export function createMessageCreateHandler(
         // message.channel はスレッドが削除されると null になるため使わない
         channelId: message.channelId,
         messageId: message.id,
-        model: settings.defaultModel,
+        model: selectedModel,
       });
 
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、

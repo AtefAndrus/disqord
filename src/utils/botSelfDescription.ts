@@ -15,7 +15,15 @@ const AUTO_REPLY_INSTRUCTIONS: Record<AutoReplyAvailability, string> = {
 
 export function buildBotSelfDescription(
   settings: GuildSettings,
-  { autoReply, supportsTools }: { autoReply: AutoReplyAvailability; supportsTools: boolean },
+  {
+    autoReply,
+    supportsTools,
+    model = settings.defaultModel,
+  }: {
+    autoReply: AutoReplyAvailability;
+    supportsTools: boolean;
+    model?: string;
+  },
   version: string,
   commands: readonly RESTPostAPIApplicationCommandsJSONBody[],
 ): string {
@@ -37,7 +45,7 @@ export function buildBotSelfDescription(
 
   return [
     `あなたは Discord の Bot「DisQord」v${version} である。`,
-    `OpenRouter 経由で、このサーバーで使うモデル（${settings.defaultModel}）が返答を書いている。`,
+    `OpenRouter 経由で、モデル（${model}）がこの返答を書いている。`,
     "メンションされた発言に返答する。",
     AUTO_REPLY_INSTRUCTIONS[autoReply],
     `このサーバーで有効な機能は ${enabled.join("、") || "なし"}。`,
@@ -54,6 +62,6 @@ export function buildBotSelfDescription(
     "自分の機能や設定について問われたら、このメッセージを根拠に答えること。",
     "Web 検索の結果や記憶から自分の機能や設定を推測しないこと。",
     "ここに無いことは分からないと答え、/help を案内すること。",
-    "設定を変えられるのは管理者だけで、/config と /model を使う。",
+    "管理者は /config と /model でサーバーやチャンネルの設定を変えられる。利用者は /config の「自分の設定」と /model の user スコープで自分の設定を変えられる。",
   ].join("\n");
 }

@@ -20,7 +20,7 @@ describe("buildBotSelfDescription", () => {
 
     expect(description).toContain("Discord の Bot「DisQord」v1.20.1");
     expect(description).toContain(
-      "OpenRouter 経由で、このサーバーで使うモデル（test-model:fixture）が返答を書いている。",
+      "OpenRouter 経由で、モデル（test-model:fixture）がこの返答を書いている。",
     );
     expect(enabled).toContain("Web 検索（最新情報を検索します。検索ごとに費用が発生します。）");
     expect(enabled).not.toContain("定期実行");

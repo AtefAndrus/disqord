@@ -32,6 +32,7 @@ describe("ModelService", () => {
       inputModalities: ["text", "image", "file"],
       outputModalities: ["text"],
       supportedParameters: ["tools", "temperature"],
+      defaultParameters: { temperature: 0.5, top_p: null },
     },
     {
       id: "paid-model-2",
@@ -219,6 +220,7 @@ describe("ModelService", () => {
         inputModalities: ["text", "image", "file"],
         outputModalities: ["text"],
         supportedParameters: ["tools", "temperature"],
+        defaultParameters: { temperature: 0.5, top_p: null },
         supportsTools: true,
       });
     });

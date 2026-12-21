@@ -14,6 +14,7 @@ export interface ModelDetails {
   inputModalities: string[];
   outputModalities: string[];
   supportedParameters: string[];
+  defaultParameters?: OpenRouterModel["defaultParameters"];
   supportsTools: boolean;
   /** `top_provider.max_completion_tokens`; null when OpenRouter does not state one. */
   maxCompletionTokens?: number | null;
@@ -150,6 +151,7 @@ export class ModelService implements IModelService {
       inputModalities: model.inputModalities,
       outputModalities: model.outputModalities,
       supportedParameters: model.supportedParameters ?? [],
+      ...(model.defaultParameters && { defaultParameters: model.defaultParameters }),
       supportsTools: (model.supportedParameters ?? []).includes("tools"),
       ...(model.maxCompletionTokens != null && { maxCompletionTokens: model.maxCompletionTokens }),
     };

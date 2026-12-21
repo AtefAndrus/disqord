@@ -737,6 +737,7 @@ export class CronService implements ICronService {
       // check stays so that a stop during resolve does not depend on that helper alone.
       if (this.closing || signal.aborted) return interrupt();
       if (!settings) return interrupt("定期実行が無効になりました。");
+      // Scheduled responses use the guild's model and record a provider fallback on success.
       model = settings.defaultModel;
       const response = await withTimeout(
         (s) => this.chat.generateScheduledResponse(job, s),

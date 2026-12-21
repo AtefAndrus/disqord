@@ -18,6 +18,7 @@ import { buildScheduledPages } from "../../src/services/cronService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings } from "../../src/types";
+import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings";
 import {
   badgeText,
   buildErrorContainer,
@@ -35,6 +36,7 @@ import {
 import {
   buildAccountPanel,
   buildConfigPanel,
+  buildPersonalSettingsPanel,
   CONFIG_PAGES,
   type ConfigPage,
 } from "../../src/utils/configPanel";
@@ -71,6 +73,8 @@ const settings: GuildSettings = {
   settingsVersion: 1,
   updatedBy: "200000000000000000",
   defaultModel: DEMO_MODEL,
+  llmParams: null,
+  systemPrompt: null,
   freeModelsOnly: true,
   showLlmDetails: false,
   autoReplyChannels: ["300000000000000000"],
@@ -175,6 +179,7 @@ export function buildFixtures(): IFixture[] {
     messages: packContainers([buildErrorContainer(EXPLAIN_RESTARTING_MESSAGE)]),
   });
   for (const page of Object.keys(CONFIG_PAGES) as ConfigPage[]) {
+    if (page === "prompts") continue;
     fixtures.push({
       id: `config-${page}`,
       title: `/config · ${CONFIG_PAGES[page]}`,
@@ -184,6 +189,48 @@ export function buildFixtures(): IFixture[] {
       ),
     });
   }
+  const stored: ScopedSettings = {
+    model: DEMO_MODEL,
+    llmParams: '{"temperature":0.3}',
+    systemPrompt: "技術用語には短い説明を添えてください。",
+    version: 2,
+  };
+  const resolved: ResolvedSettings = {
+    model: { value: DEMO_MODEL, source: "channel" },
+    llmParams: {
+      temperature: { value: 0.3, source: "channel" },
+      top_p: { value: 0.9, source: "model_default" },
+    },
+    systemPrompt: { value: stored.systemPrompt ?? "", source: "channel" },
+  };
+  fixtures.push({
+    id: "config-prompts",
+    title: "/config · プロンプトとパラメータ",
+    note: "チャンネルの保存値、実効値と由来",
+    messages: packContainers(
+      buildConfigPanel("prompts", settings, {
+        scopedSettings: {
+          target: { scope: "channel", channelId: "300000000000000000" },
+          stored,
+          resolved,
+          payerNote: "サーバーまたは Bot の既定のキーで支払う場合の実効値",
+        },
+      }).components,
+    ),
+  });
+  fixtures.push({
+    id: "config-personal",
+    title: "自分の設定",
+    note: "本人に表示する保存値、実効値と由来",
+    messages: packContainers(
+      buildPersonalSettingsPanel({
+        target: { scope: "user", userId: "200000000000000000" },
+        stored: { ...stored, systemPrompt: null, llmParams: null },
+        resolved: { ...resolved, model: { value: DEMO_MODEL, source: "user" } },
+        payerNote: "自分の OpenRouter アカウントで支払う場合の実効値",
+      }).components,
+    ),
+  });
   fixtures.push({
     id: "config-admin-unreadable",
     title: "/config · 管理（キーを読み取れない接続）",

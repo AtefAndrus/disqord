@@ -7,6 +7,7 @@ import {
 } from "discord.js";
 import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
+import type { ScopedSettings } from "../types/settings";
 import { getChannelResponseMode } from "./autoReplyChannel";
 import { CONFIG_SWITCHES } from "./configPanel";
 
@@ -19,6 +20,7 @@ interface StatusMessageData {
     channelId: string;
     parentChannelId?: string | null;
     payer: GuildPayer;
+    channelOverride?: ScopedSettings;
   };
 }
 
@@ -58,7 +60,7 @@ export function buildStatusMessage(data: StatusMessageData): {
     );
   const guild = data.guild;
   if (guild) {
-    const { settings, payer } = guild;
+    const { settings, payer, channelOverride } = guild;
     const features = Object.values(CONFIG_SWITCHES)
       .filter(({ field }) => field !== "cronEnabled" && settings[field])
       .map(({ field, label }) =>
@@ -67,7 +69,7 @@ export function buildStatusMessage(data: StatusMessageData): {
           : label,
       );
     container.addTextDisplayComponents(
-      (text) => text.setContent(`**このチャンネルで使うモデル**\n\`${settings.defaultModel}\``),
+      (text) => text.setContent(`**サーバーのモデル**\n\`${settings.defaultModel}\``),
       (text) => text.setContent(`**このチャンネルでの応答**\n${describeResponse(guild)}`),
       (text) =>
         text.setContent(
@@ -76,6 +78,23 @@ export function buildStatusMessage(data: StatusMessageData): {
       (text) => text.setContent(`**オンになっている機能**\n${features.join("、") || "なし"}`),
       (text) => text.setContent(`**定期実行**\n${settings.cronEnabled ? "有効" : "無効"}`),
     );
+    if (
+      channelOverride &&
+      (channelOverride.model !== null ||
+        channelOverride.llmParams !== null ||
+        channelOverride.systemPrompt !== null)
+    ) {
+      container.addTextDisplayComponents((text) =>
+        text.setContent(
+          [
+            "**このチャンネルの上書き**",
+            `モデル ${channelOverride.model ? `\`${channelOverride.model}\`` : "継承"}`,
+            `LLM パラメータ ${channelOverride.llmParams === null ? "なし" : "あり"}`,
+            `システムプロンプト ${channelOverride.systemPrompt === null ? "なし" : "あり"}`,
+          ].join("\n"),
+        ),
+      );
+    }
     container.addActionRowComponents(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()

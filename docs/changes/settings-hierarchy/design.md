@@ -1,6 +1,6 @@
 ---
 title: "設定階層化 + LLMパラメータ + カスタムプロンプト"
-status: investigating
+status: in-progress
 priority: medium
 summary: "guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト"
 ---
@@ -42,13 +42,20 @@ temperature などの LLM パラメータや、システムプロンプトを変
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
 | 階層化する設定 | モデル、LLM パラメータ、システムプロンプトの 3 つ | チャンネルやユーザーで使い分けたい動機があるのはこの 3 つである。既存のトグルを Guild 専用に残す理由は設計メモ「階層化する設定と Guild 専用の設定」に書く |
+| 出荷の単位 | 階層化、LLM パラメータ、カスタムプロンプトを同じリリースで出し、フォルダは分けない | LLM パラメータとカスタムプロンプトを Guild スコープだけで先に出すと、後で scope を足すときにコマンドと保存先をもう一度変えることになる |
 | 設定優先順位 | User > Channel > Guild > モデル既定値 | 細かいスコープが粗いスコープを上書きする |
-| Guild 制約との関係 | `free_models_only` は解決後のモデルに常に適用し、違反する上書きは飛ばす | ユーザーやチャンネルの上書きで有料モデルを選べると、Guild が費用を抑えるために有効にした制約が意味を失う |
+| スレッドでの解決 | スレッドに channel スコープの上書きが無い項目は、親チャンネルの上書きを使う（User > スレッド > 親チャンネル > Guild） | スレッドは親チャンネルの話題の続きとして作られる。スレッドごとに設定し直さなくても、チャンネルの使い分けがスレッドにも効く |
+| Guild 制約との関係 | `free_models_only` は、Guild のキーか Bot の既定のキーで払うときに、解決後のモデルへ適用し、違反する上書きは飛ばす。利用者が自分のキーで払うときは適用しない | `free_models_only` は Guild が費用を抑えるための方針である。ユーザーやチャンネルの上書きで有料モデルを選べると意味を失うが、利用者が自分のキーで払う費用は Guild の費用ではない |
+| 無料モデル限定で価格を確認できない場合 | 通常の返信では価格が不明な User や Channel の上書きを飛ばして次の段へ進み、Guild のモデルも価格が不明ならそのまま使う。定期実行では Guild のモデルが無料と確認できなければ、その回を止める | 通常の返信は保存時に価格を確認した Guild のモデルで続けられる。定期実行は誰も見ていない時刻にも動作するため、無料と確認できないモデルで費用が発生するのを避ける |
+| 「解説する」の設定 | 依頼者の支払い元とスレッドの親チャンネルを使い、キャッシュに無いチャンネルは Discord から取得する | メンションへの応答と同じ条件で設定を解決する |
+| 定期実行の設定 | Guild のモデル、システムプロンプト、LLM パラメータを使う | 定期実行は Guild のジョブであり、投稿先や登録者が異なっても同じ Guild 設定を使う |
+| モデル既定値の送信 | `default_parameters` は表示（実効値と由来）にだけ使い、リクエストには設定したスコープの値だけを送る | 送らなければ、プロバイダーが自分の既定値を使い、今と同じリクエストになる。Models API の既定値はモデル単位で、OpenRouter がプロバイダーを切り替えたときにそのプロバイダーの既定値と一致する保証が無い |
 | ユーザー設定の単位 | Guild ごと（`guild_id`, `user_id`） | Guild の制約や運用方針は Guild ごとに違い、ある Guild 向けのプロンプトが別の Guild で適切とは限らない |
-| 書き込みの認可 | guild と channel は `canManageGuildSettings`、user は本人のみ | guild と channel の設定は他のメンバーの応答を変える。user の設定は本人の応答だけを変える |
-| NULL 値の扱い | 上位スコープを継承 | 明示的に設定した項目だけを上書きする |
+| 書き込みの認可 | 書き込みと同じトランザクションで、guild と channel は `canManageGuildSettings`、user は本人かを判定する | 保存時の管理ロールと書き込み対象で判定する |
+| NULL 値の扱い | 上位スコープを継承する。空欄か空白だけのシステムプロンプトは NULL として保存する | プロンプトを空にする操作で上位の指示を継承できる |
 | パラメータ形式 | JSON 文字列（SQLite カラム） | 送信できるパラメータが増えてもスキーマを変えずに済む |
 | パラメータの許可リスト | 本 change が持つ対応表のキー | Models API の `supported_parameters` は Chat Completions の名前を返し、Responses API で送れる名前と一致しない |
+| 出力トークン数の上限 | 保存した `max_output_tokens` はモデル詳細から求めた上限までに収める。モデル詳細が無い場合は保存値を使う | 設定した上限を保ちつつ、モデルが出力できる範囲と入力用の枠を確保する |
 | カスタムプロンプトの置き場所 | Responses の `input` 先頭の system メッセージ | 設計メモ「プロンプトの置き場所と順序」に書く |
 | 編集の入口 | プロンプトとパラメータは [設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「プロンプトとパラメータ」ページと「自分の設定」のパネルで編集する。モデルは `/model <model> [scope]` で設定する | 自由入力は modal に向き、保存値と実効値と由来を並べて見せられる。モデルは数百件から autocomplete で選ぶ必要があり、選択メニュー（最大 25 件）に収まらないのでスラッシュコマンドに残す |
 
@@ -76,26 +83,45 @@ Guild 専用のトグルは、[設定パネル](https://github.com/AtefAndrus/di
 ### 解決順序と Guild 制約
 
 各項目を User → Channel → Guild の順に見て、最初に NULL でない値を使う。
-LLM パラメータだけは JSON のキー単位でマージし、モデル既定値の上に Guild、Channel、User の順に重ねる。
+発言がスレッドの中にあるときは、Channel の段でスレッドの行を見て、その項目が NULL なら親チャンネルの行を見る。
+LLM パラメータだけは JSON のキー単位でマージし、Guild、親チャンネル、スレッド（またはチャンネル）、User の順に重ねる。
+モデル既定値はリクエストに入れず、パネルで実効値と由来を示すときにだけ、最も下に重ねて見せる。
 
-モデルは解決した後に Guild 制約を当てる。
-Guild の `free_models_only` が有効で、User または Channel で解決したモデルが無料でない場合は、そのスコープを飛ばして次のスコープのモデルを使う。
-Guild のモデルも解決時に同じく確かめる。
+モデルは解決した後に Guild 制約を適用する。
+制約を適用するのは、その応答を Guild のキーか Bot の既定のキーで払うとき（`ApiKeyService` が解決したキーの `source` が `guild` か `default`）だけである。
+利用者が自分のキーで払うとき（`source` が `user`）は、`free_models_only` が有効でも、解決したモデルをそのまま使う。
+通常の返信で Guild の `free_models_only` が有効なときは、User または Channel で解決したモデルが有料か価格を確認できなければ、そのスコープを飛ばして次の段を見る。
+価格の確認が `null` を返すか例外を投げた場合は、`logger.warn` を使い、管理 API で取得できるログに警告を残す。
+Guild のモデルも価格を確認するが、価格が不明なら保存時に確認したモデルで応答する。
 `free_models_only` を有効にする時点の確認（`src/services/settingsService.ts` の `assertCanEnableFreeOnly`）はその時点の価格に対するもので、後でモデルが有料に変わると Guild のモデルも制約を満たさなくなる。
-Guild のモデルまで制約を満たさない場合はリクエストを送らず、管理者に `/model <model>` で無料モデルを選び直すよう促すエラーを返す。
+Guild のモデルも有料と確認できた場合はリクエストを送らず、管理者に `/model <model>` で無料モデルを選び直すよう促すエラーを返す。
 モデルを変更するときは、[コマンド体系の作り直し](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/command-redesign/design.md#decisions) と同じく、`ModelService.getFreshModelDetails(model)` で OpenRouter から最新のモデル一覧を取得し、選んだモデルの存在と価格を確認する。
 一覧を取得できなかった場合や一覧が空の場合は、取得できなかったことを伝えて変更を保存しない。
 保存の直前に最新の `free_models_only` と取得した価格を照合し、制約を満たす場合だけ保存する。
-それでも解決時に確かめるのは、上書きを保存した後に `free_models_only` が有効になる場合や、モデルが有料に変わる場合があるからである。
+応答時にも価格を確認するのは、上書きを保存した後に `free_models_only` が有効になる場合や、モデルが有料に変わる場合があるためである。
 
 解決結果のモデルは、`ChatService.generateChatResponse` が現在 `settings.defaultModel` を使っているすべての箇所（ツイート展開の画像対応判定、モデル詳細の取得、リクエストの組み立て）と、`messageCreate` のモデル名表示と画像対応判定で使う。
-`generateChatResponse` の `ctx`（`ChatRequestContext`）はすでに `channelId` と `userId` を持つので、解決に必要な情報は揃っている。
+`generateChatResponse` の `ctx`（`ChatRequestContext`）はすでに `channelId` と `userId` を持つ。
+スレッドの親チャンネルの ID と、解決したキーの `source` は、呼び出し側（`messageCreate`）が持っているので、`ctx` に足して渡す。
+「解説する」は、依頼者の支払い元と親チャンネルの ID で設定を解決する。
+チャンネルが `interaction.channel` に無ければ `channels.fetch` で取得し、取得できなければ親チャンネル無しとして解決する。
+応答の許可チャンネルは、取得できたチャンネル情報で判定する。
+
+定期実行で回答を生成するときは、Guild のモデルと LLM パラメータを使い、Guild のシステムプロンプトを先頭の system メッセージとして送る。
+`free_models_only` が有効な場合は、`assertScheduledModel` と共通の価格確認で Guild のモデルが無料と確認できた回だけ実行する。
+定期実行は誰も見ていない時刻にも動作するため、価格が不明な場合にその回を止め、意図しない課金を避ける。
+スケジュールの解釈には、スケジュール形式を指定する専用の指示を使う。
 
 ### 書き込みの認可
 
 - guild スコープと channel スコープ: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) の共通認可関数 `canManageGuildSettings` で、書き込みのたびに認可する。
   パネルの「編集」の modal の送信、「上書きを削除」の押下、`/model <model>` の実行が対象である。
-- user スコープ: 本人が自分の設定だけを書き換えられる。「自分の設定」のパネルは本人にだけ見える（ephemeral）ので、他のメンバーからは押せない。解決時に Guild 制約が常に勝つので、本人の上書きで Guild の費用方針を迂回することはできない。
+- user スコープ: 本人が自分の設定だけを書き換えられる。「自分の設定」のパネルは本人にだけ見える（ephemeral）ので、他のメンバーからは押せない。Guild か既定のキーで払う応答では解決時に Guild 制約が勝つので、本人の上書きで Guild の費用方針を迂回することはできない。
+
+スコープの認可は、保存と同じトランザクションで現在の設定を使って行う。
+`/model` の user スコープで有料モデルを保存できるのは、無料モデル限定が無効か、利用者が自分のキーで支払う場合である。
+無料モデル限定が有効な場合、autocomplete は有料モデルを候補から外す。
+user スコープで利用者が自分のキーを持つ場合は、有料モデルも候補に含める。
 
 ### DB スキーマ変更
 
@@ -165,9 +191,10 @@ user スコープの値は `/status` には出さず、本人が「自分の設�
 
 **モデルごとの既定パラメータ**:
 
-1. `GET /api/v1/models` のレスポンスに含まれる `default_parameters` を使う。型は `object | null` なので、取得側で `default_parameters ?? {}` としてからマージする。object の場合の中身は `temperature` / `top_p` / `top_k` / `frequency_penalty` / `presence_penalty` / `repetition_penalty` で、いずれも nullable である。
+1. `GET /api/v1/models` のレスポンスに含まれる `default_parameters` を使う。型は `object | null` なので、取得側で `default_parameters ?? {}` としてから表示用に重ねる。object の場合の中身は `temperature` / `top_p` / `top_k` / `frequency_penalty` / `presence_penalty` / `repetition_penalty` で、いずれも nullable である。
 2. `ModelService` がモデル一覧をキャッシュするときに一緒に保存する。
-3. `repetition_penalty` は Responses API で送れない（後述）ので、既定値に含まれていてもマージの対象から外す。
+3. `repetition_penalty` は Responses API で送れない（後述）ので、既定値に含まれていても表示の対象から外す。
+4. 既定値はリクエストに入れない（Decisions の「モデル既定値の送信」）。
 
 **送信できるパラメータと対応表**:
 
@@ -192,7 +219,9 @@ Responses API（`POST /api/v1/responses`、`ResponsesRequest`）で送れるパ�
 | `verbosity` | `verbosity` | `text.verbosity` |
 
 対応表のキーだけが設定できるパラメータであり、表に無いキーは書き込み時に拒否する。
-リクエストを組み立てるときは、解決したパラメータのうち、使うモデルの `supported_parameters` に対応する名前があるものだけを送る。
+モデルの詳細を取得できた場合は、解決したパラメータのうち、使うモデルの `supported_parameters` に対応する名前があるものだけを送る。
+`max_output_tokens` の設定値が `computeMaxOutputTokens` で求めた上限を超える場合は、その上限を送る。
+モデルの詳細を取得できなければ、設定されている `max_output_tokens` を送る。
 対応表は、ユーザー設定の検証とリクエストの組み立ての両方が参照する単一の定義にする。
 `reasoning` は、`reasoning_display_enabled` が有効なときに `ChatService` が `{ summary: "auto" }` を設定している（`src/services/chatService.ts`）ので、`reasoning.effort` と `reasoning.max_tokens` はこのオブジェクトにマージする。
 `temperature` などのトップレベルのフィールドは `IToolLoopParams.requestFields` で渡し、`runToolLoop()` がリクエスト body に展開する（`src/llm/toolLoop.ts:1037`）。
@@ -219,6 +248,7 @@ Responses API（`POST /api/v1/responses`、`ResponsesRequest`）で送れるパ�
 
 - 設定パネルの「編集」で開く modal の Text Input（段落形式、最大 2000 文字）に入力する。modal を開くときは、そのスコープの保存値を初期値に入れる。
 - 「上書きを削除」でそのスコープのプロンプトを消し、上位のスコープのプロンプトを継承させる。
+- 空欄または空白だけのプロンプトを送信した場合も NULL を保存し、上位のスコープのプロンプトを継承させる。
 - パネルには保存値と実効値の先頭だけを表示し、全文は「編集」の modal で読む。1 つのパネルに複数のスコープのプロンプトの全文を並べると、メッセージの文字数の上限に近づくからである。
 
 どのスコープにもプロンプトが設定されていなければ、カスタムプロンプトは送らない（現在と同じリクエストになる）。
@@ -242,28 +272,24 @@ OpenRouter が `instructions` と `input` 内の system 項目を、OpenAI 以�
 
 ## Tasks
 
-- [ ] フォルダ分割の要否を決める（Open Questions 参照）
-- [ ] `channel_settings`, `user_settings` テーブル追加と `guild_settings` へのカラム追加
-- [ ] 階層解決と Guild 制約の適用（`SettingsService`）
-- [ ] `ChatService` と `messageCreate` で解決済みモデルを使う
-- [ ] `/model <model>` の scope 対応と書き込み時の認可
-- [ ] モデル既定パラメータの取得と保存（`ModelService`）
-- [ ] パラメータ対応表と検証、リクエストへの適用
-- [ ] 設定パネルの「プロンプトとパラメータ」ページ（スコープと対象チャンネルの選択、保存値と実効値と由来の表示、編集の modal、上書きの削除）
-- [ ] 「自分の設定」のパネル（user スコープ、本人にだけ見える）
-- [ ] 設定パネルの modal の仕組み（版の比較と保存を同じトランザクションで行うこと、下書き、「入力を修正する」）を、[設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「modal の下書き」の仕様どおりに実装する
-- [ ] modal の handler の単体テスト（書き込み時の認可、版の衝突、入力エラー、下書きの期限切れと本人以外の押下）
+- [x] `channel_settings`, `user_settings` テーブル追加と `guild_settings` へのカラム追加
+- [x] 階層解決（スレッドの親チャンネルの継承を含む）と、支払い元に応じた Guild 制約の適用（`SettingsService`）
+- [x] `ChatService` と `messageCreate` で解決済みモデルを使う
+- [x] `/model <model>` の scope 対応と書き込み時の認可
+- [x] モデル既定パラメータの取得と保存（`ModelService`、表示用）
+- [x] パラメータ対応表と検証、リクエストへの適用
+- [x] 設定パネルの「プロンプトとパラメータ」ページ（スコープと対象チャンネルの選択、保存値と実効値と由来の表示、編集の modal、上書きの削除）
+- [x] 「自分の設定」のパネル（user スコープ、本人にだけ見える）
+- [x] 設定パネルの modal の仕組み（バージョンの比較と保存を同じトランザクションで行うこと、下書き、「入力を修正する」）を、[設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「modal の下書き」の仕様どおりに実装する
+- [x] modal の handler の単体テスト（書き込み時の認可、バージョンの衝突、入力エラー、下書きの期限切れと本人以外の押下）
 - [ ] 手動確認: PC とスマホで、プロンプトとパラメータを modal で編集し、入力エラーからの「入力を修正する」と版の衝突の表示を確かめる
-- [ ] プロンプトの適用
-- [ ] `/status` に channel 上書きを表示
+- [x] プロンプトの適用
+- [x] `/status` に channel 上書きを表示
 - [ ] `docs/changes/settings-hierarchy/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
 
-- このフォルダは、設定階層化、LLM パラメータ、カスタムプロンプトの 3 機能を束ねている。LLM パラメータとカスタムプロンプトは、階層化なしでも Guild スコープだけで先に出荷できる。一方、両者の scope 指定と解決ロジックは階層化に依存するので、先に Guild だけで出すと、後から scope を足すときにコマンドと保存先をもう一度変えることになる。3 機能を同じリリースで出すならこのフォルダのままでよく、LLM パラメータやカスタムプロンプトを Guild スコープだけで先に出すなら、そのリリース単位でフォルダを分けることを勧める。
-- スレッドでの解決: スレッドのメッセージの `channelId` はスレッドの ID である。スレッドに channel スコープの設定が無いとき、親チャンネルの設定を継承するかを決める必要がある。
-- `default_parameters` を明示的に送ることと、送らずにプロバイダーの既定に任せることで結果が変わるかは未検証である。変わらないなら、モデル既定値のマージは設定パネルの表示のためだけに使い、送信からは外せる。
-- ユーザーが [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) の自分のキーで支払うときにも `free_models_only` を適用するか。適用しないなら、Guild 制約を当てる条件に「解決したキーが Guild またはデフォルトのキーであること」を加える。Guild に 1 つのモデルだけがある現状では、支払い元によって結果が変わる箇所がないので、利用者ごとのモデルを入れる本 change で決める。
+- Guild に 1 つのモデルだけがある今は、支払い元によって使うモデルが変わる箇所が無い。本 change から、同じ上書きでも、利用者が自分のキーを接続しているかどうかで使うモデルが変わる。そこで、チャンネルに公開する「プロンプトとパラメータ」ページの実効値は Guild か既定のキーで払う場合の値を示し、「自分の設定」のパネルは本人の支払い元で解決した値を示す。
 
 ## 参照
 

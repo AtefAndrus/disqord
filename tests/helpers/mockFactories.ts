@@ -64,6 +64,18 @@ export function createMockSettingsService(): ISettingsService {
     createMockGuildSettings({ guildId, ...overrides });
   return {
     getGuildSettings: mock((guildId: string) => Promise.resolve(settings(guildId))),
+    getScopedSettings: mock(async () => ({
+      model: null,
+      llmParams: null,
+      systemPrompt: null,
+      version: 0,
+    })),
+    resolveSettings: mock(async (guild: GuildSettings) => ({
+      model: { value: guild.defaultModel, source: "guild" as const },
+      llmParams: {},
+      systemPrompt: null,
+    })),
+    writeScopedSetting: mock(async () => {}),
     setReplyGateEnabled: mock((guildId: string, replyGateEnabled: boolean) =>
       Promise.resolve(settings(guildId, { replyGateEnabled })),
     ),
@@ -131,6 +143,8 @@ export function createMockGuildSettings(overrides?: Partial<GuildSettings>): Gui
     settingsVersion: 0,
     updatedBy: null,
     defaultModel: "test-model:fixture",
+    llmParams: null,
+    systemPrompt: null,
     freeModelsOnly: false,
     showLlmDetails: true,
     autoReplyChannels: [],
