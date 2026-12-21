@@ -30,7 +30,7 @@
 | [会話の分岐 (fork)](changes/fork/design.md) | 低 | investigating | 指定した発言からスレッドを作り、そのスレッドの会話が親チャンネルの発言以前まで遡って読めるようにする |
 | [/health で Gateway の無応答を検出する](changes/gateway-health-check/design.md) | 低 | investigating | /health が、接続が Ready でない間に加えて heartbeat の ACK が途絶えた間にも 503 を返し、デプロイ先の liveness probe が再起動できるようにする。つながったままイベントだけが届かない状態は、最後のイベントからの時間を示すだけにとどめる |
 | [サーバーツール付きの返答の LLM 入力を見る](changes/llm-input-server-tools/design.md) | 低 | investigating | Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない。見られるようにする方法を決める |
-| [Web 検索の前後の文章の区切り](changes/search-text-break/design.md) | 低 | investigating | モデルが Web 検索の前に書いた文と検索の後の本文が改行なしでつながり、本文の先頭の Markdown が崩れるのを防ぐ |
+| [Web 検索の前後の文章の区切り](changes/search-text-break/design.md) | 低 | implemented | モデルが Web 検索の前に書いた文と検索の後の本文が改行なしでつながり、本文の先頭の Markdown が崩れるのを防ぐ |
 | [サーバーツールの費用の上限](changes/server-tool-cost-limit/design.md) | 低 | investigating | stop_server_tools_when の max_cost と step_count_is を使い、1 回の応答で Web 検索などの server tool に使う費用と回数に上限を掛ける |
 | [生成中に実行中のツール名を出す](changes/tool-progress-display/design.md) | 低 | investigating | 返答の生成中に、停止ボタンの横の「生成中...」を、実行中のツールの内容（「過去の発言を読んでいます...」など）に替える |
 <!-- AUTO:PROGRESS:END -->
