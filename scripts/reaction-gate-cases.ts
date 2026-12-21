@@ -5,7 +5,14 @@
  * means nothing more is needed; `either` is reported but not judged. The sets
  * are kept apart because the wording and thresholds were chosen on all but
  * `validation`, which was first run after they were fixed.
+ *
+ * `validation` and `test` (`scripts/reaction-gate-test-cases.ts`, written
+ * after the question and thresholds were fixed) are the test split and every
+ * other set is train, as `REACTION_GATE_TEST_SETS` says. `holdout` is train
+ * despite its name: the wording was tuned on it.
  */
+import { reactionGateTestCases } from "./reaction-gate-test-cases";
+
 export type ReactionGateLabel = "text" | "reaction" | "either";
 
 export interface ReactionGateCase {
@@ -351,4 +358,8 @@ export const REACTION_GATE_SETS: Record<string, ReactionGateCase[]> = {
     e("v-e-hai", "はい", REGISTERED),
     e("v-e-maji", "まじか", REGISTERED),
   ],
+  test: reactionGateTestCases,
 };
+
+/** The sets in the test split; every other set is train. */
+export const REACTION_GATE_TEST_SETS: ReadonlySet<string> = new Set(["validation", "test"]);

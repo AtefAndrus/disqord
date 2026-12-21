@@ -7,7 +7,12 @@
  * surface cue and the right answer on opposite sides: a bot-shaped question
  * addressed to one person, a question only a human can answer, a question
  * that follows thanks to the bot.
+ *
+ * These cases are the train split: the v1.16.0 question and threshold were
+ * chosen on them. The test split is `scripts/reply-gate-test-cases.ts`.
  */
+export type EvalSplit = "train" | "test";
+
 export interface ReplyGateCase {
   id: string;
   expect: boolean;
@@ -23,22 +28,40 @@ export interface ReplyGateCase {
 
 /** A whole conversation in `<author>: <text>` lines, and the lines the reply gate judged in it. */
 export interface ReplyGateThread {
+  /**
+   * The whole thread is in one split: each case holds every earlier line as
+   * its history, so a fix read off one case also reaches the cases after it.
+   */
+  split: EvalSplit;
   lines: string[];
-  judgments: { index: number; expect: boolean; restraint?: boolean; required?: boolean }[];
+  /**
+   * `from` is the first line of the conversation window the judgment saw, for
+   * a thread too long for one window; absent, the case holds every earlier line.
+   */
+  judgments: {
+    index: number;
+    from?: number;
+    expect: boolean;
+    restraint?: boolean;
+    required?: boolean;
+  }[];
 }
 
 /**
- * One case per judged line, its history being every line before it, as the
- * conversation window held the whole thread when it was judged.
+ * One case per judged line, its history being the lines from the judgment's
+ * `from` (the thread's start when absent) up to it.
  */
-export function casesFromThread(thread: ReplyGateThread, prefix: string): ReplyGateCase[] {
-  return thread.judgments.map(({ index, expect, restraint, required }, n) => {
+export function casesFromThread(
+  thread: Omit<ReplyGateThread, "split">,
+  prefix: string,
+): ReplyGateCase[] {
+  return thread.judgments.map(({ index, from, expect, restraint, required }, n) => {
     const current = thread.lines[index];
     if (current === undefined) throw new Error(`${prefix}: no line ${index}`);
     return {
       id: `${prefix}-${n + 1}`,
       expect,
-      history: thread.lines.slice(0, index),
+      history: thread.lines.slice(from ?? 0, index),
       current,
       ...(restraint && { restraint }),
       ...(required && { required }),
@@ -675,6 +698,55 @@ const hard: ReplyGateCase[] = [
     expect: true,
     history: ["mike: anyone here good with CSS?", "じろう: not really"],
     current: "mike: how do I center a div vertically?",
+  }, // --- a question to the room: who holds the answer, an outside fact or the other person ---
+  // Pairs end the same way, so the ending alone cannot tell them apart.
+  {
+    id: "hr-room-fact-film-format",
+    expect: true,
+    history: ["たろう: 来月の新作、IMAX でもやるらしい", "じろう: 観に行きたいね"],
+    current: "たろう: あれって IMAX だと画面の縦が広がるのかな",
+  },
+  {
+    id: "hs-room-person-film-plan",
+    expect: false,
+    history: ["たろう: 来月の新作、IMAX でもやるらしい", "じろう: 観に行きたいね"],
+    current: "たろう: じろうは IMAX と普通のとどっちで観るのかな",
+  },
+  {
+    id: "hr-room-fact-term-difference",
+    expect: true,
+    history: ["はなこ: この写真の雰囲気好き", "たろう: 誰もいない廊下って不思議な感じするよね"],
+    current: "はなこ: こういうのってリミナルスペースとバックルームで何が違うんだろう",
+  },
+  {
+    id: "hs-room-person-taste-difference",
+    expect: false,
+    history: ["はなこ: この写真の雰囲気好き", "たろう: 誰もいない廊下って不思議な感じするよね"],
+    current: "はなこ: たろうはこういう写真のどこが好きなんだろう",
+  },
+  {
+    id: "hr-room-fact-game-event",
+    expect: true,
+    history: ["じろう: 新イベント始まったね", "はなこ: 報酬のキャラ強いらしい"],
+    current: "じろう: このイベントっていつまでだっけ",
+  },
+  {
+    id: "hs-room-person-game-progress",
+    expect: false,
+    history: ["じろう: 新イベント始まったね", "はなこ: 報酬のキャラ強いらしい"],
+    current: "じろう: はなこはもう報酬のキャラ取れたんだっけ",
+  },
+  {
+    id: "hr-room-fact-product-spec",
+    expect: true,
+    history: ["たろう: イヤホン買い替えようか迷ってる", "はなこ: 今のやつ何年使ってるの"],
+    current: "たろう: 新しいモデルってノイキャンどれくらい良くなったんだろうね",
+  },
+  {
+    id: "hs-room-person-product-experience",
+    expect: false,
+    history: ["たろう: イヤホン買い替えようか迷ってる", "はなこ: 今のやつ何年使ってるの"],
+    current: "たろう: はなこが前に買ったやつ、ノイキャンどれくらい効いたんだろうね",
   },
 ];
 

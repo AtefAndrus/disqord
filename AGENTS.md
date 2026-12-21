@@ -19,9 +19,12 @@ bun run preview    # render the bot's UI to PNG under .preview/
 bun run e2e        # drive the real bot through Discord with a tester bot (not in CI)
 bun scripts/admin.ts message <link>  # a deployed bot's conversation and logs around a message
 bun scripts/admin.ts channel <id> --since <ISO>  # a channel's messages and the logs since a time
-bun scripts/reply-gate-eval.ts [--runs N] [model ...]  # judge the hand-written reply-gate cases with decision models (paid)
-bun scripts/reaction-gate-eval.ts [--runs N] [--per-case]  # judge the hand-written reaction-only cases with the decision model (paid)
+bun scripts/reply-gate-eval.ts [--runs N] [--split train|test|all] [model ...]  # judge the hand-written reply-gate cases with decision models (paid)
+bun scripts/reaction-gate-eval.ts [--runs N] [--split train|test|all] [--per-case]  # judge the hand-written reaction-only cases with the decision model (paid)
+bun scripts/tool-choice-eval.ts [--runs N] [--split train|test|all] [model ...]  # which client tools the first response calls, through the real chat path (paid)
 ```
+
+- The three evals keep their cases in a fixed train and test split, and print the test split as totals only. Whoever changes a gate question, a threshold, or a tool description reads the train cases one by one but only the test totals, and keeps a change only when both improve beyond the run-to-run spread; the procedure and the pass criteria are in [docs/evals.md](docs/evals.md).
 
 - `bun test` runs bun's built-in runner and skips the typecheck. `bun run test` is the one that does both.
 - `bun run preview` renders what `embedBuilder` / `statusMessage` / `buttonBuilder` / `chatContainerBuilder` actually produce, so a UI change can be reviewed by reading the PNGs instead of by starting the bot. `scripts/` is in `tsconfig.json`'s `include`, so `bun run typecheck` fails when a preview fixture imports a symbol a UI module no longer exports.

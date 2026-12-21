@@ -5,7 +5,12 @@
  * and at others for `accepts`. The questions and state come from the bot's own
  * code, so a run measures what the bot would send.
  *
- * Usage: bun scripts/reaction-gate-eval.ts [--runs N] [--per-case] [model]
+ * Usage: bun scripts/reaction-gate-eval.ts [--runs N] [--split train|test|all] [--per-case] [model]
+ *
+ * Each set is in the train or the test split (`REACTION_GATE_TEST_SETS`), and
+ * each split gets a total. The test split prints counts only, without case
+ * IDs or `--per-case` lines, so a change can be judged on it without being
+ * fitted to it.
  *
  * Defaults to `REPLY_GATE_MODEL`. Judgments time out at the production
  * `REACTION_GATE_TIMEOUT_MS`, and a timed-out, failed, or invalid judgment
@@ -24,7 +29,12 @@ import {
 } from "../src/services/reactionGateService";
 import { buildReplyGateState, REPLY_GATE_MODEL } from "../src/services/replyGateService";
 import type { NormalizedMessage } from "../src/utils/discordMessageNormalizer";
-import { QUESTION, REACTION_GATE_SETS, type ReactionGateCase } from "./reaction-gate-cases";
+import {
+  QUESTION,
+  REACTION_GATE_SETS,
+  REACTION_GATE_TEST_SETS,
+  type ReactionGateCase,
+} from "./reaction-gate-cases";
 
 const CONCURRENCY = 6;
 const BOT_NAME = "Bot";
@@ -63,8 +73,19 @@ const args = process.argv.slice(2);
 const runsAt = args.indexOf("--runs");
 const runs = runsAt >= 0 ? Number(args[runsAt + 1]) : 3;
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a positive integer");
+const splitAt = args.indexOf("--split");
+const splitOption = splitAt >= 0 ? args[splitAt + 1] : "all";
+if (splitOption !== "train" && splitOption !== "test" && splitOption !== "all")
+  throw new Error("--split takes train, test, or all");
 const model =
-  args.find((arg, i) => !arg.startsWith("--") && args[i - 1] !== "--runs") ?? REPLY_GATE_MODEL;
+  args.find(
+    (arg, i) => !arg.startsWith("--") && args[i - 1] !== "--runs" && args[i - 1] !== "--split",
+  ) ?? REPLY_GATE_MODEL;
+const splitOf = (set: string): "train" | "test" =>
+  REACTION_GATE_TEST_SETS.has(set) ? "test" : "train";
+const selectedSets = Object.keys(REACTION_GATE_SETS).filter(
+  (set) => splitOption === "all" || splitOf(set) === splitOption,
+);
 const questions = buildReactionGateQuestions(BOT_NAME, []);
 
 async function judge(set: string, c: ReactionGateCase): Promise<Run> {
@@ -128,8 +149,8 @@ async function judge(set: string, c: ReactionGateCase): Promise<Run> {
   }
 }
 
-const jobs = Object.entries(REACTION_GATE_SETS).flatMap(([set, cases]) =>
-  cases.flatMap((c) => Array.from({ length: runs }, () => ({ set, c }))),
+const jobs = selectedSets.flatMap((set) =>
+  (REACTION_GATE_SETS[set] ?? []).flatMap((c) => Array.from({ length: runs }, () => ({ set, c }))),
 );
 const results: Run[] = [];
 await Promise.all(
@@ -138,31 +159,40 @@ await Promise.all(
   }),
 );
 
-function report(name: string, rows: Run[], acceptsBelow: number): void {
+function report(name: string, rows: Run[], acceptsBelow: number, showIds: boolean): void {
   const reacts = (run: Run): boolean =>
     run.needsText < NEEDS_TEXT_THRESHOLD && run.accepts < acceptsBelow;
   const needText = rows.filter((run) => run.c.label === "text");
   const enough = rows.filter((run) => run.c.label === "reaction");
   const wrong = needText.filter(reacts);
   const lost = enough.filter((run) => !reacts(run));
-  const ids = (list: Run[]): string => [...new Set(list.map((run) => run.c.id))].join(",");
+  const ids = (list: Run[]): string =>
+    showIds ? [...new Set(list.map((run) => run.c.id))].join(",") : "";
   console.log(
     `${name}: wrong ${wrong.length}/${needText.length} ${ids(wrong)} | lost ${lost.length}/${enough.length} ${ids(lost)}`,
   );
 }
 
-for (const set of Object.keys(REACTION_GATE_SETS))
+for (const set of selectedSets)
   report(
-    set,
+    `${set} (${splitOf(set)})`,
     results.filter((run) => run.set === set),
     ACCEPTS_THRESHOLD,
+    splitOf(set) === "train",
   );
-report("all", results, ACCEPTS_THRESHOLD);
-for (const threshold of [0.3, 0.4, 0.5, 0.55, 0.6])
-  report(`accepts < ${threshold}`, results, threshold);
+for (const split of ["train", "test"] as const) {
+  const ofSplit = results.filter((run) => splitOf(run.set) === split);
+  if (ofSplit.length === 0) continue;
+  report(`${split} total`, ofSplit, ACCEPTS_THRESHOLD, false);
+  // A threshold picked from the test split's sweep would be fitted to it.
+  if (split === "test") continue;
+  for (const threshold of [0.3, 0.4, 0.5, 0.55, 0.6])
+    report(`${split} accepts < ${threshold}`, ofSplit, threshold, false);
+}
 if (args.includes("--per-case")) {
   for (const run of results.filter(
-    (item, index, all) => all.findIndex((other) => other.c === item.c) === index,
+    (item, index, all) =>
+      splitOf(item.set) === "train" && all.findIndex((other) => other.c === item.c) === index,
   ))
     console.log(
       `${run.c.label.padEnd(8)} ${run.c.id.padEnd(18)} needs ${run.needsText.toFixed(2)} accepts ${run.accepts.toFixed(2)} ${run.emoji}`,
