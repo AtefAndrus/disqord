@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
@@ -37,6 +37,141 @@ describe("SettingsService", () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  test.each(["null", "throw"] as const)(
+    "skips unknown overrides and keeps an unknown guild model (%s)",
+    async (failure) => {
+      await service.setGuildModel(G, FREE);
+      await service.writeScopedSetting(G, PARENT, { item: "model", value: FREE_PARENT }, MANAGER);
+      await service.writeScopedSetting(G, THREAD, { item: "model", value: PAID }, MANAGER);
+      await service.writeScopedSetting(
+        G,
+        USER,
+        { item: "model", value: { model: "user/override", isFree: true } },
+        MANAGER,
+      );
+      await service.setFreeModelsOnly(G, true, FREE);
+      const guild = await service.getGuildSettings(G);
+      const unknown = (): null => {
+        if (failure === "throw") throw new Error("model list unavailable");
+        return null;
+      };
+      const models = {
+        isFreeModelWithFreshData: mock(async (id: string) =>
+          id === FREE_PARENT.model ? true : unknown(),
+        ),
+      };
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      const context = {
+        keySource: "guild",
+        userId: USER.userId,
+        channelId: THREAD.channelId,
+        parentChannelId: PARENT.channelId,
+      } as const;
+      try {
+        const inherited = await service.resolveSettings(guild, context, models);
+        expect(inherited.model).toEqual({ value: FREE_PARENT.model, source: "parent_channel" });
+        expect(inherited.modelError).toBeUndefined();
+        expect(warn.mock.calls.map(([, context]) => context)).toMatchObject([
+          { model: "user/override", source: "user" },
+          { model: PAID.model, source: "channel" },
+        ]);
+        warn.mockClear();
+        models.isFreeModelWithFreshData.mockImplementation(async () => unknown());
+        const fallback = await service.resolveSettings(
+          guild,
+          { ...context, keySource: "default" },
+          models,
+        );
+        expect(fallback.model).toEqual({ value: FREE.model, source: "guild" });
+        expect(fallback.modelError).toBeUndefined();
+        expect(warn).toHaveBeenLastCalledWith(
+          expect.any(String),
+          expect.objectContaining({ model: FREE.model, source: "guild" }),
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  test("channel writes check the current admin role inside the repository transaction", async () => {
+    await service.setAdminRoleId(G, "previous-role");
+    const actor = { userId: "u2", actor: { permissions: null, roleIds: ["previous-role"] } };
+    const update = repo.scoped.update.bind(repo.scoped);
+    const scopedWrite = spyOn(repo.scoped, "update").mockImplementationOnce(
+      (guildId, target, mutate) => {
+        db.run("UPDATE guild_settings SET admin_role_id = ? WHERE guild_id = ?", [
+          "current-role",
+          G,
+        ]);
+        update(guildId, target, (current, guild) => {
+          expect(db.inTransaction).toBe(true);
+          return mutate(current, guild);
+        });
+      },
+    );
+    await expect(
+      service.writeScopedSetting(G, THREAD, { item: "systemPrompt", value: "denied" }, actor),
+    ).rejects.toBeInstanceOf(SettingsRuleError);
+    expect(scopedWrite).toHaveBeenCalledTimes(1);
+    expect(await service.getScopedSettings(G, THREAD)).toMatchObject({
+      version: 0,
+      systemPrompt: null,
+    });
+  });
+
+  test("user writes check ownership inside the transaction and roll back a newly created guild", async () => {
+    await expect(
+      service.writeScopedSetting(
+        G,
+        USER,
+        { item: "systemPrompt", value: "denied" },
+        {
+          ...MANAGER,
+          get userId(): string {
+            expect(db.inTransaction).toBe(true);
+            return "someone-else";
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(SettingsRuleError);
+    expect(await repo.findByGuildId(G)).toBeNull();
+    expect(await service.getScopedSettings(G, USER)).toMatchObject({
+      version: 0,
+      systemPrompt: null,
+    });
+  });
+
+  test("ignores an existing whitespace-only system prompt when resolving inheritance", async () => {
+    await service.writeScopedSetting(
+      G,
+      GUILD,
+      { item: "systemPrompt", value: "guild prompt" },
+      MANAGER,
+    );
+    await service.writeScopedSetting(
+      G,
+      THREAD,
+      { item: "systemPrompt", value: "thread prompt" },
+      MANAGER,
+    );
+    db.run("UPDATE channel_settings SET system_prompt = ? WHERE channel_id = ?", [
+      " \n\t ",
+      THREAD.channelId,
+    ]);
+    const models = { isFreeModelWithFreshData: mock(async () => true) };
+    const context = { channelId: THREAD.channelId, keySource: "default" } as const;
+    expect(
+      (await service.resolveSettings(await service.getGuildSettings(G), context, models))
+        .systemPrompt,
+    ).toEqual({ value: "guild prompt", source: "guild" });
+    await service.writeScopedSetting(G, GUILD, { item: "systemPrompt", value: null }, MANAGER);
+    expect(
+      (await service.resolveSettings(await service.getGuildSettings(G), context, models))
+        .systemPrompt,
+    ).toBeNull();
   });
 
   test("adds scoped rows with foreign keys enabled and leaves existing guild settings readable", async () => {

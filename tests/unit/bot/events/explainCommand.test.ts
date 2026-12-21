@@ -167,6 +167,7 @@ function fixture(
   } satisfies IChatService;
   return {
     interaction,
+    settingsService,
     channel,
     permissions,
     fetchChannel,
@@ -721,6 +722,68 @@ describe("解説する", () => {
     expect(f.get).toHaveBeenCalledWith(SOURCE_ROUTE);
     expect(f.generate).toHaveBeenCalledTimes(1);
     expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  test.each(["user", "guild"] as const)(
+    "resolves explanation settings using the %s payer and cached thread parent",
+    async (source) => {
+      setSystemTime(NOW);
+      const f = fixture();
+      Object.assign(f.channel, { isThread: () => true, parentId: "thread-parent" });
+      spyOn(f.apiKeyService, "resolveForMention").mockReturnValue({ key: "fixture", source });
+      const resolve = spyOn(f.settingsService, "resolveSettings");
+
+      await f.run();
+
+      expect(resolve).toHaveBeenCalledWith(
+        expect.anything(),
+        {
+          channelId: "channel",
+          parentChannelId: "thread-parent",
+          userId: "person",
+          keySource: source,
+        },
+        expect.anything(),
+      );
+      expect(f.fetchChannel).not.toHaveBeenCalled();
+      expect(f.generate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test("fetches an uncached thread even when the channel needs no parent for authorization", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    Object.defineProperty(f.interaction, "channel", { value: null });
+    f.fetchChannel.mockResolvedValueOnce({ isThread: () => true, parentId: "fetched-parent" });
+    const resolve = spyOn(f.settingsService, "resolveSettings");
+
+    await f.run();
+
+    expect(f.fetchChannel).toHaveBeenCalledWith("channel");
+    expect(resolve).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ parentChannelId: "fetched-parent" }),
+      expect.anything(),
+    );
+    expect(f.generate).toHaveBeenCalledTimes(1);
+  });
+
+  test("continues without a parent when fetching the uncached channel fails", async () => {
+    setSystemTime(NOW);
+    const f = fixture();
+    Object.defineProperty(f.interaction, "channel", { value: null });
+    f.fetchChannel.mockRejectedValueOnce(new Error("channel unavailable"));
+    const resolve = spyOn(f.settingsService, "resolveSettings");
+
+    await f.run();
+
+    expect(f.fetchChannel).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ parentChannelId: undefined }),
+      expect.anything(),
+    );
+    expect(f.generate).toHaveBeenCalledTimes(1);
   });
 
   test("replaces a placeholder with the error page if generation produced no text", async () => {

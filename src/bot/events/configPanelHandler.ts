@@ -301,7 +301,7 @@ export function createConfigPanelHandler(
         await refuse("自分の設定だけを変更できます。");
         return;
       }
-      const value = submitting ? interaction.fields.getTextInputValue("value") : null;
+      const value = submitting ? (interaction.fields.getTextInputValue("value") ?? "") : null;
       const stillOnTarget =
         submitting &&
         interaction.isFromMessage() &&

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
+import { PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import type { CronJob } from "../../../src/db/repositories/cronRepository";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { type UsageLog, UsageRepository } from "../../../src/db/repositories/usageRepository";
@@ -361,6 +362,91 @@ test("schedule conversion tells the model that cron expressions are in Asia/Toky
   expect(String(request.messages[0]?.content)).toContain("cron 式は Asia/Tokyo");
 });
 
+test("scheduled generation sends the guild prompt and supported parameters for the guild model", async () => {
+  using db = new Database(":memory:");
+  applyMigrations(db);
+  const settings = new SettingsService(new GuildSettingsRepository(db, "model-1"));
+  const guild = { scope: "guild" } as const;
+  const job = scheduledJob(false);
+  const writer = {
+    userId: job.userId,
+    actor: { permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild), roleIds: [] },
+  };
+  await settings.writeScopedSetting(
+    job.guildId,
+    guild,
+    { item: "systemPrompt", value: "guild prompt" },
+    writer,
+  );
+  await settings.writeScopedSetting(
+    job.guildId,
+    guild,
+    { item: "llmParams", value: '{"temperature":0.25,"top_k":42,"max_output_tokens":9999}' },
+    writer,
+  );
+  for (const target of [
+    { scope: "channel", channelId: job.channelId },
+    { scope: "user", userId: job.userId },
+  ] as const) {
+    await settings.writeScopedSetting(
+      job.guildId,
+      target,
+      { item: "model", value: { model: "model-2", isFree: false } },
+      writer,
+    );
+    await settings.writeScopedSetting(
+      job.guildId,
+      target,
+      { item: "systemPrompt", value: "scoped prompt" },
+      writer,
+    );
+    await settings.writeScopedSetting(
+      job.guildId,
+      target,
+      { item: "llmParams", value: '{"temperature":1}' },
+      writer,
+    );
+  }
+  const llm = createMockLLMClient() as MockedLlmClient;
+  llm.listModelsWithPricing = mock(async () => [
+    {
+      id: "model-1",
+      name: "Guild",
+      created: 0,
+      contextLength: 4096,
+      pricing: { prompt: "0", completion: "0" },
+      inputModalities: ["text"],
+      outputModalities: ["text"],
+      supportedParameters: ["temperature", "max_tokens"],
+      defaultParameters: { top_p: 0.8 },
+    },
+  ]);
+  const chat = new ChatService(
+    llm,
+    settings,
+    new ToolRegistry(),
+    "perplexity",
+    createMockTweetService(),
+    new ModelService(llm),
+    createMockApiKeyService(llm),
+  );
+
+  await chat.generateScheduledResponse(job, new AbortController().signal);
+
+  const [request] = llm.chat.mock.calls[0] as [ChatCompletionRequest];
+  expect(request).toMatchObject({ model: "model-1", temperature: 0.25, max_output_tokens: 1024 });
+  expect(request.messages[0]).toEqual({ role: "system", content: "guild prompt" });
+  expect(request.messages.at(-1)).toEqual({ role: "user", content: job.prompt });
+  expect(request.messages.some(({ content }) => content === "scoped prompt")).toBe(false);
+  expect(request).not.toHaveProperty("top_p");
+  expect(request).not.toHaveProperty("top_k");
+
+  db.run("UPDATE guild_settings SET system_prompt = ? WHERE guild_id = ?", [" \n ", job.guildId]);
+  await chat.generateScheduledResponse(job, new AbortController().signal);
+  const [blank] = llm.chat.mock.calls[1] as [ChatCompletionRequest];
+  expect(blank.messages[0]?.content).toContain("Markdown の表");
+});
+
 test.each([false, true])(
   "scheduled generation sends format, date, saved prompt and silent=%s instruction on a free model",
   async (silent) => {
@@ -486,6 +572,55 @@ describe("ChatService", () => {
   afterEach(() => {
     setSystemTime();
   });
+
+  test.each([
+    ["clipped", 5000, 1024],
+    ["below limit", 500, 500],
+    ["no model details", 5000, 5000],
+    ["metadata lookup throws", 5000, 5000],
+  ] as const)(
+    "uses the configured output limit when %s",
+    async (metadata, configured, expected) => {
+      const f = createFixture({ defaultModel: "model-1" });
+      f.settingsService.resolveSettings = mock(async () => ({
+        model: { value: "model-1", source: "guild" as const },
+        systemPrompt: null,
+        llmParams: { max_output_tokens: { value: configured, source: "guild" as const } },
+      }));
+      f.llmClient.listModelsWithPricing.mockImplementation(async () => {
+        if (metadata === "metadata lookup throws") throw new Error("model list unavailable");
+        if (metadata === "no model details") return [];
+        return [
+          {
+            id: "model-1",
+            name: "Guild",
+            created: 0,
+            contextLength: 8192,
+            maxCompletionTokens: 1024,
+            pricing: { prompt: "0", completion: "0" },
+            inputModalities: ["text"],
+            outputModalities: ["text"],
+            supportedParameters: ["max_tokens"],
+          },
+        ];
+      });
+      const result = await f.chatService.generateChatResponse(
+        "guild",
+        { text: "question" },
+        "output-cap",
+        createUpdater(),
+        {
+          channelId: "channel",
+          userId: "user",
+          payer: { key: "fixture", source: "default" },
+        },
+      );
+
+      expect(result.status).toBe("final");
+      const [request] = f.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+      expect(request.max_output_tokens).toBe(expected);
+    },
+  );
 
   test("without overrides it keeps the existing model, request fields and system message order", async () => {
     setSystemTime(new Date("2026-09-22T05:00:00Z"));

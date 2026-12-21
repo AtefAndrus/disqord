@@ -14,7 +14,7 @@ import {
 } from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
 import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
-import { buildParameterRequestFields } from "../llm/parameters";
+import { buildParameterRequestFields, mergeLlmParameterLayer } from "../llm/parameters";
 import type {
   IToolLoopUpdater,
   ToolLoopOutcome,
@@ -47,7 +47,7 @@ import type {
   ServerTool,
   WebSearchTrace,
 } from "../types";
-import type { ResolvedSettings } from "../types/settings";
+import type { ResolvedLlmParameters, ResolvedSettings } from "../types/settings";
 import { isAutoReplyChannel } from "../utils/autoReplyChannel";
 import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
 import { formatMessageForModel } from "../utils/discordMessageNormalizer";
@@ -55,7 +55,7 @@ import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
-import type { IModelService } from "./modelService";
+import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
 import {
   buildTweetSystemMessage,
@@ -65,6 +65,24 @@ import {
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
 const USER_STOP = new DOMException("Stopped by user", "AbortError");
+
+function configuredRequestFields(
+  parameters: ResolvedLlmParameters,
+  details: ModelDetails | null,
+): ToolLoopRequestFields {
+  if (!details) {
+    const max = parameters.max_output_tokens;
+    return typeof max?.value === "number" && max.source !== "model_default"
+      ? { max_output_tokens: max.value }
+      : {};
+  }
+  const fields = buildParameterRequestFields(parameters, details.supportedParameters);
+  if (fields.max_output_tokens !== undefined) {
+    const limit = computeMaxOutputTokens(details.contextLength, details.maxCompletionTokens);
+    fields.max_output_tokens = Math.min(fields.max_output_tokens, limit);
+  }
+  return fields;
+}
 
 export interface ChatUserInput {
   text: string;
@@ -271,6 +289,10 @@ export class ChatService implements IChatService {
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
+    return (await this.getScheduledSettings(guildId)).defaultModel;
+  }
+
+  private async getScheduledSettings(guildId: string): Promise<GuildSettings> {
     // The same guild model is checked at registration, interprets schedules before a
     // destination is known, and runs the guild-funded job. This keeps the model used
     // to validate and run the job consistent across destinations.
@@ -289,7 +311,7 @@ export class ChatService implements IChatService {
           "無料モデル限定のため、既定モデルの無料状態を確認できません。",
         );
     }
-    return settings.defaultModel;
+    return settings;
   }
 
   async interpretCronSchedule(
@@ -352,16 +374,30 @@ export class ChatService implements IChatService {
     webSearchSkipped?: true;
   }> {
     const startedAt = performance.now();
-    const model = await this.assertScheduledModel(job.guildId);
+    const settings = await this.getScheduledSettings(job.guildId);
+    const model = settings.defaultModel;
     const payer = this.apiKeyService.resolveForGuild(job.guildId);
     if (!payer) throw new ApiKeyRequiredError();
     const client = this.apiKeyService.clientFor(payer);
-    const settings = await this.settingsService.getGuildSettings(job.guildId);
+    const parameters: ResolvedLlmParameters = {};
+    mergeLlmParameterLayer(parameters, settings.llmParams, "guild");
+    const details = Object.keys(parameters).length
+      ? await raceWithAbort(
+          this.modelService.getModelDetails(model).catch(() => null),
+          signal,
+        )
+      : undefined;
+    if (details && !details.ok) throw signal.reason;
+    const requestFields = configuredRequestFields(parameters, details?.value ?? null);
     const search = job.webSearch && settings.webSearchEnabled;
     const now = new Date();
     const request = (withSearch: boolean): ChatCompletionRequest => ({
+      ...requestFields,
       model,
       messages: [
+        ...(settings.systemPrompt?.trim()
+          ? [{ role: "system" as const, content: settings.systemPrompt }]
+          : []),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
         ...(withSearch ? [buildWebSearchStaticSystemMessage()] : []),
         buildDateTimeSystemMessage(now, withSearch),
@@ -560,13 +596,8 @@ export class ChatService implements IChatService {
 
       const discord = settings.discordToolsEnabled ? input.discord : undefined;
       const cron = settings.cronEnabled ? input.cron : undefined;
-      let supportsTools = false;
-      let requestFields: ToolLoopRequestFields = {};
-      let contextLength: number | null = null;
-      // Sent, and reserved by the tool loop, only when the model's details
-      // are known. Looking them up on every request would make every reply
-      // wait on the models API, and without them there are no client tools
-      // whose results need the reservation.
+      let details: ModelDetails | null = null;
+      // Look up the model when the request needs a budget or must filter configured fields.
       const needsContextBudget =
         conversation ||
         settings.discordToolsEnabled ||
@@ -579,33 +610,24 @@ export class ChatService implements IChatService {
             controller.signal,
           );
           if (!detailsResult.ok) return finish(cancelled);
-          const details = detailsResult.value;
-          if (details) {
-            requestFields = buildParameterRequestFields(
-              resolved.llmParams,
-              details.supportedParameters,
-            );
-            contextLength = details.contextLength;
-            if (needsContextBudget && requestFields.max_output_tokens === undefined) {
-              const max = computeMaxOutputTokens(
-                details.contextLength,
-                details.maxCompletionTokens,
-              );
-              if (max !== undefined) requestFields.max_output_tokens = max;
-            }
-          }
-          if (conversation || settings.discordToolsEnabled || settings.cronEnabled)
-            supportsTools = details?.supportsTools ?? false;
-          if (
-            settings.reasoningDisplayEnabled &&
-            details?.supportedParameters.includes("reasoning")
-          ) {
-            requestFields.reasoning = { ...requestFields.reasoning, summary: "auto" };
-          }
+          details = detailsResult.value;
         } catch {
-          supportsTools = false;
+          if (controller.signal.aborted) return finish(cancelled);
         }
       }
+      const requestFields = configuredRequestFields(resolved.llmParams, details);
+      const contextLength = details?.contextLength ?? null;
+      if (needsContextBudget && details)
+        requestFields.max_output_tokens ??= computeMaxOutputTokens(
+          contextLength,
+          details.maxCompletionTokens,
+        );
+      const supportsTools = Boolean(
+        (conversation || settings.discordToolsEnabled || settings.cronEnabled) &&
+          details?.supportsTools,
+      );
+      if (settings.reasoningDisplayEnabled && details?.supportedParameters.includes("reasoning"))
+        requestFields.reasoning = { ...requestFields.reasoning, summary: "auto" };
 
       const tweets =
         supportsTools && conversation && settings.twitterExpandEnabled

@@ -46,12 +46,16 @@ temperature などの LLM パラメータや、システムプロンプトを変
 | 設定優先順位 | User > Channel > Guild > モデル既定値 | 細かいスコープが粗いスコープを上書きする |
 | スレッドでの解決 | スレッドに channel スコープの上書きが無い項目は、親チャンネルの上書きを使う（User > スレッド > 親チャンネル > Guild） | スレッドは親チャンネルの話題の続きとして作られる。スレッドごとに設定し直さなくても、チャンネルの使い分けがスレッドにも効く |
 | Guild 制約との関係 | `free_models_only` は、Guild のキーか Bot の既定のキーで払うときに、解決後のモデルへ適用し、違反する上書きは飛ばす。利用者が自分のキーで払うときは適用しない | `free_models_only` は Guild が費用を抑えるための方針である。ユーザーやチャンネルの上書きで有料モデルを選べると意味を失うが、利用者が自分のキーで払う費用は Guild の費用ではない |
+| 応答時に価格を確認できない場合 | User と Channel の上書きを飛ばし、Guild のモデルは使う | Guild のモデルは保存時に価格を確認するため、モデル一覧の取得に失敗しても応答を続けられる |
+| 「解説する」の設定 | 依頼者の支払い元とスレッドの親チャンネルを使い、キャッシュに無いチャンネルは Discord から取得する | メンションへの応答と同じ条件で設定を解決する |
+| 定期実行の設定 | Guild のモデル、システムプロンプト、LLM パラメータを使う | 定期実行は Guild のジョブであり、投稿先や登録者が異なっても同じ Guild 設定を使う |
 | モデル既定値の送信 | `default_parameters` は表示（実効値と由来）にだけ使い、リクエストには設定したスコープの値だけを送る | 送らなければ、プロバイダーが自分の既定値を使い、今と同じリクエストになる。Models API の既定値はモデル単位で、OpenRouter がプロバイダーを切り替えたときにそのプロバイダーの既定値と一致する保証が無い |
 | ユーザー設定の単位 | Guild ごと（`guild_id`, `user_id`） | Guild の制約や運用方針は Guild ごとに違い、ある Guild 向けのプロンプトが別の Guild で適切とは限らない |
-| 書き込みの認可 | guild と channel は `canManageGuildSettings`、user は本人のみ | guild と channel の設定は他のメンバーの応答を変える。user の設定は本人の応答だけを変える |
-| NULL 値の扱い | 上位スコープを継承 | 明示的に設定した項目だけを上書きする |
+| 書き込みの認可 | 書き込みと同じトランザクションで、guild と channel は `canManageGuildSettings`、user は本人かを判定する | 保存時の管理ロールと書き込み対象で判定する |
+| NULL 値の扱い | 上位スコープを継承する。空欄か空白だけのシステムプロンプトは NULL として保存する | プロンプトを空にする操作で上位の指示を継承できる |
 | パラメータ形式 | JSON 文字列（SQLite カラム） | 送信できるパラメータが増えてもスキーマを変えずに済む |
 | パラメータの許可リスト | 本 change が持つ対応表のキー | Models API の `supported_parameters` は Chat Completions の名前を返し、Responses API で送れる名前と一致しない |
+| 出力トークン数の上限 | 保存した `max_output_tokens` はモデル詳細から求めた上限までに収める。モデル詳細が無い場合は保存値を使う | 設定した上限を保ちつつ、モデルが出力できる範囲と入力用の枠を確保する |
 | カスタムプロンプトの置き場所 | Responses の `input` 先頭の system メッセージ | 設計メモ「プロンプトの置き場所と順序」に書く |
 | 編集の入口 | プロンプトとパラメータは [設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「プロンプトとパラメータ」ページと「自分の設定」のパネルで編集する。モデルは `/model <model> [scope]` で設定する | 自由入力は modal に向き、保存値と実効値と由来を並べて見せられる。モデルは数百件から autocomplete で選ぶ必要があり、選択メニュー（最大 25 件）に収まらないのでスラッシュコマンドに残す |
 
@@ -86,24 +90,36 @@ LLM パラメータだけは JSON のキー単位でマージし、Guild、親�
 モデルは解決した後に Guild 制約を適用する。
 制約を適用するのは、その応答を Guild のキーか Bot の既定のキーで払うとき（`ApiKeyService` が解決したキーの `source` が `guild` か `default`）だけである。
 利用者が自分のキーで払うとき（`source` が `user`）は、`free_models_only` が有効でも、解決したモデルをそのまま使う。
-Guild の `free_models_only` が有効で、User または Channel で解決したモデルが無料でない場合は、そのスコープを飛ばして次のスコープのモデルを使う。
-Guild のモデルも解決時に同じく確かめる。
+Guild の `free_models_only` が有効で、User または Channel で解決したモデルが有料か価格を確認できない場合は、そのスコープを飛ばして次の段を見る。
+価格の確認が `null` を返すか例外を投げた場合は、`console.warn` に記録する。
+Guild のモデルも価格を確認するが、価格が不明なら保存時に確認したモデルで応答する。
 `free_models_only` を有効にする時点の確認（`src/services/settingsService.ts` の `assertCanEnableFreeOnly`）はその時点の価格に対するもので、後でモデルが有料に変わると Guild のモデルも制約を満たさなくなる。
-Guild のモデルまで制約を満たさない場合はリクエストを送らず、管理者に `/model <model>` で無料モデルを選び直すよう促すエラーを返す。
+Guild のモデルも有料と確認できた場合はリクエストを送らず、管理者に `/model <model>` で無料モデルを選び直すよう促すエラーを返す。
 モデルを変更するときは、[コマンド体系の作り直し](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/command-redesign/design.md#decisions) と同じく、`ModelService.getFreshModelDetails(model)` で OpenRouter から最新のモデル一覧を取得し、選んだモデルの存在と価格を確認する。
 一覧を取得できなかった場合や一覧が空の場合は、取得できなかったことを伝えて変更を保存しない。
 保存の直前に最新の `free_models_only` と取得した価格を照合し、制約を満たす場合だけ保存する。
-それでも解決時に確かめるのは、上書きを保存した後に `free_models_only` が有効になる場合や、モデルが有料に変わる場合があるからである。
+応答時にも価格を確認するのは、上書きを保存した後に `free_models_only` が有効になる場合や、モデルが有料に変わる場合があるためである。
 
 解決結果のモデルは、`ChatService.generateChatResponse` が現在 `settings.defaultModel` を使っているすべての箇所（ツイート展開の画像対応判定、モデル詳細の取得、リクエストの組み立て）と、`messageCreate` のモデル名表示と画像対応判定で使う。
 `generateChatResponse` の `ctx`（`ChatRequestContext`）はすでに `channelId` と `userId` を持つ。
 スレッドの親チャンネルの ID と、解決したキーの `source` は、呼び出し側（`messageCreate`）が持っているので、`ctx` に足して渡す。
+「解説する」は、依頼者の支払い元と親チャンネルの ID で設定を解決する。
+チャンネルが `interaction.channel` に無ければ `channels.fetch` で取得し、取得できなければ親チャンネル無しとして解決する。
+応答の許可チャンネルは、取得できたチャンネル情報で判定する。
+
+定期実行で回答を生成するときは、Guild のモデルと LLM パラメータを使い、Guild のシステムプロンプトを先頭の system メッセージとして送る。
+スケジュールの解釈には、スケジュール形式を指定する専用の指示を使う。
 
 ### 書き込みの認可
 
 - guild スコープと channel スコープ: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) の共通認可関数 `canManageGuildSettings` で、書き込みのたびに認可する。
   パネルの「編集」の modal の送信、「上書きを削除」の押下、`/model <model>` の実行が対象である。
 - user スコープ: 本人が自分の設定だけを書き換えられる。「自分の設定」のパネルは本人にだけ見える（ephemeral）ので、他のメンバーからは押せない。Guild か既定のキーで払う応答では解決時に Guild 制約が勝つので、本人の上書きで Guild の費用方針を迂回することはできない。
+
+スコープの認可は、保存と同じトランザクションで現在の設定を使って行う。
+`/model` の user スコープで有料モデルを保存できるのは、無料モデル限定が無効か、利用者が自分のキーで支払う場合である。
+無料モデル限定が有効な場合、autocomplete は有料モデルを候補から外す。
+user スコープで利用者が自分のキーを持つ場合は、有料モデルも候補に含める。
 
 ### DB スキーマ変更
 
@@ -201,7 +217,9 @@ Responses API（`POST /api/v1/responses`、`ResponsesRequest`）で送れるパ�
 | `verbosity` | `verbosity` | `text.verbosity` |
 
 対応表のキーだけが設定できるパラメータであり、表に無いキーは書き込み時に拒否する。
-リクエストを組み立てるときは、解決したパラメータのうち、使うモデルの `supported_parameters` に対応する名前があるものだけを送る。
+モデルの詳細を取得できた場合は、解決したパラメータのうち、使うモデルの `supported_parameters` に対応する名前があるものだけを送る。
+`max_output_tokens` の設定値が `computeMaxOutputTokens` で求めた上限を超える場合は、その上限を送る。
+モデルの詳細を取得できなければ、設定されている `max_output_tokens` を送る。
 対応表は、ユーザー設定の検証とリクエストの組み立ての両方が参照する単一の定義にする。
 `reasoning` は、`reasoning_display_enabled` が有効なときに `ChatService` が `{ summary: "auto" }` を設定している（`src/services/chatService.ts`）ので、`reasoning.effort` と `reasoning.max_tokens` はこのオブジェクトにマージする。
 `temperature` などのトップレベルのフィールドは `IToolLoopParams.requestFields` で渡し、`runToolLoop()` がリクエスト body に展開する（`src/llm/toolLoop.ts:1037`）。
@@ -228,6 +246,7 @@ Responses API（`POST /api/v1/responses`、`ResponsesRequest`）で送れるパ�
 
 - 設定パネルの「編集」で開く modal の Text Input（段落形式、最大 2000 文字）に入力する。modal を開くときは、そのスコープの保存値を初期値に入れる。
 - 「上書きを削除」でそのスコープのプロンプトを消し、上位のスコープのプロンプトを継承させる。
+- 空欄または空白だけのプロンプトを送信した場合も NULL を保存し、上位のスコープのプロンプトを継承させる。
 - パネルには保存値と実効値の先頭だけを表示し、全文は「編集」の modal で読む。1 つのパネルに複数のスコープのプロンプトの全文を並べると、メッセージの文字数の上限に近づくからである。
 
 どのスコープにもプロンプトが設定されていなければ、カスタムプロンプトは送らない（現在と同じリクエストになる）。

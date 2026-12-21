@@ -258,6 +258,51 @@ describe("config panel interactions", () => {
     });
   });
 
+  test.each([
+    ["empty", ""],
+    ["whitespace-only", " \n\t "],
+    ["omitted", undefined],
+  ] as const)(
+    "a %s system prompt submission clears the override and shows the inherited prompt",
+    async (_label, input) => {
+      const actor = {
+        userId: "actor",
+        actor: {
+          permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+          roleIds: [],
+        },
+      };
+      const target = { scope: "channel", channelId: "101" } as const;
+      await service.writeScopedSetting(
+        "guild",
+        { scope: "channel", channelId: "100" },
+        { item: "systemPrompt", value: "parent prompt" },
+        actor,
+      );
+      await service.writeScopedSetting(
+        "guild",
+        target,
+        { item: "systemPrompt", value: "thread prompt" },
+        actor,
+      );
+
+      const submit = interaction(
+        "cfg:modal:systemPrompt:channel:101:1",
+        "modal",
+        input === undefined ? [] : [input],
+      );
+      await handler(submit as unknown as Interaction);
+
+      expect(await service.getScopedSettings("guild", target)).toMatchObject({
+        version: 2,
+        systemPrompt: null,
+      });
+      expect(JSON.stringify(submit.editReply.mock.calls[0][0])).toContain(
+        "parent prompt（親チャンネル）",
+      );
+    },
+  );
+
   test("keeps each invalid JSON draft separately and rejects other people, expiry and restart", async () => {
     let now = 1000;
     const config = createConfigPanelHandler(service, model, "perplexity", undefined, () => now);

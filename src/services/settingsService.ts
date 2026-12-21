@@ -1,6 +1,6 @@
 import type { IGuildSettingsRepository } from "../db/repositories/guildSettings";
 import { SettingsConflictError, SettingsRuleError } from "../errors";
-import { parseLlmParameters } from "../llm/parameters";
+import { mergeLlmParameterLayer, parseLlmParameters } from "../llm/parameters";
 import type { ApiKeySource, GuildSettings } from "../types";
 import type {
   ResolvedLlmParameters,
@@ -10,7 +10,6 @@ import type {
   SettingsResolutionContext,
   SettingsSource,
 } from "../types/settings";
-import { logger } from "../utils/logger";
 import type { IModelService } from "./modelService";
 import {
   canManageGuildSettings,
@@ -180,14 +179,8 @@ export class SettingsService implements ISettingsService {
     const llmParams: ResolvedLlmParameters = {};
     let systemPrompt: ResolvedSettings["systemPrompt"] = null;
     for (const { source, row } of layers) {
-      if (row?.systemPrompt != null) systemPrompt = { value: row.systemPrompt, source };
-      if (row?.llmParams == null) continue;
-      const parsed = parseLlmParameters(row.llmParams);
-      if ("value" in parsed) {
-        for (const [key, value] of Object.entries(parsed.value)) {
-          llmParams[key as keyof ResolvedLlmParameters] = { value, source };
-        }
-      }
+      if (row?.systemPrompt?.trim()) systemPrompt = { value: row.systemPrompt, source };
+      mergeLlmParameterLayer(llmParams, row?.llmParams, source);
     }
 
     const freeOnly = guild.freeModelsOnly && context.keySource !== "user";
@@ -196,22 +189,29 @@ export class SettingsService implements ISettingsService {
       const value = row?.model;
       if (value == null) continue;
       if (freeOnly && !prices.has(value)) {
+        let free: boolean | null = null;
+        let lookupError: unknown;
         try {
-          prices.set(value, await models.isFreeModelWithFreshData(value));
+          free = await models.isFreeModelWithFreshData(value);
         } catch (error) {
-          logger.warn("Failed to verify free-only model pricing", { error });
-          break;
+          lookupError = error;
         }
+        if (free === null)
+          console.warn("Failed to verify free-only model pricing", {
+            model: value,
+            source,
+            error: lookupError,
+          });
+        prices.set(value, free);
       }
-      if (!freeOnly || prices.get(value) === true)
+      const price = prices.get(value);
+      if (!freeOnly || price === true || (source === "guild" && price === null))
         return { model: { value, source }, llmParams, systemPrompt };
     }
     return {
       model: { value: guild.defaultModel, source: "guild" },
       modelError:
-        prices.get(guild.defaultModel) === false
-          ? "現在のサーバーモデルは無料ではありません。管理者は `/model <model>` で無料モデルを選び直してください。"
-          : "モデルが無料か確認できませんでした。時間をおいてやり直してください。",
+        "現在のサーバーモデルは無料ではありません。管理者は `/model <model>` で無料モデルを選び直してください。",
       llmParams,
       systemPrompt,
     };
@@ -250,6 +250,7 @@ export class SettingsService implements ISettingsService {
         return { model: change.value?.model ?? null };
       }
       if (change.value !== null) {
+        if (change.item === "systemPrompt" && !change.value.trim()) return { systemPrompt: null };
         if (change.item === "systemPrompt" && change.value.length > 2000) {
           throw new SettingsRuleError(
             "system prompt exceeds 2000 characters",

@@ -233,6 +233,30 @@ describe("public command replies", () => {
 });
 
 describe("/model", () => {
+  test("rejects a paid user model when the guild pays and requires free models", async () => {
+    using db = new Database(":memory:");
+    applyMigrations(db);
+    const settings = new SettingsService(new GuildSettingsRepository(db, "model-1"));
+    await settings.setFreeModelsOnly("guild-1", true, { model: "model-1", isFree: true });
+    const keys = createMockApiKeyService();
+    keys.resolveForMention = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
+    const handlers = createCommandHandlers(
+      settings,
+      new ModelService(createMockLLMClient()),
+      undefined,
+      keys,
+    );
+    const c = command("model-2", undefined, false, "user");
+
+    await handlers.model(c.interaction);
+
+    expect(keys.resolveForMention).toHaveBeenCalledWith("actor-1", "guild-1");
+    expect(repliedText(c.editReply)).toContain("無料モデル限定");
+    expect(
+      await settings.getScopedSettings("guild-1", { scope: "user", userId: "actor-1" }),
+    ).toMatchObject({ model: null, version: 0 });
+  });
+
   test("changes only the selected channel or user and checks fresh permissions for channel writes", async () => {
     using db = new Database(":memory:");
     db.run("PRAGMA foreign_keys = ON");
@@ -489,4 +513,40 @@ describe("/model", () => {
     expect(choices.every(({ value }) => !value.includes("paid") && value.length <= 100)).toBe(true);
     expect(client.listModelsWithPricing).toHaveBeenCalledTimes(1);
   });
+
+  test.each([
+    ["user", "user", true, ["model-2", "model-1"]],
+    ["user", "guild", true, ["model-1"]],
+    ["channel", "user", true, ["model-1"]],
+    ["user", "guild", false, ["model-2", "model-1"]],
+  ] as const)(
+    "autocomplete for %s with payer %s and free-only %s",
+    async (scope, source, freeModelsOnly, expected) => {
+      const settings = createMockSettingsService();
+      settings.getGuildSettings = mock(async () => createMockGuildSettings({ freeModelsOnly }));
+      const models = new ModelService(createMockLLMClient());
+      await models.getAllModels();
+      const keys = createMockApiKeyService();
+      keys.resolveForMention = mock(() => ({ key: "fixture", source }));
+      const respond = mock(async (_choices: { name: string; value: string }[]) => {});
+
+      await handleAutocomplete(
+        {
+          commandName: "model",
+          guildId: "guild-1",
+          user: { id: "actor-1" },
+          options: { getFocused: () => "model-", getString: () => scope },
+          respond,
+        } as unknown as AutocompleteInteraction,
+        settings,
+        models,
+        keys,
+      );
+
+      expect(respond.mock.calls[0][0].map(({ value }) => value)).toEqual([...expected]);
+      if (scope === "user")
+        expect(keys.resolveForMention).toHaveBeenCalledWith("actor-1", "guild-1");
+      else expect(keys.resolveForMention).not.toHaveBeenCalled();
+    },
+  );
 });

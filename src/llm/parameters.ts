@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ChatCompletionRequest, OpenRouterDefaultParameters } from "../types";
-import type { ResolvedLlmParameters } from "../types/settings";
+import type { ResolvedLlmParameters, SettingsSource } from "../types/settings";
 
 const PARAMETERS = {
   temperature: {
@@ -95,6 +95,19 @@ export function withModelParameterDefaults(
     if (typeof value === "number") values[key] = { value, source: "model_default" };
   }
   return { ...values, ...configured };
+}
+
+export function mergeLlmParameterLayer(
+  configured: ResolvedLlmParameters,
+  raw: string | null | undefined,
+  source: SettingsSource,
+): void {
+  if (raw == null) return;
+  const parsed = parseLlmParameters(raw);
+  if ("error" in parsed) return;
+  for (const [key, value] of Object.entries(parsed.value)) {
+    configured[key as ParameterKey] = { value, source };
+  }
 }
 
 export function supportsLlmParameter(key: ParameterKey, supported: readonly string[]): boolean {
