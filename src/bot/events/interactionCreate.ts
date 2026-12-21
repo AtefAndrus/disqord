@@ -24,7 +24,7 @@ import { metrics } from "../../utils/metrics";
 import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
-import { handleConfigPanelInteraction } from "./configPanelHandler";
+import { createConfigPanelHandler } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
@@ -65,6 +65,12 @@ export function createInteractionCreateHandler(
   explainConversation?: IExplainConversation,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
+  const handleConfig = createConfigPanelHandler(
+    settingsService,
+    modelService,
+    webSearchEngine,
+    apiKeyService,
+  );
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
       (interaction.isButton() || interaction.isModalSubmit()) &&
@@ -78,7 +84,7 @@ export function createInteractionCreateHandler(
         await handlers.releaseNoteAutocomplete(interaction);
         return;
       }
-      await handleAutocomplete(interaction, settingsService, modelService);
+      await handleAutocomplete(interaction, settingsService, modelService, apiKeyService);
       return;
     }
 
@@ -86,16 +92,11 @@ export function createInteractionCreateHandler(
       (interaction.isButton() ||
         interaction.isStringSelectMenu() ||
         interaction.isChannelSelectMenu() ||
-        interaction.isRoleSelectMenu()) &&
+        interaction.isRoleSelectMenu() ||
+        interaction.isModalSubmit()) &&
       interaction.customId.startsWith("cfg:")
     ) {
-      await handleConfigPanelInteraction(
-        interaction,
-        settingsService,
-        modelService,
-        webSearchEngine,
-        apiKeyService,
-      );
+      await handleConfig(interaction);
       return;
     }
 

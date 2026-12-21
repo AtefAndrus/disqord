@@ -2870,6 +2870,7 @@ describe("OpenRouterClient", () => {
                   tokenizer: "Other",
                 },
                 supported_parameters: ["temperature", "stop"],
+                default_parameters: { temperature: 0.5, top_p: null, repetition_penalty: 1 },
                 top_provider: { max_completion_tokens: 2048, is_moderated: false },
               },
               {
@@ -2878,6 +2879,7 @@ describe("OpenRouterClient", () => {
                 created: 1650000000,
                 context_length: 8192,
                 pricing: { prompt: "0.001", completion: "0.002" },
+                default_parameters: null,
               },
             ],
           }),
@@ -2895,6 +2897,7 @@ describe("OpenRouterClient", () => {
           inputModalities: ["text", "image"],
           outputModalities: ["text"],
           supportedParameters: ["temperature", "stop"],
+          defaultParameters: { temperature: 0.5, top_p: null, repetition_penalty: 1 },
           maxCompletionTokens: 2048,
         },
         {

@@ -14,7 +14,13 @@ import {
 } from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
 import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
-import type { IToolLoopUpdater, ToolLoopOutcome, ToolLoopResult } from "../llm/toolLoop";
+import { buildParameterRequestFields } from "../llm/parameters";
+import type {
+  IToolLoopUpdater,
+  ToolLoopOutcome,
+  ToolLoopRequestFields,
+  ToolLoopResult,
+} from "../llm/toolLoop";
 import { addUsage, runToolLoop } from "../llm/toolLoop";
 import type {
   CronToolContext,
@@ -41,6 +47,7 @@ import type {
   ServerTool,
   WebSearchTrace,
 } from "../types";
+import type { ResolvedSettings } from "../types/settings";
 import { isAutoReplyChannel } from "../utils/autoReplyChannel";
 import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
 import { formatMessageForModel } from "../utils/discordMessageNormalizer";
@@ -84,6 +91,8 @@ export interface ChatRequestContext {
   parentChannelId?: string;
   userId: string;
   payer: ResolvedApiKey;
+  /** Reuse the settings used to check attachments and render the initial reply. */
+  settings?: { guild: GuildSettings; resolved: ResolvedSettings };
 }
 
 export interface IChatService {
@@ -262,6 +271,9 @@ export class ChatService implements IChatService {
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
+    // The same guild model is checked at registration, interprets schedules before a
+    // destination is known, and runs the guild-funded job. This keeps the model used
+    // to validate and run the job consistent across destinations.
     const settings = await this.settingsService.getGuildSettings(guildId);
     if (settings.freeModelsOnly) {
       const free = await this.modelService.isFreeModelWithFreshData(settings.defaultModel);
@@ -485,11 +497,33 @@ export class ChatService implements IChatService {
 
     try {
       const settingsResult = await raceWithAbort(
-        this.settingsService.getGuildSettings(guildId),
+        ctx.settings
+          ? Promise.resolve(ctx.settings.guild)
+          : this.settingsService.getGuildSettings(guildId),
         controller.signal,
       );
       if (!settingsResult.ok) return { ...cancelled, generations };
       const settings = settingsResult.value;
+      const resolution = await raceWithAbort(
+        ctx.settings
+          ? Promise.resolve(ctx.settings.resolved)
+          : this.settingsService.resolveSettings(
+              settings,
+              {
+                channelId: ctx.channelId,
+                parentChannelId: ctx.parentChannelId,
+                userId: ctx.userId,
+                keySource: ctx.payer.source,
+              },
+              this.modelService,
+            ),
+        controller.signal,
+      );
+      if (!resolution.ok) return finish(cancelled);
+      const resolved = resolution.value;
+      if (resolved.modelError)
+        throw new AppError("No eligible model for chat", resolved.modelError);
+      const selectedModel = resolved.model.value;
       const shownInput = settings.historyEnabled ? input : { ...input, background: undefined };
       const conversation = settings.historyEnabled ? input.conversation : undefined;
       const replyTarget =
@@ -508,7 +542,7 @@ export class ChatService implements IChatService {
           const expansionResult = await raceWithAbort(
             this.tweetService.expandTweets(tweetInput, controller.signal, (signal) =>
               raceWithAbort(
-                this.modelService.isMultimodalCapable(settings.defaultModel, "image"),
+                this.modelService.isMultimodalCapable(selectedModel, "image"),
                 signal,
               ).then((result) => (result.ok ? result.value : null)),
             ),
@@ -527,40 +561,46 @@ export class ChatService implements IChatService {
       const discord = settings.discordToolsEnabled ? input.discord : undefined;
       const cron = settings.cronEnabled ? input.cron : undefined;
       let supportsTools = false;
-      let requestReasoning: ChatCompletionRequest["reasoning"];
+      let requestFields: ToolLoopRequestFields = {};
       let contextLength: number | null = null;
       // Sent, and reserved by the tool loop, only when the model's details
       // are known. Looking them up on every request would make every reply
       // wait on the models API, and without them there are no client tools
       // whose results need the reservation.
-      let maxOutputTokens: number | undefined;
-      if (
+      const needsContextBudget =
         conversation ||
         settings.discordToolsEnabled ||
         settings.cronEnabled ||
-        settings.reasoningDisplayEnabled
-      ) {
+        settings.reasoningDisplayEnabled;
+      if (needsContextBudget || Object.keys(resolved.llmParams).length > 0) {
         try {
           const detailsResult = await raceWithAbort(
-            this.modelService.getModelDetails(settings.defaultModel),
+            this.modelService.getModelDetails(selectedModel),
             controller.signal,
           );
           if (!detailsResult.ok) return finish(cancelled);
           const details = detailsResult.value;
+          if (details) {
+            requestFields = buildParameterRequestFields(
+              resolved.llmParams,
+              details.supportedParameters,
+            );
+            contextLength = details.contextLength;
+            if (needsContextBudget && requestFields.max_output_tokens === undefined) {
+              const max = computeMaxOutputTokens(
+                details.contextLength,
+                details.maxCompletionTokens,
+              );
+              if (max !== undefined) requestFields.max_output_tokens = max;
+            }
+          }
           if (conversation || settings.discordToolsEnabled || settings.cronEnabled)
             supportsTools = details?.supportsTools ?? false;
           if (
             settings.reasoningDisplayEnabled &&
             details?.supportedParameters.includes("reasoning")
           ) {
-            requestReasoning = { summary: "auto" };
-          }
-          if (details) {
-            contextLength = details.contextLength;
-            maxOutputTokens = computeMaxOutputTokens(
-              details.contextLength,
-              details.maxCompletionTokens,
-            );
+            requestFields.reasoning = { ...requestFields.reasoning, summary: "auto" };
           }
         } catch {
           supportsTools = false;
@@ -571,12 +611,18 @@ export class ChatService implements IChatService {
         supportsTools && conversation && settings.twitterExpandEnabled
           ? this.createTweetToolContext(
               conversation.toolContext,
-              settings.defaultModel,
+              selectedModel,
               expansion?.loadedPostIds ?? [],
             )
           : undefined;
       const tweetParts = expansion?.parts ?? [];
+      const webSearchInstruction = settings.webSearchEnabled
+        ? buildWebSearchStaticSystemMessage()
+        : undefined;
       const commonSystemMessages: ChatMessage[] = [
+        ...(resolved.systemPrompt
+          ? [{ role: "system" as const, content: resolved.systemPrompt.value }]
+          : []),
         ...requestSystemMessages(shownInput),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
       ];
@@ -585,15 +631,17 @@ export class ChatService implements IChatService {
           role: "system",
           content: buildBotSelfDescription(
             settings,
-            { autoReply: this.getAutoReplyAvailability(settings, ctx), supportsTools },
+            {
+              autoReply: this.getAutoReplyAvailability(settings, ctx),
+              supportsTools,
+              model: selectedModel,
+            },
             packageJson.version,
             COMMAND_DEFINITIONS,
           ),
         });
       }
-      if (settings.webSearchEnabled) {
-        commonSystemMessages.push(buildWebSearchStaticSystemMessage());
-      }
+      if (webSearchInstruction) commonSystemMessages.push(webSearchInstruction);
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
@@ -615,38 +663,30 @@ export class ChatService implements IChatService {
         ...(input.autoReply ? [buildAutoReplySystemMessage()] : []),
       ];
       const buildWithoutHistory = (): ChatCompletionRequest =>
-        buildChatRequest(settings.defaultModel, input, tweetParts, [
+        buildChatRequest(selectedModel, input, tweetParts, [
           ...commonSystemMessages,
           ...volatileSystemMessages,
           ...buildUserMessages(shownInput, tweetParts),
         ]);
 
-      const requestBase = conversation
+      const request = conversation
         ? buildChatRequest(
-            settings.defaultModel,
+            selectedModel,
             input,
             tweetParts,
             buildHistoryMessages(input, tweetParts, leadingSystemMessages, volatileSystemMessages),
             supportsTools,
           )
         : buildWithoutHistory();
-      const request: ChatCompletionRequest = {
-        ...requestBase,
-        ...(requestReasoning && { reasoning: requestReasoning }),
-      };
 
       // A request the provider rejects because of one input (a tweet image,
       // or the web search tool on the query the model chose) is answered
       // again without that input, each at most once, and only while nothing
       // has been shown and no client tool has run: a retry would repeat both.
-      const webSearchInstruction = buildWebSearchStaticSystemMessage().content;
       const requestWithout = (images: boolean, search: boolean): ChatCompletionRequest => {
         if (!images && !search) return request;
         const messages = request.messages
-          .filter(
-            (message) =>
-              !(search && message.role === "system" && message.content === webSearchInstruction),
-          )
+          .filter((message) => !search || message !== webSearchInstruction)
           .map((message) =>
             images && message.role === "user" && Array.isArray(message.content)
               ? {
@@ -764,10 +804,9 @@ export class ChatService implements IChatService {
           discordInfoContext,
           cronContext,
           tweetContext,
-          settings.defaultModel,
           supportsTools,
           contextLength,
-          maxOutputTokens,
+          requestFields,
           llmClient,
         );
         usage = addUsage(usage, result.usage);
@@ -898,10 +937,9 @@ export class ChatService implements IChatService {
     discordInfo: DiscordInfoContext | undefined,
     cron: CronToolContext | undefined,
     tweets: TweetToolContext | undefined,
-    model: string,
     toolsAllowed: boolean,
     contextLength: number | null,
-    maxOutputTokens: number | undefined,
+    requestFields: ToolLoopRequestFields,
     llmClient: ILLMClient = this.llmClient,
   ): Promise<ToolLoopResult> {
     return runToolLoop({
@@ -910,12 +948,11 @@ export class ChatService implements IChatService {
       messages: request.messages,
       ...(request.plugins && { plugins: request.plugins }),
       requestFields: {
+        ...requestFields,
         ...(this.safetyIdentifierKey !== undefined && {
           safety_identifier: safetyIdentifier(this.safetyIdentifierKey, ctx.userId),
         }),
         ...(sessionId && { session_id: sessionId }),
-        ...(request.reasoning && { reasoning: request.reasoning }),
-        ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
       },
       contextLength,
       registry: this.toolRegistry,
@@ -926,7 +963,7 @@ export class ChatService implements IChatService {
         guildId,
         channelId: ctx.channelId,
         userId: ctx.userId,
-        model,
+        model: request.model,
         toolsAllowed,
         ...(conversation && { conversation }),
         ...(discord && { discord }),

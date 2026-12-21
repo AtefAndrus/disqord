@@ -190,7 +190,7 @@ Discord上で既にLLMへ送られた内容は、後から発言や添付ファ�
 | `/help` | DisQordの使い方を表示 |
 | `/account` | 自分の OpenRouter アカウントの接続を管理する |
 | `/status` | このチャンネルでの Bot の動きを確認する |
-| `/model [model]` | サーバーの既定のモデルを表示または変更する |
+| `/model [model] [scope]` | モデルを表示または変更する |
 | `/config` | 設定パネルを開く |
 | `/cron` | 定期実行のパネルを開く |
 | `/release-note [version]` | リリースノート（変更点）を表示 |

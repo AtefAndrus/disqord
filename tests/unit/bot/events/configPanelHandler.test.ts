@@ -4,9 +4,11 @@ import {
   ChannelType,
   type Interaction,
   MessageFlags,
+  type ModalBuilder,
   PermissionFlagsBits,
   PermissionsBitField,
 } from "discord.js";
+import { createConfigPanelHandler } from "../../../../src/bot/events/configPanelHandler";
 import {
   type CommandHandlers,
   createInteractionCreateHandler,
@@ -24,6 +26,7 @@ import {
   CONFIG_SWITCHES,
   type ConfigSwitch,
   configCustomId,
+  scopedEditId,
 } from "../../../../src/utils/configPanel";
 import { createMockApiKeyService } from "../../../helpers/mockFactories";
 
@@ -44,6 +47,8 @@ function interaction(
   const fixture = {
     customId,
     guildId: "guild",
+    channelId: "100",
+    channel: { guildId: "guild", isDMBased: () => false, isThread: () => false },
     guild: null as unknown,
     user: { id: "actor" },
     values,
@@ -52,6 +57,14 @@ function interaction(
     memberPermissions,
     client: {
       user: { id: "bot" },
+      channels: {
+        fetch: mock(async (_id: string) => ({
+          guildId: "guild",
+          isDMBased: () => false,
+          isThread: () => true,
+          parentId: "100",
+        })),
+      },
       guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) },
     },
     fetchMember,
@@ -60,7 +73,10 @@ function interaction(
     isStringSelectMenu: () => kind === "string",
     isChannelSelectMenu: () => kind === "channel",
     isRoleSelectMenu: () => kind === "role",
-    isModalSubmit: () => false,
+    isModalSubmit: () => kind === "modal",
+    isFromMessage: () => false,
+    fields: { getTextInputValue: mock(() => values[0]) },
+    showModal: mock(async (_modal: ModalBuilder): Promise<void> => {}),
     isChatInputCommand: () => false,
     replied: false,
     deferred: false,
@@ -72,6 +88,9 @@ function interaction(
     }),
     editReply: mock(async (_payload: unknown): Promise<void> => {}),
     deferUpdate: mock(async (): Promise<void> => {
+      fixture.deferred = true;
+    }),
+    deferReply: mock(async (_payload: unknown): Promise<void> => {
       fixture.deferred = true;
     }),
   };
@@ -88,10 +107,13 @@ describe("config panel interactions", () => {
   let handler: (value: Interaction) => Promise<void>;
   beforeEach(() => {
     db = new Database(":memory:");
+    db.run("PRAGMA foreign_keys = ON");
     applyMigrations(db);
     service = new SettingsService(new GuildSettingsRepository(db, "free/model"));
     model = {
       isFreeModel: mock(async () => true),
+      isFreeModelWithFreshData: mock(async () => true),
+      getModelDetails: mock(async () => null),
       refreshCache: mock(async () => {}),
     } as unknown as IModelService;
     handler = createInteractionCreateHandler(
@@ -105,6 +127,175 @@ describe("config panel interactions", () => {
   });
   afterEach(() => {
     db.close();
+  });
+  test("opens the public page and shows inherited channel values without exposing personal values", async () => {
+    const actor = {
+      permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+      roleIds: [],
+    };
+    const parent = { scope: "channel", channelId: "100" } as const;
+    await service.writeScopedSetting(
+      "guild",
+      parent,
+      { item: "systemPrompt", value: "parent setting" },
+      { userId: "actor", actor },
+    );
+    await service.writeScopedSetting(
+      "guild",
+      { scope: "user", userId: "200" },
+      {
+        item: "systemPrompt",
+        value: "private setting",
+      },
+      { userId: "200" },
+    );
+    const page = interaction("cfg:page", "string", ["prompts"], false);
+    await handler(page as unknown as Interaction);
+    expect(JSON.stringify(page.editReply.mock.calls[0][0])).toContain("cfg:prompts:scope");
+    const scope = interaction("cfg:prompts:scope", "string", ["channel"], false);
+    await handler(scope as unknown as Interaction);
+    expect(JSON.stringify(scope.editReply.mock.calls[0][0])).toContain("cfg:prompts:channel");
+    const select = interaction("cfg:prompts:channel", "channel", ["101"], false);
+    select.user.id = "200";
+    await handler(select as unknown as Interaction);
+    const reply = JSON.stringify(select.editReply.mock.calls[0][0]);
+    expect(reply).toContain("parent setting（親チャンネル）");
+    expect(reply).not.toContain("private setting");
+    const personal = interaction("cfg:personal", "button", [], false);
+    personal.user.id = "200";
+    await handler(personal as unknown as Interaction);
+    expect(personal.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(JSON.stringify(personal.editReply.mock.calls[0][0])).toContain(
+      "private setting（自分）",
+    );
+  });
+
+  test("pins a modal to its channel and rechecks guild authorization on submit and removal", async () => {
+    const target = { scope: "channel", channelId: "101" } as const;
+    await service.setAdminRoleId("guild", "admin");
+    const edit = interaction(scopedEditId("systemPrompt", target), "button", [], false, ["admin"]);
+    await handler(edit as unknown as Interaction);
+    const id = edit.showModal.mock.calls[0][0].toJSON().custom_id;
+    expect(id).toBe("cfg:modal:systemPrompt:channel:101:0");
+    const denied = interaction(id, "modal", ["forbidden"], false, ["admin"]);
+    denied.fetchMember.mockResolvedValue({
+      permissions: new PermissionsBitField(),
+      roles: { cache: new Map() },
+    });
+    await handler(denied as unknown as Interaction);
+    expect(denied.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(JSON.stringify(denied.editReply.mock.calls[0][0])).toContain("管理");
+    expect(await service.getScopedSettings("guild", target)).toMatchObject({
+      version: 0,
+      systemPrompt: null,
+    });
+
+    const submit = interaction(id, "modal", ["new prompt"], false, ["admin"]);
+    await handler(submit as unknown as Interaction);
+    expect(await service.getScopedSettings("guild", target)).toMatchObject({
+      version: 1,
+      systemPrompt: "new prompt",
+    });
+    expect(
+      await service.getScopedSettings("guild", { scope: "channel", channelId: "100" }),
+    ).toMatchObject({ version: 0, systemPrompt: null });
+    const remove = interaction("cfg:prompts:remove:systemPrompt:channel:101", "button", [], false);
+    await handler(remove as unknown as Interaction);
+    expect(await service.getScopedSettings("guild", target)).toMatchObject({
+      version: 1,
+      systemPrompt: "new prompt",
+    });
+    const authorized = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101",
+      "button",
+      [],
+      false,
+      ["admin"],
+    );
+    await handler(authorized as unknown as Interaction);
+    expect(await service.getScopedSettings("guild", target)).toMatchObject({
+      version: 2,
+      systemPrompt: null,
+    });
+  });
+
+  test("a version conflict exposes both values privately and retries the draft at the current version", async () => {
+    const target = { scope: "user", userId: "200" } as const;
+    const event = (id: string, kind: string, values: string[] = []) => {
+      const press = interaction(id, kind, values, false);
+      press.user.id = target.userId;
+      return press;
+    };
+    const open = event(scopedEditId("systemPrompt", target), "button");
+    await handler(open as unknown as Interaction);
+    const modal = open.showModal.mock.calls[0][0].toJSON();
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "stored after opening" },
+      { userId: target.userId },
+    );
+    const submit = event(modal.custom_id, "modal", ["draft from the modal"]);
+    await handler(submit as unknown as Interaction);
+    expect(submit.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    const rejection = JSON.stringify(submit.editReply.mock.calls[0][0]);
+    expect(rejection).toContain("stored after opening");
+    expect(rejection).toContain("draft from the modal");
+    expect((await service.getScopedSettings("guild", target)).systemPrompt).toBe(
+      "stored after opening",
+    );
+    const draftId = rejection.match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
+    const retry = event(draftId, "button");
+    await handler(retry as unknown as Interaction);
+    const retryModal = retry.showModal.mock.calls[0][0].toJSON();
+    expect(retryModal.custom_id).toBe("cfg:modal:systemPrompt:user:1");
+    expect(JSON.stringify(retryModal)).toContain("draft from the modal");
+    const valid = event(retryModal.custom_id, "modal", ["draft from the modal"]);
+    await handler(valid as unknown as Interaction);
+    expect(await service.getScopedSettings("guild", target)).toMatchObject({
+      version: 2,
+      systemPrompt: "draft from the modal",
+    });
+  });
+
+  test("keeps each invalid JSON draft separately and rejects other people, expiry and restart", async () => {
+    let now = 1000;
+    const config = createConfigPanelHandler(service, model, "perplexity", undefined, () => now);
+    const draftIds: string[] = [];
+    for (const value of ['{"seed":3}', "{broken"]) {
+      const submit = interaction("cfg:modal:llmParams:guild:0", "modal", [value]);
+      await config(submit as unknown as Parameters<typeof config>[0]);
+      expect(submit.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+      const reply = JSON.stringify(submit.editReply.mock.calls[0][0]);
+      expect(reply).toContain("入力を修正する");
+      draftIds.push(reply.match(/cfg:draft:[\w-]{12}/)?.[0] ?? "");
+    }
+    expect(draftIds[0]).not.toBe(draftIds[1]);
+    expect(await service.getScopedSettings("guild", { scope: "guild" })).toMatchObject({
+      version: 0,
+      llmParams: null,
+    });
+    const impostor = interaction(draftIds[0]);
+    impostor.user.id = "300";
+    await config(impostor as unknown as Parameters<typeof config>[0]);
+    expect(impostor.showModal).not.toHaveBeenCalled();
+    expect(JSON.stringify(impostor.reply.mock.calls[0][0])).toContain("本人");
+    for (const [index, value] of ['{"seed":3}', "{broken"].entries()) {
+      const retry = interaction(draftIds[index]);
+      await config(retry as unknown as Parameters<typeof config>[0]);
+      expect(JSON.stringify(retry.showModal.mock.calls[0][0].toJSON())).toContain(
+        JSON.stringify(value),
+      );
+    }
+    for (const scenario of ["restart", "expiry"]) {
+      const resumed =
+        scenario === "restart" ? createConfigPanelHandler(service, model, "perplexity") : config;
+      if (scenario === "expiry") now += 15 * 60 * 1000;
+      const expired = interaction(draftIds[0]);
+      await resumed(expired as unknown as Parameters<typeof config>[0]);
+      expect(expired.showModal).not.toHaveBeenCalled();
+      expect(JSON.stringify(expired.reply.mock.calls[0][0])).toContain("/config");
+    }
   });
   test.each(
     (Object.keys(CONFIG_SWITCHES) as ConfigSwitch[]).flatMap((key) =>

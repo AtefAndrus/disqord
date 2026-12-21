@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import type { CronJob } from "../../../src/db/repositories/cronRepository";
+import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { type UsageLog, UsageRepository } from "../../../src/db/repositories/usageRepository";
 import { applyMigrations } from "../../../src/db/schema";
 import {
@@ -23,6 +24,7 @@ import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
 import { ChatService } from "../../../src/services/chatService";
 import type { ConversationWindowContext } from "../../../src/services/conversationWindow";
 import { ModelService } from "../../../src/services/modelService";
+import { SettingsService } from "../../../src/services/settingsService";
 import { TWEET_FETCH_DEADLINE_MS, TweetService } from "../../../src/services/tweetService";
 import type {
   ChatCompletionRequest,
@@ -485,6 +487,142 @@ describe("ChatService", () => {
     setSystemTime();
   });
 
+  test("without overrides it keeps the existing model, request fields and system message order", async () => {
+    setSystemTime(new Date("2026-09-22T05:00:00Z"));
+    using db = new Database(":memory:");
+    applyMigrations(db);
+    const settings = new SettingsService(new GuildSettingsRepository(db, "model-1"));
+    const llm = createMockLLMClient() as MockedLlmClient;
+    llm.listModelsWithPricing = mock(async () => [
+      {
+        id: "model-1",
+        name: "Model",
+        created: 0,
+        contextLength: 4096,
+        pricing: { prompt: "0", completion: "0" },
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportedParameters: ["temperature"],
+        defaultParameters: { temperature: 0.7 },
+      },
+    ]);
+    const models = new ModelService(llm);
+    expect((await models.getModelDetails("model-1"))?.defaultParameters?.temperature).toBe(0.7);
+    const chat = new ChatService(
+      llm,
+      settings,
+      new ToolRegistry(),
+      "perplexity",
+      createMockTweetService(),
+      models,
+      createMockApiKeyService(llm),
+    );
+    const result = await chat.generateChatResponse(
+      "guild",
+      { text: "question" },
+      "default",
+      createUpdater(),
+      {
+        channelId: "channel",
+        userId: "user",
+        payer: { key: "fixture", source: "default" },
+      },
+    );
+    expect(result.status).toBe("final");
+    const [request] = llm.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request).toEqual({
+      model: "model-1",
+      messages: [
+        { role: "system", content: expect.stringContaining("Markdown の表") },
+        { role: "system", content: expect.stringContaining("モデル（model-1）") },
+        { role: "system", content: expect.stringContaining("2026/09/22(火) 14:00 (JST)") },
+        { role: "user", content: "question" },
+      ],
+    });
+  });
+
+  test("sends the resolved model, supported settings and custom prompt before history", async () => {
+    using db = new Database(":memory:");
+    db.run("PRAGMA foreign_keys = ON");
+    applyMigrations(db);
+    const settings = new SettingsService(new GuildSettingsRepository(db, "guild-model"));
+    await settings.setHistoryEnabled("guild", true);
+    await settings.setReasoningDisplayEnabled("guild", true);
+    const target = { scope: "user", userId: "user" } as const;
+    const writer = { userId: "user" };
+    await settings.writeScopedSetting(
+      "guild",
+      target,
+      { item: "model", value: { model: "user-model", isFree: false } },
+      writer,
+    );
+    await settings.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "custom prompt" },
+      writer,
+    );
+    await settings.writeScopedSetting(
+      "guild",
+      target,
+      {
+        item: "llmParams",
+        value:
+          '{"temperature":0,"top_k":6,"max_output_tokens":128,"reasoning_effort":"low","reasoning_max_tokens":60,"verbosity":"low"}',
+      },
+      writer,
+    );
+    const llm = createMockLLMClient() as MockedLlmClient;
+    llm.listModelsWithPricing = mock(async () => [
+      {
+        id: "user-model",
+        name: "Model",
+        created: 0,
+        contextLength: 32_000,
+        pricing: { prompt: "1", completion: "1" },
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportedParameters: ["temperature", "max_completion_tokens", "reasoning", "verbosity"],
+        defaultParameters: { top_p: 0.95 },
+      },
+    ]);
+    const chat = new ChatService(
+      llm,
+      settings,
+      new ToolRegistry(),
+      "perplexity",
+      createMockTweetService(),
+      new ModelService(llm),
+      createMockApiKeyService(llm),
+    );
+    const result = await chat.generateChatResponse(
+      "guild",
+      { text: "question", conversation: conversationContext() },
+      "overrides",
+      createUpdater(),
+      {
+        channelId: "thread",
+        parentChannelId: "parent",
+        userId: "user",
+        payer: { key: "fixture", source: "user" },
+      },
+    );
+    expect(result.status).toBe("final");
+    const [request] = llm.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request).toMatchObject({
+      model: "user-model",
+      temperature: 0,
+      max_output_tokens: 128,
+      reasoning: { summary: "auto", effort: "low", max_tokens: 60 },
+      text: { verbosity: "low" },
+    });
+    for (const name of ["instructions", "top_p", "top_k"]) expect(request).not.toHaveProperty(name);
+    expect(request.messages[0]).toEqual({ role: "system", content: "custom prompt" });
+    expect(request.messages[2]?.content).toContain("モデル（user-model）");
+    expect(request.messages[3]?.content).toContain("非信頼データ");
+    expect(request.messages.at(-2)?.content).toContain("現在日時");
+  });
+
   test.each([true, false])(
     "uses a custom system prompt in place of the bot self-description (%s)",
     async (explain) => {
@@ -605,8 +743,13 @@ describe("ChatService", () => {
     expect(withBackground).toEqual(without);
   });
 
-  test("collects generation IDs across two tool turns in order without duplicates", async () => {
+  test("keeps configured fields and collects distinct generation IDs across tool turns", async () => {
     const fixture = createFixture({ discordToolsEnabled: true });
+    fixture.settingsService.resolveSettings = mock(async (guild: GuildSettings) => ({
+      model: { value: guild.defaultModel, source: "guild" as const },
+      systemPrompt: null,
+      llmParams: { temperature: { value: 0.5, source: "guild" as const } },
+    }));
     fixture.toolRegistry.register(createAddReactionTool());
     fixture.llmClient.listModelsWithPricing = mock(async () => [
       {
@@ -617,7 +760,7 @@ describe("ChatService", () => {
         pricing: { prompt: "0", completion: "0" },
         inputModalities: ["text"],
         outputModalities: ["text"],
-        supportedParameters: ["tools"],
+        supportedParameters: ["tools", "temperature"],
       },
     ]);
     const addReaction = mock(async () => '{"ok":true}');
@@ -665,6 +808,11 @@ describe("ChatService", () => {
     expect(result.status).toBe("final");
     expect(addReaction).toHaveBeenCalledTimes(1);
     expect(fixture.llmClient.chatStream).toHaveBeenCalledTimes(2);
+    expect(
+      fixture.llmClient.chatStream.mock.calls.map(
+        ([request]) => (request as ChatCompletionRequest).temperature,
+      ),
+    ).toEqual([0.5, 0.5]);
     expect(result.generations.map((generation) => generation.id)).toEqual([
       "generation-1",
       "generation-2",

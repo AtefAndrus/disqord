@@ -181,11 +181,37 @@ export function applyMigrations(db: Database): void {
     ["settings_version", "INTEGER NOT NULL DEFAULT 0"],
     ["updated_by", "TEXT"],
     ["release_announce_channel_id", "TEXT"],
+    ["llm_params", "TEXT"],
+    ["system_prompt", "TEXT"],
   ]) {
     if (!columnsAfterHistory.some((column) => column.name === name)) {
       db.run(`ALTER TABLE guild_settings ADD COLUMN ${name} ${definition}`);
     }
   }
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS channel_settings (
+      channel_id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      model TEXT,
+      system_prompt TEXT,
+      llm_params TEXT,
+      version INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (guild_id) REFERENCES guild_settings(guild_id)
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS user_settings (
+      guild_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      model TEXT,
+      system_prompt TEXT,
+      llm_params TEXT,
+      version INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (guild_id, user_id),
+      FOREIGN KEY (guild_id) REFERENCES guild_settings(guild_id)
+    )
+  `);
 
   db.run("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 

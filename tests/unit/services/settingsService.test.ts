@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
 import { SettingsConflictError, SettingsRuleError } from "../../../src/errors";
@@ -9,6 +10,15 @@ const DEFAULT_MODEL = "test/default-model";
 const G = "guild-1";
 const FREE = { model: "free/model:free", isFree: true };
 const PAID = { model: "paid/model", isFree: false };
+const MANAGER = {
+  userId: "u1",
+  actor: { permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild), roleIds: [] },
+};
+const GUILD = { scope: "guild" } as const;
+const PARENT = { scope: "channel", channelId: "parent" } as const;
+const THREAD = { scope: "channel", channelId: "thread" } as const;
+const USER = { scope: "user", userId: "u1" } as const;
+const FREE_PARENT = { model: "free/parent", isFree: true };
 
 // A real SQLite database: the behaviour under test is what ends up stored
 // when writes overlap, which a mocked repository cannot show.
@@ -27,6 +37,141 @@ describe("SettingsService", () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  test("adds scoped rows with foreign keys enabled and leaves existing guild settings readable", async () => {
+    using legacy = new Database(":memory:");
+    legacy.run(`CREATE TABLE guild_settings (
+      guild_id TEXT PRIMARY KEY, default_model TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    )`);
+    legacy.run("INSERT INTO guild_settings VALUES (?, ?, '2000-01-01', '2000-01-01')", [
+      G,
+      PAID.model,
+    ]);
+    applyMigrations(legacy);
+    applyMigrations(legacy);
+    expect(await new GuildSettingsRepository(legacy, DEFAULT_MODEL).findByGuildId(G)).toMatchObject(
+      { defaultModel: PAID.model, llmParams: null, systemPrompt: null },
+    );
+
+    await service.writeScopedSetting(
+      G,
+      THREAD,
+      { item: "systemPrompt", value: "thread" },
+      MANAGER,
+      0,
+    );
+    await service.writeScopedSetting("another", USER, { item: "model", value: FREE }, MANAGER, 0);
+    expect(await repo.findByGuildId(G)).toMatchObject({
+      defaultModel: DEFAULT_MODEL,
+      settingsVersion: 0,
+    });
+    expect(await repo.findByGuildId("another")).toMatchObject({ defaultModel: DEFAULT_MODEL });
+    expect(await service.getScopedSettings("another", THREAD)).toMatchObject({
+      version: 0,
+      systemPrompt: null,
+    });
+    expect(await service.getScopedSettings(G, USER)).toMatchObject({ model: null });
+    expect(await repo.delete(G)).toBe(true);
+    expect(await service.getScopedSettings(G, THREAD)).toMatchObject({
+      version: 0,
+      systemPrompt: null,
+    });
+  });
+
+  test("layers the user, thread and parent over the guild per field and per parameter key", async () => {
+    await service.writeScopedSetting(
+      G,
+      GUILD,
+      { item: "llmParams", value: '{"top_k":20,"temperature":0.4}' },
+      MANAGER,
+    );
+    await service.writeScopedSetting(G, PARENT, { item: "model", value: FREE_PARENT }, MANAGER);
+    await service.writeScopedSetting(G, PARENT, { item: "systemPrompt", value: "parent" }, MANAGER);
+    await service.writeScopedSetting(
+      G,
+      PARENT,
+      { item: "llmParams", value: '{"top_p":0.8}' },
+      MANAGER,
+    );
+    await service.writeScopedSetting(
+      G,
+      THREAD,
+      { item: "llmParams", value: '{"temperature":0.2}' },
+      MANAGER,
+    );
+    await service.writeScopedSetting(
+      G,
+      USER,
+      { item: "llmParams", value: '{"top_p":0.9}' },
+      MANAGER,
+    );
+    const models = { isFreeModelWithFreshData: mock(async () => true) };
+    const resolve = async () =>
+      service.resolveSettings(
+        await service.getGuildSettings(G),
+        {
+          channelId: THREAD.channelId,
+          parentChannelId: PARENT.channelId,
+          userId: USER.userId,
+          keySource: "guild",
+        },
+        models,
+      );
+    expect(await resolve()).toEqual({
+      model: { value: FREE_PARENT.model, source: "parent_channel" },
+      systemPrompt: { value: "parent", source: "parent_channel" },
+      llmParams: {
+        top_k: { value: 20, source: "guild" },
+        top_p: { value: 0.9, source: "user" },
+        temperature: { value: 0.2, source: "channel" },
+      },
+    });
+    await service.writeScopedSetting(G, USER, { item: "llmParams", value: null }, MANAGER, 1);
+    expect((await resolve()).llmParams.top_p).toEqual({ value: 0.8, source: "parent_channel" });
+    expect((await service.getScopedSettings(G, USER)).version).toBe(2);
+    expect(models.isFreeModelWithFreshData).not.toHaveBeenCalled();
+  });
+
+  test("skips paid overrides for the guild and default keys and checks the guild fallback price", async () => {
+    await service.setGuildModel(G, FREE);
+    await service.writeScopedSetting(G, PARENT, { item: "model", value: FREE_PARENT }, MANAGER);
+    await service.writeScopedSetting(G, THREAD, { item: "model", value: PAID }, MANAGER);
+    await service.setFreeModelsOnly(G, true, FREE);
+    await expect(
+      service.writeScopedSetting(G, USER, { item: "model", value: PAID }, MANAGER),
+    ).rejects.toBeInstanceOf(SettingsRuleError);
+    await service.writeScopedSetting(
+      G,
+      USER,
+      { item: "model", value: PAID },
+      { ...MANAGER, keySource: "user" },
+    );
+    const guild = await service.getGuildSettings(G);
+    const models = { isFreeModelWithFreshData: mock(async (id: string) => id !== PAID.model) };
+    const context = {
+      userId: USER.userId,
+      channelId: THREAD.channelId,
+      parentChannelId: PARENT.channelId,
+    };
+    for (const keySource of ["guild", "default"] as const) {
+      expect(
+        (await service.resolveSettings(guild, { ...context, keySource }, models)).model,
+      ).toEqual({ value: FREE_PARENT.model, source: "parent_channel" });
+    }
+    models.isFreeModelWithFreshData.mockClear();
+    expect(
+      (await service.resolveSettings(guild, { ...context, keySource: "user" }, models)).model,
+    ).toEqual({ value: PAID.model, source: "user" });
+    expect(models.isFreeModelWithFreshData).not.toHaveBeenCalled();
+    models.isFreeModelWithFreshData.mockResolvedValue(false);
+    expect(
+      await service.resolveSettings(guild, { ...context, keySource: "guild" }, models),
+    ).toMatchObject({
+      model: { value: FREE.model, source: "guild" },
+      modelError: expect.stringContaining("/model"),
+    });
   });
 
   test("reply gate defaults off and round-trips with actor attribution", async () => {

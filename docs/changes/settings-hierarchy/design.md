@@ -1,6 +1,6 @@
 ---
 title: "設定階層化 + LLMパラメータ + カスタムプロンプト"
-status: planned
+status: in-progress
 priority: medium
 summary: "guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト"
 ---
@@ -251,19 +251,19 @@ OpenRouter が `instructions` と `input` 内の system 項目を、OpenAI 以�
 
 ## Tasks
 
-- [ ] `channel_settings`, `user_settings` テーブル追加と `guild_settings` へのカラム追加
-- [ ] 階層解決（スレッドの親チャンネルの継承を含む）と、支払い元に応じた Guild 制約の適用（`SettingsService`）
-- [ ] `ChatService` と `messageCreate` で解決済みモデルを使う
-- [ ] `/model <model>` の scope 対応と書き込み時の認可
-- [ ] モデル既定パラメータの取得と保存（`ModelService`、表示用）
-- [ ] パラメータ対応表と検証、リクエストへの適用
-- [ ] 設定パネルの「プロンプトとパラメータ」ページ（スコープと対象チャンネルの選択、保存値と実効値と由来の表示、編集の modal、上書きの削除）
-- [ ] 「自分の設定」のパネル（user スコープ、本人にだけ見える）
-- [ ] 設定パネルの modal の仕組み（版の比較と保存を同じトランザクションで行うこと、下書き、「入力を修正する」）を、[設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「modal の下書き」の仕様どおりに実装する
-- [ ] modal の handler の単体テスト（書き込み時の認可、版の衝突、入力エラー、下書きの期限切れと本人以外の押下）
+- [x] `channel_settings`, `user_settings` テーブル追加と `guild_settings` へのカラム追加
+- [x] 階層解決（スレッドの親チャンネルの継承を含む）と、支払い元に応じた Guild 制約の適用（`SettingsService`）
+- [x] `ChatService` と `messageCreate` で解決済みモデルを使う
+- [x] `/model <model>` の scope 対応と書き込み時の認可
+- [x] モデル既定パラメータの取得と保存（`ModelService`、表示用）
+- [x] パラメータ対応表と検証、リクエストへの適用
+- [x] 設定パネルの「プロンプトとパラメータ」ページ（スコープと対象チャンネルの選択、保存値と実効値と由来の表示、編集の modal、上書きの削除）
+- [x] 「自分の設定」のパネル（user スコープ、本人にだけ見える）
+- [x] 設定パネルの modal の仕組み（バージョンの比較と保存を同じトランザクションで行うこと、下書き、「入力を修正する」）を、[設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「modal の下書き」の仕様どおりに実装する
+- [x] modal の handler の単体テスト（書き込み時の認可、バージョンの衝突、入力エラー、下書きの期限切れと本人以外の押下）
 - [ ] 手動確認: PC とスマホで、プロンプトとパラメータを modal で編集し、入力エラーからの「入力を修正する」と版の衝突の表示を確かめる
-- [ ] プロンプトの適用
-- [ ] `/status` に channel 上書きを表示
+- [x] プロンプトの適用
+- [x] `/status` に channel 上書きを表示
 - [ ] `docs/changes/settings-hierarchy/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks

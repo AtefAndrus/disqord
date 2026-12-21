@@ -1,12 +1,26 @@
+import { randomBytes } from "node:crypto";
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
   type ButtonInteraction,
+  ButtonStyle,
   type ChannelSelectMenuInteraction,
+  ComponentType,
+  type InteractionReplyOptions,
+  MessageFlags,
+  type ModalSubmitInteraction,
   PermissionFlagsBits,
   RESTJSONErrorCodes,
   type RoleSelectMenuInteraction,
   type StringSelectMenuInteraction,
 } from "discord.js";
-import { AppError, isSettingsRejection, SettingsConflictError } from "../../errors";
+import {
+  ApiKeyUnreadableError,
+  AppError,
+  isSettingsRejection,
+  SettingsConflictError,
+} from "../../errors";
+import { withModelParameterDefaults } from "../../llm/parameters";
 import { describeSearchBilling, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IModelService } from "../../services/modelService";
@@ -18,6 +32,8 @@ import {
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import type { ApiKeySource } from "../../types";
+import type { ScopedSettingsTarget } from "../../types/settings";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
@@ -25,10 +41,15 @@ import {
 } from "../../utils/chatContainerBuilder";
 import {
   buildConfigPanel,
+  buildPersonalSettingsPanel,
+  buildSettingsModal,
   type ConfigPage,
+  type EditableSettingItem,
   type IConfigPanelOptions,
   isConfigPage,
   parseConfigCustomId,
+  parseScopedConfigId,
+  scopedEditId,
 } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
 
@@ -66,9 +87,331 @@ type ConfigInteraction =
   | ButtonInteraction
   | StringSelectMenuInteraction
   | ChannelSelectMenuInteraction
-  | RoleSelectMenuInteraction;
+  | RoleSelectMenuInteraction
+  | ModalSubmitInteraction;
 
-export async function handleConfigPanelInteraction(
+interface SettingsDraft {
+  guildId: string;
+  userId: string;
+  item: EditableSettingItem;
+  target: ScopedSettingsTarget;
+  value: string;
+  expiresAt: number;
+}
+
+const DRAFT_TTL_MS = 15 * 60 * 1000;
+
+export function createConfigPanelHandler(
+  settingsService: ISettingsService,
+  modelService: IModelService,
+  webSearchEngine: WebSearchEngine,
+  apiKeys?: IApiKeyService,
+  now: () => number = Date.now,
+): (interaction: ConfigInteraction) => Promise<void> {
+  const drafts = new Map<string, SettingsDraft>();
+
+  return async function onConfig(interaction: ConfigInteraction): Promise<void> {
+    const action = parseScopedConfigId(interaction.customId, interaction.user.id);
+    const opensPrompts =
+      interaction.isStringSelectMenu() &&
+      interaction.customId === "cfg:page" &&
+      interaction.values[0] === "prompts";
+    if (!action && !opensPrompts) {
+      await handleConfigPanelInteraction(
+        interaction,
+        settingsService,
+        modelService,
+        webSearchEngine,
+        apiKeys,
+      );
+      return;
+    }
+
+    const {
+      guildId,
+      user: { id: userId },
+    } = interaction;
+    let privateDeferred = false;
+    const privateReply = async (payload: InteractionReplyOptions): Promise<void> => {
+      if (privateDeferred) {
+        const { components, allowedMentions } = payload;
+        privateDeferred = false;
+        await interaction.editReply({
+          components,
+          allowedMentions,
+          flags: MessageFlags.IsComponentsV2,
+        });
+      } else if (interaction.deferred || interaction.replied) await interaction.followUp(payload);
+      else await interaction.reply(payload);
+    };
+    const refuse = (message: string): Promise<void> =>
+      privateReply(toNoticePayload(buildErrorContainer(message, "設定エラー"), true));
+    if (!guildId) {
+      await refuse("この設定はサーバー内でのみ使用できます。");
+      return;
+    }
+    const serverId = guildId;
+    const render = async (
+      target: ScopedSettingsTarget | null,
+    ): Promise<ReturnType<typeof buildConfigPanel>> => {
+      const guild = await settingsService.getGuildSettings(serverId);
+      if (!target) return buildConfigPanel("prompts", guild);
+      const channelId =
+        target.scope === "channel"
+          ? target.channelId
+          : target.scope === "user"
+            ? (interaction.channelId ?? undefined)
+            : undefined;
+      let parentChannelId: string | null = null;
+      if (channelId) {
+        const channel =
+          (channelId === interaction.channelId ? interaction.channel : null) ??
+          (await interaction.client.channels.fetch(channelId));
+        if (!channel || channel.isDMBased() || channel.guildId !== serverId) {
+          throw new AppError(
+            "Config channel is unavailable",
+            "対象のチャンネルを確認できませんでした。",
+          );
+        }
+        parentChannelId = channel.isThread() ? channel.parentId : null;
+      }
+      let keySource: ApiKeySource = "default";
+      let payerNote = "サーバーまたは Bot の既定のキーで支払う場合の実効値";
+      if (target.scope === "user") {
+        try {
+          keySource = apiKeys?.resolveForMention(userId, serverId)?.source ?? "default";
+          if (keySource === "user") payerNote = "自分の OpenRouter アカウントで支払う場合の実効値";
+        } catch (error) {
+          if (!(error instanceof ApiKeyUnreadableError)) throw error;
+          payerNote =
+            "接続したキーを読み取れません。サーバーまたは Bot の既定のキーで支払う場合の値を表示しています。";
+        }
+      }
+      const stored = await settingsService.getScopedSettings(serverId, target);
+      const resolution = await settingsService.resolveSettings(
+        guild,
+        {
+          channelId,
+          parentChannelId,
+          userId: target.scope === "user" ? userId : undefined,
+          keySource,
+        },
+        modelService,
+      );
+      const details = resolution.modelError
+        ? null
+        : await modelService.getModelDetails(resolution.model.value).catch((error: unknown) => {
+            logger.warn("Failed to read model metadata for the settings panel", { error });
+            return null;
+          });
+      const resolved = {
+        ...resolution,
+        llmParams: withModelParameterDefaults(resolution.llmParams, details?.defaultParameters),
+      };
+      const view = {
+        stored,
+        resolved,
+        payerNote,
+        supportedParameters: details?.supportedParameters,
+      };
+      return target.scope === "user"
+        ? buildPersonalSettingsPanel({ target, ...view })
+        : buildConfigPanel("prompts", guild, { scopedSettings: { target, ...view } });
+    };
+
+    try {
+      if (opensPrompts) {
+        await interaction.deferUpdate();
+        await interaction.editReply(await render({ scope: "guild" }));
+        return;
+      }
+      if (action?.action === "personal" && interaction.isButton()) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        privateDeferred = true;
+        await interaction.editReply(await render({ scope: "user", userId }));
+        return;
+      }
+      if (
+        action?.action === "scope" &&
+        interaction.isStringSelectMenu() &&
+        interaction.values.length === 1
+      ) {
+        const [scope] = interaction.values;
+        if (scope === "guild" || scope === "channel") {
+          await interaction.deferUpdate();
+          await interaction.editReply(await render(scope === "guild" ? { scope } : null));
+          return;
+        }
+      }
+      if (
+        action?.action === "channel" &&
+        interaction.isChannelSelectMenu() &&
+        interaction.values.length === 1
+      ) {
+        await interaction.deferUpdate();
+        await interaction.editReply(
+          await render({ scope: "channel", channelId: interaction.values[0] }),
+        );
+        return;
+      }
+
+      let draft: SettingsDraft | undefined;
+      if (action?.action === "draft" && interaction.isButton()) {
+        draft = drafts.get(action.id);
+        if (!draft || draft.expiresAt <= now()) {
+          drafts.delete(action.id);
+          await refuse("下書きが見つかりません。`/config` から開き直してください。");
+          return;
+        }
+        if (draft.guildId !== serverId || draft.userId !== userId) {
+          await refuse("下書きは入力した本人だけが開けます。");
+          return;
+        }
+      }
+
+      const edit = draft ?? (action?.action === "edit" ? action : undefined);
+      if (edit && interaction.isButton()) {
+        const { target, item } = edit;
+        if (target.scope === "user" && target.userId !== userId) {
+          await refuse("自分の設定だけを変更できます。");
+          return;
+        }
+        if (target.scope !== "user") {
+          const guild = await settingsService.getGuildSettings(serverId);
+          if (!canManageGuildSettings(settingsActorFromInteraction(interaction), guild)) {
+            await refuse(settingsPermissionDeniedMessage(guild));
+            return;
+          }
+        }
+        const stored = await settingsService.getScopedSettings(serverId, target);
+        await interaction.showModal(
+          buildSettingsModal(item, target, stored.version, draft?.value ?? stored[item]),
+        );
+        return;
+      }
+
+      const removing = action?.action === "remove" && interaction.isButton();
+      const submitting = action?.action === "submit" && interaction.isModalSubmit();
+      if (!removing && !submitting) {
+        await refuse("この操作は無効です。`/config` から開き直してください。");
+        return;
+      }
+      const { target, item } = action;
+      if (target.scope === "user" && target.userId !== userId) {
+        await refuse("自分の設定だけを変更できます。");
+        return;
+      }
+      const value = submitting ? interaction.fields.getTextInputValue("value") : null;
+      const stillOnTarget =
+        submitting &&
+        interaction.isFromMessage() &&
+        interaction.message.components.some(
+          (component) =>
+            component.type === ComponentType.Container &&
+            component.components.some(
+              (row) =>
+                row.type === ComponentType.ActionRow &&
+                row.components.some(
+                  (button) =>
+                    button.type === ComponentType.Button &&
+                    button.customId === scopedEditId(action.item, target),
+                ),
+            ),
+        );
+      if (removing || stillOnTarget) await interaction.deferUpdate();
+      else {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        privateDeferred = true;
+      }
+      const actor =
+        target.scope === "user"
+          ? undefined
+          : await fetchSettingsActor(interaction.client, serverId, userId);
+      if (actor) {
+        const guild = await settingsService.getGuildSettings(serverId);
+        if (!canManageGuildSettings(actor, guild)) {
+          await refuse(settingsPermissionDeniedMessage(guild));
+          return;
+        }
+      }
+      try {
+        await settingsService.writeScopedSetting(
+          serverId,
+          target,
+          item === "model" ? { item, value: null } : { item, value },
+          { userId, actor },
+          submitting ? action.version : undefined,
+        );
+      } catch (error) {
+        if (!submitting || value === null || !isSettingsRejection(error)) throw error;
+        const id = randomBytes(9).toString("base64url");
+        drafts.set(id, {
+          guildId: serverId,
+          userId,
+          item: action.item,
+          target,
+          value,
+          expiresAt: now() + DRAFT_TTL_MS,
+        });
+        setTimeout(() => drafts.delete(id), DRAFT_TTL_MS).unref();
+        const conflict = error instanceof SettingsConflictError;
+        const notice = buildErrorContainer(
+          conflict ? "編集中に設定が変わったため、保存しませんでした。" : error.userMessage,
+          "設定エラー",
+        );
+        const current = conflict
+          ? (await settingsService.getScopedSettings(serverId, target))[item]
+          : null;
+        const currentText = `**現在の保存値**\n${current === null ? "未設定" : literalSetting(current)}`;
+        const draftText = `**送信した下書き**\n${literalSetting(value)}`;
+        if (conflict && currentText.length + draftText.length > 3700) {
+          await privateReply(toNoticePayload(notice, true));
+          await privateReply(toNoticePayload(buildErrorContainer(currentText), true));
+          await privateReply(
+            toNoticePayload(
+              buildErrorContainer(draftText).addActionRowComponents(draftActionRow(id)),
+              true,
+            ),
+          );
+        } else {
+          if (conflict) notice.addTextDisplayComponents((text) => text.setContent(currentText));
+          if (conflict) notice.addTextDisplayComponents((text) => text.setContent(draftText));
+          await privateReply(
+            toNoticePayload(notice.addActionRowComponents(draftActionRow(id)), true),
+          );
+        }
+        return;
+      }
+      await interaction.editReply(await render(target));
+    } catch (error) {
+      (isSettingsRejection(error) ? logger.warn : logger.error)(
+        "Scoped settings interaction failed",
+        {
+          error,
+          customId: interaction.customId,
+        },
+      );
+      await refuse(
+        error instanceof AppError ? error.userMessage : "操作中にエラーが発生しました。",
+      );
+    }
+  };
+}
+
+function draftActionRow(id: string): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`cfg:draft:${id}`)
+      .setLabel("入力を修正する")
+      .setStyle(ButtonStyle.Primary),
+  );
+}
+
+function literalSetting(value: string): string {
+  return value ? `\`\`\`\n${value.replaceAll("```", "``\u200b`")}\n\`\`\`` : "（空欄）";
+}
+
+async function handleConfigPanelInteraction(
   interaction: ConfigInteraction,
   settingsService: ISettingsService,
   modelService: IModelService,

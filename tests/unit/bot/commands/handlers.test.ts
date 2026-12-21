@@ -31,7 +31,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function command(model: string | null = null, roleId?: string, manager = true) {
+function command(model: string | null = null, roleId?: string, manager = true, scope?: string) {
   const reply = mock(async (_data: unknown) => {});
   const deferReply = mock(async (_data?: unknown) => {});
   const editReply = mock(async (_data: unknown) => {});
@@ -55,7 +55,7 @@ function command(model: string | null = null, roleId?: string, manager = true) {
       channels: { fetch: fetchChannel },
       guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) },
     },
-    options: { getString: mock(() => model) },
+    options: { getString: mock((name: string) => (name === "scope" ? (scope ?? null) : model)) },
     reply,
     deferReply,
     editReply,
@@ -99,6 +99,30 @@ function repliedText(call: ReturnType<typeof mock>): string {
 }
 
 describe("public command replies", () => {
+  test("/status shows channel override indicators without the prompt or parameter values", async () => {
+    const settings = createMockSettingsService();
+    settings.getScopedSettings = mock(async () => ({
+      model: "channel/model",
+      llmParams: '{"temperature":0.25}',
+      systemPrompt: "channel prompt text",
+      version: 3,
+    }));
+    const c = command();
+    await createCommandHandlers(settings, new ModelService(createMockLLMClient())).status(
+      c.interaction,
+    );
+    expect(settings.getScopedSettings).toHaveBeenCalledWith("guild-1", {
+      scope: "channel",
+      channelId: "thread-1",
+    });
+    const rendered = repliedText(c.reply);
+    expect(rendered).toContain("channel/model");
+    expect(rendered).toContain("システムプロンプト あり");
+    expect(rendered).toContain("LLM パラメータ あり");
+    expect(rendered).not.toContain("channel prompt text");
+    expect(rendered).not.toContain("0.25");
+  });
+
   test("/config opens publicly in the guild with no permission requirement", async () => {
     expect(configCommand.toJSON()).toMatchObject({
       options: [],
@@ -124,7 +148,7 @@ describe("public command replies", () => {
     await handlers.help(c.interaction);
     const text = repliedText(c.reply);
     expect(text.length).toBeLessThanOrEqual(4000);
-    expect(text).toContain("/model [model]");
+    expect(text).toContain("/model [model] [scope]");
     expect(text).toContain("/account");
     expect(text).toContain("/release-note [version]");
     expect(text).toContain("右クリック");
@@ -209,10 +233,60 @@ describe("public command replies", () => {
 });
 
 describe("/model", () => {
-  test("registers one optional autocomplete option, with model details visible to non-admins", async () => {
+  test("changes only the selected channel or user and checks fresh permissions for channel writes", async () => {
+    using db = new Database(":memory:");
+    db.run("PRAGMA foreign_keys = ON");
+    applyMigrations(db);
+    const settings = new SettingsService(new GuildSettingsRepository(db, "model-1"));
+    await settings.setFreeModelsOnly("guild-1", true, { model: "model-1", isFree: true });
+    const apiKeys = createMockApiKeyService();
+    apiKeys.resolveForMention = mock(() => ({ key: "personal-fixture", source: "user" as const }));
+    const handlers = createCommandHandlers(
+      settings,
+      new ModelService(createMockLLMClient()),
+      undefined,
+      apiKeys,
+    );
+    const userCommand = command("model-2", undefined, false, "user");
+    await handlers.model(userCommand.interaction);
+    expect(userCommand.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(userCommand.fetchMember).not.toHaveBeenCalled();
+    expect(
+      await settings.getScopedSettings("guild-1", { scope: "user", userId: "actor-1" }),
+    ).toMatchObject({ model: "model-2", version: 1 });
+    const channelCommand = command("model-1", undefined, true, "channel");
+    await handlers.model(channelCommand.interaction);
+    expect(channelCommand.fetchMember).toHaveBeenCalledTimes(1);
+    const channel = { scope: "channel", channelId: "thread-1" } as const;
+    expect(await settings.getScopedSettings("guild-1", channel)).toMatchObject({
+      model: "model-1",
+      version: 1,
+    });
+
+    const disallowed = command("model-2", undefined, true, "channel");
+    await handlers.model(disallowed.interaction);
+    expect(repliedText(disallowed.editReply)).toContain("無料モデル");
+    expect(await settings.getScopedSettings("guild-1", channel)).toMatchObject({
+      model: "model-1",
+      version: 1,
+    });
+    expect(await settings.getGuildSettings("guild-1")).toMatchObject({
+      defaultModel: "model-1",
+      settingsVersion: 1,
+    });
+  });
+
+  test("registers model autocomplete and the three scopes, with details visible to non-admins", async () => {
     expect(modelCommand.toJSON()).toMatchObject({
       contexts: [InteractionContextType.Guild],
-      options: [{ name: "model", autocomplete: true, required: false }],
+      options: [
+        { name: "model", autocomplete: true, required: false },
+        {
+          name: "scope",
+          required: false,
+          choices: [{ value: "guild" }, { value: "channel" }, { value: "user" }],
+        },
+      ],
     });
     expect(modelCommand.toJSON().default_member_permissions).toBeUndefined();
     const settings = createMockSettingsService();
@@ -403,7 +477,7 @@ describe("/model", () => {
       {
         commandName: "model",
         guildId: "guild-1",
-        options: { getFocused: () => "provider/" },
+        options: { getFocused: () => "provider/", getString: () => null },
         respond,
       } as unknown as AutocompleteInteraction,
       settings,

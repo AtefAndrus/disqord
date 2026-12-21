@@ -505,7 +505,15 @@ export async function handleExplainCommand(
       return;
     }
 
-    const model = settings.defaultModel;
+    const parentChannelId = channel?.isThread() ? (channel.parentId ?? undefined) : undefined;
+    const resolved = await settingsService.resolveSettings(
+      settings,
+      { channelId, parentChannelId, userId: interaction.user.id, keySource: payer.source },
+      modelService,
+    );
+    if (resolved.modelError)
+      throw new AppError("No eligible model for explanation", resolved.modelError);
+    const model = resolved.model.value;
     modelName = (await modelService.getModelName(model)) ?? model;
     color = getColorForModel(model);
     if (
@@ -558,7 +566,13 @@ export async function handleExplainCommand(
       },
       requestId,
       updater,
-      { channelId, userId: interaction.user.id, payer },
+      {
+        channelId,
+        parentChannelId,
+        userId: interaction.user.id,
+        payer,
+        settings: { guild: settings, resolved },
+      },
     );
     updater.markFinalized();
     if (result.status === "error") throw result.error;

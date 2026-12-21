@@ -47,7 +47,7 @@ import {
   REASONING_COMPONENT_ID,
 } from "../../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../../src/utils/discordMessageNormalizer";
-import { createMockApiKeyService } from "../../../helpers/mockFactories";
+import { createMockApiKeyService, createMockSettingsService } from "../../../helpers/mockFactories";
 
 interface MockBotMessage {
   id: string;
@@ -355,6 +355,8 @@ describe("createMessageCreateHandler", () => {
       settingsVersion: 0,
       updatedBy: null,
       defaultModel: "test-model:fixture",
+      llmParams: null,
+      systemPrompt: null,
       freeModelsOnly: false,
       showLlmDetails: true,
       autoReplyChannels: [] as string[],
@@ -370,6 +372,7 @@ describe("createMessageCreateHandler", () => {
     };
 
     mockSettingsService = {
+      ...createMockSettingsService(),
       setReleaseAnnounceChannelId: mock(() => Promise.resolve(mockGuildSettings)),
       getGuildSettings: mock(() => Promise.resolve(mockGuildSettings)),
       setGuildModel: mock(() => Promise.resolve(mockGuildSettings)),
@@ -522,7 +525,11 @@ describe("createMessageCreateHandler", () => {
       expect.anything(),
       mockMessage.id,
       expect.anything(),
-      { channelId: mockMessage.channel.id, userId: mockMessage.author.id, payer },
+      expect.objectContaining({
+        channelId: mockMessage.channel.id,
+        userId: mockMessage.author.id,
+        payer,
+      }),
     );
     if (kind === "auto")
       expect(gate.judge).toHaveBeenCalledWith(expect.anything(), expect.anything(), "guild");
@@ -1228,6 +1235,8 @@ describe("createMessageCreateHandler", () => {
             settingsVersion: 0,
             updatedBy: null,
             defaultModel: "test-model",
+            llmParams: null,
+            systemPrompt: null,
             freeModelsOnly: false,
             showLlmDetails: false,
             autoReplyChannels: ["channel-123"],
@@ -1416,11 +1425,11 @@ describe("createMessageCreateHandler", () => {
       { text: "Hello", parts: [], authorLabel: "author-123 (@author-123)" },
       "msg-123",
       expect.anything(),
-      {
+      expect.objectContaining({
         channelId: "channel-123",
         userId: "author-123",
         payer: { key: "test-default", source: "default" },
-      },
+      }),
     );
 
     // 最終更新でComponents V2 Containerが設定され、Section（停止ボタン）は付かない
@@ -1914,6 +1923,13 @@ describe("createMessageCreateHandler", () => {
         },
       ]);
       (mockModelService.isMultimodalCapable as ReturnType<typeof mock>).mockResolvedValueOnce(true);
+      const resolved = {
+        model: { value: "inherited/image-model", source: "parent_channel" as const },
+        llmParams: {},
+        systemPrompt: null,
+      };
+      Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
+      mockSettingsService.resolveSettings = mock(async () => resolved);
 
       const handler = createMessageCreateHandler(
         mockChatService,
@@ -1924,6 +1940,21 @@ describe("createMessageCreateHandler", () => {
 
       await handler(mockMessage as never);
 
+      expect(mockSettingsService.resolveSettings).toHaveBeenCalledWith(
+        expect.anything(),
+        {
+          channelId: "channel-123",
+          parentChannelId: "parent",
+          userId: "author-123",
+          keySource: "default",
+        },
+        mockModelService,
+      );
+      expect(mockModelService.getModelName).toHaveBeenCalledWith("inherited/image-model");
+      expect(mockModelService.isMultimodalCapable).toHaveBeenCalledWith(
+        "inherited/image-model",
+        "image",
+      );
       expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
         "guild-123",
         {
@@ -1933,11 +1964,13 @@ describe("createMessageCreateHandler", () => {
         },
         "msg-123",
         expect.anything(),
-        {
+        expect.objectContaining({
           channelId: "channel-123",
+          parentChannelId: "parent",
           userId: "author-123",
           payer: { key: "test-default", source: "default" },
-        },
+          settings: expect.objectContaining({ resolved }),
+        }),
       );
     });
 
@@ -2034,11 +2067,11 @@ describe("createMessageCreateHandler", () => {
         },
         "msg-123",
         expect.anything(),
-        {
+        expect.objectContaining({
           channelId: "channel-123",
           userId: "author-123",
           payer: { key: "test-default", source: "default" },
-        },
+        }),
       );
     });
 
@@ -2186,11 +2219,11 @@ describe("createMessageCreateHandler", () => {
         },
         "msg-123",
         expect.anything(),
-        {
+        expect.objectContaining({
           channelId: "channel-123",
           userId: "author-123",
           payer: { key: "test-default", source: "default" },
-        },
+        }),
       );
     });
   });

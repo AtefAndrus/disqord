@@ -350,7 +350,11 @@ describe("解説する", () => {
     expect([guild, requestId, ctx]).toEqual([
       "guild",
       "request",
-      { channelId: "channel", userId: "person", payer: { key: "test-default", source: "default" } },
+      expect.objectContaining({
+        channelId: "channel",
+        userId: "person",
+        payer: { key: "test-default", source: "default" },
+      }),
     ]);
     expect(input).toEqual({
       text: "対象メッセージ\n対象本文\nコンテナの本文\nセクションの本文\n見出し\n説明\n項目\n値\nフッター",

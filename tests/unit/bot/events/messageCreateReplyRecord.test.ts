@@ -7,8 +7,11 @@ import {
 import type { IChatService } from "../../../../src/services/chatService";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
-import type { ISettingsService } from "../../../../src/services/settingsService";
-import { createMockApiKeyService, createMockGuildSettings } from "../../../helpers/mockFactories";
+import {
+  createMockApiKeyService,
+  createMockGuildSettings,
+  createMockSettingsService,
+} from "../../../helpers/mockFactories";
 
 function createReplyRecordService(events: string[]): IReplyRecordService {
   return {
@@ -57,8 +60,9 @@ describe("message create reply-record funnel", () => {
         reply: mock(async () => {}),
       } as unknown as Message;
       const settingsService = {
+        ...createMockSettingsService(),
         getGuildSettings: mock(async () => createMockGuildSettings({ historyEnabled: false })),
-      } as unknown as ISettingsService;
+      };
       const modelService = { getModelName: mock(async () => "model") } as unknown as IModelService;
       const generateChatResponse = mock(async () => {
         if (outcome === "throw") throw new Error("generation threw before returning a result");
@@ -169,8 +173,9 @@ describe("message create reply-record funnel", () => {
         reply: mock(async () => {}),
       } as unknown as Message;
       const settingsService = {
+        ...createMockSettingsService(),
         getGuildSettings: mock(async () => createMockGuildSettings({ historyEnabled: false })),
-      } as unknown as ISettingsService;
+      };
       const modelService = { getModelName: mock(async () => "model") } as unknown as IModelService;
       const chatService = {
         isClosing: false,
@@ -273,21 +278,24 @@ describe("message create reply-record funnel", () => {
       reply: mock(async () => {}),
     } as unknown as Message;
     const settingsService = {
-      getGuildSettings: mock(async () => ({
-        guildId: "guild",
-        defaultModel: "model",
-        freeModelsOnly: false,
-        showLlmDetails: false,
-        autoReplyChannels: [],
-        allowedChannels: null,
-        webSearchEnabled: false,
-        reasoningDisplayEnabled: false,
-        twitterExpandEnabled: true,
-        historyEnabled: true,
-        createdAt: "now",
-        updatedAt: "now",
-      })),
-    } as unknown as ISettingsService;
+      ...createMockSettingsService(),
+      getGuildSettings: mock(async () =>
+        createMockGuildSettings({
+          guildId: "guild",
+          defaultModel: "model",
+          freeModelsOnly: false,
+          showLlmDetails: false,
+          autoReplyChannels: [],
+          allowedChannels: null,
+          webSearchEnabled: false,
+          reasoningDisplayEnabled: false,
+          twitterExpandEnabled: true,
+          historyEnabled: true,
+          createdAt: "now",
+          updatedAt: "now",
+        }),
+      ),
+    };
     const modelService = {
       getModelName: mock(async () => "model"),
     } as unknown as IModelService;
@@ -378,21 +386,24 @@ describe("message create reply-record funnel", () => {
         reply: mock(async () => {}),
       } as unknown as Message;
       const settingsService = {
-        getGuildSettings: mock(async () => ({
-          guildId: "guild",
-          defaultModel: "model",
-          freeModelsOnly: false,
-          showLlmDetails: false,
-          autoReplyChannels: [],
-          allowedChannels: null,
-          webSearchEnabled: false,
-          reasoningDisplayEnabled: false,
-          twitterExpandEnabled: true,
-          historyEnabled: false,
-          createdAt: "now",
-          updatedAt: "now",
-        })),
-      } as unknown as ISettingsService;
+        ...createMockSettingsService(),
+        getGuildSettings: mock(async () =>
+          createMockGuildSettings({
+            guildId: "guild",
+            defaultModel: "model",
+            freeModelsOnly: false,
+            showLlmDetails: false,
+            autoReplyChannels: [],
+            allowedChannels: null,
+            webSearchEnabled: false,
+            reasoningDisplayEnabled: false,
+            twitterExpandEnabled: true,
+            historyEnabled: false,
+            createdAt: "now",
+            updatedAt: "now",
+          }),
+        ),
+      };
       const modelService = { getModelName: mock(async () => "model") } as unknown as IModelService;
       const chatService = {
         cancelAll: mock(() => {}),
