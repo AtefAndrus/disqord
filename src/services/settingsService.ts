@@ -10,6 +10,7 @@ import type {
   SettingsResolutionContext,
   SettingsSource,
 } from "../types/settings";
+import { logger } from "../utils/logger";
 import type { IModelService } from "./modelService";
 import {
   canManageGuildSettings,
@@ -197,7 +198,7 @@ export class SettingsService implements ISettingsService {
           lookupError = error;
         }
         if (free === null)
-          console.warn("Failed to verify free-only model pricing", {
+          logger.warn("Failed to verify free-only model pricing", {
             model: value,
             source,
             error: lookupError,

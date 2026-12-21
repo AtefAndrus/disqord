@@ -5,6 +5,7 @@ import { GuildSettingsRepository } from "../../../src/db/repositories/guildSetti
 import { applyMigrations } from "../../../src/db/schema";
 import { SettingsConflictError, SettingsRuleError } from "../../../src/errors";
 import { SettingsService } from "../../../src/services/settingsService";
+import { logger } from "../../../src/utils/logger";
 
 const DEFAULT_MODEL = "test/default-model";
 const G = "guild-1";
@@ -62,7 +63,7 @@ describe("SettingsService", () => {
           id === FREE_PARENT.model ? true : unknown(),
         ),
       };
-      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
       const context = {
         keySource: "guild",
         userId: USER.userId,
