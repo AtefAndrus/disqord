@@ -61,11 +61,13 @@ const GUILD_TEXT_CHANNEL = 0;
  * A name arrives before its arguments, and again when the call is done, so names are kept per
  * call index and count only once the response ends with `tool_calls`. A response that ends
  * otherwise with a call started is cut off mid-call, which production's tool loop fails on,
- * so it is recorded as such rather than passed on as the text before it.
+ * so it is recorded as such rather than passed on as the text before it. Production also drops a
+ * call without a name and fails a response whose every call lacks one, so the eval does the same.
  */
 class RecordingClient extends OpenRouterClient {
   calls: string[] = [];
   cutOffMidCall = false;
+  unnamedCalls = false;
 
   override async *chatStream(
     request: ChatCompletionRequest,
@@ -78,11 +80,12 @@ class RecordingClient extends OpenRouterClient {
     for await (const chunk of super.chatStream(request, signal, onGenerationId, onResponse)) {
       if ("toolCall" in chunk) {
         started = true;
-        if (chunk.toolCall.name !== undefined)
+        if (chunk.toolCall.name !== undefined && chunk.toolCall.name.trim() !== "")
           pending.set(chunk.toolCall.index, chunk.toolCall.name);
         continue;
       }
       if (chunk.done && chunk.finishReason === "tool_calls") {
+        if (pending.size === 0) this.unnamedCalls = true;
         this.calls.push(...pending.values());
         yield { ...chunk, finishReason: "stop" };
         continue;
@@ -282,13 +285,15 @@ async function runCase(
   // once its calls are hidden, and the loop reports that as an empty response.
   const error = client.cutOffMidCall
     ? "cut off in the middle of a function call"
-    : calls.length > 0 || outcome.status === "final"
-      ? undefined
-      : outcome.status === "error"
-        ? outcome.error instanceof Error
-          ? outcome.error.message
-          : String(outcome.error)
-        : outcome.status;
+    : client.unnamedCalls
+      ? "every function call lacked a name"
+      : calls.length > 0 || outcome.status === "final"
+        ? undefined
+        : outcome.status === "error"
+          ? outcome.error instanceof Error
+            ? outcome.error.message
+            : String(outcome.error)
+          : outcome.status;
   return {
     c,
     calls,

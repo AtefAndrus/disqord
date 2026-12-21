@@ -317,7 +317,8 @@ const thresholds = (
   (process.env.REPLY_GATE_THRESHOLD || defaultThreshold || "")
 )
   .split(",")
-  .map(Number);
+  // Number("") is 0, which would score every judgment as a reply.
+  .map((t) => (t.trim() === "" ? Number.NaN : Number(t)));
 if (thresholds.some((t) => !Number.isFinite(t) || t < 0 || t > 1))
   throw new Error("--thresholds takes numbers from 0 to 1, comma-separated");
 const originalsPath = option(args, "--originals");
@@ -352,6 +353,16 @@ const extraPath = option(args, "--extra");
 if (sets.includes("extra")) {
   if (!extraPath) throw new Error("--sets extra needs --extra <file>");
   const extra = JSON.parse(readFileSync(extraPath, "utf8")) as ReplyGateCase[];
+  // Extra cases count as train, so one sharing a built-in id would show a test case one by one.
+  const builtIn = new Set(
+    [
+      ...replyGateCases,
+      ...replyGateTestCases,
+      ...productionThreads.flatMap(({ prefix, thread }) => casesFromThread(thread, prefix)),
+    ].map((c) => c.id),
+  );
+  const clash = extra.find((c) => builtIn.has(c.id));
+  if (clash) throw new Error(`--extra: ${clash.id} is the id of a built-in case`);
   cases.push(...extra.map((c) => ({ set: "extra" as const, split: "train" as const, c })));
 }
 if (sets.includes("original")) {
