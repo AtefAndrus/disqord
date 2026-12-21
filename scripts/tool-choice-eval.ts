@@ -20,6 +20,7 @@
  * `read_x_post` are not offered: a server tool's call does not come back as a
  * function call, and the X post tool needs an expanded post in the window.
  */
+
 import { envVarDefinitions } from "../src/config/envVars";
 import { OpenRouterClient } from "../src/llm/openrouter";
 import type { IToolLoopUpdater } from "../src/llm/toolLoop";
@@ -49,6 +50,7 @@ import type { ISettingsService } from "../src/services/settingsService";
 import type { ITweetService } from "../src/services/tweetService";
 import type { ChatCompletionRequest, GuildSettings, ResolvedApiKey } from "../src/types";
 import { authorNames, type NormalizedMessage } from "../src/utils/discordMessageNormalizer";
+import { silenceClientLogs } from "./eval-logs";
 import { BOT_NAME } from "./reply-gate-cases";
 import { DISCORD_CHANGING_TOOLS, type ToolChoiceCase, toolChoiceCases } from "./tool-choice-cases";
 
@@ -56,11 +58,14 @@ const GUILD_TEXT_CHANNEL = 0;
 
 /**
  * Records the function calls of each response and hides them, so the tool loop ends after it.
- * A name arrives before its arguments, so the calls count only once the response ends with
- * `tool_calls`; a response cut off mid-call ends otherwise and records none.
+ * A name arrives before its arguments, and again when the call is done, so names are kept per
+ * call index and count only once the response ends with `tool_calls`. A response that ends
+ * otherwise with a call started is cut off mid-call, which production's tool loop fails on,
+ * so it is recorded as such rather than passed on as the text before it.
  */
 class RecordingClient extends OpenRouterClient {
   calls: string[] = [];
+  cutOffMidCall = false;
 
   override async *chatStream(
     request: ChatCompletionRequest,
@@ -68,17 +73,21 @@ class RecordingClient extends OpenRouterClient {
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): ReturnType<OpenRouterClient["chatStream"]> {
-    const pending: string[] = [];
+    const pending = new Map<number, string>();
+    let started = false;
     for await (const chunk of super.chatStream(request, signal, onGenerationId, onResponse)) {
       if ("toolCall" in chunk) {
-        if (chunk.toolCall.name !== undefined) pending.push(chunk.toolCall.name);
+        started = true;
+        if (chunk.toolCall.name !== undefined)
+          pending.set(chunk.toolCall.index, chunk.toolCall.name);
         continue;
       }
       if (chunk.done && chunk.finishReason === "tool_calls") {
-        this.calls.push(...pending);
+        this.calls.push(...pending.values());
         yield { ...chunk, finishReason: "stop" };
         continue;
       }
+      if (chunk.done && started) this.cutOffMidCall = true;
       yield chunk;
     }
   }
@@ -271,8 +280,9 @@ async function runCase(
   const calls = [...new Set(client.calls)];
   // A response that only called tools reaches the tool loop with nothing left
   // once its calls are hidden, and the loop reports that as an empty response.
-  const error =
-    calls.length > 0 || outcome.status === "final"
+  const error = client.cutOffMidCall
+    ? "cut off in the middle of a function call"
+    : calls.length > 0 || outcome.status === "final"
       ? undefined
       : outcome.status === "error"
         ? outcome.error instanceof Error
@@ -289,7 +299,8 @@ async function runCase(
     wrongChange: client.calls.filter(
       (name) => DISCORD_CHANGING_TOOLS.includes(name) && !c.expect.includes(name),
     ).length,
-    extra: calls.filter((name) => !c.expect.includes(name) && !c.forbid.includes(name)).length,
+    extra: client.calls.filter((name) => !c.expect.includes(name) && !c.forbid.includes(name))
+      .length,
     cost: outcome.usage?.cost ?? 0,
     ...(error !== undefined && { error }),
   };
@@ -317,9 +328,15 @@ function report(label: string, results: Result[], showCases: boolean, perCase: b
 }
 
 const args = process.argv.slice(2);
+// The client logs an API error's body before the eval sees it, and a body can identify a test case.
+silenceClientLogs();
 const option = (name: string): string | undefined => {
   const at = args.indexOf(name);
-  return at < 0 ? undefined : args[at + 1];
+  if (at < 0) return undefined;
+  const value = args[at + 1];
+  // Read as absent, a forgotten value would start the default, paid run.
+  if (value === undefined || value.startsWith("--")) throw new Error(`${name} needs a value`);
+  return value;
 };
 const runs = Number(option("--runs") ?? "3");
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a positive integer");

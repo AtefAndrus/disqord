@@ -25,9 +25,10 @@
  * threshold, and only at the first threshold given, so a change can be judged
  * on them without being fitted to them.
  *
- * - `--extra` reads more cases, a JSON array of `ReplyGateCase` with an
- *   optional `split` (train when absent), as the set `extra`, for cases kept
- *   outside the repository.
+ * - `--extra` reads more cases, a JSON array of `ReplyGateCase`, as the train
+ *   set `extra`, for cases kept outside the repository. Held-out cases belong
+ *   in the repository's test files: a file of one test case would show its
+ *   result through the totals.
  * - `--originals` reads the original lines of the production threads, one
  *   comma-separated file per thread in the order of `productionThreads` (an
  *   empty entry skips a thread), each a JSON array of `<author>: <text>`
@@ -40,6 +41,7 @@
  * Reads OPENROUTER_API_KEY from the environment; Bun loads `.env`. Costs
  * about $0.002 per 100 judgments on Jev.
  */
+
 import { readFileSync } from "node:fs";
 import { envVarDefinitions } from "../src/config/envVars";
 import { OpenRouterClient } from "../src/llm/openrouter";
@@ -50,6 +52,7 @@ import {
   REPLY_GATE_TIMEOUT_MS,
 } from "../src/services/replyGateService";
 import { authorNames, type NormalizedMessage } from "../src/utils/discordMessageNormalizer";
+import { silenceClientLogs } from "./eval-logs";
 import {
   BOT_NAME,
   casesFromThread,
@@ -286,10 +289,16 @@ function reportGroup(
 
 function option(args: string[], name: string): string | undefined {
   const at = args.indexOf(name);
-  return at < 0 ? undefined : args[at + 1];
+  if (at < 0) return undefined;
+  const value = args[at + 1];
+  // Read as absent, a forgotten value would start the default, paid run.
+  if (value === undefined || value.startsWith("--")) throw new Error(`${name} needs a value`);
+  return value;
 }
 
 const args = process.argv.slice(2);
+// The client logs an API error's body before the eval sees it, and a body can identify a test case.
+silenceClientLogs();
 const valued = new Set([
   "--runs",
   "--thresholds",
@@ -342,12 +351,8 @@ if (sets.includes("production"))
 const extraPath = option(args, "--extra");
 if (sets.includes("extra")) {
   if (!extraPath) throw new Error("--sets extra needs --extra <file>");
-  const extra = JSON.parse(readFileSync(extraPath, "utf8")) as (ReplyGateCase & {
-    split?: EvalSplit;
-  })[];
-  cases.push(
-    ...extra.map(({ split, ...c }) => ({ set: "extra" as const, split: split ?? "train", c })),
-  );
+  const extra = JSON.parse(readFileSync(extraPath, "utf8")) as ReplyGateCase[];
+  cases.push(...extra.map((c) => ({ set: "extra" as const, split: "train" as const, c })));
 }
 if (sets.includes("original")) {
   if (!originalsPath) throw new Error("--sets original needs --originals <file>");
@@ -407,10 +412,12 @@ for (const [i, model] of targets.entries()) {
       false,
       false,
     );
-    if (ofSplit.some((j) => j.set === "original"))
+    // A production case is swapped for its original only where a thread's original was given.
+    const originalIds = new Set(ofSplit.filter((j) => j.set === "original").map((j) => j.id));
+    if (originalIds.size > 0)
       reportGroup(
         `${split} total with the original wording`,
-        ofSplit.filter((j) => j.set !== "production"),
+        ofSplit.filter((j) => j.set !== "production" || !originalIds.has(j.id)),
         shown,
         false,
         false,

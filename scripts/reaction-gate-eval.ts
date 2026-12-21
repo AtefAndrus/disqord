@@ -19,6 +19,7 @@
  * Reads OPENROUTER_API_KEY from the environment; Bun loads `.env`. Three runs
  * cost about $0.05.
  */
+
 import { OpenRouterClient } from "../src/llm/openrouter";
 import {
   ACCEPTS_THRESHOLD,
@@ -29,6 +30,7 @@ import {
 } from "../src/services/reactionGateService";
 import { buildReplyGateState, REPLY_GATE_MODEL } from "../src/services/replyGateService";
 import type { NormalizedMessage } from "../src/utils/discordMessageNormalizer";
+import { silenceClientLogs } from "./eval-logs";
 import {
   QUESTION,
   REACTION_GATE_SETS,
@@ -70,6 +72,8 @@ const apiKey = process.env.OPENROUTER_API_KEY;
 if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
 const client = new OpenRouterClient(apiKey);
 const args = process.argv.slice(2);
+// The client logs an API error's body before the eval sees it, and a body can identify a test case.
+silenceClientLogs();
 const runsAt = args.indexOf("--runs");
 const runs = runsAt >= 0 ? Number(args[runsAt + 1]) : 3;
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a positive integer");
