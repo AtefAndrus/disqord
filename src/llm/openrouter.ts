@@ -40,6 +40,7 @@ import type {
   WebSearchTrace,
 } from "../types";
 import { logger } from "../utils/logger";
+import { paragraphBreakBetween } from "../utils/message";
 import { metrics } from "../utils/metrics";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
@@ -174,6 +175,11 @@ interface SseStreamState {
   // with a call that skipped part of that lifecycle has to fail here.
   functionCalls: Map<number, FunctionCallProgress>;
   webSearch: WebSearchTrace;
+  // `output_index` of the item the last text delta belonged to. A server
+  // tool run between two `message` items leaves their texts adjacent with no
+  // newline, which turns a heading at the start of the second into literal
+  // `###`.
+  lastTextOutputIndex: number | undefined;
 }
 
 /**
@@ -995,6 +1001,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
         finishReasonSeen: undefined,
         functionCalls: new Map(),
         webSearch: { calls: [], results: [] },
+        lastTextOutputIndex: undefined,
       };
 
       try {
@@ -1289,8 +1296,19 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
           );
         }
         if (event.delta.length === 0) break;
-        state.fullText += event.delta;
-        yield { content: event.delta, done: false };
+        // An absent or malformed `output_index` only costs the separator, so
+        // it is not a protocol error here as it is for a function call.
+        const outputIndex = typeof event.output_index === "number" ? event.output_index : undefined;
+        const startsNewItem =
+          outputIndex !== undefined &&
+          state.lastTextOutputIndex !== undefined &&
+          outputIndex !== state.lastTextOutputIndex;
+        if (outputIndex !== undefined) state.lastTextOutputIndex = outputIndex;
+        const content = startsNewItem
+          ? paragraphBreakBetween(state.fullText, event.delta) + event.delta
+          : event.delta;
+        state.fullText += content;
+        yield { content, done: false };
         return false;
       }
 

@@ -1284,6 +1284,62 @@ describe("OpenRouterClient", () => {
       });
     });
 
+    describe("別々の message 項目の本文", () => {
+      // meta/muse-ember-1.1 wrote one sentence, ran web search, then started
+      // the answer with a heading in a second message item (2026-12-22).
+      function textDeltaAt(outputIndex: number, delta: string): Record<string, unknown> {
+        return { ...textDelta(delta), output_index: outputIndex };
+      }
+
+      async function streamedText(events: Record<string, unknown>[]): Promise<{
+        chunks: string;
+        fullText: string | undefined;
+      }> {
+        mockFetch.mockResolvedValueOnce(
+          sseResponse([...events.map(sseData), sseData(completed()), "data: [DONE]\n\n"]),
+        );
+        const yields = await drain(client.chatStream(REQUEST));
+        return {
+          chunks: yields
+            .filter(isContentChunk)
+            .map((chunk) => chunk.content)
+            .join(""),
+          fullText: yields.find(isFinalResult)?.fullText,
+        };
+      }
+
+      test("2 つ目の項目の本文の前に空行を入れる", async () => {
+        const result = await streamedText([
+          textDeltaAt(1, "検索して確認します。"),
+          textDeltaAt(6, "### 概要"),
+          textDeltaAt(6, "\n本文"),
+        ]);
+        expect(result.chunks).toBe("検索して確認します。\n\n### 概要\n本文");
+        expect(result.fullText).toBe(result.chunks);
+      });
+
+      test("同じ項目の続きの delta には何も足さない", async () => {
+        const result = await streamedText([textDeltaAt(0, "前半。"), textDeltaAt(0, "後半")]);
+        expect(result.chunks).toBe("前半。後半");
+      });
+
+      test("前の項目の末尾の改行を空行に数える", async () => {
+        const result = await streamedText([
+          textDeltaAt(1, "確認します。\n"),
+          textDeltaAt(3, "- 項目"),
+        ]);
+        expect(result.chunks).toBe("確認します。\n\n- 項目");
+      });
+
+      test("output_index の無い delta では区切りを判断しない", async () => {
+        const result = await streamedText([
+          textDeltaAt(1, "前。"),
+          { type: "response.output_text.delta", delta: "後" },
+        ]);
+        expect(result.chunks).toBe("前。後");
+      });
+    });
+
     describe("tools body 組み立て", () => {
       test("tools が未指定の場合は body に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
         mockFetch.mockResolvedValueOnce(sseResponse(["data: [DONE]\n\n"]));
