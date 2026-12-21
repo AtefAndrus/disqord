@@ -2884,7 +2884,7 @@ describe("createMessageCreateHandler", () => {
       await handler(mockMessage as never);
 
       const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
-      expect(bodyOf(lastEditArg)).toBe("確認します...\n晴れです。");
+      expect(bodyOf(lastEditArg)).toBe("確認します...\n\n晴れです。");
     });
 
     test("tool 未登録相当（preamble 無し）の場合は従来どおり最終ターンの content のみが描画される", async () => {

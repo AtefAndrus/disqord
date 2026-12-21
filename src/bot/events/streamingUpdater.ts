@@ -30,6 +30,7 @@ import {
   ZERO_TEXT_BUDGET,
 } from "../../utils/chatContainerBuilder";
 import { logger } from "../../utils/logger";
+import { paragraphBreakBetween } from "../../utils/message";
 import type { LinkedMessageText } from "../../utils/messageRefLinks";
 
 export type DeleteOwnMessage = (message: Message) => Promise<void>;
@@ -328,7 +329,11 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
 
   /** これまでに受信した全テキスト（確定済み過去ターン + 現ターンの暫定分）。 */
   get text(): string {
-    return this.committedText + this.currentTurnText;
+    return (
+      this.committedText +
+      paragraphBreakBetween(this.committedText, this.currentTurnText) +
+      this.currentTurnText
+    );
   }
 
   /** リクエスト開始（このインスタンス構築）からの経過秒数。停止時の footer 表示に使う。 */
@@ -433,7 +438,7 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
   commitTurn(kind: "tool_calls" | "final"): void | Promise<void> {
     if (kind === "tool_calls") {
       // preamble を確定し、以降の tool ブロック/次ターンの土台にする。
-      this.committedText += this.currentTurnText;
+      this.committedText = this.text;
       this.currentTurnText = "";
 
       if (this.finalized) return;

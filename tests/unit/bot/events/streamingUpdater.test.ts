@@ -171,10 +171,12 @@ describe("DiscordStreamingUpdater — page boundaries", () => {
 
     updater.beginTurn();
     setSystemTime(Date.now() + 2100);
-    await updater.stageContent("c".repeat(pageSize - overflow.length + 1));
+    // The next turn is joined after a blank line, which takes two characters of the page.
+    const nextTurnRoom = pageSize - overflow.length - 2;
+    await updater.stageContent("c".repeat(nextTurnRoom + 1));
     expect(send).toHaveBeenCalledTimes(1);
     expect(componentsOf(nextEdit.mock.calls[0][0])[0]).toMatchObject({
-      content: overflow + "c".repeat(pageSize - overflow.length),
+      content: `${overflow}\n\n${"c".repeat(nextTurnRoom)}`,
     });
   });
 
@@ -712,6 +714,30 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
 
     expect(editMock).not.toHaveBeenCalled();
     expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  test("ツールを挟んだ次のターンの本文は、前のターンの本文と空行で区切る", async () => {
+    const initialMessage = {
+      id: "bot-1",
+      edit: mock(() => Promise.resolve()),
+    } as unknown as Message;
+    const originalMessage = {
+      id: "trigger-1",
+      channel: { id: "chan-1", send: mock() },
+    } as unknown as Message;
+
+    const { updater } = channelUpdater(originalMessage, initialMessage, "Model", 0);
+    updater.beginTurn();
+    await updater.stageContent("過去の発言を読みます。");
+    await updater.commitTurn("tool_calls");
+    updater.beginTurn();
+    expect(updater.text).toBe("過去の発言を読みます。");
+    await updater.stageContent("### 結果");
+    expect(updater.text).toBe("過去の発言を読みます。\n\n### 結果");
+    await updater.commitTurn("tool_calls");
+    updater.beginTurn();
+    await updater.stageContent("\n続き");
+    expect(updater.text).toBe("過去の発言を読みます。\n\n### 結果\n\n続き");
   });
 
   test('空白だけの preamble は commitTurn("tool_calls") で描画されない', async () => {
