@@ -199,8 +199,10 @@ if (args.includes("--per-case")) {
     );
 }
 const failed = results.filter((run) => run.error !== undefined);
+// An error text can identify one test case, so the example comes from train.
+const trainFailure = failed.find((run) => splitOf(run.set) === "train");
 console.log(
-  `model ${model}; failed (timeout, error, or invalid answer; answered in text) ${failed.length}/${results.length}${failed[0] ? `: ${failed[0].error}` : ""}`,
+  `model ${model}; failed (timeout, error, or invalid answer; answered in text) ${failed.length}/${results.length}${trainFailure ? `: ${trainFailure.error}` : ""}`,
 );
 const times = results.map((run) => run.ms).sort((a, b) => a - b);
 console.log(

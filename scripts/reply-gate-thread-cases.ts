@@ -88,7 +88,7 @@ export const productionThread: ReplyGateThread = {
 };
 
 /**
- * A second production auto-reply thread (2026-10-30 to 2026-12-21)
+ * A second production auto-reply thread
  * paraphrased for `scripts/reply-gate-eval.ts`: two people trade links and
  * comments about films, cinema formats, games, and web pages, mention the
  * bot now and then, scold it when it joins their own exchange, and complain
@@ -98,7 +98,7 @@ export const productionThread: ReplyGateThread = {
  * what they did; the original lines stay on the machine that investigated
  * it and are read with `--originals`. `judgments` lists the messages the reply
  * gate judged, in order, with the labels and rules in
- * docs/changes/reply-gate-retuning/design.md. The thread spans weeks, so each
+ * docs/changes/reply-gate-retuning/design.md. The thread is longer than one window, so each
  * judgment's `from` approximates the conversation window from the original
  * timestamps: the lines of the last hour, at most 40, or, when older or more
  * lines precede it, those of the last 30 minutes, at most 20

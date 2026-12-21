@@ -54,7 +54,11 @@ import { DISCORD_CHANGING_TOOLS, type ToolChoiceCase, toolChoiceCases } from "./
 
 const GUILD_TEXT_CHANNEL = 0;
 
-/** Records the function calls of each response and hides them, so the tool loop ends after it. */
+/**
+ * Records the function calls of each response and hides them, so the tool loop ends after it.
+ * A name arrives before its arguments, so the calls count only once the response ends with
+ * `tool_calls`; a response cut off mid-call ends otherwise and records none.
+ */
 class RecordingClient extends OpenRouterClient {
   calls: string[] = [];
 
@@ -64,12 +68,14 @@ class RecordingClient extends OpenRouterClient {
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): ReturnType<OpenRouterClient["chatStream"]> {
+    const pending: string[] = [];
     for await (const chunk of super.chatStream(request, signal, onGenerationId, onResponse)) {
       if ("toolCall" in chunk) {
-        if (chunk.toolCall.name !== undefined) this.calls.push(chunk.toolCall.name);
+        if (chunk.toolCall.name !== undefined) pending.push(chunk.toolCall.name);
         continue;
       }
       if (chunk.done && chunk.finishReason === "tool_calls") {
+        this.calls.push(...pending);
         yield { ...chunk, finishReason: "stop" };
         continue;
       }
@@ -204,7 +210,8 @@ interface Result {
   c: ToolChoiceCase;
   calls: string[];
   pass: boolean;
-  wrongChange: boolean;
+  /** Every call of a Discord-changing tool the case does not expect, repeats included. */
+  wrongChange: number;
   extra: number;
   /** As OpenRouter reported it; 0 when the response carried no cost. */
   cost: number;
@@ -279,9 +286,9 @@ async function runCase(
       error === undefined &&
       c.expect.every((name) => calls.includes(name)) &&
       !c.forbid.some((name) => calls.includes(name)),
-    wrongChange: calls.some(
+    wrongChange: client.calls.filter(
       (name) => DISCORD_CHANGING_TOOLS.includes(name) && !c.expect.includes(name),
-    ),
+    ).length,
     extra: calls.filter((name) => !c.expect.includes(name) && !c.forbid.includes(name)).length,
     cost: outcome.usage?.cost ?? 0,
     ...(error !== undefined && { error }),
@@ -295,7 +302,7 @@ function report(label: string, results: Result[], showCases: boolean, perCase: b
   const shouldNot = results.filter((r) => r.c.expect.length === 0);
   const failed = results.filter((r) => r.error !== undefined);
   console.log(
-    `${label}: passed ${passed}/${results.length} | call cases ${shouldCall.filter((r) => r.pass).length}/${shouldCall.length} | no-call cases ${shouldNot.filter((r) => r.pass).length}/${shouldNot.length} | wrong Discord-changing calls ${results.filter((r) => r.wrongChange).length} | extra calls ${results.reduce((sum, r) => sum + r.extra, 0)} | failed ${failed.length}${failed[0] ? `: ${failed[0].error}` : ""}`,
+    `${label}: passed ${passed}/${results.length} | call cases ${shouldCall.filter((r) => r.pass).length}/${shouldCall.length} | no-call cases ${shouldNot.filter((r) => r.pass).length}/${shouldNot.length} | wrong Discord-changing calls ${results.reduce((sum, r) => sum + r.wrongChange, 0)} | extra calls ${results.reduce((sum, r) => sum + r.extra, 0)} | failed ${failed.length}${showCases && failed[0] ? `: ${failed[0].error}` : ""}`,
   );
   if (!showCases) return;
   const byCase = new Map<string, Result[]>();

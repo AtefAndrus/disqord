@@ -243,8 +243,13 @@ function reportGroup(
       positive.length > 0 && negative.length > 0
         ? `AUC ${auc(positive, negative).toFixed(3)}`
         : "AUC n/a",
-      `lowest single reply judgment ${Math.min(...reply.flatMap((j) => (j.noul === undefined ? [] : [j.noul]))).toFixed(2)}`,
-      `failed (timeout or error, counted as replies) ${failed.length}/${ofSet.length}${failed[0] ? `: ${failed[0].error}` : ""}`,
+      // A single score or error text can identify one test case.
+      ...(showCases
+        ? [
+            `lowest single reply judgment ${Math.min(...reply.flatMap((j) => (j.noul === undefined ? [] : [j.noul]))).toFixed(2)}`,
+          ]
+        : []),
+      `failed (timeout or error, counted as replies) ${failed.length}/${ofSet.length}${showCases && failed[0] ? `: ${failed[0].error}` : ""}`,
       `latency median ${percentile(ms, 0.5)}ms p90 ${percentile(ms, 0.9)}ms`,
       `cost $${ofSet.reduce((sum, j) => sum + j.cost, 0).toFixed(6)}`,
     ].join("\n"),
@@ -258,7 +263,7 @@ function reportGroup(
     const restraintAnswered = silent.filter((j) => j.restraint && replies(j, threshold)).length;
     const silencedCases = silentCases.filter((m) => m.values.every((j) => !replies(j, threshold)));
     console.log(
-      `  threshold ${threshold}: missed ${missed}/${reply.length} reply judgments, answered ${answered}/${silent.length} silent judgments, restraint answered ${restraintAnswered}, required cases judged wrong ${requiredWrong}, silent cases silenced every run ${silencedCases.length}/${silentCases.length}`,
+      `  threshold ${threshold}: missed ${missed}/${reply.length} reply judgments, answered ${answered}/${silent.length} silent judgments, restraint answered ${restraintAnswered}, wrong required judgments ${requiredWrong}, silent cases silenced every run ${silencedCases.length}/${silentCases.length}`,
     );
     for (const m of showCases ? means : []) {
       const crossing = m.values.filter((j) =>
@@ -367,7 +372,11 @@ const only = option(args, "--only")?.split(",");
 cases.splice(
   0,
   cases.length,
-  ...cases.filter(({ split, c }) => splits.includes(split) && (!only || only.includes(c.id))),
+  // `--only` picks train cases alone: run on one test case, the totals are that case's result.
+  ...cases.filter(
+    ({ split, c }) =>
+      splits.includes(split) && (!only || (split === "train" && only.includes(c.id))),
+  ),
 );
 
 const client = new OpenRouterClient(apiKey);
@@ -398,5 +407,13 @@ for (const [i, model] of targets.entries()) {
       false,
       false,
     );
+    if (ofSplit.some((j) => j.set === "original"))
+      reportGroup(
+        `${split} total with the original wording`,
+        ofSplit.filter((j) => j.set !== "production"),
+        shown,
+        false,
+        false,
+      );
   }
 }
