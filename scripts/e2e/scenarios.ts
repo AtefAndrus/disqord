@@ -22,7 +22,7 @@ import {
 } from "./cron";
 import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
 import type { InputExpectation } from "./input";
-import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
+import { deleteUnansweredMention } from "./missedMention";
 
 export interface DiscordMessage {
   id: string;
@@ -1565,7 +1565,6 @@ export const SCENARIOS: Scenario[] = [
   {
     name: "missed-mention",
     manual: true,
-    before: recordEarlierMentions,
     postBeforeStart: true,
     prompt: "[e2e] 「了解」とだけ答えて。",
     check: hasUsageFooter,
