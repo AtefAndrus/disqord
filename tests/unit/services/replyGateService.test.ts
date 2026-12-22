@@ -165,14 +165,17 @@ describe("buildReplyGateState", () => {
     expect(state.reply_target).toBe(`author0: ${"😀".repeat(398)}\n投… [PDF target.pdf]`);
   });
 
-  test("names an earlier recording as the file it was before audio could be transcribed", () => {
-    const recording = {
+  test.each([
+    ["audio", "voice-message.ogg"],
+    ["video", "clip.mp4"],
+  ] as const)("names an earlier %s attachment as a file", (kind, filename) => {
+    const attachment = {
       index: 1,
-      id: "voice",
-      kind: "audio" as const,
-      filename: "voice-message.ogg",
+      id: "1",
+      kind,
+      filename,
       sizeBytes: 1,
-      mimeType: "audio/ogg",
+      mimeType: `${kind}/any`,
       url: "unused",
     };
     const state = buildReplyGateState({
@@ -180,9 +183,9 @@ describe("buildReplyGateState", () => {
       botUserId: "100",
       current,
       isReplyToBot: false,
-      conversation: { messages: [{ ...message(0), attachments: [recording] }] },
+      conversation: { messages: [{ ...message(0), attachments: [attachment] }] },
     });
-    expect(state.recent_messages).toEqual(["author0: text 0 [ファイル voice-message.ogg]"]);
+    expect(state.recent_messages).toEqual([`author0: text 0 [ファイル ${filename}]`]);
   });
 
   test("includes poll text after the message text", () => {

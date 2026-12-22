@@ -27,9 +27,11 @@ import {
   audioFormat,
   downloadDiscordAttachment,
   type IAttachmentInput,
+  isSupportedVideo,
   MAX_AUDIO_SECONDS,
   MAX_DISCORD_IMAGE_BYTES,
   MAX_PDF_BYTES,
+  MAX_VIDEO_BYTES,
   metadataRejection,
 } from "./attachmentParser";
 import type {
@@ -447,7 +449,10 @@ export class ConversationWindowService {
     private readonly reader: IDiscordMessageReader,
     records: IReplyRecordRepository,
     private readonly now: () => number = () => Date.now(),
-    private readonly imageCapability: (model: string) => Promise<boolean | null> = async () => true,
+    private readonly inputCapability: (
+      model: string,
+      kind: "image" | "video",
+    ) => Promise<boolean | null> = async () => true,
     private readonly windowFetchTimeoutMs = WINDOW_FETCH_TIMEOUT_MS,
     private readonly readEarlierDeadlineMs = READ_EARLIER_DEADLINE_MS,
   ) {
@@ -1759,6 +1764,9 @@ export class ConversationWindowService {
       if (!audioFormat(attachment.mimeType)) return '{"error":"attachment_unavailable"}';
       if (!transcription) return '{"error":"transcription_disabled"}';
     }
+    if (attachment.kind === "video" && !isSupportedVideo(attachment.mimeType)) {
+      return '{"error":"attachment_unavailable"}';
+    }
     // The transcript's size is unknown until it has been paid for, so its duration stands in for it.
     if (
       transcription &&
@@ -1770,11 +1778,13 @@ export class ConversationWindowService {
     // Checked before anything is marked, so a later call with more room could
     // still open it; the budget never grows within a response, though.
     if (
-      (attachment.kind === "image" || attachment.kind === "pdf") &&
+      (attachment.kind === "image" || attachment.kind === "pdf" || attachment.kind === "video") &&
       estimateToolResultTokens([
         attachment.kind === "image"
           ? { type: "input_image", detail: "auto", image_url: "" }
-          : { type: "input_file", filename: attachment.filename, file_data: "" },
+          : attachment.kind === "video"
+            ? { type: "input_video", video_url: "" }
+            : { type: "input_file", filename: attachment.filename, file_data: "" },
       ]) > budgetTokens
     ) {
       return '{"error":"result_budget_exhausted"}';
@@ -1790,11 +1800,14 @@ export class ConversationWindowService {
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
-    if (attachment.kind === "image") {
-      const capable = await untilAborted(this.imageCapability(model), signal);
+    if (attachment.kind === "image" || attachment.kind === "video") {
+      const capable = await untilAborted(this.inputCapability(model, attachment.kind), signal);
       if (signal.aborted) return '{"error":"attachment_unavailable"}';
       if (!capable) {
-        const result = '{"error":"model_does_not_support_images"}';
+        const result =
+          attachment.kind === "image"
+            ? '{"error":"model_does_not_support_images"}'
+            : '{"error":"model_does_not_support_videos"}';
         state.attachmentResults.set(cacheKey, result);
         return result;
       }
@@ -1868,7 +1881,12 @@ export class ConversationWindowService {
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
-    const maxBytes = attachment.kind === "image" ? MAX_DISCORD_IMAGE_BYTES : MAX_PDF_BYTES;
+    const maxBytes =
+      attachment.kind === "image"
+        ? MAX_DISCORD_IMAGE_BYTES
+        : attachment.kind === "video"
+          ? MAX_VIDEO_BYTES
+          : MAX_PDF_BYTES;
     if (fresh.size > maxBytes) {
       const result = '{"error":"attachment_too_large"}';
       state.attachmentResults.set(cacheKey, result);
@@ -1893,13 +1911,15 @@ export class ConversationWindowService {
                   image_url: downloaded.dataUrl,
                 },
               ]
-            : [
-                {
-                  type: "input_file" as const,
-                  filename: fresh.filename,
-                  file_data: downloaded.dataUrl,
-                },
-              ];
+            : attachment.kind === "video"
+              ? [{ type: "input_video" as const, video_url: downloaded.dataUrl }]
+              : [
+                  {
+                    type: "input_file" as const,
+                    filename: fresh.filename,
+                    file_data: downloaded.dataUrl,
+                  },
+                ];
     state.attachmentResults.set(cacheKey, result);
     return result;
   }

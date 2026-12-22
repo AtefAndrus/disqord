@@ -7,7 +7,8 @@ import {
   MAX_AUDIO_BYTES,
   MAX_AUDIO_SECONDS,
   MAX_PDF_BYTES,
-  MAX_TOTAL_PDF_BYTES,
+  MAX_TOTAL_FILE_BYTES,
+  MAX_VIDEO_BYTES,
   parseAttachments,
   transcribableAudio,
 } from "../../../src/services/attachmentParser";
@@ -91,6 +92,7 @@ describe("parseAttachments", () => {
       parts: [{ type: "image_url", image_url: { url: "https://cdn.discord.test/photo.png" } }],
       hasImage: true,
       hasPdf: false,
+      hasVideo: false,
       audio: [],
       rejected: [],
     });
@@ -129,6 +131,7 @@ describe("parseAttachments", () => {
       ],
       hasImage: false,
       hasPdf: true,
+      hasVideo: false,
       audio: [],
       rejected: [],
     });
@@ -176,7 +179,7 @@ describe("parseAttachments", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  test("PDF が複数あり合計が MAX_TOTAL_PDF_BYTES を超える場合は超過分のみ FILE_TOO_LARGE で reject", async () => {
+  test("PDF が複数あり合計が MAX_TOTAL_FILE_BYTES を超える場合は超過分のみ FILE_TOO_LARGE で reject", async () => {
     // 1 個目: MAX_PDF_BYTES ぎりぎり (20MB)、通る
     mockFetch.mockResolvedValueOnce({
       ok: true,
@@ -205,7 +208,7 @@ describe("parseAttachments", () => {
           name: "second.pdf",
           url: "https://cdn.discord.test/second.pdf",
           contentType: "application/pdf",
-          size: MAX_TOTAL_PDF_BYTES - MAX_PDF_BYTES,
+          size: MAX_TOTAL_FILE_BYTES - MAX_PDF_BYTES,
         },
         {
           id: "3",
@@ -370,6 +373,7 @@ describe("parseAttachments", () => {
       parts: [],
       hasImage: false,
       hasPdf: false,
+      hasVideo: false,
       audio: [voice],
       rejected: [],
     });
@@ -415,9 +419,104 @@ describe("parseAttachments", () => {
       parts: [],
       hasImage: false,
       hasPdf: false,
+      hasVideo: false,
       audio: [],
       rejected: [],
     });
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("video attachments", () => {
+  const originalFetch = globalThis.fetch;
+  const video = {
+    id: "1",
+    name: "clip.mp4",
+    url: "https://cdn.discordapp.com/attachments/1/clip.mp4",
+    contentType: "video/mp4",
+    size: 3,
+  };
+  let download: ReturnType<typeof mock>;
+
+  beforeEach(() => {
+    download = mock(
+      async () =>
+        new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "video/mp4" } }),
+    );
+    globalThis.fetch = download as unknown as typeof fetch;
+    spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("a video becomes a base64 data URL", async () => {
+    expect(await parseAttachments([video])).toEqual({
+      parts: [{ type: "video_url", video_url: { url: "data:video/mp4;base64,AQID" } }],
+      hasImage: false,
+      hasPdf: false,
+      hasVideo: true,
+      audio: [],
+      rejected: [],
+    });
+  });
+
+  test("a .mov file is sent under the name OpenRouter lists", async () => {
+    download.mockResolvedValueOnce(
+      new Response(new Uint8Array([1]), { headers: { "content-type": "video/quicktime" } }),
+    );
+    const { parts } = await parseAttachments([{ ...video, contentType: "video/quicktime" }]);
+    expect(parts).toEqual([
+      { type: "video_url", video_url: { url: "data:video/mov;base64,AQ==" } },
+    ]);
+  });
+
+  test.each<[string, Partial<typeof video>, AttachmentRejectReason]>([
+    ["is over the limit", { size: MAX_VIDEO_BYTES + 1 }, "FILE_TOO_LARGE"],
+    [
+      "has a format OpenRouter does not list",
+      { contentType: "video/x-msvideo" },
+      "UNSUPPORTED_MIME",
+    ],
+  ])("a video that %s is refused without a download", async (_name, overrides, reason) => {
+    const attachment = { ...video, ...overrides };
+    expect((await parseAttachments([attachment])).rejected).toEqual([
+      { filename: video.name, reason },
+    ]);
+    const voice = { ...video, contentType: "audio/ogg" };
+    expect(transcribableAudio([voice, attachment], "on")).toEqual([]);
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  test("a video that cannot be downloaded is refused", async () => {
+    download.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const { rejected, hasVideo } = await parseAttachments([video]);
+    expect(rejected).toEqual([{ filename: video.name, reason: "FETCH_FAILED" }]);
+    expect(hasVideo).toBe(false);
+  });
+
+  test("videos and PDFs share the limit of one message", async () => {
+    const pdf = { ...video, name: "a.pdf", contentType: "application/pdf", size: MAX_PDF_BYTES };
+    const full = { ...video, size: MAX_VIDEO_BYTES };
+    const { rejected, parts } = await parseAttachments([pdf, full, { ...video, name: "last.mp4" }]);
+    expect(parts.map(({ type }) => type)).toEqual(["file", "video_url"]);
+    expect(rejected).toEqual([{ filename: "last.mp4", reason: "FILE_TOO_LARGE" }]);
+
+    const voice = { ...video, contentType: "audio/ogg" };
+    expect(transcribableAudio([voice, pdf, full], "on")).toEqual([voice]);
+    expect(transcribableAudio([voice, pdf, full, video], "on")).toEqual([]);
+  });
+
+  test("a video of unknown size is read only up to what the message has left", async () => {
+    const pdf = { ...video, contentType: "application/pdf", size: MAX_PDF_BYTES };
+    const { size: _size, ...unknown } = video;
+    const nearlyFull = { ...video, size: MAX_VIDEO_BYTES - 2 };
+    const { rejected } = await parseAttachments([
+      pdf,
+      nearlyFull,
+      { ...unknown, name: "last.mp4" },
+    ]);
+    expect(rejected).toEqual([{ filename: "last.mp4", reason: "FILE_TOO_LARGE" }]);
   });
 });

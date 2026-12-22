@@ -432,6 +432,83 @@ describe("view_attachment", () => {
     });
   });
 
+  describe("video", () => {
+    async function open(
+      options: {
+        capable?: boolean;
+        budget?: number;
+        contentType?: string;
+        freshSize?: number;
+      } = {},
+    ) {
+      const clip = {
+        id: "clip",
+        filename: "clip.mp4",
+        url: "https://cdn.discordapp.com/attachments/1/clip.mp4",
+        content_type: options.contentType ?? "video/mp4",
+        size: 3,
+      };
+      const original = { ...humanWithAttachments(), attachments: [clip] };
+      const capability = mock(async (_model: string, _kind: string) => options.capable ?? true);
+      const service = new ConversationWindowService(
+        {
+          list: async () => ({ status: "ok", messages: [original] }),
+          fetch: async () => ({
+            status: "found",
+            message: { ...original, attachments: [{ ...clip, size: options.freshSize ?? 3 }] },
+          }),
+        },
+        records(),
+        () => now,
+        capability,
+      );
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "video/mp4" } }),
+      ) as unknown as typeof fetch;
+      const context = await service.build({
+        current: {
+          ...original,
+          id: "101",
+          attachments: [],
+          timestamp: new Date(now + 1_000).toISOString(),
+        },
+        guildId: "guild",
+        userId: "user",
+        botUserId: "bot",
+        botUser: {},
+        channel: {},
+        historyEnabled: true,
+        authorize: async () => true,
+      });
+      if (!context) throw new Error("missing context");
+      const result = await context.toolContext.viewAttachment(
+        "m1",
+        1,
+        "model",
+        new AbortController().signal,
+        options.budget,
+      );
+      return { result, capability };
+    }
+
+    test("comes back as an input_video part once the model is known to take video", async () => {
+      const { result, capability } = await open();
+      expect(result).toEqual([{ type: "input_video", video_url: "data:video/mp4;base64,AQ==" }]);
+      expect(capability.mock.calls).toEqual([["model", "video"]]);
+    });
+
+    test.each<[string, Parameters<typeof open>[0], string]>([
+      ["the model takes no video", { capable: false }, "model_does_not_support_videos"],
+      ["its estimate would not fit", { budget: 40_000 }, "result_budget_exhausted"],
+      ["it is too large", { freshSize: 20 * 1024 * 1024 + 1 }, "attachment_too_large"],
+      ["its format is not listed", { contentType: "video/x-msvideo" }, "attachment_unavailable"],
+    ])("is not downloaded when %s", async (_name, options, error) => {
+      const { result } = await open(options);
+      expect(result).toBe(`{"error":"${error}"}`);
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   test("rejects oversized metadata before fetching the CDN body", async () => {
     const original = humanWithAttachments();
     const firstAttachment = original.attachments?.[0];

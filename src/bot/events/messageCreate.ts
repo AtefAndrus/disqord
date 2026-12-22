@@ -7,6 +7,7 @@ import type { IApiKeyService } from "../../services/apiKeyService";
 import {
   audioAvailability,
   describeRejectedAttachments,
+  describeUnsupportedInput,
   type IAttachmentInput,
   parseAttachments,
   parseExpressionImages,
@@ -412,7 +413,7 @@ export function createMessageCreateHandler(
         }
       | undefined
     > => {
-      // 添付ファイルをパース（画像はそのまま、PDF は data URL 化）
+      // 添付ファイルをパース（画像はそのまま、PDF と動画は data URL 化）
       const attachmentResult = await parseAttachments(message.attachments, audioUse);
 
       if (attachmentResult.rejected.length > 0) {
@@ -449,19 +450,24 @@ export function createMessageCreateHandler(
       const modelName = (await modelService.getModelName(model)) ?? model;
       const color = getColorForModel(model);
 
-      // 画像添付がある場合、モデルが画像入力に対応するかを事前判定
+      // 画像か動画の添付がある場合、モデルがその入力に対応するかを事前判定
       // null（メタ取得不可 / architecture 欠落）は判定不能のため透過し OpenRouter 側に委ねる
+      if (
+        attachmentResult.hasVideo &&
+        (await modelService.isMultimodalCapable(model, "video")) === false
+      ) {
+        await refuse(buildErrorContainer(describeUnsupportedInput(model, "動画"), "モデル非対応"));
+        return;
+      }
       const hasExpressionImages =
         isMention && expressions.attachments.some(({ kind }) => kind === "image");
       const parts = [...attachmentResult.parts];
       if (attachmentResult.hasImage || hasExpressionImages) {
         const capable = await modelService.isMultimodalCapable(model, "image");
         if (attachmentResult.hasImage && capable === false) {
-          const errorContainer = buildErrorContainer(
-            `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
-            "モデル非対応",
+          await refuse(
+            buildErrorContainer(describeUnsupportedInput(model, "画像"), "モデル非対応"),
           );
-          await refuse(errorContainer);
           return;
         }
         if (capable === true && hasExpressionImages) {

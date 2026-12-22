@@ -86,7 +86,7 @@ export interface RawDiscordReaction {
 }
 
 export type NormalizedMessageKind = "user" | "assistant";
-export type NormalizedAttachmentKind = "image" | "pdf" | "audio" | "other";
+export type NormalizedAttachmentKind = "image" | "pdf" | "audio" | "video" | "other";
 
 export interface NormalizedAttachment {
   index: number;
@@ -266,6 +266,7 @@ function attachmentKind(contentType: string | null | undefined): NormalizedAttac
   if (contentType?.startsWith("image/")) return "image";
   if (contentType === "application/pdf") return "pdf";
   if (contentType?.startsWith("audio/")) return "audio";
+  if (contentType?.startsWith("video/")) return "video";
   return "other";
 }
 
@@ -652,7 +653,7 @@ function formatAttachment(attachment: NormalizedAttachment, ref: string): string
   if (attachment.expression) return formatExpression(attachment, ref);
   const kind = attachment.voiceMessage
     ? "音声メッセージ"
-    : { image: "画像", pdf: "PDF", audio: "音声", other: "その他" }[attachment.kind];
+    : { image: "画像", pdf: "PDF", audio: "音声", video: "動画", other: "その他" }[attachment.kind];
   const duration =
     attachment.kind === "audio" && attachment.durationSeconds !== undefined
       ? ` ${Math.ceil(attachment.durationSeconds)} 秒`

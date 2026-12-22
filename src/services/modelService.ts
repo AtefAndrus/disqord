@@ -21,7 +21,7 @@ export interface ModelDetails {
   maxCompletionTokens?: number | null;
 }
 
-export type Modality = "image" | "file";
+export type Modality = "image" | "file" | "video";
 
 export interface IModelService {
   getAutocompleteModels(freeOnly: boolean): readonly OpenRouterModel[];

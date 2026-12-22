@@ -16,7 +16,7 @@ OpenRouter には、サーバーのモデルとは別に音声を文字にする
 
 音声と動画は別の PR で実装し、同じ folder で進める。
 音声は、サーバーのモデルによらず使え、自動応答チャンネルで音声メッセージにエラーを返す動作を直せるので、先に実装する。
-動画は、動画に対応したモデルを選んだサーバーでしか使えず、過去の動画を開くにはトークン数の見積もり方も要る。
+動画は、動画に対応したモデルを選んだサーバーでしか使えないので、後に実装する。
 
 ## 依存 / 関連 change
 
@@ -86,6 +86,12 @@ OpenRouter には、サーバーのモデルとは別に音声を文字にする
 | 動画の渡し方 | サーバーのモデルの `input_modalities` に `video` があるときだけ、`input_video` の `video_url` に base64 の data URL を入れて渡す。無いときは、画像と同じく「モデル非対応」を返す | Discord の添付の URL を渡しても、Google の AI Studio は YouTube の URL しか受け付けず、Vertex は URL を受け付けない（Video Inputs の guide の Provider-Specific Video URL Support） |
 | 動画の `processing` | 送らない | `processing` は Google の Gemini だけが使い、送らなければ Gemini の既定が使われる。`agentic` は動画を見て回った手順を暗号化した推論の item で返し、続きの turn で送り返さないと動画の文脈が失われる。bot が推論の item を送り返すのは 1 つの返答の中だけである |
 | 動画の大きさの上限 | 1 ファイル 20 MB とし、PDF と合わせて 1 発言 40 MB とする。超えたらダウンロードせずに断る | base64 にすると約 4/3 倍になり、bot のメモリとリクエストを占める点が PDF と同じである。20 MB は base64 で約 27 MB になり、client tool の結果の上限（`MAX_TOOL_RESULT_PART_BYTES`、32 MiB）に収まる。OpenRouter が受け付けるリクエストの大きさの上限は確認していない |
+| 動画の設定 | 足さない。動画に対応したモデルを選んだサーバーで使える | 画像と PDF と同じく、会話のモデルの入力として返答の費用に含まれ、別の事業者や別の料金は生じない |
+| 対応を判定できないモデル | 今の発言の動画はそのまま渡し、`view_attachment` では開かない | 画像と同じ扱いである。モデルの情報を取得できないときに、動画に対応するモデルでも断ってしまうことを避け、断るかは OpenRouter に任せる |
+| MOV の形式名 | `video/quicktime` の添付を `video/mov` として送る | IANA に登録された MOV の MIME は `video/quicktime` だが、Video Inputs の guide が挙げる名前は `video/mov` である |
+| 「解説する」の動画 | 対象の発言に動画があり、モデルが動画に対応しなければ、本文があっても「モデル非対応」を返す | 画像と同じ扱いである。動画を読まずに本文だけを解説すると、動画も見たうえでの解説に見える |
+| 動画のトークン数の見積もり | 1 本 40,000 token の固定値にする | 動画の長さは Discord から分からないことがあり、大きさからもトークン数は決まらない。60 秒の 1280x720 の実測の最大（36,242 token）が収まる値である。見積もりを超える動画は、文脈の長さの超過からの回復（ツールの結果を落として答え直す）に任せる |
+| ツールの結果の動画を受け付けないモデル | 事前に除かず、返答をエラーで終える | 画像を返せないモデルと同じ扱いである。`input_modalities` では、動画をツールの結果として受け付けるかは分からない。モデルの一覧をコードに持つと、モデルの更新のたびに直すことになる |
 
 ## Design
 
@@ -206,6 +212,18 @@ openapi.json の `InputVideo` と Video Inputs の guide による。
 - 形式は `video/mp4`、`video/mpeg`、`video/mov`、`video/webm` である。
 - 動画に対応するモデルは `architecture.input_modalities` に `video` を持つ。
 
+動画のトークン数は、モデル、長さ、解像度で大きく変わる。
+次の表は、短い依頼文と動画 1 本を送ったときの入力トークン数である（2026-12-22 実測）。
+
+| モデル | 60 秒、1280x720 | 10 秒、1280x720、音声あり |
+| ------ | --------------- | ------------------------- |
+| `qwen/qwen3.8-flash` | 36,242 | 6,092 |
+| `meta/muse-ember-1.1` | 15,622 | 2,750 |
+| `xiaomi/mimo-v2.6-flash` | 14,214 | 14,280 |
+| `moonshotai/kimi-k3.1-pro` | 9,752 | 9,752 |
+| `z-ai/glm-5.3-flash` | 8,485 | 8,065 |
+| `google/gemini-3.8-flash` | 3,971 | 921 |
+
 変更対象のファイルは次のとおりである。
 
 - `src/types/index.ts` — 動画の content part の型。`ResponsesInputContentPart` にも足す
@@ -216,13 +234,33 @@ openapi.json の `InputVideo` と Video Inputs の guide による。
 - `src/bot/events/messageCreate.ts`、`src/bot/events/explainCommand.ts` — モデルが動画に対応するかの確認
 - `src/services/chatService.ts` — 本文が無いときの既定の依頼文（`pickDefaultPrompt`）
 - `src/services/conversationWindow.ts`、`src/llm/tools/viewAttachment.ts` — 過去の動画を開くと `input_video` を返す
-- `src/llm/tools/toolHandler.ts` — `ToolDispatcher` は、client tool が返した部分が `input_text`、`input_image`、`input_file` でなければエラーにするので、`input_video` を通す
+- `src/llm/tools/toolHandler.ts` — `ToolDispatcher` は、client tool が返した部分が知っている種類でなければエラーにするので、`input_video` を通す
+- `src/llm/contextBudget.ts` — 動画 1 本の見積もり
+- `src/services/replyGateService.ts` — 種類 `video` の表記を `ファイル` のままにし、返答判定の入力を変えない
+- `src/utils/botSelfDescription.ts` — 添付のうち何を読めるかを、モデルに渡す自己紹介に足す
+- `scripts/e2e/` — `video` のシナリオと、動画の fixture `digits.mp4`
+
+### 過去の動画を開く処理
+
+`view_attachment` は、動画をダウンロードする前に次を確認する。
+
+- 受け付ける形式か。違えば、開ける添付の枠（1 つの返答で 2 つ）を使わずに `attachment_unavailable` を返す。
+- 見積もりの 40,000 token が予算に収まるか。収まらなければ `result_budget_exhausted` を返す。予算はコンテキスト長から決まり、コンテキスト長が 65,536 token のモデルや、コンテキスト長が分からないモデルでは収まらないので、過去の動画を開けない。
+- モデルが動画に対応するか。対応しないか、判定できなければ `model_does_not_support_videos` を返す。
+- Discord から読み直した添付の大きさが上限に収まるか。超えていれば `attachment_too_large` を返す。
+
+開いた動画は、`function_call_output` の中の `input_video` としてモデルに返す。
+2026-12-22 の実測では、上の表の 6 モデルのうち `meta/muse-ember-1.1` だけが、これを HTTP 400（`did not match any supported type`）で断った。
+このモデルは、利用者の発言の中の `input_video` は受け付ける。
+断られた turn を、動画を除いて送り直すことはせず、返答は「リクエストに問題があります。入力内容を確認してください。」のエラーで終わる。
+ツールの結果は次の返答に持ち越さないので、次の発言への返答には影響しない。
+利用者は、動画を付け直して尋ねれば、このモデルでも答えを得られる。
 
 ### e2e
 
 - `audio`（名前を指定したときだけ）: tester bot が録音を添付し、本文で bot をメンションして内容を尋ねる。
 - `voice-history`（名前を指定したときだけ、会話履歴が必要）: tester bot が `audio` とは別の録音を音声メッセージとして送り、続けてメンションで内容を尋ね、`view_attachment` が呼ばれることも確認する。Discord の文書は、メッセージの作成で `IS_VOICE_MESSAGE` を指定できるとしている（Message Resource の Create Message）。bot のアカウントで音声メッセージを送れるかは試していない。
-- `video`（名前を指定したときだけ、動画に対応したモデルが必要）: 合言葉を映した短い動画を添付して尋ねる。
+- `video`（名前を指定したときだけ、動画に対応したモデルが必要）: 6 桁の数字を映した 5 秒の動画を、メンションのある発言に添付して尋ねる。数字は依頼の本文に書かない。過去の動画を `view_attachment` で開く経路は通らず、単体テストで確認する。
 
 録音は、どちらも音声合成で作った日本語である。
 `audio` の録音（12.66 秒）は、3500 円の品物を 2 割引きで買い、消費税 10% がかかるといくらかと、12 月 24 日に営業しているかを尋ねる。
@@ -254,10 +292,11 @@ e2e の tester bot の発言に bot が答えるのは、本文で bot をメン
 
 動画の PR:
 
-- [ ] 過去の動画を開くときの、トークン数の見積もり方を決める（Open Questions / Risks）
-- [ ] 動画の入力と、`view_attachment` で過去の動画を開くことを実装する
-- [ ] `video` のシナリオと fixture を足し、`AGENTS.md` の End-to-end 節に実行の条件を書く
+- [x] 過去の動画を開くときの、トークン数の見積もり方を決める（Decisions の「動画のトークン数の見積もり」）
+- [x] 動画の入力と、`view_attachment` で過去の動画を開くことを実装する
+- [x] `video` のシナリオと fixture を足し、`AGENTS.md` の End-to-end 節に実行の条件を書く
 - [ ] PR の前に、`bun run e2e chat image pdf video view-attachment view-image` を実行する
+- [ ] PR の前に、`view_attachment` の説明を変えた影響を `bun scripts/tool-choice-eval.ts` で測る（有料。手順と合格の条件は [evals.md](../../evals.md) にある）
 
 リリース:
 
@@ -265,13 +304,14 @@ e2e の tester bot の発言に bot が答えるのは、本文で bot をメン
 
 ## Open Questions / Risks
 
-- **記録に残らない費用**: 文字起こしの費用は返答の `usage_logs` の行に書くので、行が作られなければ残らない。該当するのは、返答判定が答えないと決めたとき、判定の後に PDF の取得の失敗や画像に対応しないモデルが分かって断ったとき、2 本目以降の音声の文字起こしに失敗して断ったとき、モデルへのリクエストを作る前に返答や解説が終わったときである。
+- **記録に残らない費用**: 文字起こしの費用は返答の `usage_logs` の行に書くので、行が作られなければ残らない。該当するのは、返答判定が答えないと決めたとき、判定の後に PDF や動画の取得の失敗か、画像や動画に対応しないモデルが分かって断ったとき、2 本目以降の音声の文字起こしに失敗して断ったとき、モデルへのリクエストを作る前に返答や解説が終わったときである。
 - **二重の課金**: 同じ発言のイベントが 2 度届いても、普段は返答の記録が 2 度目を止める。1 度目が文字起こしの失敗で記録を消した後に 2 度目が届いたときと、記録の書き込みに失敗したときは止められず、同じ音声に 2 度課金されうる。
 - **文字起こしの間の表示**: 文字起こしが終わるまで「生成中...」は出ない。長い録音や複数の音声では、返答が始まるまで待たせる。上限は音声 1 つごとに掛かるので、1 つの発言の合計の長さには上限が無い。
 - **Ogg 以外の形式**: 採用したモデルが MP3、WAV、FLAC、M4A、WebM、AAC を受け付けるかは確認していない。
 - **CDN の応答の MIME**: ダウンロードでは、添付の `content_type` と CDN の応答の `Content-Type` が、どちらも受け付ける音声の形式であることを確認する。CDN が音声ファイルを `application/octet-stream` などで返すと、取得の失敗として断ることになる。そのような応答があるかは確認していない。
 - **話し声でない音声**: 音楽や効果音だけのファイルでは、文字起こしは空か、意味の無い文になる。モデルはその文をもとに答えるので、誤った内容を答えることもある。
-- **動画のトークン数の見積もり**: `view_attachment` は、結果を開く前に `estimateToolResultTokens` で予算に収まるかを確認する。動画のトークン数は長さ、解像度、`fps` で変わり、`src/llm/contextBudget.ts` に動画の分岐は無い。過去の動画を開けるようにする前に、見積もり方を決める。
+- **見積もりを超える動画**: 60 秒より長い動画のトークン数は測っていない。過去の動画が文脈の長さを超えたときは、1 つの返答で 1 回だけ、ツールの結果を落として答え直す。今の発言の動画が超えたときは、落とせるツールの結果が無いので、文脈の長さを超えたことを示すエラーになる。
+- **MP4 以外の動画**: 実測に使った形式は MP4 だけで、MPEG、MOV、WebM をモデルが読めるかは確認していない。Discord が MOV の添付に `video/quicktime` を付けるかも確認していない。
 - **動画の音声だけを文字起こしすること**: 動画に対応しないモデルでも、動画の音声を文字起こしすれば一部は答えられる。文字起こしのモデルが MP4 などの動画の形式を受け付けるかは確認していない。bot の実行環境は distroless なので、ffmpeg で音声を取り出すことはできない。
 
 ## 参照

@@ -170,6 +170,7 @@ function isResponsesInputContentPart(value: unknown): value is ResponsesInputCon
   if (part.type === "input_image") {
     return part.detail === "auto" && typeof part.image_url === "string";
   }
+  if (part.type === "input_video") return typeof part.video_url === "string";
   return (
     part.type === "input_file" &&
     typeof part.filename === "string" &&

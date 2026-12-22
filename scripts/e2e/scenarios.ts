@@ -21,7 +21,15 @@ import {
   verifyCron,
   verifyCronSearch,
 } from "./cron";
-import { buildDigitsPng, buildPdfData, DINNER_OGG, PDF_DATA, SPEECH_OGG } from "./fixtures";
+import {
+  buildDigitsPng,
+  buildPdfData,
+  DIGITS_MP4,
+  DINNER_OGG,
+  PDF_DATA,
+  SPEECH_OGG,
+  VIDEO_NUMBER,
+} from "./fixtures";
 import type { InputExpectation } from "./input";
 import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
 
@@ -1609,6 +1617,19 @@ export const SCENARIOS: Scenario[] = [
         : [
             `the reply does not contain the number ${VIEW_IMAGE_TOKEN} drawn in the image (rerun on a model known to read tool-returned images before treating this as a regression)`,
           ]),
+      ...hasUsageFooter(reply),
+    ],
+  },
+  {
+    // Named-only: a model without video input refuses the attachment.
+    name: "video",
+    manual: true,
+    prompt: "[e2e] この動画に映っている 6 桁の数字を「数字: 」に続けて1行で答えて。",
+    files: [{ name: "clip.mp4", type: "video/mp4", data: DIGITS_MP4 }],
+    check: (reply) => [
+      ...(reply.body.includes(VIDEO_NUMBER)
+        ? []
+        : [`the reply does not contain the number ${VIDEO_NUMBER} shown in the video`]),
       ...hasUsageFooter(reply),
     ],
   },
