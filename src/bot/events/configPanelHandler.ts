@@ -663,7 +663,7 @@ async function handleConfigPanelInteraction(
       await interaction.followUp(
         toNoticePayload(
           buildSuccessNoticeContainer(
-            `Web検索を **有効** にしました（エンジン: ${webSearchEngine}）。\n\n${describeSearchBilling(webSearchEngine)}1回あたりの料金はエンジンごとに異なります: <https://openrouter.ai/docs/guides/features/server-tools/web-search>`,
+            `Web検索を **有効** にしました（エンジン: ${webSearchEngine}）。貼られた URL や検索で見つけたページも読みます。読む URL は OpenRouter を通して取得サービスの Exa に送られるので、署名やトークンを含む URL を貼らないでください。\n\n${describeSearchBilling(webSearchEngine)}1回あたりの料金はエンジンごとに異なります: <https://openrouter.ai/docs/guides/features/server-tools/web-search>`,
             "Web検索設定",
           ),
           true,

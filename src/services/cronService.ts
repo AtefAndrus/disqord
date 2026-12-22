@@ -8,8 +8,9 @@ import {
   isChannelAllowed,
 } from "../db/repositories/cronRepository";
 import { AppError, CronRunError, MessageChannelError } from "../errors";
+import { countFetchedPages } from "../llm/tools/webFetch";
 import { formatSearchResultLinks } from "../llm/tools/webSearch";
-import type { ChatCompletionResponse, GuildSettings, WebSearchTrace } from "../types";
+import type { ChatCompletionResponse, GuildSettings, WebFetchCall, WebSearchTrace } from "../types";
 import { EmbedColors } from "../types/embed";
 import {
   badgeText,
@@ -60,6 +61,7 @@ export interface ICronChat {
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
+    webFetches?: WebFetchCall[];
     webSearchSkipped?: true;
   }>;
   interpretCronSchedule(guildId: string, input: string, signal?: AbortSignal): Promise<string>;
@@ -760,6 +762,7 @@ export class CronService implements ICronService {
         showDetails: settings.showLlmDetails,
         model,
         usage: response.usage,
+        fetchCount: countFetchedPages(response.webFetches),
       };
       for (const [index, container] of buildScheduledPages(job.name, text, model, metadata, {
         ...(response.webSearchSkipped && {

@@ -402,6 +402,8 @@ describe("createMessageCreateHandler", () => {
       isFreeModel: mock(() => Promise.resolve(true)),
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
       getAutocompleteModels: mock(() => []),
+      getCachedModelDetails: mock(() => null),
+      refreshStaleCache: mock(() => {}),
       getFreshModelDetails: mock(async () => null),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
@@ -2881,6 +2883,10 @@ describe("createMessageCreateHandler", () => {
           calls: [{ query: "Bun v1.4.0", sources: ["https://bun.com/blog/bun-v1.4"] }],
           results: [{ url: "https://bun.com/blog/bun-v1.4", title: "Bun 1.4" }],
         },
+        webFetches: [
+          { host: "bun.com", status: "completed", httpStatus: 200 },
+          { host: "x.com", status: "incomplete" },
+        ],
       }),
     );
     const handler = createMessageCreateHandler(
@@ -2899,6 +2905,7 @@ describe("createMessageCreateHandler", () => {
       "2026年8月20日です。\n\n-# 検索結果\n- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)",
     );
     expect(text).toContain("Searches: 1 (perplexity)");
+    expect(text).toContain("Fetches: 1");
     const logged = infoSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     expect(logged).toContain("Web search");
     expect(logged).toContain("Bun v1.4.0");
