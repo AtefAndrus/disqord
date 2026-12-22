@@ -1,6 +1,7 @@
 import { type Client, Events } from "discord.js";
 import packageJson from "../package.json";
 import { createAdminHandlers } from "./http/adminEndpoints";
+import type { IReplyReportService } from "./services/replyReportService";
 import type { LogFileWriter } from "./utils/logFile";
 import { logger } from "./utils/logger";
 
@@ -55,16 +56,26 @@ export interface HttpServerOptions {
   port: number;
   adminApiSecret?: string;
   logFileWriter?: LogFileWriter;
+  replyReports?: IReplyReportService;
 }
 
 export function startHttpServer(options: HttpServerOptions): ReturnType<typeof Bun.serve> {
   const { client, port, adminApiSecret, logFileWriter, isGatewayConnected } = options;
   const startTime = Date.now();
 
-  const adminHandlers = createAdminHandlers({ adminApiSecret, logFileWriter });
+  const adminHandlers = createAdminHandlers({
+    adminApiSecret,
+    logFileWriter,
+    replyReports: options.replyReports,
+  });
   const routes: Bun.Serve.Routes<unknown, string> = {
     "/admin/metrics": (req) => adminHandlers.handleAdminMetrics(req),
     "/admin/logs": (req) => adminHandlers.handleAdminLogs(req),
+    "/admin/reports": (req) => adminHandlers.handleAdminReports(req),
+    "/admin/reports/conversation": (req, server) => {
+      server.timeout(req, 30);
+      return adminHandlers.handleAdminReportConversation(req);
+    },
   };
   const callback = options.oauthCallback;
   if (callback)

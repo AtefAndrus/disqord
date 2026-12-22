@@ -122,4 +122,45 @@ describe("reply record cleanup handlers", () => {
       logged.mockRestore();
     }
   });
+
+  test("passes only the deleted message IDs to the reports, single and bulk", async () => {
+    const reports = { deleteByPages: mock((_ids: readonly string[]) => 1) };
+    const handlers = createReplyRecordCleanupHandlers(service(), undefined, undefined, reports);
+
+    await handlers.rawPacket({ t: "MESSAGE_DELETE", d: { id: "one", channel_id: "channel" } }, 0);
+    await handlers.rawPacket({ t: "MESSAGE_DELETE_BULK", d: { ids: ["two", "three"] } }, 0);
+    await handlers.rawPacket({ t: "MESSAGE_UPDATE", d: { id: "edited" } }, 0);
+    await handlers.rawPacket({ t: null, d: null }, 0);
+
+    expect(reports.deleteByPages.mock.calls).toEqual([[["one"]], [["two", "three"]]]);
+  });
+
+  test("deletes the records of a thread from the packet, which names uncached threads too", async () => {
+    const deleter = service();
+    const handlers = createReplyRecordCleanupHandlers(deleter);
+    await handlers.rawPacket({ t: "THREAD_DELETE", d: { id: "archived", guild_id: "guild" } }, 0);
+    expect(deleter.deleteByChannel.mock.calls).toEqual([["archived"]]);
+  });
+
+  test("a new session deletes the records of its shard's guilds missing from READY", async () => {
+    const deleter = service();
+    const cached: Record<number, string[]> = {
+      0: ["kept", "left", "also-left"],
+      1: ["other-shard"],
+    };
+    const handlers = createReplyRecordCleanupHandlers(
+      deleter,
+      undefined,
+      undefined,
+      undefined,
+      (shardId) => cached[shardId] ?? [],
+    );
+    const guilds = [
+      { id: "kept", unavailable: true },
+      { id: "joined-meanwhile", unavailable: true },
+    ];
+    await handlers.rawPacket({ t: "READY", d: { guilds } }, 0);
+    expect(deleter.deleteByGuild.mock.calls).toEqual([["left"], ["also-left"]]);
+    expect(deleter.deleteGuildsNotIn).not.toHaveBeenCalled();
+  });
 });

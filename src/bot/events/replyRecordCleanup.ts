@@ -10,16 +10,25 @@ export interface ReplyRecordCleanupHandlers {
   guildDelete(guild: { id: string }): Promise<void>;
   channelDelete(channel: { id: string }): Promise<void>;
   threadDelete(thread: { id: string }): Promise<void>;
+  /** Handles the deletions discord.js does not report, or reports only for what is in its cache. */
+  rawPacket(packet: { t?: string | null; d?: unknown }, shardId: number): Promise<void>;
   /** Run once the client is ready, with every guild it is in, to catch guilds left while stopped. */
   reconcileGuilds(guildIds: Iterable<string>): Promise<void>;
 }
 
 /**
  * Reply records are kept without a time limit and removed only when their
- * range can no longer be read. Deletions discord.js does not report are left
- * behind: a thread outside the cache, a thread under a deleted parent, and
- * anything deleted while the bot was stopped other than a whole guild. Those
- * channels are never read again, so the rows only take space.
+ * range can no longer be read. Some deletions leave them behind: a thread
+ * under a deleted parent, and anything deleted while the bot was disconnected
+ * other than a whole guild. Those channels are never read again, so the rows
+ * only take space.
+ *
+ * Reports of a reply go with its record. Message and thread deletions are
+ * taken from the raw packets because discord.js emits `messageDelete` and
+ * `threadDelete` only for what is in its cache, which lacks older messages and
+ * threads archived before the bot started. A new session sends no GUILD_DELETE
+ * for a guild left while disconnected, and discord.js keeps that guild cached,
+ * so the guild list in READY is compared with the cache.
  */
 export function createReplyRecordCleanupHandlers(
   service: ReplyRecordDeleter,
@@ -32,6 +41,8 @@ export function createReplyRecordCleanupHandlers(
     removeGuild(guildId: string): void;
     removeGuildsNotIn(guildIds: readonly string[]): void;
   },
+  reports?: { deleteByPages(pageMsgIds: readonly string[]): number },
+  cachedGuildIds: (shardId: number) => Iterable<string> = () => [],
 ): ReplyRecordCleanupHandlers {
   const log = (scope: string, id: string, removed: number): void => {
     if (removed > 0)
@@ -66,7 +77,7 @@ export function createReplyRecordCleanupHandlers(
     if (cronResult.status === "rejected") throw cronResult.reason;
     if (apiKeyResult.status === "rejected") throw apiKeyResult.reason;
   };
-  return {
+  const handlers: ReplyRecordCleanupHandlers = {
     guildDelete: async (guild) => {
       await clean(
         "guild",
@@ -92,6 +103,20 @@ export function createReplyRecordCleanupHandlers(
         () => cron?.deleteByChannel(thread.id),
       );
     },
+    rawPacket: async (packet, shardId) => {
+      if (packet.t === "THREAD_DELETE")
+        return handlers.threadDelete({ id: (packet.d as { id: string }).id });
+      if (packet.t === "READY") {
+        const { guilds } = packet.d as { guilds: { id: string }[] };
+        const joined = new Set(guilds.map(({ id }) => id));
+        const left = [...cachedGuildIds(shardId)].filter((id) => !joined.has(id));
+        await Promise.all(left.map((id) => handlers.guildDelete({ id })));
+        return;
+      }
+      if (packet.t !== "MESSAGE_DELETE" && packet.t !== "MESSAGE_DELETE_BULK") return;
+      const { id, ids } = packet.d as { id?: string; ids?: string[] };
+      reports?.deleteByPages(ids ?? (id ? [id] : []));
+    },
     reconcileGuilds: async (guildIds) => {
       const ids = [...guildIds];
       await clean(
@@ -103,4 +128,5 @@ export function createReplyRecordCleanupHandlers(
       );
     },
   };
+  return handlers;
 }

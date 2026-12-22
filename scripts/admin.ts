@@ -8,13 +8,17 @@
  *   bun scripts/admin.ts logs [--level warn] [--lines 200] [--since <ISO 8601>]
  *   bun scripts/admin.ts message <discord message link> [--around 10]
  *   bun scripts/admin.ts channel <channel id> --since <ISO 8601>
+ *   bun scripts/admin.ts reports [--since <ISO 8601>]
+ *   bun scripts/admin.ts report <report id>
  *
  * Reads ADMIN_API_BASE_URL and ADMIN_API_SECRET from the environment (Bun
  * loads `.env`). `message` and `channel` read the channel with the first of
  * DISCORD_TOKEN and E2E_TESTER_BOT_TOKEN that Discord lets in, because the bot
  * that answered is usually the production bot, whose token is not on a
- * development machine.
+ * development machine. `report` takes the messages from the admin API instead,
+ * because the deployed bot is the one that is in every server with a report.
  */
+import type { ReplyReport } from "../src/db/repositories/replyReport";
 import { canonicalizeQuery } from "../src/http/adminAuth";
 import { hmacSha256Hex } from "../src/http/hmac";
 
@@ -155,6 +159,11 @@ export function linesBetween(log: string, from: Date, to: Date): string[] {
     const time = Date.parse(stamp);
     return time >= from.getTime() && time <= to.getTime();
   });
+}
+
+export function formatReport(report: ReplyReport): string {
+  const link = `https://discord.com/channels/${report.guildId}/${report.channelId}/${report.replyMsgId}`;
+  return `#${report.id} ${new Date(report.reportedAt).toISOString()} ${report.reason} by ${report.reporterId}, model ${report.model ?? "unknown"} ${link}`;
 }
 
 function env(name: string): string {
@@ -321,9 +330,24 @@ async function main(args: string[]): Promise<void> {
     const lines = log.split("\n").filter((line) => line.length > 0);
     console.log(`logs since ${since.toISOString()}: ${lines.length} lines (all channels)`);
     for (const line of lines) console.log(line);
+  } else if (command === "reports") {
+    const since = option(rest, "since");
+    const { reports } = JSON.parse(
+      await fetchAdmin("/admin/reports", new URLSearchParams(since ? { since } : {})),
+    ) as { reports: ReplyReport[] };
+    for (const report of reports) console.log(formatReport(report));
+    if (reports.length === 0) console.error("reports: none");
+  } else if (command === "report" && rest[0]) {
+    const { report, before, reply, after } = JSON.parse(
+      await fetchAdmin("/admin/reports/conversation", new URLSearchParams({ id: rest[0] })),
+    ) as Record<"before" | "reply" | "after", DiscordMessage[]> & { report: ReplyReport };
+    console.log(`${formatReport(report)}\n`);
+    for (const message of before) console.log(`${formatMessage(message, "")}\n`);
+    for (const message of reply) console.log(`${formatMessage(message, message.id)}\n`);
+    for (const message of after) console.log(`${formatMessage(message, "")}\n`);
   } else {
     console.error(
-      "usage: bun scripts/admin.ts metrics | logs [--level L] [--lines N] [--since ISO] | message <link> [--around N] | channel <id> --since ISO",
+      "usage: bun scripts/admin.ts metrics | logs [--level L] [--lines N] [--since ISO] | message <link> [--around N] | channel <id> --since ISO | reports [--since ISO] | report <id>",
     );
     process.exit(2);
   }
