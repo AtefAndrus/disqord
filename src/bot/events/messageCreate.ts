@@ -839,13 +839,6 @@ export function createMessageCreateHandler(
           searches: result.webSearch.calls,
         });
       }
-      if (result.webFetches) {
-        logger.info("Web fetch", {
-          guildId: message.guild.id,
-          messageId: message.id,
-          fetches: result.webFetches,
-        });
-      }
       const resultLinks = result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined;
       // 表示には updater が保持する全表示テキスト（commit 済み過去ターンの preamble + 最終ターンの
       // content）を使う。result.text は最終ターンの content のみのため、tool_calls を挟んだ場合に

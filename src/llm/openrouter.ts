@@ -34,6 +34,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
   WebFetchCall,
   WebSearchCall,
@@ -43,8 +44,7 @@ import type {
 import { logger } from "../utils/logger";
 import { paragraphBreakBetween } from "../utils/message";
 import { metrics } from "../utils/metrics";
-import { WEB_FETCH_TOOL_TYPE } from "./contextBudget";
-import { readWebFetchCall } from "./tools/webFetch";
+import { readWebFetchCall, WEB_FETCH_TOOL_TYPE } from "./tools/webFetch";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const OPENROUTER_APP_URL = "https://github.com/AtefAndrus/disqord";
@@ -213,7 +213,6 @@ interface SseStreamState {
   // with a call that skipped part of that lifecycle has to fail here.
   functionCalls: Map<number, FunctionCallProgress>;
   webSearch: WebSearchTrace;
-  webFetches: WebFetchCall[];
   // `output_index` of the item the last text delta belonged to. A server
   // tool run between two `message` items leaves their texts adjacent with no
   // newline, which turns a heading at the start of the second into literal
@@ -321,6 +320,7 @@ export interface ILLMClient {
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     void,
@@ -981,6 +981,7 @@ export class OpenRouterClient
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     void,
@@ -1082,7 +1083,6 @@ export class OpenRouterClient
         finishReasonSeen: undefined,
         functionCalls: new Map(),
         webSearch: { calls: [], results: [] },
-        webFetches: [],
         lastTextOutputIndex: undefined,
       };
 
@@ -1188,7 +1188,6 @@ export class OpenRouterClient
           provider: state.lastProvider,
           finishReason: state.finishReasonSeen,
           ...(webSearch && { webSearch }),
-          ...(state.webFetches.length > 0 && { webFetches: state.webFetches }),
         };
       } finally {
         // Fire-and-forget, not awaited: `cancel()` is still always called —
@@ -1244,6 +1243,7 @@ export class OpenRouterClient
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     boolean,
@@ -1293,7 +1293,6 @@ export class OpenRouterClient
         provider: state.lastProvider,
         finishReason: state.finishReasonSeen,
         ...(webSearch && { webSearch }),
-        ...(state.webFetches.length > 0 && { webFetches: state.webFetches }),
       };
       return true;
     }
@@ -1425,10 +1424,17 @@ export class OpenRouterClient
           if (call) state.webSearch.calls.push(call);
           break;
         }
-        if (item.type === WEB_FETCH_TOOL_TYPE && event.type === "response.output_item.done") {
-          const call = readWebFetchCall(item);
-          if (call) state.webFetches.push(call);
-          break;
+        if (item.type === WEB_FETCH_TOOL_TYPE) {
+          const index = readOutputIndex(event.output_index);
+          const { type } = item;
+          yield {
+            serverTool:
+              event.type === "response.output_item.done"
+                ? { phase: "finished", index, type, item }
+                : { phase: "started", index, type },
+            done: false,
+          };
+          return false;
         }
         if (item.type === "reasoning" && event.type === "response.output_item.done") {
           yield { reasoningItem: readReasoningItem(item), done: false };

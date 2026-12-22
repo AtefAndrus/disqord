@@ -1,10 +1,4 @@
-import type {
-  ChatMessage,
-  ChatMessageContent,
-  ResponsesInputContentPart,
-  ServerTool,
-  Tool,
-} from "../types";
+import type { ChatMessage, ChatMessageContent, ResponsesInputContentPart, Tool } from "../types";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 
 /**
@@ -33,15 +27,6 @@ export const MESSAGE_OVERHEAD_TOKENS = 8;
 export const IMAGE_TOKEN_ESTIMATE = 1_600;
 /** One PDF in the input. A PDF's real cost grows with its pages; this is a fixed stand-in. */
 export const PDF_TOKEN_ESTIMATE = 10_000;
-export const WEB_FETCH_TOOL_TYPE = "openrouter:web_fetch";
-/** The pages one request fetches never take more than this share of the context. */
-export const MAX_FETCH_CONTEXT_SHARE = 0.25;
-/**
- * Real input tokens per token of `max_content_tokens`, which OpenRouter
- * counts as four characters: Japanese pages cut at 6,000 came to about 9,400
- * (measured 2026-12-22).
- */
-export const FETCHED_TOKENS_PER_CONTENT_TOKEN = 1.6;
 /**
  * Room for the `tool_call_id` every tool result is sent with. Provider ids
  * and the loop's synthetic ids (`synthetic-` plus a UUID) stay well under 64
@@ -123,21 +108,4 @@ export function estimateChatMessageTokens(message: ChatMessage): number {
 
 export function estimateToolsTokens(tools: readonly Tool[]): number {
   return tools.length === 0 ? 0 : estimateTextTokens(JSON.stringify(tools));
-}
-
-/**
- * The most the pages fetched inside one request can add to its input. They
- * never reach the history, so no item appended there accounts for them.
- */
-export function estimateFetchedTokens(serverTools: readonly ServerTool[]): number {
-  let tokens = 0;
-  for (const { type, parameters } of serverTools) {
-    if (type !== WEB_FETCH_TOOL_TYPE) continue;
-    const { max_uses, max_content_tokens } = parameters as {
-      max_uses: number;
-      max_content_tokens: number;
-    };
-    tokens += Math.ceil(max_uses * max_content_tokens * FETCHED_TOKENS_PER_CONTENT_TOKEN);
-  }
-  return tokens;
 }

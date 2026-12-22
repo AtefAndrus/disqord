@@ -597,13 +597,6 @@ export async function handleExplainCommand(
       );
       return;
     }
-    if (result.webFetches) {
-      logger.info("Web fetch", {
-        guildId: serverId,
-        messageId: requestId,
-        fetches: result.webFetches,
-      });
-    }
     const answeredModelName =
       result.model && result.model !== model
         ? ((await modelService.getModelName(result.model).catch(() => null)) ?? result.model)

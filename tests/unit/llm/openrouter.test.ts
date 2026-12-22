@@ -29,6 +29,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
 } from "../../../src/types";
 import { metrics } from "../../../src/utils/metrics";
@@ -56,6 +57,7 @@ type StreamYield =
   | StreamChunk
   | StreamToolCallChunk
   | StreamReasoningItemChunk
+  | StreamServerToolChunk
   | StreamHeartbeatChunk
   | StreamFinalResult;
 
@@ -1273,7 +1275,7 @@ describe("OpenRouterClient", () => {
       );
     });
 
-    test("URL の取得は完了した item から 1 回ずつ記録し、壊れた item は読み飛ばす", async () => {
+    test("URL の取得は item が届いた時点で開始と完了を渡し、その後に stream が失敗しても失わない", async () => {
       // Shapes from a capture of the live API (2026-12-22).
       const fetchItem = (
         phase: "added" | "done",
@@ -1303,19 +1305,32 @@ describe("OpenRouterClient", () => {
               error: "URL domain is not allowed by domain filtering rules.",
             }),
           ),
-          sseData(fetchItem("done", { status: 3 })),
-          sseData(textDelta("ok")),
-          sseData(completed()),
-          "data: [DONE]\n\n",
+          "data: {broken\n\n",
         ]),
       );
 
-      const final = (await drain(client.chatStream(REQUEST))).find(isFinalResult);
+      const received: StreamYield[] = [];
+      const consume = async (): Promise<void> => {
+        for await (const chunk of client.chatStream(REQUEST)) received.push(chunk);
+      };
+      await expect(consume()).rejects.toBeInstanceOf(AppError);
 
-      expect(final?.fullText).toBe("ok");
-      expect(final?.webFetches).toEqual([
-        { host: "a.test", status: "completed", httpStatus: 200 },
-        { host: "x.com", status: "incomplete" },
+      const events = received.flatMap((chunk) => ("serverTool" in chunk ? [chunk.serverTool] : []));
+      const type = "openrouter:web_fetch";
+      expect(events).toEqual([
+        { phase: "started", index: 0, type },
+        {
+          phase: "finished",
+          index: 0,
+          type,
+          item: expect.objectContaining({ status: "completed", httpStatus: 200 }),
+        },
+        {
+          phase: "finished",
+          index: 0,
+          type,
+          item: expect.objectContaining({ status: "incomplete" }),
+        },
       ]);
     });
 

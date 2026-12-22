@@ -336,6 +336,19 @@ export interface StreamReasoningItemChunk {
 }
 
 /**
+ * A server tool's output item, yielded as it arrives so that a run that
+ * finished is known even when the stream fails afterwards. `index` is its
+ * `output_index`. The client checks only the item's envelope; `item` is
+ * unvalidated beyond its `type`.
+ */
+export type StreamServerToolChunk = {
+  serverTool:
+    | { phase: "started"; index: number; type: string }
+    | { phase: "finished"; index: number; type: string; item: Record<string, unknown> };
+  done: false;
+};
+
+/**
  * Yielded for an SSE comment line (e.g. OpenRouter's `: OPENROUTER PROCESSING`
  * keep-alive), a non-`data:` field line, or an accepted event that carries
  * no content/tool_call for the caller (lifecycle events, reasoning deltas,
@@ -366,8 +379,6 @@ export interface StreamFinalResult {
   finishReason?: string | null;
   /** Absent when no web search ran in the turn. */
   webSearch?: WebSearchTrace;
-  /** Absent when no page fetch ran in the turn. */
-  webFetches?: WebFetchCall[];
   /** Absent when the turn returned no displayable reasoning text. */
   reasoningText?: ReasoningDisplayText;
 }

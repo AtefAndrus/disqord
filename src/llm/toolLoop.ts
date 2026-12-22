@@ -19,6 +19,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
   Tool,
   ToolChoice,
@@ -32,7 +33,6 @@ import {
   DEFAULT_CONTEXT_BUDGET_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
   estimateChatMessageTokens,
-  estimateFetchedTokens,
   estimateToolsTokens,
   FIXED_RESULT_TOKENS,
 } from "./contextBudget";
@@ -41,6 +41,7 @@ import { MAX_TOOL_CALL_INDEX } from "./openrouter";
 import type { IToolContext, ToolRegistry, ToolRenderPayload } from "./tools/registry";
 import type { INormalizedToolCall } from "./tools/toolHandler";
 import { ToolDispatcher } from "./tools/toolHandler";
+import { countFetchedPages, readWebFetchCall, WEB_FETCH_TOOL_TYPE } from "./tools/webFetch";
 
 /**
  * Streaming updater the loop drives for one assistant turn at a time. See
@@ -96,6 +97,8 @@ export type ToolLoopOutcome = {
   history: ChatMessage[];
   usage?: AggregatedUsage;
   model?: string;
+  /** Page fetches of every turn, a failed one's included. */
+  webFetches?: WebFetchCall[];
 } & (
   | {
       status: "final";
@@ -103,7 +106,6 @@ export type ToolLoopOutcome = {
       finishReason: "stop" | "length" | "content_filter";
       provider?: string;
       webSearch?: WebSearchTrace;
-      webFetches?: WebFetchCall[];
       reasoningText?: ReasoningDisplayText;
       /** Set by the chat service when it answered again without web search after the search failed. */
       webSearchSkipped?: true;
@@ -116,6 +118,7 @@ interface ToolLoopAccounting {
   turnCount: number;
   costReportedTurnCount: number;
   model?: string;
+  webFetches?: WebFetchCall[];
 }
 
 export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
@@ -252,6 +255,7 @@ type StreamYield =
   | StreamChunk
   | StreamToolCallChunk
   | StreamReasoningItemChunk
+  | StreamServerToolChunk
   | StreamHeartbeatChunk
   | StreamFinalResult;
 
@@ -269,6 +273,10 @@ function isHeartbeatChunk(chunk: StreamYield): chunk is StreamHeartbeatChunk {
 
 function isReasoningItemChunk(chunk: StreamYield): chunk is StreamReasoningItemChunk {
   return "reasoningItem" in chunk;
+}
+
+function isServerToolChunk(chunk: StreamYield): chunk is StreamServerToolChunk {
+  return "serverTool" in chunk;
 }
 
 function reasoningItemDisplayText(item: ResponsesReasoningItem): string {
@@ -554,6 +562,7 @@ interface RunTurnParams {
   wallMs: number;
   onContent: (fullContentSoFar: string) => void | Promise<void>;
   onGeneratedOutput: () => void;
+  onServerTool: (event: StreamServerToolChunk["serverTool"]) => void;
 }
 
 /**
@@ -563,8 +572,16 @@ interface RunTurnParams {
  * variant so the caller can classify cancel > timeout > other deterministically.
  */
 async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
-  const { llmClient, request, requestSignal, idleMs, wallMs, onContent, onGeneratedOutput } =
-    params;
+  const {
+    llmClient,
+    request,
+    requestSignal,
+    idleMs,
+    wallMs,
+    onContent,
+    onGeneratedOutput,
+    onServerTool,
+  } = params;
 
   const transportController = new AbortController();
   const combinedSignal = requestSignal
@@ -707,6 +724,11 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
       }
 
       onGeneratedOutput();
+      if (isServerToolChunk(chunk)) {
+        await safeCall(() => onServerTool(chunk.serverTool));
+        continue;
+      }
+
       if (isReasoningItemChunk(chunk)) {
         // Charged like content: each item is under the per-frame limit, but
         // many of them would otherwise grow the turn (and reasoning.md)
@@ -1090,7 +1112,8 @@ async function dispatchCalls(
  * provider rejects that turn, it is resent once with `tool_choice:"auto"`
  * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. If no
  * endpoint can serve a turn whose history holds encrypted reasoning, that
- * turn is resent once without the reasoning items. See
+ * turn is resent once without the reasoning items. Any of these resends leaves
+ * out the page fetch tool once a page was read. See
  * `docs/changes/tool-calling-foundation/design.md` for the full protocol
  * this implements.
  */
@@ -1150,8 +1173,7 @@ async function runTurns(
       : DEFAULT_MAX_OUTPUT_TOKENS;
   const firstRequestTokens =
     history.reduce((total, message) => total + estimateChatMessageTokens(message), 0) +
-    estimateToolsTokens([...clientTools, ...serverTools]) +
-    estimateFetchedTokens(serverTools);
+    estimateToolsTokens([...clientTools, ...serverTools]);
   const budget = new ContextBudget(
     params.contextLength != null && params.contextLength > 0
       ? Math.floor(
@@ -1172,7 +1194,8 @@ async function runTurns(
   // each tool's `parameters` object by reference, and a tool handler (or any
   // other code) mutating that object during turn 1's dispatch must not change
   // what gets resent on turn 2+ — the "毎ターン同一の凍結 tools を再送する"
-  // contract requires the snapshot taken here to never change again. A clone
+  // contract requires the snapshot taken here to never change again, except
+  // for `dropFetchToolOnceUsed()` below. A clone
   // failure (a non-structured-cloneable value somewhere in a tool's
   // parameters, e.g. a function) is reported the same way as a
   // `buildTools()` throw above: no turn has been opened yet, so there is
@@ -1183,7 +1206,13 @@ async function runTurns(
   } catch (error) {
     return { status: "error", error, history };
   }
-  const hasTools = tools.length > 0;
+  // A failed turn's pages are lost, so a resend that still offered the tool
+  // could fetch, and bill, them again.
+  const dropFetchToolOnceUsed = (): void => {
+    if (countFetchedPages(accounting.webFetches) > 0) {
+      tools = tools.filter(({ type }) => type !== WEB_FETCH_TOOL_TYPE);
+    }
+  };
 
   // The type already excludes the loop-owned fields, but an object with extra
   // keys still satisfies it structurally. Spreading alone would not be enough:
@@ -1205,7 +1234,6 @@ async function runTurns(
   // Every turn's server-side searches, in order, for the final result only:
   // a cancelled or failed reply shows no search results.
   let webSearch: WebSearchTrace | undefined;
-  const webFetches: WebFetchCall[] = [];
   const reasoningTurns: ResponsesReasoningItem[][] = [];
   let clientToolsStopped = false;
   // Where the tool results of the previous turn start in `history`, while
@@ -1246,7 +1274,7 @@ async function runTurns(
       model,
       messages: noneRejected ? [...history, ANSWER_NOW_MESSAGE] : [...history],
       ...(plugins && { plugins }),
-      ...(hasTools && { tools, tool_choice: toolChoice }),
+      ...(tools.length > 0 && { tools, tool_choice: toolChoice }),
     };
 
     await invokeUpdater(() => updater.beginTurn(), requestSignal, updaterCallMs);
@@ -1278,6 +1306,11 @@ async function runTurns(
       },
       onGeneratedOutput: () => {
         generatedOutput = true;
+      },
+      onServerTool: (event) => {
+        if (event.phase !== "finished" || event.type !== WEB_FETCH_TOOL_TYPE) return;
+        const call = readWebFetchCall(event.item);
+        if (call) accounting.webFetches = [...(accounting.webFetches ?? []), call];
       },
     });
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
@@ -1367,6 +1400,7 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         recovering = true;
+        dropFetchToolOnceUsed();
         continue;
       }
       // Any other 400 on a `tool_choice:"none"` turn is resent once, whatever
@@ -1385,6 +1419,7 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         noneRejected = true;
+        dropFetchToolOnceUsed();
         continue;
       }
       // OpenRouter routes a request that carries encrypted reasoning only to
@@ -1414,6 +1449,7 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         reasoningDropped = true;
+        dropFetchToolOnceUsed();
         continue;
       }
       return await abortToErrorOrCancelled(
@@ -1436,14 +1472,13 @@ async function runTurns(
         results: [...(webSearch?.results ?? []), ...final.webSearch.results],
       };
     }
-    webFetches.push(...(final.webFetches ?? []));
     if (final.provider !== undefined) lastObservedProvider = final.provider;
     const hasToolFragments = calls.size > 0;
     const finishReason = final.finishReason;
 
     // No tools were offered in this turn's request (frozen combined `tools`
     // is empty, so `tools`/`tool_choice` were omitted entirely — see
-    // `hasTools` above). A model that still emits tool_call fragments or a
+    // `tools.length` above). A model that still emits tool_call fragments or a
     // terminal `finish_reason:"tool_calls"` here is hallucinating a call
     // against an empty registry; letting it through would either dispatch a
     // "not offered" result and start another model request (breaking the
@@ -1509,7 +1544,6 @@ async function runTurns(
               usage: aggregatedUsage,
               provider: lastObservedProvider,
               ...(webSearch && { webSearch }),
-              ...(webFetches.length > 0 && { webFetches }),
               ...(reasoningText !== undefined && { reasoningText }),
             },
           );
@@ -1620,7 +1654,6 @@ async function runTurns(
           usage: aggregatedUsage,
           provider: lastObservedProvider,
           ...(webSearch && { webSearch }),
-          ...(webFetches.length > 0 && { webFetches }),
           ...(reasoningText !== undefined && { reasoningText }),
         },
       );
@@ -1669,7 +1702,6 @@ async function runTurns(
           usage: aggregatedUsage,
           provider: lastObservedProvider,
           ...(webSearch && { webSearch }),
-          ...(webFetches.length > 0 && { webFetches }),
           ...(reasoningText !== undefined && { reasoningText }),
         },
       );
