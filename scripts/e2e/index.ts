@@ -30,7 +30,7 @@ import {
   type ScenarioCost,
   type UsageState,
 } from "./cost";
-import { cleanupLateCronProposals, type ScenarioEnv } from "./cron";
+import { cleanupLateCronProposals, guildOf, type ScenarioEnv } from "./cron";
 import {
   BOT_CONTEXT_PREFIX,
   checkFixtureOpened,
@@ -45,6 +45,7 @@ import { printRecoveryLog, recordEarlierMentions } from "./missedMention";
 import {
   createStopper,
   DeadlineError,
+  stopThenRestore,
   waitForLogOrReply,
   waitForReply,
   waitForStreaming,
@@ -61,6 +62,7 @@ import {
   toReply,
 } from "./scenarios";
 import { messagePayload, sendScenario } from "./send";
+import { applySettings, requiredSettings, settingProblems } from "./settings";
 
 const API = "https://discord.com/api/v10";
 const FAILURE_DIR = ".e2e-failures";
@@ -134,13 +136,21 @@ const env: ScenarioEnv = {
  */
 const interrupt: { cleanup?: () => Promise<unknown>; stopBot?: () => Promise<void> } = {};
 
+/** Puts back the guild's settings that this run switched. */
+let restoreSettings: () => void = () => {};
+
 /** Run after the bot is stopped, whichever way the run ends; see `cleanupLateCronProposals`. */
 function lateCleanup(): void {
+  restoreSettings();
   for (const problem of cleanupLateCronProposals(env)) console.log(`     cleanup: ${problem}`);
 }
 
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, () => {
+let interrupted = false;
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  // Not `once`: without a listener, a second signal would end the process before the cleanup does.
+  process.on(signal, () => {
+    if (interrupted) return;
+    interrupted = true;
     interruption.abort();
     void (async (): Promise<void> => {
       console.log(`${signal}: cleaning up before exit`);
@@ -148,8 +158,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         interrupt.cleanup?.().catch(() => undefined),
         Bun.sleep(INTERRUPT_CLEANUP_TIMEOUT_MS),
       ]);
-      await interrupt.stopBot?.();
-      lateCleanup();
+      await stopThenRestore(interrupt.stopBot, lateCleanup);
       process.exit(130);
     })();
   });
@@ -327,6 +336,7 @@ async function main(): Promise<number> {
   const selected = SCENARIOS.filter((scenario) =>
     names.length > 0 ? names.includes(scenario.name) : !scenario.manual,
   );
+  const required = requiredSettings(selected);
   const aloneScenario = selected.find(
     (scenario) => scenario.stopBotWhileStreaming || scenario.postBeforeStart,
   );
@@ -347,6 +357,11 @@ async function main(): Promise<number> {
     // earlier run would be read as the replies of whichever scenario is running then.
     const problems = await recordEarlierMentions(channelId, request, env, botId);
     if (problems.length > 0) throw new Error(problems.join("\n"));
+    restoreSettings = applySettings(
+      config.databasePath,
+      await guildOf(channelId, request),
+      required,
+    );
   }
 
   const usageBefore = await readKeyUsage(config.openRouterApiKey).catch((error: unknown) => {
@@ -422,15 +437,16 @@ async function main(): Promise<number> {
             return found;
           })();
         interrupt.cleanup = cleanup;
-        if (scenario.before && channelId) {
+        if (channelId) {
           let blockers: string[];
           try {
-            blockers = await scenario.before(
-              channelId,
-              (path, init) => discord(path, deadline, init),
-              env,
-              botId,
-            );
+            const request = (path: string, init?: RequestInit): Promise<Response> =>
+              discord(path, deadline, init);
+            blockers = scenario.settings
+              ? await settingProblems(channelId, request, env, requiredSettings([scenario]))
+              : [];
+            if (blockers.length === 0 && scenario.before)
+              blockers = await scenario.before(channelId, request, env, botId);
           } catch (error) {
             await cleanup();
             throw error;
@@ -579,8 +595,8 @@ async function main(): Promise<number> {
       }
     }
   } finally {
-    await bot?.stop();
-    lateCleanup();
+    // Not `bot?.stop()`: a bot that failed while starting is known only here.
+    await stopThenRestore(interrupt.stopBot, lateCleanup);
   }
   for (const line of formatCostSummary(costs, await usageDelta(usageBefore, costs))) {
     console.log(line);
@@ -613,4 +629,7 @@ async function usageDelta(
   }
 }
 
-process.exit(await main());
+process.exit(
+  // lateCleanup runs inside main only once the bot has started; a failure before that ends here.
+  await main().finally(() => stopThenRestore(interrupt.stopBot, () => restoreSettings())),
+);

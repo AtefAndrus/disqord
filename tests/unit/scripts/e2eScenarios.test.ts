@@ -227,10 +227,7 @@ test("discord-tools cleanup deletes an event even without a trigger", async () =
 });
 
 describe("cron scenario preconditions", () => {
-  function setup(
-    cronEnabled: number,
-    adminRoleId: string | null,
-  ): { dir: string; env: ScenarioEnv } {
+  function setup(adminRoleId: string | null): { dir: string; env: ScenarioEnv } {
     const dir = mkdtempSync(join(tmpdir(), "disqord-e2e-"));
     const databasePath = join(dir, "bot.db");
     const db = new Database(databasePath);
@@ -241,8 +238,8 @@ describe("cron scenario preconditions", () => {
     db.run("PRAGMA synchronous = OFF");
     applyMigrations(db);
     db.query(
-      "INSERT INTO guild_settings (guild_id, default_model, cron_enabled, admin_role_id) VALUES ('guild', 'm', ?, ?)",
-    ).run(cronEnabled, adminRoleId);
+      "INSERT INTO guild_settings (guild_id, default_model, admin_role_id) VALUES ('guild', 'm', ?)",
+    ).run(adminRoleId);
     db.close();
     return { dir, env: { databasePath, testerBotId: "tester" } };
   }
@@ -258,8 +255,8 @@ describe("cron scenario preconditions", () => {
     });
   }
 
-  test("passes with the setting on and a tester holding the admin role", async () => {
-    const { dir, env } = setup(1, "admin");
+  test("passes with a tester holding the admin role", async () => {
+    const { dir, env } = setup("admin");
     try {
       expect(
         await cronPreconditions("channel", discord(["admin"], { guild: 0n, admin: 0n }), env),
@@ -269,24 +266,22 @@ describe("cron scenario preconditions", () => {
     }
   });
 
-  test("reports the setting and a tester without ManageGuild or the admin role", async () => {
-    const { dir, env } = setup(0, null);
+  test("reports a tester without ManageGuild or the admin role", async () => {
+    const { dir, env } = setup(null);
     try {
       const problems = await cronPreconditions(
         "channel",
         discord(["member"], { guild: 0n, member: PermissionFlagsBits.SendMessages }),
         env,
       );
-      expect(problems).toHaveLength(2);
-      expect(problems[0]).toContain("定期実行 is off");
-      expect(problems[1]).toContain("cannot propose");
+      expect(problems).toEqual([expect.stringContaining("cannot propose")]);
     } finally {
       rmSync(dir, { recursive: true });
     }
   });
 
   test("cleanup removes the tester's rows in the channel created since the start, without a trigger", async () => {
-    const { dir, env } = setup(1, null);
+    const { dir, env } = setup(null);
     try {
       const db = new Database(env.databasePath);
       db.run("PRAGMA synchronous = OFF");
@@ -338,7 +333,7 @@ describe("cron scenario preconditions", () => {
   });
 
   test("accepts ManageGuild from a role", async () => {
-    const { dir, env } = setup(1, null);
+    const { dir, env } = setup(null);
     try {
       expect(
         await cronPreconditions(
@@ -810,7 +805,7 @@ describe("math-set と math-recall", () => {
     for (const name of ["math-set", "math-recall"]) {
       const scenario = SCENARIOS.find((item) => item.name === name);
       expect(scenario?.manual).toBe(true);
-      expect(scenario?.before).toBeDefined();
+      expect(scenario?.settings?.history).toBe(true);
     }
   });
 
@@ -897,19 +892,13 @@ test.each([
   },
 );
 
-test("message-search is named-only, checks both settings, waits for the index and cleans up", async () => {
+test("message-search is named-only, needs both settings, waits for the index and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "message-search");
   if (!scenario?.before || !scenario.cleanup) throw new Error("missing message-search scenario");
   expect(scenario.manual).toBe(true);
   expect(scenario.toolName).toBe("search_messages");
+  expect(scenario.settings).toEqual({ history: true, message_search: true });
   expect(scenario.setup?.fillerCount).toBeGreaterThanOrEqual(WINDOW_RAW_MESSAGE_LIMIT);
-  const directory = mkdtempSync(join(tmpdir(), "disqord-search-"));
-  const databasePath = join(directory, "settings.db");
-  const db = new Database(databasePath);
-  db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, message_search_enabled INTEGER)",
-  );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 1, 0, 1, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   let searchStatus = 200;
@@ -924,55 +913,32 @@ test("message-search is named-only, checks both settings, waits for the index an
       return Response.json({ messages: [[{ id: "fixture" }]] }, { status: searchStatus });
     return Response.json({ guild_id: "guild" });
   });
-  const searchEnv = { databasePath, testerBotId: "tester" };
-  try {
-    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([
-      expect.stringContaining("メッセージ検索 is off"),
-    ]);
-    db.run("UPDATE guild_settings SET history_enabled=0, message_search_enabled=1");
-    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([
-      expect.stringContaining("会話履歴 is off"),
-    ]);
-    expect(requests.some((call) => call.method === "POST")).toBe(false);
-    db.run("UPDATE guild_settings SET history_enabled=1");
-    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([]);
-    const secret = fixtureContent.split("合言葉: ")[1] ?? "";
-    expect(secret).not.toBe("");
-    expect(scenario.prompt).not.toContain(secret);
-    expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toEqual([]);
-    expect(scenario.check(toReply([page("reply", [scenario.prompt], USAGE)]))).toContain(
-      "the reply does not contain the secret of the searched message",
-    );
-    expect(await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now())).toEqual(
-      [],
-    );
-    expect(requests.at(-1)).toEqual({
-      path: "/channels/channel/messages/fixture",
-      method: "DELETE",
-    });
-    searchStatus = 403;
-    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([
-      "cannot search messages: HTTP 403",
-    ]);
-    await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now());
-  } finally {
-    db.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
+  expect(await scenario.before("channel", request, env, "bot")).toEqual([]);
+  const secret = fixtureContent.split("合言葉: ")[1] ?? "";
+  expect(secret).not.toBe("");
+  expect(scenario.prompt).not.toContain(secret);
+  expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toEqual([]);
+  expect(scenario.check(toReply([page("reply", [scenario.prompt], USAGE)]))).toContain(
+    "the reply does not contain the secret of the searched message",
+  );
+  expect(await scenario.cleanup(undefined, "channel", request, env, Date.now())).toEqual([]);
+  expect(requests.at(-1)).toEqual({
+    path: "/channels/channel/messages/fixture",
+    method: "DELETE",
+  });
+  searchStatus = 403;
+  expect(await scenario.before("channel", request, env, "bot")).toEqual([
+    "cannot search messages: HTTP 403",
+  ]);
+  await scenario.cleanup(undefined, "channel", request, env, Date.now());
 });
 
-test("discord-info is named-only, checks history, pins its fixture and cleans up", async () => {
+test("discord-info is named-only, needs history, pins its fixture and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-info");
   if (!scenario?.before || !scenario.cleanup) throw new Error("missing discord-info scenario");
   expect(scenario.manual).toBe(true);
   expect(scenario.toolName).toBe("list_pins");
-  const directory = mkdtempSync(join(tmpdir(), "disqord-info-"));
-  const databasePath = join(directory, "settings.db");
-  const db = new Database(databasePath);
-  db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER, message_search_enabled INTEGER, transcription_enabled INTEGER, free_models_only INTEGER)",
-  );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0, 0, 0, 0)");
+  expect(scenario.settings).toEqual({ history: true });
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
@@ -991,70 +957,59 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
       ]);
     return Response.json({ guild_id: "guild", name: "channel-name" });
   });
-  const infoEnv = { databasePath, testerBotId: "tester" };
-  try {
-    expect(await scenario.before("channel", request, infoEnv, "bot")).toEqual([
-      expect.stringContaining("会話履歴 is off"),
-    ]);
-    expect(requests.some((call) => call.method === "POST")).toBe(false);
-    db.run("UPDATE guild_settings SET history_enabled=1");
-    expect(await scenario.before("channel", request, infoEnv, "bot")).toEqual([]);
-    expect(requests).toContainEqual({ path: "/channels/channel/pins/fixture", method: "PUT" });
-    expect(
-      scenario.check(toReply([page("reply", [fixtureContent, "channel-name"], USAGE)])),
-    ).toEqual([]);
-    expect(scenario.check(toReply([page("reply", ["channel-name"], USAGE)]))).toContain(
-      "the reply does not contain the pinned secret",
-    );
-    const secret = fixtureContent.split("合言葉: ")[1];
-    expect(secret).toBeDefined();
-    expect(scenario.prompt).not.toContain(secret as string);
-    const posts: ScenarioPost[] = [];
-    await sendScenario(
-      scenario,
-      async (message): Promise<DiscordMessage> => {
-        posts.push(message);
-        return {
-          id: String(posts.length),
-          content: message.prompt,
-          author: { id: "tester", username: "tester", bot: true },
-        };
-      },
-      async () => {},
-    );
-    expect(posts.slice(0, -1).length).toBeGreaterThanOrEqual(WINDOW_RAW_MESSAGE_LIMIT);
-    expect(posts.slice(0, -1).every((post) => post.mention === false)).toBe(true);
-    expect(posts.every((post) => !post.prompt.includes(secret as string))).toBe(true);
-    expect(posts.at(-1)?.prompt).toBe(scenario.prompt);
-    expect(
-      scenario.check(toReply([page("reply", [scenario.prompt, "channel-name"], USAGE)])),
-    ).toContain("the reply does not contain the pinned secret");
-    expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toContain(
-      "the reply does not contain the channel name",
-    );
-    expect(await scenario.cleanup(undefined, "channel", request, infoEnv, Date.now())).toEqual([]);
-    expect(requests).toContainEqual({ path: "/channels/channel/pins/fixture", method: "DELETE" });
-    expect(requests).toContainEqual({
-      path: "/channels/channel/messages/fixture",
-      method: "DELETE",
-    });
-    expect(requests).toContainEqual({
-      path: "/channels/channel/messages/pin-notice",
-      method: "DELETE",
-    });
-    expect(requests).not.toContainEqual({
-      path: "/channels/channel/messages/unrelated-notice",
-      method: "DELETE",
-    });
-  } finally {
-    db.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
+  expect(await scenario.before("channel", request, env, "bot")).toEqual([]);
+  expect(requests).toContainEqual({ path: "/channels/channel/pins/fixture", method: "PUT" });
+  expect(scenario.check(toReply([page("reply", [fixtureContent, "channel-name"], USAGE)]))).toEqual(
+    [],
+  );
+  expect(scenario.check(toReply([page("reply", ["channel-name"], USAGE)]))).toContain(
+    "the reply does not contain the pinned secret",
+  );
+  const secret = fixtureContent.split("合言葉: ")[1];
+  expect(secret).toBeDefined();
+  expect(scenario.prompt).not.toContain(secret as string);
+  const posts: ScenarioPost[] = [];
+  await sendScenario(
+    scenario,
+    async (message): Promise<DiscordMessage> => {
+      posts.push(message);
+      return {
+        id: String(posts.length),
+        content: message.prompt,
+        author: { id: "tester", username: "tester", bot: true },
+      };
+    },
+    async () => {},
+  );
+  expect(posts.slice(0, -1).length).toBeGreaterThanOrEqual(WINDOW_RAW_MESSAGE_LIMIT);
+  expect(posts.slice(0, -1).every((post) => post.mention === false)).toBe(true);
+  expect(posts.every((post) => !post.prompt.includes(secret as string))).toBe(true);
+  expect(posts.at(-1)?.prompt).toBe(scenario.prompt);
+  expect(
+    scenario.check(toReply([page("reply", [scenario.prompt, "channel-name"], USAGE)])),
+  ).toContain("the reply does not contain the pinned secret");
+  expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toContain(
+    "the reply does not contain the channel name",
+  );
+  expect(await scenario.cleanup(undefined, "channel", request, env, Date.now())).toEqual([]);
+  expect(requests).toContainEqual({ path: "/channels/channel/pins/fixture", method: "DELETE" });
+  expect(requests).toContainEqual({
+    path: "/channels/channel/messages/fixture",
+    method: "DELETE",
+  });
+  expect(requests).toContainEqual({
+    path: "/channels/channel/messages/pin-notice",
+    method: "DELETE",
+  });
+  expect(requests).not.toContainEqual({
+    path: "/channels/channel/messages/unrelated-notice",
+    method: "DELETE",
+  });
 });
 
 describe("code-execution", () => {
   const scenario = SCENARIOS.find((item) => item.name === "code-execution");
-  if (!scenario?.before) throw new Error("missing code-execution scenario");
+  if (!scenario) throw new Error("missing code-execution scenario");
   const input = /文字列 (\S+) /u.exec(scenario.prompt)?.[1] ?? "";
   const message = (id: string, container: { toJSON(): unknown }): DiscordMessage => ({
     ...page(id, []),
@@ -1137,36 +1092,6 @@ describe("code-execution", () => {
       expect(await shellResultProblems([runMessage, fileMessage])).toHaveLength(1);
     } finally {
       globalThis.fetch = originalFetch;
-    }
-  });
-
-  test("stops with the reason for each setting that is off", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "disqord-code-"));
-    const databasePath = join(directory, "settings.db");
-    const db = new Database(databasePath);
-    applyMigrations(db);
-    db.run(
-      "INSERT INTO guild_settings (guild_id, default_model, show_llm_details) VALUES ('guild', 'm', 0)",
-    );
-    const before = scenario.before;
-    const problems = (codeExecutionEnabled: boolean): Promise<string[]> | undefined =>
-      before?.(
-        "channel",
-        async () => Response.json({ guild_id: "guild" }),
-        { databasePath, testerBotId: "tester", codeExecutionEnabled },
-        "bot",
-      );
-    try {
-      expect(await problems(false)).toEqual([
-        expect.stringContaining("CODE_EXECUTION_ENABLED=true"),
-        expect.stringContaining("コード実行 is off"),
-        expect.stringContaining("LLM 詳細表示 is off"),
-      ]);
-      db.run("UPDATE guild_settings SET code_execution_enabled=1, show_llm_details=1");
-      expect(await problems(true)).toEqual([]);
-    } finally {
-      db.close();
-      rmSync(directory, { recursive: true, force: true });
     }
   });
 });

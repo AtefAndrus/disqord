@@ -52,8 +52,7 @@ export async function guildOf(channelId: string, request: Request): Promise<stri
 }
 
 /**
- * A proposal needs `cron_enabled` in the guild under test and a tester bot
- * that passes `canManageGuildSettings`, judged from the bot's own database
+ * A proposal needs a tester bot that passes `canManageGuildSettings`, judged from the bot's own database
  * and the tester's roles as Discord reports them.
  */
 export async function cronPreconditions(
@@ -63,28 +62,22 @@ export async function cronPreconditions(
 ): Promise<string[]> {
   const guildId = await guildOf(channelId, request);
   const db = new Database(env.databasePath, { readonly: true });
-  let settings: { cronEnabled: number; adminRoleId: string | null } | null;
+  let settings: { adminRoleId: string | null } | null;
   try {
     settings = db
-      .query<{ cronEnabled: number; adminRoleId: string | null }, [string]>(
-        "SELECT cron_enabled AS cronEnabled, admin_role_id AS adminRoleId FROM guild_settings WHERE guild_id=?",
+      .query<{ adminRoleId: string | null }, [string]>(
+        "SELECT admin_role_id AS adminRoleId FROM guild_settings WHERE guild_id=?",
       )
       .get(guildId);
   } finally {
     db.close();
   }
-  const problems: string[] = [];
-  if (!settings?.cronEnabled)
-    problems.push(
-      `定期実行 is off for guild ${guildId} in ${env.databasePath}: turn on 機能 → 定期実行 in /config, or set guild_settings.cron_enabled=1`,
-    );
   const [memberResponse, rolesResponse] = await Promise.all([
     request(`/guilds/${guildId}/members/${env.testerBotId}`),
     request(`/guilds/${guildId}/roles`),
   ]);
   if (!memberResponse.ok || !rolesResponse.ok)
     return [
-      ...problems,
       `cannot read the tester's member or the guild roles: HTTP ${memberResponse.status}/${rolesResponse.status}`,
     ];
   const member = (await memberResponse.json()) as { roles: string[] };
@@ -93,33 +86,11 @@ export async function cronPreconditions(
     .filter((role) => role.id === guildId || member.roles.includes(role.id))
     .reduce((sum, role) => sum | BigInt(role.permissions), 0n);
   const actor = { permissions: new PermissionsBitField(bits), roleIds: member.roles };
-  if (!canManageGuildSettings(actor, { adminRoleId: settings?.adminRoleId ?? null }))
-    problems.push(
-      "the tester bot has neither ManageGuild nor the admin role set in /config, so it cannot propose a job",
-    );
-  return problems;
-}
-
-export async function cronSearchPreconditions(
-  channelId: string,
-  request: Request,
-  env: ScenarioEnv,
-): Promise<string[]> {
-  const problems = await cronPreconditions(channelId, request, env);
-  const guildId = await guildOf(channelId, request);
-  const db = new Database(env.databasePath, { readonly: true });
-  try {
-    const enabled = db
-      .query<{ webSearchEnabled: number }, [string]>(
-        "SELECT web_search_enabled AS webSearchEnabled FROM guild_settings WHERE guild_id=?",
-      )
-      .get(guildId)?.webSearchEnabled;
-    if (!enabled)
-      problems.push(`Web 検索 is off for guild ${guildId}: turn on 機能 → Web 検索 in /config`);
-  } finally {
-    db.close();
-  }
-  return problems;
+  return canManageGuildSettings(actor, { adminRoleId: settings?.adminRoleId ?? null })
+    ? []
+    : [
+        "the tester bot has neither ManageGuild nor the admin role set in /config, so it cannot propose a job",
+      ];
 }
 
 /**
