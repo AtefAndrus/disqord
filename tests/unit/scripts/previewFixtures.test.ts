@@ -3,7 +3,7 @@ import { ComponentType } from "discord.js";
 import { buildFixtures, type IFixture } from "../../../scripts/preview/fixtures";
 import { messagesToMarkup } from "../../../scripts/preview/payloadToMarkup";
 
-const fixtures = buildFixtures();
+const fixtures = await buildFixtures();
 
 function findFixture(id: string): IFixture {
   const fixture = fixtures.find((f) => f.id === id);
@@ -126,5 +126,18 @@ describe("プレビュー fixture", () => {
     expect(errorMarkup).toContain("OpenRouter API がタイムアウトしました。");
     expect(successMarkup).toContain('<discord-header level="2">設定パネル</discord-header>');
     expect(successMarkup).toContain("「チャンネル」ページで確認できます");
+  });
+
+  test("chat-final-math は描けた 3 式を絵として本文の位置に出し、描けない式をコードブロックにする", () => {
+    const markup = messagesToMarkup(findFixture("chat-final-math").messages);
+    expect(markup.split('<img class="dq-picture" src="data:image/png;base64,').length - 1).toBe(3);
+    expect(markup).not.toContain('class="dq-attachment"');
+    expect(textsOf(findFixture("chat-final-math"), 0).join("\n")).toContain(
+      "```tex\n\\color{red}{E} = mc^2\n```",
+    );
+  });
+
+  test("chat-final-math-only は「（応答なし）」を出さない", () => {
+    expect(textsOf(findFixture("chat-final-math-only"), 0)).toHaveLength(2);
   });
 });

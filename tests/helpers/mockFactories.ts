@@ -79,6 +79,9 @@ export function createMockSettingsService(): ISettingsService {
     setReplyGateEnabled: mock((guildId: string, replyGateEnabled: boolean) =>
       Promise.resolve(settings(guildId, { replyGateEnabled })),
     ),
+    setImageGenerationEnabled: mock((guildId: string, imageGenerationEnabled: boolean) =>
+      Promise.resolve(settings(guildId, { imageGenerationEnabled })),
+    ),
     setReleaseAnnounceChannelId: mock((guildId: string, releaseAnnounceChannelId: string | null) =>
       Promise.resolve(settings(guildId, { releaseAnnounceChannelId })),
     ),
@@ -155,6 +158,7 @@ export function createMockGuildSettings(overrides?: Partial<GuildSettings>): Gui
     discordToolsEnabled: false,
     cronEnabled: false,
     replyGateEnabled: false,
+    imageGenerationEnabled: false,
     createdAt: "2025-01-01T00:00:00.000Z",
     updatedAt: "2025-01-01T00:00:00.000Z",
     ...overrides,

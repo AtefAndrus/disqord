@@ -1,7 +1,8 @@
 import { StickerFormatType } from "discord.js";
 import type { ReplyPage } from "../db/repositories/replyRecord";
-import { REASONING_COMPONENT_ID } from "./chatContainerBuilder";
+import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "./chatContainerBuilder";
 import { CUSTOM_EMOJI_MARKUP } from "./customEmoji";
+import { GENERATED_IMAGE_PREFIX, MATH_IMAGE_PREFIX } from "./generatedImage";
 import { estimateTextTokens } from "./tokenEstimate";
 
 export interface RawDiscordAttachment {
@@ -142,8 +143,9 @@ function containerOf(message: RawDiscordMessage): Component | undefined {
 function textDisplays(nodes: readonly Component[]): string[] {
   return nodes.flatMap((node) => {
     if (node.type !== TEXT_DISPLAY || typeof node.content !== "string") return [];
-    // The reasoning shown above an answer is not part of the answer and must not reach later prompts.
-    if (node.id === REASONING_COMPONENT_ID) return [];
+    // Neither the reasoning above an answer nor a warning below it is part of the answer, so
+    // neither may reach later prompts.
+    if (node.id === REASONING_COMPONENT_ID || node.id === WARNING_COMPONENT_ID) return [];
     return [node.content];
   });
 }
@@ -180,15 +182,22 @@ function mediaAttachmentName(item: Component): string | undefined {
   }
 }
 
-/** Math drawn as images, put back as the TeX that the image description holds. */
-function mathOf(gallery: Component): string[] {
+/**
+ * What the bot's own images say in the text of its answer: math as its TeX, a generated
+ * image as one line with its prompt, so that a later request can refer to either.
+ */
+function galleryLines(gallery: Component): string[] {
   const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
-  return items.flatMap((item) =>
-    // Generated images carry their prompt as the description, so the name tells them apart.
-    mediaAttachmentName(item)?.startsWith("math_") && typeof item.description === "string"
-      ? [`$$\n${item.description}\n$$`]
-      : [],
-  );
+  return items.flatMap((item) => {
+    const filename = mediaAttachmentName(item);
+    const description = typeof item.description === "string" ? item.description : "";
+    if (filename?.startsWith(MATH_IMAGE_PREFIX)) {
+      return description ? [`$$\n${description}\n$$`] : [];
+    }
+    if (!filename?.startsWith(GENERATED_IMAGE_PREFIX)) return [];
+    const prompt = description.replace(/\s+/gu, " ").trim();
+    return [`[生成した画像${prompt && `: ${prompt}`}]`];
+  });
 }
 
 function stripModelBadge(texts: string[]): string[] {
@@ -208,7 +217,7 @@ export function extractComponentsV2ReplyBody(
   // A divider Separator is a thematic break in the answer; put it back as `---`.
   const parts = bodyChildren.flatMap((child) => {
     if (child.type === SEPARATOR) return ["---"];
-    return child.type === MEDIA_GALLERY ? mathOf(child) : textDisplays([child]);
+    return child.type === MEDIA_GALLERY ? galleryLines(child) : textDisplays([child]);
   });
   const withoutBadge = isFirstPage ? stripModelBadge(parts) : parts;
   return withoutBadge.join("\n");

@@ -1,17 +1,21 @@
-import { afterEach, describe, expect, mock, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import {
   type APIContainerComponent,
   ComponentType,
   ContainerBuilder,
+  DiscordAPIError,
   type Message,
   type MessageCreateOptions,
   type MessageEditOptions,
 } from "discord.js";
 import {
   ChannelReplyDestination,
+  cleanupBotMessagesOnFatalError,
   type DeleteOwnMessage,
   DiscordStreamingUpdater,
   type OnBotMessageSent,
+  updateFinalMessages,
+  updateStoppedMessages,
 } from "../../../../src/bot/events/streamingUpdater";
 import {
   badgeText,
@@ -20,6 +24,7 @@ import {
   STREAMING_LABEL,
   splitTextIntoMessages,
 } from "../../../../src/utils/chatContainerBuilder";
+import { logger } from "../../../../src/utils/logger";
 import {
   type LinkedMessageText,
   linkMessageRefsWithPositions,
@@ -836,4 +841,175 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       expect(JSON.stringify(calls[1]?.[0])).toContain("preamble");
     },
   );
+});
+
+describe("updateFinalMessages — artifacts", () => {
+  const image = { kind: "image" as const, bytes: new Uint8Array([1]), filename: "img_1_1.png" };
+  const details = { showDetails: false };
+
+  function apiError(status: number): DiscordAPIError {
+    return new DiscordAPIError(
+      { code: 50035, message: "Invalid Form Body" },
+      50035,
+      status,
+      "PATCH",
+      "https://discord.test",
+      { body: { secret: "REQUEST-BODY" }, files: undefined },
+    );
+  }
+
+  function replyWith(edit: (payload: MessageEditOptions) => Promise<Message>): {
+    destination: ChannelReplyDestination;
+    edits: MessageEditOptions[];
+  } {
+    const edits: MessageEditOptions[] = [];
+    const page = {
+      id: "page",
+      edit: mock(async (payload: MessageEditOptions) => {
+        edits.push(payload);
+        return edit(payload);
+      }),
+    } as unknown as Message;
+    const original = { id: "1", channel: { send: mock(async () => page) } } as unknown as Message;
+    return { destination: new ChannelReplyDestination(original, page), edits };
+  }
+
+  test("a page Discord refuses is written again without the image and with a warning", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { destination, edits } = replyWith(async (payload) => {
+      if (payload.files?.length) throw apiError(400);
+      return {} as Message;
+    });
+    await updateFinalMessages(destination, "本文", "model", 0, details, undefined, undefined, {
+      artifacts: [image],
+    });
+    expect(edits).toHaveLength(2);
+    expect(JSON.stringify(componentsOf(edits[0] ?? {}))).toContain("attachment://img_1_1.png");
+    const rebuilt = JSON.stringify(componentsOf(edits[1] ?? {}));
+    expect(rebuilt).toContain("本文");
+    expect(rebuilt).toContain("画像を表示できませんでした");
+    expect(rebuilt).not.toContain("attachment://");
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain("Discord refused a page with files");
+    expect(logged).not.toContain("REQUEST-BODY");
+    warn.mockRestore();
+  });
+
+  test.each([
+    ["a server error", () => apiError(500)] as const,
+    ["a lost connection", () => new TypeError("socket closed")] as const,
+  ])("%s is not retried, because the page may have been written", async (_name, failure) => {
+    const error = failure();
+    const { destination, edits } = replyWith(async () => {
+      throw error;
+    });
+    await expect(
+      updateFinalMessages(destination, "本文", "model", 0, details, undefined, undefined, {
+        artifacts: [image],
+      }),
+    ).rejects.toBe(error);
+    expect(edits).toHaveLength(1);
+  });
+
+  test("a refusal of a page without artifacts is thrown", async () => {
+    const error = apiError(400);
+    const { destination, edits } = replyWith(async () => {
+      throw error;
+    });
+    await expect(updateFinalMessages(destination, "本文", "model", 0, details)).rejects.toBe(error);
+    expect(edits).toHaveLength(1);
+  });
+
+  const mathAnswer = "上\n$$a+b$$\n下 $c$";
+
+  test("the first final edit carries the math images", async () => {
+    const { destination, edits } = replyWith(async () => ({}) as Message);
+    await updateFinalMessages(destination, mathAnswer, "model", 0, details);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.files).toMatchObject([{ name: "math_1_1.png" }]);
+    expect(componentsOf(edits[0] ?? {})).toMatchObject([
+      { type: ComponentType.TextDisplay, content: "**Model:** model" },
+      { type: ComponentType.TextDisplay, content: "上" },
+      {
+        type: ComponentType.MediaGallery,
+        items: [{ media: { url: "attachment://math_1_1.png" }, description: "a+b" }],
+      },
+      { type: ComponentType.TextDisplay, content: "下 `c`" },
+    ]);
+  });
+
+  test("a refused page shows its math as code in place, and only the generated image as a loss", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { destination, edits } = replyWith(async (payload) => {
+      if (payload.files?.length) throw apiError(403);
+      return {} as Message;
+    });
+    await updateFinalMessages(destination, mathAnswer, "model", 0, details, undefined, undefined, {
+      artifacts: [image],
+    });
+    expect(edits).toHaveLength(2);
+    expect(edits[1]?.attachments).toEqual([]);
+    expect(componentsOf(edits[1] ?? {})).toMatchObject([
+      { content: "**Model:** model" },
+      { content: "上\n```tex\na+b\n```\n下 `c`" },
+      { content: "-# ⚠️ 画像を表示できませんでした" },
+    ]);
+    warn.mockRestore();
+  });
+
+  test("where files are refused, a long reasoning does not fail the reply", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { destination, edits } = replyWith(async (payload) => {
+      if (payload.files?.length) throw apiError(403);
+      return {} as Message;
+    });
+    await updateFinalMessages(destination, "本文", "model", 0, details, "考える。".repeat(3000));
+    expect(edits).toHaveLength(2);
+    expect(edits[0]?.files).toMatchObject([{ name: "reasoning.md" }]);
+    const rebuilt = JSON.stringify(componentsOf(edits[1] ?? {}));
+    expect(rebuilt).toContain("本文");
+    expect(rebuilt).toContain("推論の全文（reasoning.md）を添付できませんでした");
+    expect(rebuilt).not.toContain("attachment://");
+    warn.mockRestore();
+  });
+
+  test("math that cannot be drawn, or not in time, is code in the final reply", async () => {
+    const { destination, edits } = replyWith(async () => ({}) as Message);
+    const undrawable = "$$\\text{速さ}$$";
+    await updateFinalMessages(destination, `${undrawable}\n$$x$$`, "model", 0, details);
+    expect(JSON.stringify(componentsOf(edits[0] ?? {}))).toContain("```tex\\n\\\\text{速さ}\\n```");
+    expect(edits[0]?.files).toHaveLength(1);
+
+    let time = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => (time += 10_000));
+    await updateFinalMessages(destination, "$$x$$", "model", 0, details);
+    clock.mockRestore();
+    expect(componentsOf(edits[1] ?? {})).toMatchObject([
+      { content: "**Model:** model" },
+      { content: "```tex\nx\n```" },
+    ]);
+    expect(edits[1]?.files ?? []).toHaveLength(0);
+  });
+
+  test.each([
+    [
+      "stopped",
+      (destination: ChannelReplyDestination, text: string) =>
+        updateStoppedMessages(destination, text, "model", 0, 1, 10, "user"),
+    ] as const,
+    [
+      "failed",
+      (destination: ChannelReplyDestination, text: string) =>
+        cleanupBotMessagesOnFatalError(destination, text, "model", 0),
+    ] as const,
+  ])("a %s reply shows its math as code and keeps no image", async (_name, rewrite) => {
+    const { destination, edits } = replyWith(async () => ({}) as Message);
+    await rewrite(destination, `${mathAnswer}\n$$未完`);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.attachments).toEqual([]);
+    expect(edits[0]?.files).toBeUndefined();
+    expect(componentsOf(edits[0] ?? {})[1]).toMatchObject({
+      content: "上\n```tex\na+b\n```\n下 `c`\n$$未完",
+    });
+  });
 });

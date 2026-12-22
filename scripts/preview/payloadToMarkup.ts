@@ -33,6 +33,8 @@ export interface IRenderMessage {
   embeds?: APIEmbed[];
   /** message の最上位コンポーネント。ActionRow（従来）と Container（Components V2）の両方を含む */
   components: APIMessageTopLevelComponent[];
+  /** 添付のファイル名 → data URL。payload は添付の名前しか持たないため、中身を別に渡す */
+  images?: Record<string, string>;
 }
 
 // ButtonStyle → discord-button の type 属性（Link はボタン type ではなく url で表現）
@@ -398,10 +400,21 @@ function componentInContainerToMarkup(c: APIComponentInContainer): string {
       return sectionToMarkup(c);
     case ComponentType.ActionRow:
       return `<discord-action-row>${actionRowInnerToMarkup(c)}</discord-action-row>`;
+    case ComponentType.MediaGallery:
+      return `<div class="dq-gallery">${c.items
+        .map(({ media, description }) => attachmentToMarkup("画像", media.url, description))
+        .join("")}</div>`;
+    case ComponentType.File:
+      return attachmentToMarkup("ファイル", c.file.url);
     default:
-      // File / MediaGallery は Bot が未使用（chat-response-v2 Phase D で追加予定）
       return "";
   }
+}
+
+/** The payload names an attachment without its bytes: `messagesToMarkup` puts in the pictures it has, and a labelled box stands in for the rest. */
+function attachmentToMarkup(label: string, url: string, description?: string | null): string {
+  const name = escapeHtml(url.replace("attachment://", ""));
+  return `<div class="dq-attachment" data-name="${escapeAttr(name)}">［${label}］${name}${description ? `<br><small>ALT: ${escapeHtml(description)}</small>` : ""}</div>`;
 }
 
 function componentsToMarkup(components: APIMessageTopLevelComponent[]): string {
@@ -431,7 +444,14 @@ export function messagesToMarkup(messages: IRenderMessage[]): string {
     .map((msg) => {
       const content = msg.content ? markdownToHtml(msg.content, { headings: true }) : "";
       const embeds = (msg.embeds ?? []).map(embedToMarkup).join("");
-      const components = componentsToMarkup(msg.components ?? []);
+      const components = Object.entries(msg.images ?? {}).reduce(
+        (markup, [name, url]) =>
+          markup.replace(
+            new RegExp(`<div class="dq-attachment" data-name="${name}">.*?</div>`, "su"),
+            () => `<img class="dq-picture" src="${url}">`,
+          ),
+        componentsToMarkup(msg.components ?? []),
+      );
       return `<discord-message bot author="DisQord" role-color="#5865f2" avatar="${BOT_AVATAR}">${content}${embeds}${components}</discord-message>`;
     })
     .join("");

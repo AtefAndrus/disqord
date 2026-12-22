@@ -628,6 +628,58 @@ describe("costOf", () => {
   });
 });
 
+describe("math-set と math-recall", () => {
+  const mathReply = (
+    description: string,
+    texts: string[] = ["**Model:** m"],
+    name = "math_1_1.png",
+  ): DiscordMessage => {
+    const message = page("1", texts, USAGE);
+    const container = message.components?.[0] as { components: unknown[] };
+    container.components.splice(texts.length, 0, {
+      type: 12,
+      items: [
+        {
+          media: { url: `https://cdn.discordapp.com/attachments/1/2/${name}?ex=1`, width: 100 },
+          description,
+        },
+      ],
+    });
+    return message;
+  };
+  const product = "123 \\times 456 = 56088";
+  const answer = (text: string): DiscordMessage[] => [page("1", [text], USAGE)];
+
+  test("名前を指定したときだけ、続けて流す", () => {
+    const names = SCENARIOS.map(({ name }) => name);
+    expect(names.indexOf("math-recall")).toBe(names.indexOf("math-set") + 1);
+    for (const name of ["math-set", "math-recall"]) {
+      const scenario = SCENARIOS.find((item) => item.name === name);
+      expect(scenario?.manual).toBe(true);
+      expect(scenario?.before).toBeDefined();
+    }
+  });
+
+  test("画像の説明から読んだ 2 つの整数を、math-recall が確かめる", () => {
+    expect(check("math-set", [mathReply(product)])).toEqual([]);
+    expect(check("math-recall", answer("`456` と `123` です"))).toEqual([]);
+    expect(check("math-recall", [mathReply("123, 456")])).toEqual([]);
+    expect(check("math-recall", answer("123 と 4567 です"))).not.toEqual([]);
+  });
+
+  test.each([
+    ["数式の画像が無い", answer("```tex\n123 \\times 456 = 56088\n```")],
+    ["生成した画像しか無い", [mathReply(product, undefined, "img_1_1.png")]],
+    ["説明が 2 つの整数の積でない", [mathReply("a \\times b = c")]],
+    ["本文に因数がある", [mathReply(product, ["123 を選びました"])]],
+    ["本文に積がある", [mathReply(product, ["答えは 56,088 です"])]],
+  ])("%sと math-set は落ち、math-recall に整数を渡さない", (_name, messages) => {
+    expect(check("math-set", [mathReply(product)])).toEqual([]);
+    expect(check("math-set", messages)).not.toEqual([]);
+    expect(check("math-recall", answer("123 と 456"))).not.toEqual([]);
+  });
+});
+
 test("discord-info is named-only, checks history, pins its fixture and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-info");
   if (!scenario?.before || !scenario.cleanup) throw new Error("missing discord-info scenario");
@@ -637,9 +689,9 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   const databasePath = join(directory, "settings.db");
   const db = new Database(databasePath);
   db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER)",
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER)",
   );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1)");
+  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {

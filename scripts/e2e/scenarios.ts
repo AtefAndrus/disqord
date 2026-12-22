@@ -127,6 +127,7 @@ const TEXT_DISPLAY = 10;
 const CONTAINER = 17;
 const SEPARATOR = 14;
 const FILE = 13;
+const MEDIA_GALLERY = 12;
 const STOP_BUTTON_ID_PREFIX = "stop_response_";
 
 type Component = Record<string, unknown>;
@@ -332,6 +333,24 @@ function checkNumbers(reply: Reply): string[] {
   return [];
 }
 
+interface GalleryItem {
+  media?: { url?: string; width?: number };
+  description?: string;
+}
+
+function galleryItems(reply: Reply): GalleryItem[] {
+  return reply.messages.flatMap((message) =>
+    childrenOf(containerOf(message)).flatMap((c) =>
+      c.type === MEDIA_GALLERY && Array.isArray(c.items) ? (c.items as GalleryItem[]) : [],
+    ),
+  );
+}
+
+/** Whether `text` holds `number` as a number of its own, with or without thousands separators. */
+function hasNumber(text: string, number: string): boolean {
+  return new RegExp(`(?<!\\d)${number}(?!\\d)`, "u").test(text.replace(/(?<=\d),(?=\d{3})/gu, ""));
+}
+
 function checkPages(reply: Reply): string[] {
   const last = (lastPageFooter(reply) ?? "").match(/ページ (\d+)\/(\d+)/);
   if (!last) return ["the last page has no page footer (ページ n/m)"];
@@ -361,6 +380,8 @@ function randomSixDigits(): string {
 /** Exported so that the unit tests can build a reply that reads the image correctly. */
 export const IMAGE_TOKEN = randomSixDigits();
 const VIEW_IMAGE_TOKEN = randomSixDigits();
+/** What math-set read from its image, for math-recall to ask back. */
+let mathFactors: string[] = [];
 const DISCORD_INFO_TOKEN = `PIN-${crypto.randomUUID()}`;
 const DISCORD_INFO_SECRET = crypto.randomUUID();
 let discordInfoFixtureId: string | undefined;
@@ -413,7 +434,7 @@ export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean },
+  requirements: { history?: boolean; tweet?: boolean; images?: boolean },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -421,28 +442,35 @@ export async function inputPreconditions(
   const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
   if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
   const db = new Database(env.databasePath, { readonly: true });
-  let settings: { history: number; tweet: number; details: number } | null;
+  // Whole rows, so that a bot of an older version, which lacks a newer column, can still be tested.
+  let settings: Record<string, unknown> | null;
   try {
     settings = db
-      .query<{ history: number; tweet: number; details: number }, [string]>(
-        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
-      )
+      .query<Record<string, unknown>, [string]>("SELECT * FROM guild_settings WHERE guild_id=?")
       .get(guildId);
   } finally {
     db.close();
   }
   return [
-    ...(requirements.history && !settings?.history
+    ...(requirements.history && !settings?.history_enabled
       ? [
           `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
         ]
       : []),
-    ...(requirements.tweet && settings?.tweet === 0
+    ...(requirements.tweet && settings?.twitter_expand_enabled === 0
       ? [
           `ツイート展開 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → ツイート展開`,
         ]
       : []),
-    ...(settings?.details === 0
+    ...(requirements.images && !env.imageGenerationEnabled
+      ? ["image generation is off for this deployment: set IMAGE_GENERATION_ENABLED=true in .env"]
+      : []),
+    ...(requirements.images && !settings?.image_generation_enabled
+      ? [
+          `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
+        ]
+      : []),
+    ...(settings?.show_llm_details === 0
       ? [
           `LLM 詳細表示 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → LLM 詳細表示`,
         ]
@@ -1115,6 +1143,31 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    // Named-only: every run pays for an image.
+    name: "image-generate",
+    manual: true,
+    timeoutMs: 240_000,
+    prompt:
+      "[e2e] generate_image を必ず 1 回だけ使い、白い背景に赤い丸が 1 つある画像を作って。返信の本文には「作成しました」とだけ書いて。",
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { images: true }),
+    check: (reply) => {
+      const images = galleryItems(reply);
+      const [image] = images;
+      return [
+        ...(images.length === 1 ? [] : [`the reply shows ${images.length} images, not 1`]),
+        // Discord reports a width only for a file it could read as an image.
+        ...(image?.media?.url?.includes("/img_") && image.media.width
+          ? []
+          : ["the image is not one the bot generated, or Discord could not read it"]),
+        ...(reply.footers.at(-1)?.includes("Images: 1")
+          ? []
+          : ["the footer does not say Images: 1"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
+  },
+  {
     // A thematic break must reach Discord as a Separator with a divider (the
     // footer's Separator has none), not as literal `---` text. Named-only:
     // whether it passes depends on the model writing `---` exactly as asked,
@@ -1246,6 +1299,63 @@ export const SCENARIOS: Scenario[] = [
           ]),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    // Paired with math-recall, which must run right after it. The model picks
+    // the integers and writes them only in the formula, which reaches Discord
+    // as an image, so math-recall can learn them only from the description
+    // read back into the conversation window. Needs `/config → 機能 → 会話履歴`
+    // enabled in the guild under test.
+    name: "math-set",
+    manual: true,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true }),
+    prompt:
+      "[e2e] 3 桁の整数を 2 つ自分で選び、その積を `a \\times b = c` の形の別行立ての式だけで書いて。式の外に数字を書かないで。",
+    check: (reply) => {
+      mathFactors = [];
+      const image = galleryItems(reply).find(({ media }) =>
+        /\/math_[^/?]+(?:\?|$)/u.test(media?.url ?? ""),
+      );
+      if (!image) {
+        return ["the reply shows no math image (did the model write a display formula?)"];
+      }
+      const factors = /(?<!\d)(\d{3})\s*\\times\s*(\d{3})(?!\d)/u
+        .exec(image.description ?? "")
+        ?.slice(1);
+      if (!factors) {
+        return [`the image description ${image.description} is not a product of two integers`];
+      }
+      const product = String(Number(factors[0]) * Number(factors[1]));
+      const leaked = [...factors, product].filter((number) => hasNumber(reply.body, number));
+      if (leaked.length > 0) {
+        return [`the text holds ${leaked.join(", ")}, so math-recall would prove nothing`];
+      }
+      mathFactors = factors;
+      return [
+        ...(image.media?.width ? [] : ["Discord could not read the math image"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
+  },
+  {
+    name: "math-recall",
+    manual: true,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true }),
+    prompt: "[e2e] さっきの式の左辺の 2 つの整数を答えて。",
+    check: (reply) => {
+      if (mathFactors.length === 0) return ["no integers to check (math-set must pass first)"];
+      // The model may answer with another display formula, whose text is in the description.
+      const answer = [reply.body, ...galleryItems(reply).map((item) => item.description)].join(
+        "\n",
+      );
+      const missing = mathFactors.filter((number) => !hasNumber(answer, number));
+      return [
+        ...(missing.length === 0 ? [] : [`the reply lacks the integers ${missing.join(", ")}`]),
+        ...hasUsageFooter(reply),
+      ];
+    },
   },
   {
     name: "history-window",

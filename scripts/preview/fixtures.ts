@@ -11,23 +11,22 @@ import { EXPLAIN_RESTARTING_MESSAGE } from "../../src/bot/commands/explain";
 import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import { buildStatsContainers } from "../../src/bot/commands/stats";
 import { buildConnectionNotice } from "../../src/bot/events/connectHandler";
+import { layoutFinalMessages } from "../../src/bot/events/streamingUpdater";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
-import type { GuildSettings } from "../../src/types";
+import type { GuildSettings, ResponseArtifact } from "../../src/types";
 import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings";
 import {
   badgeText,
   buildErrorContainer,
-  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
   buildSuccessNoticeContainer,
-  estimateFinalFooterBudget,
   type FinalMetadata,
   measureTextBudget,
   STREAMING_LABEL,
@@ -46,6 +45,7 @@ import {
   buildCurrentModelContainer,
   buildModelChangeContainer,
 } from "../../src/utils/modelDetailsContainer";
+import type { PlannedMessage, ResponseLayoutInput } from "../../src/utils/responseLayoutPlanner";
 import { buildStatusMessage } from "../../src/utils/statusMessage";
 import type { IRenderMessage } from "./payloadToMarkup";
 
@@ -85,6 +85,7 @@ const settings: GuildSettings = {
   discordToolsEnabled: false,
   cronEnabled: true,
   replyGateEnabled: false,
+  imageGenerationEnabled: false,
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 };
@@ -122,37 +123,76 @@ const LONG_ANSWER = (() => {
   return body;
 })();
 
-/** messageCreate.ts の最終描画と同じ手順（footer 予算込みで分割 → chunk ごとに Container） */
-function buildFinalMessages(text: string, metadata: FinalMetadata): ContainerBuilder[] {
-  const chunks = splitTextIntoMessages(
-    text,
-    measureTextBudget(badgeText(DEMO_MODEL)),
-    estimateFinalFooterBudget(metadata),
-  );
-  return chunks.map((chunk, i) =>
-    buildFinalContainer({
-      text: chunk,
-      modelName: DEMO_MODEL,
-      color: DEMO_COLOR,
-      isFirst: i === 0,
-      isLast: i === chunks.length - 1,
-      metadata,
-      pageInfo: { page: i + 1, total: chunks.length },
-    }),
+/** 添付のうち、中身が PNG のものだけを絵として描く（ほかは枠で代用する） */
+function pngDataUrls(files: PlannedMessage["files"]): Record<string, string> {
+  return Object.fromEntries(
+    files.flatMap(({ name, attachment }) =>
+      name && Buffer.isBuffer(attachment) && attachment.subarray(1, 4).toString() === "PNG"
+        ? [[name, `data:image/png;base64,${attachment.toString("base64")}`]]
+        : [],
+    ),
   );
 }
 
-export function buildFixtures(): IFixture[] {
+async function buildFinalMessages(
+  text: string,
+  metadata: FinalMetadata,
+  rest: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning">> = {},
+): Promise<IRenderMessage[]> {
+  const messages = await layoutFinalMessages(TRIGGER_MESSAGE_ID, text, {
+    modelName: DEMO_MODEL,
+    color: DEMO_COLOR,
+    metadata,
+    ...rest,
+  });
+  return messages.map(({ container, files }) => ({
+    embeds: [],
+    components: [container.toJSON()],
+    images: pngDataUrls(files),
+  }));
+}
+
+function demoImages(count: number): ResponseArtifact[] {
+  return Array.from({ length: count }, (_, i) => ({
+    kind: "image",
+    bytes: new Uint8Array(1),
+    filename: `img_${TRIGGER_MESSAGE_ID}_${i + 1}.png`,
+    description: "夕焼けの海辺を歩く柴犬の水彩画",
+  }));
+}
+
+/** 別行立ての 3 式、文中の数式、描けない式（色の指定）、区切り線を 1 つの返答に入れる */
+const MATH_ANSWER = [
+  "2 次方程式 $ax^2 + bx + c = 0$ の解は、平方完成で求められます。",
+  "",
+  "$$",
+  "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+  "$$",
+  "",
+  "判別式 \\(D = b^2 - 4ac\\) の符号で、実数解の数が決まります。",
+  "\\[",
+  "N = \\begin{cases} 2 & (D > 0) \\\\ 1 & (D = 0) \\\\ 0 & (D < 0) \\end{cases}",
+  "\\]",
+  "---",
+  "行列の形では、次のように書けます。",
+  "$$",
+  "\\begin{pmatrix} x & 1 \\end{pmatrix} \\begin{pmatrix} a & b/2 \\\\ b/2 & c \\end{pmatrix} \\begin{pmatrix} x \\\\ 1 \\end{pmatrix} = 0 \\tag{1}",
+  "$$",
+  "画像にできない式は、TeX のまま表示します。",
+  "$$",
+  "\\color{red}{E} = mc^2",
+  "$$",
+].join("\n");
+
+export async function buildFixtures(): Promise<IFixture[]> {
   const fixtures: IFixture[] = [];
   fixtures.push({
     id: "message-explain",
     title: "アプリ → 解説する",
     note: "実行した本人にだけ見える解説",
-    messages: packContainers(
-      buildFinalMessages(
-        "**WAL（先行書き込みログ）**\nSQLite がデータベース本体を更新する前に、変更を記録するログです。\nほかの接続が書き込み中でも、読み取りを続けられます。",
-        { showDetails: false },
-      ),
+    messages: await buildFinalMessages(
+      "**WAL（先行書き込みログ）**\nSQLite がデータベース本体を更新する前に、変更を記録するログです。\nほかの接続が書き込み中でも、読み取りを続けられます。",
+      { showDetails: false },
     ),
   });
   fixtures.push({
@@ -619,26 +659,22 @@ export function buildFixtures(): IFixture[] {
     id: "chat-final-short",
     title: "チャット返信: 短い確定応答（詳細フッター + 絵文字）",
     note: "buildFinalContainer 単一メッセージ。本文絵文字の Twemoji 化を検証",
-    messages: packContainers(
-      buildFinalMessages(shortAnswer, {
-        showDetails: true,
-        model: DEMO_MODEL,
-        provider: "DeepSeek",
-        latency: 642,
-        usage: { prompt_tokens: 32, completion_tokens: 58, total_tokens: 90, cost: 0.000004 },
-      }),
-    ),
+    messages: await buildFinalMessages(shortAnswer, {
+      showDetails: true,
+      model: DEMO_MODEL,
+      provider: "DeepSeek",
+      latency: 642,
+      usage: { prompt_tokens: 32, completion_tokens: 58, total_tokens: 90, cost: 0.000004 },
+    }),
   });
 
   fixtures.push({
     id: "chat-final-custom-emoji",
     title: "チャット返信のカスタム絵文字",
     note: "カスタム絵文字とアニメーション絵文字の静止画を本文に表示する。",
-    messages: packContainers(
-      buildFinalMessages(
-        "ありがとうございます <:mmLol:216154654256398347> <a:b1nzy:392938283556143104>\nコードで書くと `:mmLol:`",
-        { showDetails: false },
-      ),
+    messages: await buildFinalMessages(
+      "ありがとうございます <:mmLol:216154654256398347> <a:b1nzy:392938283556143104>\nコードで書くと `:mmLol:`",
+      { showDetails: false },
     ),
   });
 
@@ -647,19 +683,93 @@ export function buildFixtures(): IFixture[] {
     id: "chat-final-long",
     title: "チャット返信: 長文（分割 + ページ番号 + 詳細フッター）",
     note: "splitTextIntoMessages + buildFinalContainer: ページング・コードブロック・末尾のみ詳細",
-    messages: packContainers(
-      buildFinalMessages(LONG_ANSWER, {
-        showDetails: true,
-        model: DEMO_MODEL,
-        provider: "DeepSeek",
-        latency: 1234,
-        usage: {
-          prompt_tokens: 48,
-          completion_tokens: 812,
-          total_tokens: 860,
-          cost: 0.000123,
-        },
-      }),
+    messages: await buildFinalMessages(LONG_ANSWER, {
+      showDetails: true,
+      model: DEMO_MODEL,
+      provider: "DeepSeek",
+      latency: 1234,
+      usage: {
+        prompt_tokens: 48,
+        completion_tokens: 812,
+        total_tokens: 860,
+        cost: 0.000123,
+      },
+    }),
+  });
+
+  const imageMetadata: FinalMetadata = {
+    showDetails: true,
+    model: DEMO_MODEL,
+    provider: "DeepSeek",
+    latency: 9_420,
+    usage: { prompt_tokens: 210, completion_tokens: 64, total_tokens: 274, cost: 0.0204 },
+    imageCount: 1,
+  };
+  fixtures.push({
+    id: "chat-final-image",
+    title: "チャット返信: 生成した画像",
+    note: "本文の下に MediaGallery、フッターに Images。画像は枠で代用する",
+    messages: await buildFinalMessages("水彩画の柴犬を描きました。", imageMetadata, {
+      artifacts: demoImages(1),
+    }),
+  });
+  fixtures.push({
+    id: "chat-final-image-only",
+    title: "チャット返信: 画像だけの返答",
+    note: "本文が空のときは「（応答なし）」を出さない",
+    messages: await buildFinalMessages("", { showDetails: false }, { artifacts: demoImages(2) }),
+  });
+  fixtures.push({
+    id: "chat-final-image-warning",
+    title: "チャット返信: 一部の画像に失敗",
+    note: "フッターの直前に警告",
+    messages: await buildFinalMessages(
+      "2 枚頼まれましたが、1 枚だけ描けました。",
+      { ...imageMetadata, showDetails: false },
+      { artifacts: demoImages(1), warnings: ["画像を 1 枚生成できませんでした"] },
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-reasoning",
+    title: "チャット返信: 推論の添付と画像",
+    note: "切り詰めた推論の reasoning.md と画像が同じメッセージに載り、入りきらない画像は次のメッセージに続く",
+    messages: await buildFinalMessages(
+      "10 枚の画像です。",
+      { showDetails: false },
+      {
+        artifacts: demoImages(10),
+        reasoning: { text: "構図を順に考える。".repeat(600), model: DEMO_MODEL },
+      },
+    ),
+  });
+
+  const mathMetadata: FinalMetadata = {
+    showDetails: true,
+    model: DEMO_MODEL,
+    provider: "DeepSeek",
+    latency: 5_120,
+    usage: { prompt_tokens: 84, completion_tokens: 236, total_tokens: 320, cost: 0.000041 },
+  };
+  fixtures.push({
+    id: "chat-final-math",
+    title: "チャット返信: 数式",
+    note: "別行立ての数式は本文の位置に画像、文中の数式はコード、描けない数式は TeX のコードブロック",
+    messages: await buildFinalMessages(MATH_ANSWER, mathMetadata),
+  });
+  fixtures.push({
+    id: "chat-final-math-only",
+    title: "チャット返信: 数式だけの返答",
+    note: "空の本文も「（応答なし）」も出さない",
+    messages: await buildFinalMessages("$$e^{i\\pi} + 1 = 0$$", mathMetadata),
+  });
+  fixtures.push({
+    id: "chat-final-math-image",
+    title: "チャット返信: 数式と生成した画像",
+    note: "数式は本文の位置、生成した画像は本文の下",
+    messages: await buildFinalMessages(
+      "円の面積です。\n$$S = \\pi r^2$$\n図も描きました。",
+      { ...mathMetadata, imageCount: 1 },
+      { artifacts: demoImages(1) },
     ),
   });
 

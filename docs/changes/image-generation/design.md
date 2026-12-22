@@ -1,6 +1,6 @@
 ---
 title: "画像生成"
-status: planned
+status: in-progress
 priority: medium
 summary: "OpenRouter で画像を生成し、生成画像と生成ファイルを Discord の MediaGallery / File で表示する"
 ---
@@ -186,7 +186,7 @@ component の数と添付の件数は 2026-12-22 に Discord の API で実測�
 残す添付の列挙と、編集の後にファイルの反映を確認する手順は持たない。
 `toComponentsV2EditPayload` の今の契約（files があれば付け、無ければ `attachments: []` で消す）はそのまま使える。
 
-生成物を含むページの送信か編集を Discord が 4xx で拒否したときは、そのページを生成物なしで 1 度だけ作り直し、「画像を表示できませんでした」の警告を足して書く。
+生成物を含むページの送信か編集を Discord が 4xx で拒否したときは、そのページを、`reasoning.md` を含む添付なしで 1 度だけ作り直し、「画像を表示できませんでした」の警告を足して書く。
 4xx 以外の失敗（接続の切断など）は、届いたかどうかが分からず、新しいメッセージの再送は重複を作りうるので、今と同じく致命的エラーの後始末に進む。
 
 ### footer と使用統計
@@ -225,15 +225,15 @@ ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL 
 - [x] Images API の応答の形を実 API で確認する
 - [x] `IMAGE_GENERATION_MODEL` の既定を決める
 - [x] 編集のときの添付の扱いと、component の数の上限を Discord で確認する
-- [ ] `generate_image` と `ImageGenerationSession`（枠、サイズ、magic byte、失敗の警告、費用）とテスト
-- [ ] planner（component の数、`MediaGallery` の 10 件、添付 10 件、合計サイズ、`reasoning.md` との同居、区切り線の数、警告の予算、続くメッセージ）とテスト
-- [ ] 最終描画の送信と編集、4xx で拒否されたときの作り直しとテスト
-- [ ] `guild_settings` の列、設定パネル、`/status`、環境変数
-- [ ] footer と使用統計の費用の合算、`Images:`
-- [ ] 会話の窓での生成した画像の読み戻し
-- [ ] `bun run preview` の fixture（画像 1 枚、続くメッセージ、警告あり、推論の添付と同居、画像だけの返答）
-- [ ] e2e シナリオ `image-generate`。名前を指定したときだけ流す（1 回ごとに画像の費用がかかる）
-- [ ] README に費用とトグルを追記
+- [x] `generate_image` と `ImageGenerationSession`（枠、サイズ、magic byte、失敗の警告、費用）とテスト
+- [x] planner（component の数、`MediaGallery` の 10 件、添付 10 件、合計サイズ、`reasoning.md` との同居、区切り線の数、警告の予算、続くメッセージ）とテスト
+- [x] 最終描画の送信と編集、4xx で拒否されたときの作り直しとテスト
+- [x] `guild_settings` の列、設定パネル、`/status`、環境変数
+- [x] footer と使用統計の費用の合算、`Images:`
+- [x] 会話の窓での生成した画像の読み戻し
+- [x] `bun run preview` の fixture（画像 1 枚、続くメッセージ、警告あり、推論の添付と同居、画像だけの返答）
+- [x] e2e シナリオ `image-generate`。名前を指定したときだけ実行する（1 回ごとに画像の費用がかかる）
+- [x] README に費用とトグルを追記
 - [ ] 手動確認: 実クライアントで、生成した画像が返信に表示されること
 - [ ] `docs/changes/image-generation/` 削除（リリース完了時、git 履歴がアーカイブ）
 

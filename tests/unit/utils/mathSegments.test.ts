@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import {
   inlineMathCode,
   type MathSegment,
+  rewriteOutsideMath,
   splitMathSegments,
 } from "../../../src/utils/mathSegments";
+import { linkMessageRefsWithPositions } from "../../../src/utils/messageRefLinks";
 
 const text = (value: string): MathSegment => ({ kind: "text", text: value });
 const inline = (tex: string): MathSegment => ({ kind: "inline", tex });
@@ -155,5 +157,32 @@ describe("inlineMathCode", () => {
     ["a`", "`` a` ``"],
   ])("%j becomes %j", (tex, code) => {
     expect(inlineMathCode(tex)).toBe(code);
+  });
+});
+
+describe("rewriteOutsideMath", () => {
+  const rewrite = (text: string): string =>
+    linkMessageRefsWithPositions(
+      text,
+      (ref) =>
+        ref === "m1"
+          ? { name: "a", label: "a の発言", url: "https://discord.com/channels/1/2/3" }
+          : undefined,
+      (source, cursor) =>
+        source.startsWith(":ok:", cursor) ? { length: 4, markup: "<:ok:1>" } : undefined,
+    ).text;
+
+  test("rewrites the prose and leaves the TeX as written", () => {
+    const math = "$$a_{[m1]} :ok:$$ と \\(b:ok:\\)";
+    expect(rewriteOutsideMath(`:ok: ${math} :ok:`, rewrite)).toBe(`<:ok:1> ${math} <:ok:1>`);
+  });
+
+  test("a link whose label holds math is still one link", () => {
+    const link = "[$x$ :ok:](https://example.com/:ok:)";
+    expect(rewriteOutsideMath(link, rewrite)).toBe("[$x$ <:ok:1>](https://example.com/:ok:)");
+  });
+
+  test("text without math goes through unchanged", () => {
+    expect(rewriteOutsideMath("$5 と `$x$` :ok:", rewrite)).toBe("$5 と `$x$` <:ok:1>");
   });
 });

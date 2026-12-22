@@ -1,3 +1,4 @@
+import type { ResponseArtifact } from "../types";
 import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
@@ -15,9 +16,9 @@ export type MathPagePart =
   | { kind: "text"; text: string }
   | { kind: "separator" }
   /** `fallback` is what the page budget counted, so it always fits in place of the image. */
-  | { kind: "math"; tex: string; fallback: string };
+  | { kind: "math"; tex: string; fallback: string; image?: ResponseArtifact };
 
-type MathPart = Extract<MathPagePart, { kind: "math" }>;
+export type MathPart = Extract<MathPagePart, { kind: "math" }>;
 /** Text that must stay on one page; without `tex` it is never an image. */
 interface Atom {
   text: string;
@@ -179,6 +180,13 @@ export function splitMathIntoPages(
     }
     return parts;
   });
+}
+
+/** The text of a page when none of its math is an image: what the page budget counted. */
+export function pageTextOf(parts: readonly MathPagePart[]): string {
+  return parts
+    .map((part) => (part.kind === "text" ? part.text : part.kind === "math" ? part.fallback : ""))
+    .join("");
 }
 
 /**

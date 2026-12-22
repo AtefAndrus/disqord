@@ -14,7 +14,9 @@ import "@mathjax/src/js/input/tex/ams/AmsConfiguration.js";
 import "@mathjax/src/js/input/tex/boldsymbol/BoldsymbolConfiguration.js";
 import "@mathjax/src/js/input/tex/cancel/CancelConfiguration.js";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
+import { MATH_IMAGE_PREFIX } from "./generatedImage";
 import { logger } from "./logger";
+import type { MathPagePart } from "./mathPaging";
 
 /** How long one answer may spend rendering math, measured between formulas. */
 export const MATH_RENDER_BUDGET_MS = 3_000;
@@ -183,4 +185,40 @@ export async function renderMathPng(
     logger.warn("Failed to render math", { error });
     return undefined;
   }
+}
+
+/**
+ * Gives an image to every formula of the answer that can be drawn in time. No page gets
+ * more than `maxPerPage`, so that a page of many formulas does not use up the time of the
+ * pages after it.
+ */
+export async function drawMathImages(
+  pages: readonly (readonly MathPagePart[])[],
+  requestId: string,
+  maxPerPage: number,
+  now: () => number = Date.now,
+): Promise<MathPagePart[][]> {
+  const deadline = now() + MATH_RENDER_BUDGET_MS;
+  const drawn: MathPagePart[][] = [];
+  let count = 0;
+  for (const page of pages) {
+    const parts: MathPagePart[] = [];
+    let room = maxPerPage;
+    for (const part of page) {
+      const png =
+        part.kind === "math" && room > 0 ? await renderMathPng(part.tex, deadline, now) : undefined;
+      if (part.kind !== "math" || !png) {
+        parts.push(part);
+        continue;
+      }
+      room--;
+      const filename = `${MATH_IMAGE_PREFIX}${requestId}_${++count}.png`;
+      parts.push({
+        ...part,
+        image: { kind: "image", bytes: png, filename, description: part.tex },
+      });
+    }
+    drawn.push(parts);
+  }
+  return drawn;
 }

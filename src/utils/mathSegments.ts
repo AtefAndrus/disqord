@@ -103,22 +103,9 @@ function readEnclosureAt(
   return link && { end: link.labelEnd, resume: cursor + link.text.length };
 }
 
-/**
- * Splits an answer into prose, inline math, and display math. It runs once,
- * before anything else rewrites the text, so that later rewriting cannot
- * shift a formula's bounds. Joining line endings here keeps `\r` out of TeX.
- */
-export function splitMathSegments(source: string): MathSegment[] {
-  const text = source.replaceAll("\r\n", "\n");
-  const segments: MathSegment[] = [];
-  let flushed = 0;
+function findMath(text: string): (MathSpan & { start: number })[] {
+  const spans: (MathSpan & { start: number })[] = [];
   let insideUnclosedFence = false;
-
-  const push = (start: number, span: MathSpan): void => {
-    if (start > flushed) segments.push({ kind: "text", text: text.slice(flushed, start) });
-    segments.push({ kind: span.kind, tex: span.tex });
-    flushed = start + span.length;
-  };
 
   transformOutsideCodeFences(text, (outside, offset) => {
     const unclosed = new Map<string, number>();
@@ -132,7 +119,8 @@ export function splitMathSegments(source: string): MathSegment[] {
       const math = readMathAt(outside, cursor, enclosure?.end ?? outside.length, unclosed);
       if (math) {
         // An image or a code block would show a spoiler's content and break a link's label.
-        if (math.tex && !(math.kind === "display" && enclosure)) push(offset + cursor, math);
+        if (math.tex && !(math.kind === "display" && enclosure))
+          spans.push({ ...math, start: offset + cursor });
         cursor += math.length;
         continue;
       }
@@ -158,9 +146,46 @@ export function splitMathSegments(source: string): MathSegment[] {
     }
     return outside;
   });
+  return spans;
+}
 
+/**
+ * Splits an answer into prose, inline math, and display math. The paging works on
+ * the result, so that its rewriting cannot shift a formula's bounds. Joining line
+ * endings here keeps `\r` out of TeX.
+ */
+export function splitMathSegments(source: string): MathSegment[] {
+  const text = source.replaceAll("\r\n", "\n");
+  const segments: MathSegment[] = [];
+  let flushed = 0;
+  for (const { start, kind, tex, length } of findMath(text)) {
+    if (start > flushed) segments.push({ kind: "text", text: text.slice(flushed, start) });
+    segments.push({ kind, tex });
+    flushed = start + length;
+  }
   if (flushed < text.length) segments.push({ kind: "text", text: text.slice(flushed) });
   return segments;
+}
+
+/**
+ * Applies `rewrite` to the prose alone, so that `[m1]` or `:name:` inside TeX stays TeX.
+ * Meanwhile an autolink, which the rewriting of links and emoji leaves alone, stands in
+ * for each formula: rewriting the pieces apart would cut a link label that holds math.
+ */
+export function rewriteOutsideMath(source: string, rewrite: (text: string) => string): string {
+  const formulas: string[] = [];
+  let masked = "";
+  let flushed = 0;
+  for (const { start, length } of findMath(source)) {
+    masked += `${source.slice(flushed, start)}<x:\uE001${formulas.length}>`;
+    flushed = start + length;
+    formulas.push(source.slice(start, flushed));
+  }
+  if (formulas.length === 0) return rewrite(source);
+  return rewrite(masked + source.slice(flushed)).replace(
+    /<x:\uE001(\d+)>/gu,
+    (placeholder, index: string) => formulas[Number(index)] ?? placeholder,
+  );
 }
 
 /** Inline math as a code span that keeps any backticks in the TeX. */

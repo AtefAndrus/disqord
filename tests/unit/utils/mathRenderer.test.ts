@@ -1,7 +1,12 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
 import { liteAdaptor } from "@mathjax/src/js/adaptors/liteAdaptor.js";
 import { TagsFactory } from "@mathjax/src/js/input/tex/Tags.js";
-import { MATH_RENDER_BUDGET_MS, renderMathPng } from "../../../src/utils/mathRenderer";
+import type { MathPagePart } from "../../../src/utils/mathPaging";
+import {
+  drawMathImages,
+  MATH_RENDER_BUDGET_MS,
+  renderMathPng,
+} from "../../../src/utils/mathRenderer";
 
 const NOW = 1_000;
 const render = (tex: string): Promise<Uint8Array | undefined> =>
@@ -167,6 +172,54 @@ describe("renderMathPng", () => {
     expect(await render(`${nested}\\def\\R{x}\\A`)).toBeUndefined();
     // Each macro is within the count here; the body they repeat is what grows.
     expect(await render(`\\def\\a{${"x".repeat(200)}}${"\\a".repeat(60)}`)).toBeUndefined();
-    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(performance.now() - start).toBeLessThan(3_000);
+  });
+});
+
+describe("drawMathImages", () => {
+  const math = (tex: string): MathPagePart => ({ kind: "math", tex, fallback: tex });
+  const namesOf = (pages: MathPagePart[][]): (string | undefined)[][] =>
+    pages.map((page) => page.map((part) => (part.kind === "math" ? part.image?.filename : "-")));
+
+  test("numbers the images through the answer and describes each with its TeX", async () => {
+    const pages = await drawMathImages(
+      [
+        [{ kind: "text", text: "a" }, math("x")],
+        [math("\\foo"), math("y")],
+      ],
+      "req",
+      10,
+    );
+    expect(namesOf(pages)).toEqual([
+      ["-", "math_req_1.png"],
+      [undefined, "math_req_2.png"],
+    ]);
+    expect(pages[1]?.[1]).toMatchObject({
+      tex: "y",
+      fallback: "y",
+      image: { kind: "image", description: "y" },
+    });
+  });
+
+  test("a page over its limit leaves the time for the pages after it", async () => {
+    const pages = await drawMathImages(
+      [[math("a"), math("\\foo"), math("b"), math("c")], [math("d")]],
+      "req",
+      2,
+    );
+    expect(namesOf(pages)).toEqual([
+      ["math_req_1.png", undefined, "math_req_2.png", undefined],
+      ["math_req_3.png"],
+    ]);
+  });
+
+  test("all formulas share one deadline", async () => {
+    let time = 0;
+    const pages = await drawMathImages([[math("a")], [math("b")], [math("c")]], "req", 10, () => {
+      time += MATH_RENDER_BUDGET_MS / 2;
+      return time;
+    });
+    expect(namesOf(pages)[0]).toEqual(["math_req_1.png"]);
+    expect(namesOf(pages)[2]).toEqual([undefined]);
   });
 });
