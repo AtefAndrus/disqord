@@ -50,7 +50,7 @@ const REFUSED_WARNING = "ファイルを添付できませんでした";
 const SHOWN_CHARS = [1_500, 500, 150] as const;
 /** An output of short lines fills the channel long before it reaches the character limit. */
 const SHOWN_LINES = 20;
-const SHORTENED_NOTE = `-# 長いため途中を省いています。全文は ${FULL_OUTPUT_FILENAME} にあります。`;
+const SHORTENED_NOTE = `-# 長いため途中を省いています。省いた部分は ${FULL_OUTPUT_FILENAME} にあります。`;
 const MAX_NAMED_FILES = 5;
 const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
