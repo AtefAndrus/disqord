@@ -53,28 +53,59 @@ export function nameMentions(text: string, botName: string, botUserId: string): 
  * reply reads as one the bot was asked for, so after a run of unasked replies
  * the next person's message reads as a follow-up to the bot.
  */
-function formatMessage(message: ReplyGateMessage, botName: string, botUserId: string): string {
+function formatMessage(
+  message: ReplyGateMessage,
+  botName: string,
+  botUserId: string,
+  text = joinBatch([], bodyOf(message, botName, botUserId)).text,
+): string {
   const author =
     message.kind === "assistant"
       ? `${botName}${message.autoReply ? AUTO_REPLY_MARK : ""}`
       : message.author;
-  const body = [message.text, message.poll].filter(Boolean).join("\n");
-  const text = Array.from(nameMentions(body, botName, botUserId));
   const labels = { image: "画像", pdf: "PDF", other: "ファイル" };
   const attachments = message.attachments.map((attachment) =>
     "expression" in attachment && attachment.expression
       ? formatExpression(attachment)
       : `[${labels[attachment.kind]} ${attachment.filename}]`,
   );
-  return `${author}: ${text.slice(0, 400).join("")}${text.length > 400 ? "…" : ""}${attachments.map((label) => ` ${label}`).join("")}`;
+  return `${author}: ${text}${attachments.map((label) => ` ${label}`).join("")}`;
+}
+
+function bodyOf(message: ReplyGateMessage, botName: string, botUserId: string): string {
+  return nameMentions([message.text, message.poll].filter(Boolean).join("\n"), botName, botUserId);
+}
+
+/**
+ * Cuts a batch at its start, because its last message is the one most likely to hold the request.
+ * `whole` counts the fragments, from the latest, that are in `text` in full.
+ */
+function joinBatch(fragments: readonly string[], last: string): { text: string; whole: number } {
+  const lastChars = Array.from(last);
+  if (lastChars.length > MAX_MESSAGE_CHARS)
+    return { text: `${lastChars.slice(0, MAX_MESSAGE_CHARS).join("")}…`, whole: 0 };
+  const chars = Array.from([...fragments, last].filter(Boolean).join("\n"));
+  if (chars.length <= MAX_MESSAGE_CHARS) return { text: chars.join(""), whole: fragments.length };
+  let length = lastChars.length;
+  let whole = 0;
+  for (const fragment of fragments.toReversed()) {
+    length += 1 + Array.from(fragment).length;
+    if (length > MAX_MESSAGE_CHARS) break;
+    whole += 1;
+  }
+  return { text: `…${chars.slice(-MAX_MESSAGE_CHARS).join("")}`, whole };
 }
 
 export const AUTO_REPLY_MARK = "（自動応答）";
+const MAX_MESSAGE_CHARS = 400;
 
 export function buildReplyGateState(input: {
   botName: string;
   botUserId: string;
+  /** The last message of the batch, with the attachments of the whole batch. */
   current: ReplyGateMessage;
+  /** The same person's messages just before `current`, judged as one message with it. */
+  fragments?: readonly { id: string; text: string }[];
   conversation?: { messages: NormalizedMessage[]; replyTarget?: NormalizedMessage };
   isReplyToBot: boolean;
   /** Whether a bot reply in the conversation was one the gate chose. */
@@ -88,7 +119,15 @@ export function buildReplyGateState(input: {
       input.botName,
       input.botUserId,
     );
-  const newMessage = format(input.current);
+  const fragments = input.fragments ?? [];
+  const joined = joinBatch(
+    fragments.map(({ text }) => nameMentions(text, input.botName, input.botUserId)),
+    bodyOf(input.current, input.botName, input.botUserId),
+  );
+  const newMessage = formatMessage(input.current, input.botName, input.botUserId, joined.text);
+  const inNewMessage = new Set(
+    fragments.slice(fragments.length - joined.whole).map(({ id }) => id),
+  );
   if (!input.conversation) {
     return {
       bot_name: input.botName,
@@ -99,7 +138,7 @@ export function buildReplyGateState(input: {
   const target = input.conversation.replyTarget;
   // The reply target is its own field, so it neither takes one of the 20 places nor counts twice.
   const recent = input.conversation.messages
-    .filter((message) => message.id !== target?.id)
+    .filter((message) => message.id !== target?.id && !inNewMessage.has(message.id))
     .slice(-20)
     .map(format);
   const replyTarget = target ? format(target) : undefined;

@@ -130,7 +130,9 @@ function toNormalized(line: string, index: number): NormalizedMessage {
 function stateFor(c: ReplyGateCase): Record<string, unknown> {
   // Numbered per case, so a case gets the same input whichever other cases run with it.
   usernames.clear();
-  const messages = c.history.map(toNormalized);
+  const { author } = splitLine(c.current);
+  const lines = [...c.history, ...(c.fragments ?? []).map((text) => `${author}: ${text}`)];
+  const messages = lines.map(toNormalized);
   const targetIndex = c.replyTarget === undefined ? -1 : c.history.indexOf(c.replyTarget);
   if (c.replyTarget !== undefined && targetIndex < 0)
     throw new Error(`${c.id}: replyTarget is not one of its history lines`);
@@ -140,6 +142,7 @@ function stateFor(c: ReplyGateCase): Record<string, unknown> {
     botName: BOT_NAME,
     botUserId: BOT_USER_ID,
     current: { ...current, author: labelFor(current.author), attachments: c.attachments ?? [] },
+    fragments: messages.slice(c.history.length),
     conversation: { messages, ...(replyTarget && { replyTarget }) },
     isReplyToBot: replyTarget?.kind === "assistant",
     isAutoReply: (reply) => {

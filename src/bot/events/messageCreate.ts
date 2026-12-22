@@ -21,6 +21,7 @@ import {
   type AuthorizationMessageLike,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
+import type { MessageBatcher, MessageFragment } from "../../services/messageBatcher";
 import { MessageSearchService } from "../../services/messageSearchService";
 import type { IModelService } from "../../services/modelService";
 import {
@@ -116,6 +117,20 @@ const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 const REACTION_TIMEOUT_MS = 10_000;
 const RECOVERED_NOTE = "Bot の停止中に届いた発言への返答";
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
+
+function joinTexts(fragments: readonly { text: string }[], last: string): string {
+  return [...fragments.map(({ text }) => text), last].filter(Boolean).join("\n");
+}
+
+/** Names the attachments too: only those of the last message are sent, and the model should not answer as if there were none. */
+function describeUnseenFragment({ message, text }: MessageFragment): { text: string } {
+  const names = [...message.attachments.values()].map(({ name }) => name);
+  return {
+    text: [text, names.length > 0 && `[添付ファイルあり、内容は未取得: ${names.join(", ")}]`]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}
 
 function messageCreatedAt(message: Message): number {
   return Number.isFinite(message.createdTimestamp) ? message.createdTimestamp : Date.now();
@@ -266,6 +281,7 @@ export function createMessageCreateHandler(
     cronService?: ICronService;
     replyGate?: IReplyGateService;
     reactionGate?: IReactionGateService;
+    batcher?: MessageBatcher;
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
@@ -273,10 +289,14 @@ export function createMessageCreateHandler(
   const answeredWithReaction = new Set<string>();
   const getGuildEmojis = createGuildEmojiCache();
 
-  /** `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record. */
+  /**
+   * `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record.
+   * `earlier` is given only once the wait for the author's next message is over.
+   */
   return async function onMessageCreate(
     message: Message,
     claimRecovered?: (input: CreateReplyRecordInput) => boolean,
+    earlier?: readonly MessageFragment[],
   ): Promise<void> {
     const recovered = claimRecovered !== undefined;
     // Another process can refuse the same message in its normal path, where no record is there to
@@ -346,9 +366,22 @@ export function createMessageCreateHandler(
       !settings.freeModelsOnly &&
       options.replyGate !== undefined;
     if (gated && options.replyGate?.wasSilenced(message.id)) return;
+    if (!earlier && options.batcher?.has(message.id)) return;
 
     // メンションの場合のみメンション部分を除去
     const rawMessage = toRawDiscordMessage(message);
+    let fragments = earlier ?? [];
+    // Not after the GIF wait below, during which the batch could settle and get a reply of its own.
+    // A mention with nothing else is only refused, so the batch keeps waiting for its own judgment.
+    if (
+      isMention &&
+      !recovered &&
+      (message.content.replace(/<@!?\d+>/g, "").trim() ||
+        message.attachments.size > 0 ||
+        rawMessage.sticker_items?.length ||
+        message.poll)
+    )
+      fragments = options.batcher?.take(message.channelId, message.author.id) ?? [];
     if (isMention) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
     const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
@@ -376,6 +409,25 @@ export function createMessageCreateHandler(
     }
 
     if ((gated || recovered) && !inputText && message.attachments.size === 0) return;
+
+    const plain =
+      message.attachments.size === 0 && embeddedExpressions.length === 0 && !message.poll;
+    if (options.batcher && !isMention && !recovered && !earlier) {
+      const settled = await options.batcher.add(
+        { message, text: inputText, plain },
+        // Without the conversation window, only the attachments of the last message reach the model.
+        !settings.historyEnabled && message.attachments.size > 0,
+      );
+      // From the start again, because the settings and the paying key can change during the wait.
+      if (settled) await onMessageCreate(message, undefined, settled);
+      return;
+    }
+
+    const fragmentIds = new Set(fragments.map((fragment) => fragment.message.id));
+    const replying = rawMessage.message_reference?.message_id
+      ? undefined
+      : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
+    if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
     const guildId = message.guild.id;
     const prepareInput = async (): Promise<
@@ -413,7 +465,7 @@ export function createMessageCreateHandler(
         return;
       }
 
-      if (!inputText && attachmentResult.parts.length === 0) {
+      if (!joinTexts(fragments, inputText) && attachmentResult.parts.length === 0) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
         await message.reply(toComponentsV2ReplyPayload(errorContainer));
         return;
@@ -563,17 +615,20 @@ export function createMessageCreateHandler(
         current: {
           author: authorNames(rawMessage.author).label,
           text,
-          attachments: [...message.attachments.values()].map((attachment) => ({
-            kind: attachment.contentType?.startsWith("image/")
-              ? "image"
-              : attachment.contentType === "application/pdf"
-                ? "pdf"
-                : "other",
-            filename: attachment.name,
-          })),
+          attachments: [...fragments.map((fragment) => fragment.message), message]
+            .flatMap(({ attachments }) => [...attachments.values()])
+            .map((attachment) => ({
+              kind: attachment.contentType?.startsWith("image/")
+                ? "image"
+                : attachment.contentType === "application/pdf"
+                  ? "pdf"
+                  : "other",
+              filename: attachment.name,
+            })),
         },
+        fragments: fragments.map((fragment) => ({ id: fragment.message.id, text: fragment.text })),
         ...(judgedConversation && { conversation: judgedConversation }),
-        isReplyToBot: message.mentions.repliedUser?.id === botId,
+        isReplyToBot: (replying ?? message).mentions.repliedUser?.id === botId,
         // A bot reply's exchange is the message it answered.
         isAutoReply: (reply) => options.replyGate?.wasAnswered(reply.exchangeId) ?? false,
       });
@@ -636,13 +691,15 @@ export function createMessageCreateHandler(
       (!rawMessage.message_reference?.message_id || judgedConversation.replyTarget) &&
       settings.discordToolsEnabled &&
       !settings.freeModelsOnly &&
-      message.attachments.size === 0 &&
-      embeddedExpressions.length === 0 &&
-      !message.poll &&
-      Array.from(nameMentions(judgedText, botName, botId)).length <= MAX_REACTION_GATE_CHARS
+      plain &&
+      fragments.every((fragment) => fragment.plain) &&
+      Array.from(nameMentions(joinTexts(fragments, judgedText), botName, botId)).length <=
+        MAX_REACTION_GATE_CHARS
     ) {
       const state = judgmentState(judgedText);
-      const emoji = keepsLastBotMessage(state, judgedConversation)
+      // Within the length above, every fragment is in the new message and not in the recent ones.
+      const messages = judgedConversation.messages.filter(({ id }) => !fragmentIds.has(id));
+      const emoji = keepsLastBotMessage(state, { ...judgedConversation, messages })
         ? await options.reactionGate.judge(
             {
               guildId,
@@ -735,6 +792,18 @@ export function createMessageCreateHandler(
       const result = await options.replyRecordService.appendPage(message.id, botMessage.id);
       if (result.finalized) await deleteMessage(botMessage);
     };
+    const shownIds = new Set(
+      [...(conversation?.messages ?? []), conversation?.replyTarget].map((shown) => shown?.id),
+    );
+    // Without text of its own, the last message would be sent with a made-up request ("describe the
+    // image") in place of the one its author wrote just before.
+    const requestText = joinTexts(
+      fragments.flatMap((fragment) => {
+        if (!shownIds.has(fragment.message.id)) return [describeUnseenFragment(fragment)];
+        return inputText ? [] : [fragment];
+      }),
+      inputText,
+    );
     let generations: ReplyGeneration[] | undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
@@ -762,7 +831,7 @@ export function createMessageCreateHandler(
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
-          text: inputText,
+          text: requestText,
           parts,
           ...(customEmojis.length > 0 && {
             customEmojiNames: customEmojis.map(({ name }) => name),

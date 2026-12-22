@@ -21,7 +21,7 @@
 | [プロンプトキャッシュの指定](changes/prompt-caching/design.md) | 中 | investigating | 応答のリクエストにプロンプトキャッシュの指定（cache_control、prompt_cache_breakpoint など）を足すかを、リクエストのどこが変わらないかの分析と、ヒット率と書き込み費用の実測で決める |
 | [返答への不満の記録と本番の監査](changes/quality-feedback/design.md) | 中 | investigating | 利用者が返答への不満を伝える手段と、運営者が返答とその前後の会話を DisQord 自身で監査する手段を、扱う発言の範囲と保存の有無を決めてから作る |
 | [推論を折りたたみで表示する](changes/reasoning-collapsible/design.md) | 中 | planned | 返答の推論を、黒塗りの文字の代わりに Discord の折りたたみコンポーネント（Collapsible）で表示する |
-| [同じ人の続けての発言をまとめて判定する](changes/reply-message-batching/design.md) | 中 | investigating | 自動応答チャンネルで、同じ人が続けて送った発言を少し待ってから最後の発言を起点にまとめて判定し、本文の無いメンションでは次の発言を待って答える |
+| [同じ人の続けての発言をまとめて判定する](changes/reply-message-batching/design.md) | 中 | in-progress | 自動応答チャンネルで、同じ人が続けて送った発言を少し待ってから、最後の発言を起点にまとめて判定し、1 回だけ答える |
 | [設定階層化 + LLMパラメータ + カスタムプロンプト](changes/settings-hierarchy/design.md) | 中 | in-progress | guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト |
 | [URL の先のページと PDF を読む](changes/web-fetch-tool/design.md) | 中 | implemented | Web 検索を有効にしたサーバーで、OpenRouter の openrouter:web_fetch サーバーツールを使い、貼られた URL や検索で見つけたページと PDF をモデルが読めるようにする |
 | [生成中に同じ人が送った追加の発言の扱い](changes/busy-followup-handling/design.md) | 低 | investigating | 返答の生成中に同じ人が訂正や追加を送ったとき、前の生成を止めて、両方の発言に 1 つの返答で答え直す |

@@ -102,6 +102,55 @@ describe("buildReplyGateState", () => {
     expect(state.reply_target).toBe("bot（自動応答）: answer 3");
   });
 
+  describe("a batch of one person's messages", () => {
+    const batch = (
+      texts: string[],
+      last: string,
+    ): { recent: unknown; newMessage: string | undefined } => {
+      const fragments = texts.map((text, index) => ({ id: String(index + 1), text }));
+      const state = buildReplyGateState({
+        botName: "bot",
+        botUserId: "100",
+        current: { ...current, text: last },
+        fragments,
+        isReplyToBot: false,
+        conversation: {
+          messages: [message(0), ...fragments.map(({ id, text }) => message(Number(id), text))],
+        },
+      });
+      return { recent: state.recent_messages, newMessage: state.new_message as string };
+    };
+
+    test("is one new message, and its fragments leave the recent ones", () => {
+      expect(batch(["<@100> 前", "中"], "後")).toEqual({
+        recent: ["author0: text 0"],
+        newMessage: "new author: @bot 前\n中\n後",
+      });
+    });
+
+    test("is cut at its start, and a fragment that lost a part stays in the recent ones", () => {
+      const long = `頭${"😀".repeat(395)}`;
+      const { recent, newMessage } = batch([long, "中"], "本題");
+      expect(recent).toEqual(["author0: text 0", `author1: ${long}`]);
+      expect(newMessage).toBe(`new author: …${"😀".repeat(395)}\n中\n本題`);
+    });
+
+    test("that fits exactly is not cut", () => {
+      const fits = "あ".repeat(397);
+      expect(batch([fits], "本題")).toEqual({
+        recent: ["author0: text 0"],
+        newMessage: `new author: ${fits}\n本題`,
+      });
+    });
+
+    test("whose last message alone is too long keeps the start of that message", () => {
+      expect(batch(["前"], `頭${"あ".repeat(400)}`)).toEqual({
+        recent: ["author0: text 0", "author1: 前"],
+        newMessage: `new author: 頭${"あ".repeat(399)}…`,
+      });
+    });
+  });
+
   test("history off includes only the current message and reply flag", () => {
     expect(
       buildReplyGateState({ botName: "bot", botUserId: "100", current, isReplyToBot: true }),

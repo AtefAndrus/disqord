@@ -1,0 +1,442 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
+import { type Message, MessageType } from "discord.js";
+import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
+import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
+import { applyMigrations } from "../../../../src/db/schema";
+import type { ChatUserInput, IChatService } from "../../../../src/services/chatService";
+import type {
+  BuildConversationWindowInput,
+  ConversationWindowService,
+} from "../../../../src/services/conversationWindow";
+import {
+  BATCH_TYPING_LIMIT_MS,
+  BATCH_WAIT_MS,
+  MessageBatcher,
+} from "../../../../src/services/messageBatcher";
+import type { IModelService } from "../../../../src/services/modelService";
+import type { IReactionGateService } from "../../../../src/services/reactionGateService";
+import type { IReplyGateService } from "../../../../src/services/replyGateService";
+import { ReplyRecordService } from "../../../../src/services/replyRecordService";
+import type { GuildSettings } from "../../../../src/types";
+import {
+  createMockApiKeyService,
+  createMockGuildSettings,
+  createMockSettingsService,
+} from "../../../helpers/mockFactories";
+
+const BOT_ID = "123";
+
+interface MessageOptions {
+  mentioned?: boolean;
+  author?: string;
+  attachments?: string[];
+  /** A reply without a ping, so that it is no mention. */
+  repliesTo?: { id: string; authorId: string };
+}
+
+describe("consecutive messages of one person", () => {
+  let database: Database;
+  let records: ReplyRecordRepository;
+  let pages = 0;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    database = new Database(":memory:");
+    applyMigrations(database);
+    records = new ReplyRecordRepository(database);
+    for (const level of ["info", "warn"] as const)
+      spyOn(console, level).mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    mock.restore();
+    database.close();
+  });
+
+  function setup(
+    options: {
+      settings?: Partial<GuildSettings>;
+      decision?: "reply" | "silent";
+      /** The window cannot be built. */
+      noWindow?: boolean;
+      /** Messages the window leaves out. */
+      outsideWindow?: string[];
+    } = {},
+  ) {
+    let now = 0;
+    const settings = createMockGuildSettings({
+      historyEnabled: true,
+      replyGateEnabled: true,
+      autoReplyChannels: ["channel"],
+      ...options.settings,
+    });
+    const posted: { id: string; author: string; text: string }[] = [];
+    const createPage = (): Record<string, unknown> => ({
+      id: `page-${++pages}`,
+      edit: mock(async () => {}),
+      delete: mock(async () => {}),
+    });
+    const send = mock(async () => createPage());
+    const reply = mock(async (_payload: unknown) => createPage());
+    const generate = mock(async (_guildId: string, _input: ChatUserInput, _requestId: string) => ({
+      status: "final",
+      text: "答え",
+      finishReason: "stop",
+      history: [],
+      generations: [],
+    }));
+    const judge = mock<IReplyGateService["judge"]>(async () => options.decision ?? "reply");
+    const judgeReaction = mock<IReactionGateService["judge"]>(async () => null);
+    const build = mock(async (input: BuildConversationWindowInput) => {
+      if (options.noWindow) return null;
+      const entry = (id: string, author: string, text: string): Record<string, unknown> => ({
+        id,
+        channelId: "channel",
+        kind: author === "assistant" ? "assistant" : "user",
+        author,
+        time: "",
+        timestampMs: 0,
+        text,
+        attachments: [],
+        exchangeId: id,
+        ref: `m${id}`,
+      });
+      return {
+        messages: [
+          entry("1", "assistant", "前の回答"),
+          ...posted
+            .filter(({ id }) => id !== input.current.id && !options.outsideWindow?.includes(id))
+            .map(({ id, author, text }) => entry(id, author, text)),
+        ],
+        ...(input.current.message_reference?.message_id === "1" && { replyTargetRef: "m1" }),
+        sessionId: "session",
+        windowStartMessageId: "1",
+        toolContext: { resolveMessageRef: () => undefined },
+      };
+    });
+    const batcher = new MessageBatcher(() => now);
+    const handler = createMessageCreateHandler(
+      { isClosing: false, generateChatResponse: generate } as unknown as IChatService,
+      { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
+      {
+        getModelName: mock(async () => "model"),
+        isMultimodalCapable: mock(async () => true),
+      } as unknown as IModelService,
+      createMockApiKeyService(),
+      {
+        replyRecordService: new ReplyRecordService(records),
+        conversationWindow: { build } as unknown as ConversationWindowService,
+        replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+        reactionGate: { judge: judgeReaction },
+        batcher,
+      },
+    );
+
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 200; i++) await Promise.resolve();
+    };
+    const message = (id: string, content: string, extra: MessageOptions = {}): Message => {
+      const author = extra.author ?? "user";
+      return {
+        id,
+        content: extra.mentioned ? `<@${BOT_ID}> ${content}`.trim() : content,
+        createdTimestamp: 0,
+        type: extra.repliesTo ? MessageType.Reply : MessageType.Default,
+        reference: extra.repliesTo
+          ? { channelId: "channel", messageId: extra.repliesTo.id }
+          : undefined,
+        channel: { id: "channel", send, isThread: () => false },
+        channelId: "channel",
+        mentions: {
+          has: () => extra.mentioned === true,
+          repliedUser: extra.repliesTo ? { id: extra.repliesTo.authorId } : null,
+        },
+        author: { id: author, username: author, bot: false },
+        member: null,
+        client: { user: { id: BOT_ID, username: "bot" } },
+        guild: {
+          id: "guild",
+          members: { me: null },
+          emojis: { cache: new Map(), fetch: async () => new Map() },
+        },
+        attachments: new Map(
+          (extra.attachments ?? []).map((name) => [
+            name,
+            { id: name, name, url: `https://cdn.test/${name}`, contentType: "image/png", size: 1 },
+          ]),
+        ),
+        poll: null,
+        reply,
+      } as unknown as Message;
+    };
+    /** Hands an event to the bot without waiting for its reply. */
+    const receive = async (item: Message): Promise<void> => {
+      void handler(item);
+      await flush();
+    };
+    const post = async (id: string, content: string, extra?: MessageOptions): Promise<Message> => {
+      const item = message(id, content, extra);
+      posted.push({ id, author: item.author.id, text: content });
+      await receive(item);
+      return item;
+    };
+    const wait = async (ms = BATCH_WAIT_MS): Promise<void> => {
+      now += ms;
+      jest.advanceTimersByTime(ms);
+      await flush();
+    };
+    const state = (): Record<string, unknown> => judge.mock.calls.at(-1)?.[0].state ?? {};
+    const input = (): ChatUserInput => generate.mock.calls.at(-1)?.[1] as ChatUserInput;
+    return {
+      batcher,
+      build,
+      generate,
+      handler,
+      input,
+      judge,
+      judgeReaction,
+      message,
+      post,
+      receive,
+      reply,
+      settings,
+      state,
+      wait,
+    };
+  }
+
+  test("are judged and answered once, from the last one", async () => {
+    const bot = setup();
+    await bot.post("10", "ちょっと聞きたいんだけど");
+    await bot.wait(1_000);
+    await bot.post("11", "Python で CSV を読むには？");
+    await bot.wait(BATCH_WAIT_MS - 1);
+    expect(bot.judge).not.toHaveBeenCalled();
+    expect(records.findByTrigger("11")).toBeNull();
+    await bot.wait(1);
+    expect(bot.judge).toHaveBeenCalledTimes(1);
+    expect(bot.judge.mock.calls[0]?.[0].messageId).toBe("11");
+    expect(bot.state()).toMatchObject({
+      recent_messages: ["bot: 前の回答"],
+      new_message: "user (@user): ちょっと聞きたいんだけど\nPython で CSV を読むには？",
+    });
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(records.findByTrigger("11")?.status).toBe("completed");
+    expect(records.findByTrigger("10")).toBeNull();
+  });
+
+  test("reach the model once each: from the window, or before the last one's text", async () => {
+    const shown = setup();
+    await shown.post("10", "前半");
+    await shown.post("11", "後半");
+    await shown.wait();
+    expect(shown.input().text).toBe("後半");
+
+    const partly = setup({ outsideWindow: ["20"] });
+    await partly.post("20", "一");
+    await partly.post("21", "二");
+    await partly.post("22", "三");
+    await partly.wait();
+    expect(partly.input().text).toBe("一\n三");
+  });
+
+  test("name the attachments of an earlier one that the window does not hold", async () => {
+    const bot = setup({ noWindow: true });
+    await bot.post("10", "これ", { attachments: ["cat.png"] });
+    await bot.post("11", "何の種類？");
+    await bot.wait();
+    expect(bot.state().new_message).toBe("user (@user): これ\n何の種類？ [画像 cat.png]");
+    expect(bot.input().text).toBe("これ\n[添付ファイルあり、内容は未取得: cat.png]\n何の種類？");
+  });
+
+  test("wait for as long as their author is typing, up to the limit", async () => {
+    const bot = setup();
+    await bot.post("10", "ちょっと聞きたいんだけど");
+    bot.batcher.typing("channel", "user");
+    await bot.wait(BATCH_TYPING_LIMIT_MS - 1);
+    expect(bot.judge).not.toHaveBeenCalled();
+    await bot.wait(1);
+    expect(bot.judge).toHaveBeenCalledTimes(1);
+  });
+
+  test("are batched in an automatic channel without the judgment too", async () => {
+    const bot = setup({ settings: { replyGateEnabled: false } });
+    await bot.post("10", "前半");
+    await bot.post("11", "後半");
+    await bot.wait();
+    expect(bot.judge).not.toHaveBeenCalled();
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+  });
+
+  test("with history off, are joined for the judgment and for the reply", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    await bot.post("10", "前半");
+    await bot.post("11", "後半");
+    await bot.wait();
+    expect(bot.state().new_message).toBe("user (@user): 前半\n後半");
+    expect(bot.input().text).toBe("前半\n後半");
+    expect(bot.input().conversation).toBeUndefined();
+  });
+
+  test("with history off, a message with an attachment ends the batch and is its last one", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    await bot.post("10", "この画像を訳して");
+    await bot.post("11", "", { attachments: ["menu.png"] });
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.input().text).toBe("この画像を訳して");
+    expect(bot.input().parts).toHaveLength(1);
+    await bot.post("12", "ありがとう");
+    await bot.wait();
+    expect(bot.state().new_message).toBe("user (@user): ありがとう");
+  });
+
+  test("send the text before a last one that has none, not a made-up request", async () => {
+    const bot = setup();
+    await bot.post("10", "この画像を訳して");
+    await bot.post("11", "", { attachments: ["menu.png"] });
+    await bot.wait();
+    expect(bot.input().text).toBe("この画像を訳して");
+  });
+
+  test("a mention takes over what waits and is not held back", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    await bot.post("10", "ちょっと聞きたいんだけど");
+    await bot.post("11", "Python で CSV を読むには？", { mentioned: true });
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.generate.mock.calls[0]?.[2]).toBe("11");
+    expect(bot.input().text).toBe("ちょっと聞きたいんだけど\nPython で CSV を読むには？");
+    expect(bot.input().autoReply).toBeUndefined();
+    await bot.wait(BATCH_TYPING_LIMIT_MS);
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.judge).not.toHaveBeenCalled();
+  });
+
+  test("a mention with a GIF link takes over before it waits for the embed", async () => {
+    const sleep = spyOn(Bun, "sleep").mockImplementation(() => new Promise(() => {}));
+    const bot = setup();
+    await bot.post("10", "これ見て");
+    await bot.post("11", "https://tenor.com/view/x", { mentioned: true });
+    expect(sleep).toHaveBeenCalledTimes(1);
+    await bot.wait();
+    expect(bot.judge).not.toHaveBeenCalled();
+  });
+
+  test("a mention with nothing else is refused at once and leaves the batch waiting", async () => {
+    const bot = setup();
+    await bot.post("10", "Python で CSV を読むには？");
+    await bot.post("11", "", { mentioned: true });
+    const [refusal] = bot.reply.mock.calls[0] as [{ components: { toJSON: () => unknown }[] }];
+    expect(JSON.stringify(refusal.components[0]?.toJSON())).toContain(
+      "メッセージを入力してください。",
+    );
+    expect(bot.generate).not.toHaveBeenCalled();
+    await bot.wait();
+    expect(bot.judge.mock.calls[0]?.[0].messageId).toBe("10");
+  });
+
+  test("another person's mention leaves the batch alone", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    await bot.post("10", "前半");
+    await bot.post("11", "別の質問", { mentioned: true, author: "other" });
+    expect(bot.input().text).toBe("別の質問");
+    await bot.wait();
+    expect(bot.judge.mock.calls[0]?.[0].messageId).toBe("10");
+  });
+
+  test("are not judged again when their events arrive again", async () => {
+    const bot = setup({ decision: "silent" });
+    const first = await bot.post("10", "前半");
+    const last = await bot.post("11", "後半");
+    for (let round = 0; round < 2; round++) {
+      await bot.receive(first);
+      await bot.receive(last);
+      await bot.wait();
+      expect(bot.judge).toHaveBeenCalledTimes(1);
+    }
+    expect(bot.state().new_message).toBe("user (@user): 前半\n後半");
+  });
+
+  test("are not recovered one by one while this process has them", async () => {
+    const bot = setup();
+    const first = await bot.post("10", "前半");
+    await bot.handler(first, (input) => records.claimRecovered(input));
+    expect(bot.judge).not.toHaveBeenCalled();
+    await bot.wait();
+    expect(bot.judge).toHaveBeenCalledTimes(1);
+  });
+
+  test("a recovered message is not held back", async () => {
+    const bot = setup();
+    await bot.handler(bot.message("10", "おすすめの本は？"), (input) =>
+      records.claimRecovered(input),
+    );
+    expect(bot.judge).toHaveBeenCalledTimes(1);
+  });
+
+  test("leave no record when shutdown drops them, so that the next start can answer", async () => {
+    const bot = setup();
+    await bot.post("10", "前半");
+    bot.batcher.close();
+    await bot.wait();
+    expect(bot.judge).not.toHaveBeenCalled();
+    expect(records.isRecoverable("10")).toBe(true);
+  });
+
+  test("follow the settings as they are when the wait ends", async () => {
+    const bot = setup();
+    await bot.post("10", "前半");
+    bot.settings.autoReplyChannels = [];
+    await bot.wait();
+    expect(bot.judge).not.toHaveBeenCalled();
+    expect(bot.generate).not.toHaveBeenCalled();
+  });
+
+  test("stay a reply to the bot when an earlier one is", async () => {
+    const withWindow = setup();
+    await withWindow.post("10", "それって", { repliesTo: { id: "1", authorId: BOT_ID } });
+    await withWindow.post("11", "いつから？");
+    await withWindow.wait();
+    expect(withWindow.build.mock.calls[0]?.[0].current.message_reference?.message_id).toBe("1");
+    expect(withWindow.state().reply_target).toBe("bot: 前の回答");
+
+    const without = setup({ settings: { historyEnabled: false } });
+    await without.post("20", "それって", { repliesTo: { id: "1", authorId: BOT_ID } });
+    await without.post("21", "いつから？");
+    await without.wait();
+    expect(without.state().is_reply_to_bot).toBe(true);
+  });
+
+  describe("and the reaction gate", () => {
+    const settings = { discordToolsEnabled: true };
+
+    test("judges the joined text", async () => {
+      const bot = setup({ settings });
+      await bot.post("10", "なるほど");
+      await bot.post("11", "ありがとう");
+      await bot.wait();
+      expect(bot.judgeReaction.mock.calls[0]?.[0].state.new_message).toBe(
+        "user (@user): なるほど\nありがとう",
+      );
+    });
+
+    test("is not asked when the joined text is too long before it is cut", async () => {
+      const bot = setup({ settings });
+      await bot.post("10", "あ".repeat(400));
+      await bot.post("11", "よろしく");
+      await bot.wait();
+      expect(bot.generate).toHaveBeenCalledTimes(1);
+      expect(bot.judgeReaction).not.toHaveBeenCalled();
+    });
+
+    test("is not asked when an earlier one has an attachment", async () => {
+      const bot = setup({ settings });
+      await bot.post("10", "これ", { attachments: ["cat.png"] });
+      await bot.post("11", "よろしく");
+      await bot.wait();
+      expect(bot.generate).toHaveBeenCalledTimes(1);
+      expect(bot.judgeReaction).not.toHaveBeenCalled();
+    });
+  });
+});
