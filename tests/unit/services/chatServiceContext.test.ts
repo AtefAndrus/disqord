@@ -830,9 +830,9 @@ describe("conversation-context request construction", () => {
       ],
       ["web search", webSearchFailedTurn],
       [
-        "page fetches, which a workspace refuses with a 403,",
+        "page fetches, after a 403 inside the stream,",
         async function* () {
-          yield* [];
+          yield { serverTool: { phase: "seen", type: "openrouter:web_search" }, done: false };
           throw new ModerationError("forbidden");
         },
       ],
@@ -869,6 +869,32 @@ describe("conversation-context request construction", () => {
         expect(result).toMatchObject({ status: "final", webSearchSkipped: true });
       },
     );
+
+    test("a retry without page fetches keeps the search when a workspace refuses them with a 403", async () => {
+      const fixture = shellFixture(
+        { codeExecutionEnabled: true, webSearchEnabled: true },
+        { contextLength: 200_000 },
+      );
+      respond(fixture, async function* () {
+        yield* [];
+        throw new ModerationError("forbidden");
+      });
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        retryInput(fixture.readEarlier),
+        "1",
+        createUpdater(),
+        PAYER,
+      );
+      expect(result.status).toBe("final");
+      expect(result).not.toHaveProperty("webSearchSkipped");
+      expect(fixture.requests.map((request) => request.max_tool_calls)).toEqual([8, 8]);
+      expect(toolTypes(fixture.requests)[1]).toEqual([
+        "function",
+        "openrouter:web_search",
+        "openrouter:datetime",
+      ]);
+    });
 
     test.each([
       [false, ["function"]],

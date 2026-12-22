@@ -2,6 +2,7 @@ import {
   BadRequestError,
   ContextLengthExceededError,
   ModelNotServedError,
+  ModerationError,
   ToolProtocolError,
   WebSearchFailedError,
 } from "../errors";
@@ -1636,7 +1637,8 @@ async function runTurns(
     // request refused before its stream began is known to have run nothing.
     const rejected =
       turnResult.kind === "transport-error" &&
-      turnResult.error instanceof BadRequestError &&
+      (turnResult.error instanceof BadRequestError ||
+        turnResult.error instanceof ModerationError) &&
       !turnResult.streamed;
     if (callsAllowed !== undefined && !rejected) {
       const used =
