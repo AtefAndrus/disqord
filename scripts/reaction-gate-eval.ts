@@ -153,6 +153,12 @@ async function judge(set: string, c: ReactionGateCase): Promise<Run> {
   }
 }
 
+// Production asks the gate only about a message without attachments, so a case with one measures nothing.
+const withAttachment = selectedSets
+  .flatMap((set) => REACTION_GATE_SETS[set] ?? [])
+  .find((c) => (c.attachments?.length ?? 0) > 0);
+if (withAttachment)
+  throw new Error("a reaction-gate case has attachments, which never reach the gate");
 const jobs = selectedSets.flatMap((set) =>
   (REACTION_GATE_SETS[set] ?? []).flatMap((c) => Array.from({ length: runs }, () => ({ set, c }))),
 );

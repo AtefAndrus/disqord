@@ -153,13 +153,6 @@ export const reactionGateTestCases: ReactionGateCase[] = [
     label: "text",
     bot: "日付の扱いは dayjs と date-fns のどちらでも書けます。どちらがいいですか？",
   },
-  {
-    id: "tt-screenshot-answer",
-    text: "スクショ撮った、これ",
-    label: "text",
-    bot: "エラーの全文か、画面のスクリーンショットを送ってもらえますか？",
-    attachments: [{ kind: "image", filename: "error.png" }],
-  },
 
   // Accepting an offer, with the choice or detail in the same message.
   {
@@ -185,22 +178,6 @@ export const reactionGateTestCases: ReactionGateCase[] = [
     text: "テストケースも作ってほしい",
     label: "text",
     bot: "郵便番号なら `^\\d{3}-\\d{4}$` で合います。テストケースも欲しければ言ってください。",
-  },
-
-  // Attachments that ask the bot to check something.
-  {
-    id: "tt-screenshot-check",
-    text: "これで合ってる？",
-    label: "text",
-    bot: "tsconfig を修正した版を上に貼りました。これでビルドが通るはずです。",
-    attachments: [{ kind: "image", filename: "tsconfig.png" }],
-  },
-  {
-    id: "tt-pdf-table",
-    text: "この PDF の 3 ページ目の表もまとめて",
-    label: "text",
-    bot: "資料の要点は 3 つです。予算は前年並み、開始は 4 月、担当は 2 チームに分かれます。",
-    attachments: [{ kind: "pdf", filename: "plan.pdf" }],
   },
 
   // Corrections, complaints, and follow-up questions after a finished answer.
