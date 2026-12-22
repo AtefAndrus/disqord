@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
+  AppError,
   AuthenticationError,
   BadRequestError,
   ContextLengthExceededError,
@@ -16,6 +17,7 @@ import {
 } from "../../../src/errors";
 import {
   type ChatResponse,
+  MAX_IMAGE_RESPONSE_BYTES,
   MAX_SSE_FRAME_BYTES,
   MAX_TOOL_CALL_INDEX,
   OpenRouterClient,
@@ -142,6 +144,92 @@ describe("OpenRouterClient", () => {
   function respondWithEvents(events: unknown[]): void {
     mockFetch.mockResolvedValueOnce(sseResponse([...events.map(sseData), "data: [DONE]\n\n"]));
   }
+
+  describe("generateImage", () => {
+    const request = { model: "demo/image", prompt: "SECRET-PROMPT", aspect_ratio: "1:1" };
+
+    test("asks for one image and returns it with its cost", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [{ b64_json: "AQID" }, { b64_json: "no" }],
+            usage: { cost: 0.02 },
+          }),
+        ),
+      );
+      expect(await client.generateImage(request)).toEqual({ base64: "AQID", cost: 0.02 });
+      const [url, init] = mockFetch.mock.calls[0] ?? [];
+      expect(url).toBe("https://openrouter.ai/api/v1/images");
+      expect(JSON.parse(init.body)).toEqual({ ...request, n: 1 });
+    });
+
+    test.each([
+      [{}],
+      [{ data: [], usage: { cost: null } }],
+      [{ data: [{ b64_json: 1 }], usage: { cost: -1 } }],
+    ])("leaves out what the response does not carry: %j", async (body) => {
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(body)));
+      expect(await client.generateImage(request)).toEqual({});
+    });
+
+    test("stops reading a body over the limit, whatever its declared length", async () => {
+      let pulled = 0;
+      const chunk = new Uint8Array(4 * 1024 * 1024);
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += chunk.byteLength;
+          if (pulled > 2 * MAX_IMAGE_RESPONSE_BYTES) controller.close();
+          else controller.enqueue(chunk);
+        },
+      });
+      mockFetch.mockResolvedValueOnce(new Response(body, { headers: { "Content-Length": "10" } }));
+      await expect(client.generateImage(request)).rejects.toThrow("exceeds");
+      expect(pulled).toBeLessThanOrEqual(MAX_IMAGE_RESPONSE_BYTES + 3 * chunk.byteLength);
+    });
+
+    test("stops reading an error body over the limit and still reports the status", async () => {
+      let pulled = 0;
+      const chunk = new Uint8Array(1024 * 1024);
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += chunk.byteLength;
+          if (pulled > 48 * chunk.byteLength) controller.close();
+          else controller.enqueue(chunk);
+        },
+      });
+      mockFetch.mockResolvedValueOnce(new Response(body, { status: 502 }));
+      await expect(client.generateImage(request)).rejects.toBeInstanceOf(ModelUnavailableError);
+      expect(pulled).toBeLessThanOrEqual(5 * chunk.byteLength);
+    });
+
+    test("a rate limit on an image leaves the client free to finish the reply", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("{}", {
+          status: 429,
+          headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) },
+        }),
+      );
+      await expect(client.generateImage(request)).rejects.toBeInstanceOf(RateLimitError);
+      expect(client.isRateLimited()).toBe(false);
+    });
+
+    test("a body that is not JSON fails without quoting it", async () => {
+      mockFetch.mockResolvedValueOnce(new Response("SECRET-PROMPT"));
+      await expect(client.generateImage(request)).rejects.toThrow(
+        /^The image response is not JSON$/,
+      );
+    });
+
+    test("a refusal is an AppError whose text, which can quote the prompt, is not logged", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "bad SECRET-PROMPT" } }), { status: 400 }),
+      );
+      await expect(client.generateImage(request)).rejects.toBeInstanceOf(AppError);
+      const logged = JSON.stringify((console.error as ReturnType<typeof mock>).mock.calls);
+      expect(logged).toContain("OpenRouter API error");
+      expect(logged).not.toContain("SECRET-PROMPT");
+    });
+  });
 
   describe("generation IDs", () => {
     test("chat reports the header before reading the body and only once", async () => {

@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { StickerFormatType } from "discord.js";
-import { REASONING_COMPONENT_ID } from "../../../src/utils/chatContainerBuilder";
+import {
+  REASONING_COMPONENT_ID,
+  WARNING_COMPONENT_ID,
+} from "../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 import {
   authorNames,
   extractComponentsV2Footer,
+  extractComponentsV2ReplyBody,
   formatMessageForModel,
   formatMessageForTool,
   formatReactions,
@@ -34,6 +38,52 @@ function botPage(id: string, body: string, footer: string): RawDiscordMessage {
     ],
   };
 }
+
+describe("generated images in a bot reply", () => {
+  const page = (components: unknown[]): RawDiscordMessage => ({
+    ...botPage("1", "", ""),
+    components: [
+      {
+        type: 17,
+        components: [
+          { type: 10, content: "**Model:** test-model" },
+          ...components,
+          { type: 14, divider: false },
+          { type: 10, content: "footer" },
+        ],
+      },
+    ],
+  });
+  const gallery = (...items: [string, string?][]): unknown => ({
+    type: 12,
+    items: items.map(([name, description]) => ({
+      media: { url: `https://cdn.discordapp.com/attachments/1/2/${name}?ex=1&is=2` },
+      ...(description !== undefined && { description }),
+    })),
+  });
+
+  test("are read back as one line each with the prompt that made them", () => {
+    const body = extractComponentsV2ReplyBody(
+      page([
+        { type: 10, content: "できました" },
+        gallery(["img_1_1.png", "赤い\n  猫"], ["img_1_2.png"], ["other.png", "x"]),
+      ]),
+      true,
+    );
+    expect(body).toBe("できました\n[生成した画像: 赤い 猫]\n[生成した画像]");
+  });
+
+  test("a warning below the answer is not part of it", () => {
+    const body = extractComponentsV2ReplyBody(
+      page([
+        { type: 10, content: "できました" },
+        { type: 10, id: WARNING_COMPONENT_ID, content: "-# ⚠️ 画像を 1 枚生成できませんでした" },
+      ]),
+      true,
+    );
+    expect(body).toBe("できました");
+  });
+});
 
 describe("Discord message normalization", () => {
   test("numbers expressions after attachments and uses only Discord GIF thumbnail proxies", () => {

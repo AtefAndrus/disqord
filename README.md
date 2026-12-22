@@ -153,6 +153,8 @@ bot は Discord との接続が切れている間 `/health` に 503 を返すの
 | LOG_DIR | No | ログファイル保存ディレクトリ（本番のみ書込み、未設定でno-op） |
 | LOG_MAX_BYTES | No | ログローテーション閾値（バイト）（デフォルト: `10485760`） |
 | WEB_SEARCH_ENGINE | No | Web検索のエンジン（perplexity / exa / parallel / native / auto / firecrawl）。料金はエンジンごとに異なる（デフォルト: `perplexity`） |
+| IMAGE_GENERATION_ENABLED | No | 画像生成を使えるようにする（true / false）。使うサーバーは /config でも有効にする（デフォルト: `false`） |
+| IMAGE_GENERATION_MODEL | No | 画像生成に使うモデル。1 枚あたりの費用はモデルごとに異なる（デフォルト: `meta/muse-image-2`） |
 | REPLY_GATE_THRESHOLD | No | 自動応答の取捨選択で返答する確率のしきい値（0〜1）（デフォルト: `0.45`） |
 | FXTWITTER_API_BASE | No | ツイート展開に使う fxtwitter API のベース URL（デフォルト: `https://api.fxtwitter.com`） |
 | E2E_TESTER_BOT_ID | No | e2e 用テスト bot のユーザ ID。この bot からの発言にだけ応答する（NODE_ENV=production では無視） |
@@ -167,6 +169,12 @@ bot は Discord との接続が切れている間 `/health` に 503 を返すの
 このtoolは発言番号と投稿の順番を指定して1投稿ずつ取得し、画像は画像入力に対応するモデルに最大4枚渡す。
 `/config` の「応答」ページで「ツイート展開を無効にする」を押すと、ギルド単位で無効にできる。
 `FXTWITTER_API_BASE` を変更すれば、自ホストした fxtwitter インスタンスを取得先に指定できる。
+
+画像生成は、運営者が `IMAGE_GENERATION_ENABLED=true` を設定し、サーバーの管理者が `/config` の「機能」ページで「画像生成」を有効にすると使える。
+画像を頼まれるとモデルが `generate_image` を呼び、作った画像を返信に付ける。
+1 枚ごとに `IMAGE_GENERATION_MODEL` の料金が返答と同じ支払い元にかかり、1 つの返答で作る画像は失敗した分も数えて最大 4 枚である。
+「無料モデル限定」を有効にしているサーバーでも、画像生成を有効にすれば費用がかかる。
+会話のモデルが tool に対応しないときは使えない。
 
 `/config` の「機能」ページで会話履歴を有効にすると、Botは同じチャンネルの直近の会話をDiscordから読み取り、窓に入った発言、reply先、および必要に応じてtoolで取得した過去の発言や添付ファイルをLLMへ送る。
 別BotやWebhookの発言に返信してDisQordを呼び出した場合も、その返信先の本文、Embedの文字情報、Components V2のTextDisplayを引用資料としてLLMへ送る。

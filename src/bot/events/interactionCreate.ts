@@ -18,6 +18,7 @@ import {
   toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
+import type { HiddenSwitches } from "../../utils/configPanel";
 import type { IInFlightTracker } from "../../utils/inFlight";
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
@@ -66,6 +67,7 @@ export function createInteractionCreateHandler(
   tracker?: IInFlightTracker,
   explainConversation?: IExplainConversation,
   reportReply?: (interaction: ReportReplyInteraction) => Promise<void>,
+  hiddenSwitches?: HiddenSwitches,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -73,6 +75,8 @@ export function createInteractionCreateHandler(
     modelService,
     webSearchEngine,
     apiKeyService,
+    undefined,
+    hiddenSwitches,
   );
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
