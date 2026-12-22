@@ -394,19 +394,22 @@ describe("view_attachment", () => {
       expect(globalThis.fetch).not.toHaveBeenCalled();
     });
 
-    test("with transcription off, no audio takes one of the two attachments a reply can open", async () => {
-      const midi = ["a", "b"].map((id) => ({
-        id,
-        filename: `${id}.mid`,
-        url: `https://cdn.discordapp.com/attachments/1/${id}.mid`,
-        content_type: "audio/midi",
-        size: 3,
-      }));
-      const zip = { ...midi[0], id: "zip", filename: "a.zip", content_type: "application/zip" };
-      const { view } = await open({ enabled: false, attachments: [...midi, zip as never] });
-      for (const index of [2, 3, 4])
-        expect(await view(index)).toBe('{"error":"attachment_unavailable"}');
-    });
+    test.each([false, true])(
+      "audio in another format takes no attachment slot (transcription %p)",
+      async (enabled) => {
+        const midi = ["a", "b"].map((id) => ({
+          id,
+          filename: `${id}.mid`,
+          url: `https://cdn.discordapp.com/attachments/1/${id}.mid`,
+          content_type: "audio/midi",
+          size: 3,
+        }));
+        const zip = { ...midi[0], id: "zip", filename: "a.zip", content_type: "application/zip" };
+        const { view } = await open({ enabled, attachments: [...midi, zip as never] });
+        for (const index of [2, 3, 4])
+          expect(await view(index)).toBe('{"error":"attachment_unavailable"}');
+      },
+    );
 
     test("reports a failure and a transcript over the budget without billing twice", async () => {
       const long = await open({

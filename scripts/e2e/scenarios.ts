@@ -486,11 +486,13 @@ const RECORDING = { name: "voice-message.ogg", type: "audio/ogg", data: SPEECH_O
  */
 function checkRecording(reply: Reply): string[] {
   return [
-    ...(/3[,，]?500/u.test(reply.body) ? [] : ["the reply does not name the price in the audio"]),
-    ...(/12\s*月\s*24\s*日/u.test(reply.body)
+    ...(/(?<![\d,，])3[,，]?500(?!\d)/u.test(reply.body)
+      ? []
+      : ["the reply does not name the price in the audio"]),
+    ...(/(?<!\d)12\s*月\s*24\s*日/u.test(reply.body)
       ? []
       : ["the reply does not name the date in the audio"]),
-    ...(/3[,，]?080/u.test(reply.body)
+    ...(/(?<![\d,，])3[,，]?080(?!\d)/u.test(reply.body)
       ? []
       : ["the reply does not answer the question in the audio with 3080"]),
     ...hasAudioFooter(reply),
@@ -504,7 +506,7 @@ function checkRecording(reply: Reply): string[] {
  */
 function checkVoiceMessage(reply: Reply): string[] {
   return [
-    ...(/(?:7|七|19)\s*[時:：]\s*(?:半|30)/u.test(reply.body)
+    ...(/(?<![\d十])(?:7|七|19)\s*[時:：]\s*(?:半|30)/u.test(reply.body)
       ? []
       : ["the reply does not name the time in the voice message"]),
     ...(/駅前/u.test(reply.body) ? [] : ["the reply does not name the place in the voice message"]),
@@ -515,7 +517,7 @@ function checkVoiceMessage(reply: Reply): string[] {
 
 function hasAudioFooter(reply: Reply): string[] {
   return [
-    ...(/Audio: \d+s/u.test(lastPageFooter(reply) ?? "")
+    ...(/Audio: 1\ds/u.test(lastPageFooter(reply) ?? "")
       ? []
       : ["the footer does not show the transcribed seconds"]),
     ...hasUsageFooter(reply),

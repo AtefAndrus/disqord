@@ -19,6 +19,8 @@ export interface AuthorizationChannelLike {
   type?: ChannelType | number;
   permissionsFor?: (subject: unknown) => PermissionLike | null;
   members?: ThreadMemberLike;
+  /** Set on threads. */
+  locked?: boolean | null;
 }
 
 export interface AuthorizationMessageLike {
@@ -47,7 +49,8 @@ export function hasPostPermissions(channel: AuthorizationChannelLike, subject: u
     permissions?.has(PermissionFlagsBits.ViewChannel) === true &&
     permissions.has(
       inThread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
-    )
+    ) &&
+    (!channel.locked || permissions.has(PermissionFlagsBits.ManageThreads))
   );
 }
 

@@ -98,6 +98,11 @@ test("the two recordings are told apart, so opening the other scenario's fails",
   expect(check("audio", [page("1", [dinner], footer)])).not.toEqual([]);
   expect(check("voice-history", [page("1", [price], footer)])).not.toEqual([]);
   expect(check("voice-history", [page("1", [dinner], USAGE)])).not.toEqual([]);
+  expect(check("audio", [page("1", [price.replace("3,080", "13,080")], footer)])).toHaveLength(1);
+  expect(check("voice-history", [page("1", [dinner.replace("7時", "17時")], footer)])).toHaveLength(
+    1,
+  );
+  expect(check("audio", [page("1", [price], `${USAGE} | Audio: 26s`)])).toHaveLength(1);
 });
 
 test("discord-tools cleanup removes its event with the bot token and removes thread and pin after a failed verification", async () => {

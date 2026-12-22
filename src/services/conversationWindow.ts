@@ -1530,10 +1530,9 @@ export class ConversationWindowService {
     const cached = state.attachmentResults.get(cacheKey);
     if (cached) return Array.isArray(cached) ? '{"status":"already_loaded"}' : cached;
     const transcription = attachment.kind === "audio" ? state.transcription : undefined;
-    if (attachment.kind === "audio" && !transcription) {
-      return audioFormat(attachment.mimeType)
-        ? '{"error":"transcription_disabled"}'
-        : '{"error":"attachment_unavailable"}';
+    if (attachment.kind === "audio") {
+      if (!audioFormat(attachment.mimeType)) return '{"error":"attachment_unavailable"}';
+      if (!transcription) return '{"error":"transcription_disabled"}';
     }
     // The transcript's size is unknown until it has been paid for, so its duration stands in for it.
     if (

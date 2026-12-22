@@ -4,6 +4,7 @@ import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
 import {
   type AuthorizationMessageLike,
   canReadConversation,
+  hasPostPermissions,
 } from "../../../src/services/messageAuthorization";
 
 function permission(values: bigint[]): { has: (value: bigint) => boolean } {
@@ -20,6 +21,18 @@ function message(channel: AuthorizationMessageLike["channel"]): AuthorizationMes
 }
 
 const read = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory];
+
+test("a locked thread takes a post only from a holder of ManageThreads", () => {
+  const post = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessagesInThreads];
+  const canPost = (locked: boolean, values: bigint[]) =>
+    hasPostPermissions(
+      { type: ChannelType.PublicThread, locked, permissionsFor: () => permission(values) },
+      "bot",
+    );
+  expect(canPost(false, post)).toBe(true);
+  expect(canPost(true, post)).toBe(false);
+  expect(canPost(true, [...post, PermissionFlagsBits.ManageThreads])).toBe(true);
+});
 
 describe("canReadConversation", () => {
   test("requires a private-thread participant", async () => {
