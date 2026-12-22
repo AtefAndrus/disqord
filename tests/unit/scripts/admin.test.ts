@@ -4,6 +4,7 @@ import {
   dateToSnowflake,
   describeHealth,
   formatMessage,
+  formatReport,
   lastStartLine,
   linesBetween,
   messageText,
@@ -168,6 +169,25 @@ describe("describeHealth", () => {
   test("reports missing fields as unknown", () => {
     expect(describeHealth({}, new Date())).toBe(
       "health: version unknown, started unknown (start time unknown)",
+    );
+  });
+});
+
+describe("formatReport", () => {
+  test("links the reply and names an unrecorded model as unknown", () => {
+    const report = {
+      id: 7,
+      triggerMsgId: "1",
+      replyMsgId: "333",
+      guildId: "1",
+      channelId: "22",
+      reporterId: "44",
+      reason: "slow" as const,
+      model: null,
+      reportedAt: 0,
+    };
+    expect(formatReport(report)).toBe(
+      "#7 1970-01-01T00:00:00.000Z slow by 44, model unknown https://discord.com/channels/1/22/333",
     );
   });
 });

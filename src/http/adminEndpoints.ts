@@ -1,3 +1,4 @@
+import type { IReplyReportService, ReportedConversation } from "../services/replyReportService";
 import type { LogFileWriter, LogLevel } from "../utils/logFile";
 import { metrics } from "../utils/metrics";
 import { verifyAdminRequest } from "./adminAuth";
@@ -5,15 +6,20 @@ import { verifyAdminRequest } from "./adminAuth";
 const VALID_LEVELS: ReadonlySet<LogLevel> = new Set(["debug", "info", "warn", "error"]);
 const DEFAULT_LINES = 200;
 const MAX_LINES = 10_000;
+/** Shorter than the request timeout `startHttpServer` sets for the route, so the caller gets an answer. */
+const CONVERSATION_TIMEOUT_MS = 25_000;
 
 export interface AdminHandlersOptions {
   adminApiSecret?: string;
   logFileWriter?: LogFileWriter;
+  replyReports?: Pick<IReplyReportService, "list" | "readConversation">;
 }
 
 export interface AdminHandlers {
   handleAdminMetrics(req: Request): Promise<Response>;
   handleAdminLogs(req: Request): Promise<Response>;
+  handleAdminReports(req: Request): Promise<Response>;
+  handleAdminReportConversation(req: Request): Promise<Response>;
 }
 
 function methodNotAllowed(): Response {
@@ -31,7 +37,7 @@ function jsonError(status: number, message: string): Response {
 }
 
 export function createAdminHandlers(options: AdminHandlersOptions): AdminHandlers {
-  const { adminApiSecret, logFileWriter } = options;
+  const { adminApiSecret, logFileWriter, replyReports } = options;
 
   async function authenticate(req: Request): Promise<Response | null> {
     const result = await verifyAdminRequest(req, adminApiSecret);
@@ -93,6 +99,45 @@ export function createAdminHandlers(options: AdminHandlersOptions): AdminHandler
         status: 200,
         headers: { "Content-Type": "text/plain; charset=utf-8" },
       });
+    },
+
+    async handleAdminReports(req) {
+      if (req.method !== "GET") return methodNotAllowed();
+      const authErr = await authenticate(req);
+      if (authErr) return authErr;
+
+      const sinceRaw = new URL(req.url).searchParams.get("since");
+      const since = sinceRaw === null ? undefined : Date.parse(sinceRaw);
+      if (Number.isNaN(since)) return jsonError(400, "Invalid since");
+      return Response.json(
+        { reports: replyReports?.list(since) ?? [] },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    },
+
+    async handleAdminReportConversation(req) {
+      if (req.method !== "GET") return methodNotAllowed();
+      const authErr = await authenticate(req);
+      if (authErr) return authErr;
+
+      const id = new URL(req.url).searchParams.get("id") ?? "";
+      if (!/^[1-9]\d{0,14}$/.test(id)) return jsonError(400, "Invalid id");
+      // A request waiting for Discord's rate limit does not end when its signal is aborted.
+      const signal = AbortSignal.timeout(CONVERSATION_TIMEOUT_MS);
+      const timedOut = new Promise<ReportedConversation>((resolve) => {
+        signal.addEventListener("abort", () => resolve({ status: "unreadable" }), { once: true });
+      });
+      const result = await Promise.race([
+        replyReports?.readConversation(Number(id), signal),
+        timedOut,
+      ]);
+      if (!result || result.status === "not-found") return jsonError(404, "Report not found");
+      if (result.status === "reply-deleted")
+        return jsonError(410, "The reported reply was deleted from Discord");
+      if (result.status === "unreadable")
+        return jsonError(502, "Could not read the channel from Discord");
+      const { status: _status, ...conversation } = result;
+      return Response.json(conversation, { headers: { "Cache-Control": "no-store" } });
     },
   };
 }
