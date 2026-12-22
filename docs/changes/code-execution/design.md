@@ -1,6 +1,6 @@
 ---
 title: "コード実行（OpenRouter shell server tool）"
-status: planned
+status: in-progress
 priority: medium
 summary: "OpenRouter の shell server tool による hosted サンドボックスでのコード実行と、その結果の Discord 表示"
 ---
@@ -23,13 +23,13 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 
 ## 依存 / 関連 change
 
-- 前提（実装済み）: [Responses API への移行](https://github.com/AtefAndrus/disqord/blob/2b2a78350778992e14d014a42b09825df05718c1/docs/changes/responses-api-migration/design.md) — shell server tool は Responses API と Messages API でしか使えず、Chat Completions では 400 になる。client は `POST /responses` を使い、`usage.cost_details.server_tool_cost` と `usage.server_tool_use_details` を読み込んでいる（footer にはまだ出していない）
+- 前提（実装済み）: [Responses API への移行](https://github.com/AtefAndrus/disqord/blob/2b2a78350778992e14d014a42b09825df05718c1/docs/changes/responses-api-migration/design.md) — shell server tool は Responses API と Messages API でしか使えず、Chat Completions では 400 になる。client は `POST /responses` を使い、`usage.cost_details.server_tool_cost` と `usage.server_tool_use_details` を読み込んでいる
 - 前提（実装済み）: [tool-calling-foundation](https://github.com/AtefAndrus/disqord/blob/2b2a78350778992e14d014a42b09825df05718c1/docs/changes/tool-calling-foundation/design.md) — `runToolLoop()` の `serverTools` 引数が server tool を毎ターンの `tools` へ載せ、`requestFields` が全ターン共通のリクエストフィールドを渡す
 - 前提（実装済み）: [Web 検索 + ツイート展開](https://github.com/AtefAndrus/disqord/blob/5f1bfa49759e1d5ee74e97718d61adff81f2b601/docs/changes/web-search/design.md) — server tool を載せたリクエストの失敗時の再試行（後述）と、1 発言あたりの server tool 実行回数の予算を共有する相手である
 - 連携: [chat-response-v2](https://github.com/AtefAndrus/disqord/blob/2b2a78350778992e14d014a42b09825df05718c1/docs/changes/chat-response-v2/design.md) — 実行の進捗と結果は V2 updater の tool block hook に描画する
 - 連携: [画像生成](../image-generation/design.md) — 添付、component 数、合計バイト数の予算をまとめて配分する planner（`ResponseLayoutPlanner`）と、検証済みのバイト列を渡す生成物の型を同 change が定義し、本 change はそれを再利用する
 - 先行: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) — 2 つのトグルの変更は、同 change の共通認可関数で判定する
-- 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 2 つのトグルは同 change の「機能」ページの項目として足し、有効化は同 change の確認の 2 段で行う
+- 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 2 つのトグルは同 change の「機能」ページの項目として足す。有効化には確認の 1 段を足す（Decisions「トグルの置き場所と確認」）
 - 連携: [回答の再生成](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。生成が失効したときの公開の停止と、結果メッセージの扱いは同 change に従う（後述）
 - 連携: [使用統計](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/usage-stats/design.md) — サンドボックス課金（`server_tool_cost`）を保存対象に含める
 - 関連: [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) — コンテナは API キーの workspace に scope されるので、利用者の鍵で生成した場合のファイル取得は、生成に使ったのと同じ鍵で行う必要がある
@@ -75,13 +75,14 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 | 有効化ゲート | `guild_settings.code_execution_enabled`（既定 0）と `code_execution_network_enabled`（既定 0）。前者が 1 のときだけ shell tool を載せ、両方が 1 のときだけ allowlist を付ける。どちらも新しい生成を始めるときの入口の制御であり、実行中の生成は止めない | 課金と第三者サンドボックスの利用を伴うので opt-in にする。`serverTools` は生成の開始時に凍結するので、トグルを off にしても進行中の生成の残りのターンには効かない。止めたい場合は停止ボタンを使う |
 | トグルの認可 | 2 つのトグルの変更は [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) の共通認可関数 `canManageGuildSettings` で判定する。確認の 2 段では、最初の押下と確認の押下の両方で判定する | 課金を伴う実行と外部通信を一般メンバーが有効化できないようにする。確認文を表示した後に権限を外された人が、確認の押下だけで有効化できないようにする |
 | トグルの置き場所と確認 | 2 つのトグルは [設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「機能」ページに置く。on にする操作は、ボタン → 押した本人にだけ見える確認文と「有効にする」ボタン → 反映の 2 段にする。off にする操作は 1 回の押下で反映する。`/status` は状態を表示するだけで、切り替えのコンポーネントを持たない | 有効化の前に、実行内容が OpenRouter のサンドボックスに渡り 30 日保持されるという確認文（セキュリティとプライバシー）を読ませる必要がある。1 回の押下で切り替わるボタンでは確認文を挟めない。ネットワークの許可は外部通信を広げるので、同じく確認を挟む。off は課金と外部通信を減らす方向なので確認は要らない |
+| shell を載せない呼び出し | 「解説する」と定期実行には shell を載せない | 「解説する」は選んだメッセージの説明だけを求める固有の指示で動き、計算を要さない。定期実行は `runToolLoop()` を通らない単発のリクエストで、進捗も結果も表示する場所が無く、利用者が見ていない間に課金される |
 | グローバルな無効化 | 環境変数 `CODE_EXECUTION_ENABLED`（既定 `false`）。`false` なら guild 設定に関係なく tool を載せない。環境変数は起動時に読むので、切り替えには Bot の再起動が要る | beta の tool であり、挙動や課金が変わったときに、再ビルドや guild ごとの設定変更なしで止められるようにする |
-| 1 発言あたりの実行回数 | `runToolLoop()` に server tool の実行回数の予算（既定 8）を持たせる。各ターンのリクエストに残り予算を `max_tool_calls` として載せ、ターンの usage の `server_tool_use_details.tool_calls_requested` を予算から引く。usage にこの値が無いターンは、そのターンに送った `max_tool_calls` の全量を消費したものとして扱う。予算が尽きたターン以降は server tool を `tools` から外す。`max_tool_calls` と `stop_server_tools_when` は loop が所有するフィールドに加え、`requestFields` から取り除く | `max_tool_calls` は 1 HTTP リクエストの上限であり、`runToolLoop()` は 1 発言で、`tool_choice: "auto"` のリクエストを最大 4 回送る（5 回目は `tool_choice: "none"` の最終ターンで、`tools` は載る。このターンで server tool が動くかは OpenRouter の文書に書かれておらず、未確認である）。固定値をそのまま全ターンへ送ると 1 発言の上限は少なくともその 4 倍になる。`max_tool_calls` は shell だけでなく全 server tool の合計に効くので、予算は shell ではなく loop が持ち、[Web 検索](https://github.com/AtefAndrus/disqord/blob/5f1bfa49759e1d5ee74e97718d61adff81f2b601/docs/changes/web-search/design.md) など他の server tool と共有する。Web 検索が無効で client tool を載せるリクエストには `openrouter:datetime` が常に載っており（`chatService.ts` の `runChatLoop`）、モデルがこれを呼んだ回数も `tool_calls_requested` に含まれて予算を減らす。回数が報告されないターンを 0 回と見なすと、実行したのに予算が減らないので、報告が無い場合は安全側に倒す。`stop_server_tools_when` は指定すると `max_tool_calls` が無視されるので、呼び出し側から指定できないようにする |
-| 自動リトライとの関係 | shell を載せたリクエストを、shell を載せたまま再送しない。`chatService.ts` の `generateChatResponse` は、何も表示しておらず client tool も実行していない失敗に限って、ツイートの画像を外した再試行と、Web 検索を外した再試行をそれぞれ 1 回まで行う。shell が載っている場合は、この 2 つの再試行のどちらでも shell も外す。失敗した試行は、そのターンに送った `max_tool_calls` の全量を予算から消費したものとして扱う | 失敗したリクエストが、検索の前に shell のコマンドを実行し終えていることがある。shell を残して再送すると、同じコンテナに対する変更が二重に行われ、課金も二重になる。失敗した試行の usage は得られないので、回数は安全側に倒して数える |
+| 1 発言あたりの実行回数 | `runToolLoop()` に server tool の実行回数の予算（既定 8）を持たせる。各ターンのリクエストに残り予算を `max_tool_calls` として載せ、ターンの usage の `server_tool_use_details.tool_calls_requested` を予算から引く。完了したターンで、usage に `server_tool_use_details` のキーごと無く、server tool の item も届いていない場合は、0 回と数える。それ以外で回数が分からないターン（失敗したターン、usage の無いターン、`server_tool_use_details` に回数だけが無いターン）は、そのターンに送った `max_tool_calls` の全量を消費したものとして扱う。予算が尽きたターン以降は server tool を `tools` から外す。`max_tool_calls` と `stop_server_tools_when` は loop が所有するフィールドに加え、`requestFields` から取り除く | `max_tool_calls` は 1 HTTP リクエストの上限であり、`runToolLoop()` は 1 発言で、`tool_choice: "auto"` のリクエストを最大 4 回送る（5 回目は `tool_choice: "none"` の最終ターンで、`tools` は載る。このターンで server tool が動くかは OpenRouter の文書に書かれておらず、未確認である）。固定値をそのまま全ターンへ送ると 1 発言の上限は少なくともその 4 倍になる。`max_tool_calls` は shell だけでなく全 server tool の合計に効くので、予算は shell ではなく loop が持ち、[Web 検索](https://github.com/AtefAndrus/disqord/blob/5f1bfa49759e1d5ee74e97718d61adff81f2b601/docs/changes/web-search/design.md) など他の server tool と共有する。Web 検索が無効で client tool を載せるリクエストには `openrouter:datetime` が常に載っており（`chatService.ts` の `runChatLoop`）、モデルがこれを呼んだ回数も `tool_calls_requested` に含まれて予算を減らす。server tool が一度も動かなかったリクエストの usage には `server_tool_use_details` のキー自体が無い（「実測で確認した事実」）ので、これを全量の消費と数えると、client tool だけを使ったターンの後に shell も Web 検索も使えなくなる。それ以外の未報告を 0 回と見なすと、実行したのに予算が減らないので、安全側に倒す。`stop_server_tools_when` は指定すると `max_tool_calls` が無視されるので、呼び出し側から指定できないようにする |
+| 自動リトライとの関係 | shell を載せたリクエストを、shell を載せたまま再送しない。`chatService.ts` の `generateChatResponse` は、何も表示しておらず client tool も実行していない失敗に限って、ツイートの画像を外した再試行と、Web 検索を外した再試行をそれぞれ 1 回まで行う。shell が載っている場合は、この 2 つの再試行のどちらでも shell と shell の system メッセージを外す。再試行は新しい `runToolLoop()` の呼び出しなので、回数の予算は 8 から始まり、画像だけを外した再試行では Web 検索を使える。`runToolLoop()` の中の再送（会話の長さの超過、`tool_choice: "none"` の拒否、推論の item を外す再送）では、失敗したターンがそのターンに送った `max_tool_calls` の全量を消費したものとして扱われるので、再送には shell を含むすべての server tool が載らない | 失敗したリクエストが、検索の前に shell のコマンドを実行し終えていることがある。shell を残して再送すると、同じコンテナに対する変更が二重に行われ、課金も二重になる。失敗した試行の usage は得られないので、回数は安全側に倒して数える |
 | 待ち時間の上限 | `runToolLoop()` の `STREAM_WALL_TIMEOUT_MS`（1 ターン 600 秒）に任せる。これは Bot が待つ時間の上限であり、課金の上限ではない | HTTP リクエストを中断したあと、コンテナ側で実行中や実行待ちのコマンドが止まるか、課金がいつ止まるかは未検証である（Open Questions）。1 call は最大 100 コマンドを順に実行でき、timeout はコマンドごとに掛かるので、中断後の実行時間を Bot 側からは制限できない。課金が中断時点で止まると仮定した場合、1 ターンの上限は 600 秒 × $0.0001 = 約 $0.06 になる |
 | コマンドの timeout と出力上限 | モデルが指定する `timeout_ms` / `max_output_length` と、OpenRouter 側の上限（300 秒、65,536 文字）に任せる | Bot からは個々のコマンドに介入できない。Bot 側の上限は wall-clock と `max_tool_calls` で掛ける |
 | 結果の受け取り | `response.output_item.added` / `done` のうち `item.type` が `openrouter:` で始まるものを、新しい正規化チャンク `StreamServerToolChunk` として yield する。検証は 3 層に分ける: client は item の外形、tool ごとの normalizer は tool 固有の中身、publisher は正規化済みのデータの表示だけを担う | 現行の client（`src/llm/openrouter.ts`）は、完了した `openrouter:web_search` の item から検索語と結果の URL だけを読み、それ以外の server tool の item（`openrouter:datetime` など）は heartbeat として捨てている。進捗表示と結果表示の両方に item が要る。中身の形は server tool ごとに違い、client に全種類の形を持たせると、server tool を足すたびに client を触ることになる |
-| 進捗表示と結果の公開 | 生成中は進捗だけを表示する。updater に `beginServerToolBlock(key, type)` と `endServerToolBlock(key, type, outcome)` を足し、`added` で「コード実行中」、`done` で「完了（n コマンド、うち失敗 m）」に変える。`key` は `<ターン番号>:<output_index>`。コマンド、出力、ファイルを含む実行結果は、`runToolLoop()` が返ったあとにまとめて公開する | 実行結果を生成と並行して公開すると、ファイルの取得と Discord への送信が、本文の確定（finalization）やキャンセルと競合する。短い回答では取得が終わる前に生成が終わり、結果が出るかどうかが取得の速さで決まってしまう。生成のあとに順に公開すれば、この競合は起きない。結果が出るのが回答の完了後になる点は受け入れる。既存の `beginToolBlock(name)` / `endToolBlock(name, render)` は tool 名しか受け取らず、同じ生成の中の複数の実行を区別できないので、client tool 用にそのまま残し、server tool 用の hook を別に足す |
+| 進捗表示と結果の公開 | 生成中は進捗だけを表示する。updater に `beginServerToolBlock(key, type)` と `endServerToolBlock(key, type, outcome)` を足し、停止ボタンの横の「生成中...」の下に、実行ごとの 1 行（`コード実行 1: 実行中`）を直近 3 件まで出す。`added` で行を足し、`done` で「完了（n コマンド、うち失敗 m）」に変える。本文には混ぜず、最終表示には残さない。`key` は `<ターン番号>:<output_index>`。コマンド、出力、ファイルを含む実行結果は、`runToolLoop()` が返ったあとにまとめて公開する | 実行結果を生成と並行して公開すると、ファイルの取得と Discord への送信が、本文の確定（finalization）やキャンセルと競合する。短い回答では取得が終わる前に生成が終わり、結果が出るかどうかが取得の速さで決まってしまう。生成のあとに順に公開すれば、この競合は起きない。結果が出るのが回答の完了後になる点は受け入れる。既存の `beginToolBlock(name)` / `endToolBlock(name, render)` は tool 名しか受け取らず、同じ生成の中の複数の実行を区別できないので、client tool 用にそのまま残し、server tool 用の hook を別に足す。進捗を本文に混ぜると、確定する本文から取り除く処理が要る。待っている間に見る場所は停止ボタンの横なので、そこに出す |
 | idle timeout | 変更しない | 実測で、コマンド実行中は約 0.4 秒間隔で SSE コメント行が流れ、最大の空白は約 4 秒だった。client はコメント行を heartbeat として yield するので、100 秒のコマンドでも `STREAM_IDLE_TIMEOUT_MS`（90 秒）は発火しない |
 | 生成ファイルの扱い | ファイルは個々の shell call の成果物ではなく、公開の時点でコンテナから取得できた内容として扱う。全 call の `files[]` をパスで重複排除し、すべての shell の実行が検証済みの結果で終わった生成（`finishReason` が `stop` で、`aborted` で閉じた block が無い）でだけ、`GET /api/v1/containers/{container_id}/files/{file_id}/content` で一度ずつ取得する。それ以外の生成では、コマンドと出力は公開するがファイルは公開しない | `file_id` はパスを符号化したもので、内容のバージョンを指さない。ある call が作ったファイルを後の call が上書きすると、前の call の参照からも新しい内容が返る。call ごとの表示にファイルを付けると、表示と中身が食い違いうる。`error` で終わった生成（timeout や中断）と、`response.incomplete` で打ち切られた生成では、コンテナ側でコマンドがまだ動いている可能性があり、書き込み中のファイルを取得しうるので、ファイルの公開を省く。loop の `status: "final"` は `finishReason` が `length` や `content_filter` の場合も含むので、`final` であることだけを実行完了の根拠にしない。バージョンを指定する取得手段は API に無い |
 | 公開するファイルの候補 | 各 call の `files[]` だけを候補にし、コンテナのファイル一覧（`GET /api/v1/containers/{container_id}/files`）は使わない | 一覧はコンテナ内の全ファイルを辞書順に返し、生成物とインストールしたパッケージなどを区別できない。`files[]` は OpenAPI 定義上、その call が作成または変更したファイルを新しい順に最大 10 件までしか挙げないので、1 call で多数のファイルに触れると先に書いたファイルが候補から漏れる（Open Questions） |
@@ -137,7 +138,7 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 - 既定のコンテナから `https://pypi.org` へは接続できず、allowlist に `pypi.org` と `files.pythonhosted.org` を入れたコンテナからは 200 が返った
 - コマンドの実行中は約 0.4 秒間隔で SSE コメント行（`:`）が流れる。`sleep 100` の間も途切れず、最大の空白は約 4 秒だった
 - 課金は `usage.cost_details.server_tool_cost` に出る。数秒で終わる実行で $0.003（30 秒の最低課金）、`sleep 100` を含む 126 秒のリクエストで $0.0127 だった。同じリクエストの推論コストは $0.0040 である
-- `usage.server_tool_use_details` に `tool_calls_requested` / `tool_calls_executed` が出る
+- `usage.server_tool_use_details` に `tool_calls_requested` / `tool_calls_executed` が出る。server tool が動かなかったリクエストの usage には、このキー自体が無い（2026-12-22 に両モデルで確認）
 
 以下は 2026-12-22 に、`google/gemini-helium` と `deepseek/deepseek-v4.1-flash-1214` で、`container_reference` の環境を指定して確認した。
 
@@ -213,7 +214,8 @@ updater は「実行中」の表示を「中断されました」に変える。
 
 `finished` の item は、表示にも再送にも、そのままは使わない。
 tool ごとの normalizer（shell では `normalizeShellItem`）が中身を検証し、既知のフィールドだけを持つ正規化済みの item を作る。
-shell の場合は `type` / `status` / `call_id` / `container_id` / `action.commands` / `output[]`（`stdout` / `stderr` / `outcome`）/ `files[]` / `error` を残し、`action` と重複する `arguments` と未知のフィールドは落とす。
+shell の場合は `type` / `id` / `status` / `call_id` / `container_id` / `action.commands` / `output[]`（`stdout` / `stderr` / `outcome`）/ `files[]` / `error` を残し、`action` と重複する `arguments` と未知のフィールドは落とす。
+`id` を残すのは、同じターンの server tool の推論の item（`encrypted_content` が `openrouter-server-tool.` で始まるもの）が、この `id` を参照しているためである。
 
 正規化の結果は 2 種類に分ける。
 コマンドが実行された item（`output[]` を持つ）と、実行の前にサンドボックス側で失敗した item（`status: "failed"` と `error` を持ち、`output` を持たない。コンテナ数の上限に達した場合など）である。
@@ -234,6 +236,26 @@ item の `container_id` と、`files[]` の各参照の `container_id` は、Bot
 loop が 1 回の生成で保持する正規化済みの item は、16 件かつ直列化後の UTF-8 で合計 1 MiB までとする。
 上限を超える item は保持せず、件数だけを数えて「n 件の実行結果は大きすぎるため表示できません」と示す。
 SSE のフレーム上限は 1 イベントの大きさしか縛らないので、複数の item が積み上がる量はここで縛る。
+
+`ToolLoopResult` は、shell を実行しようとした生成についてだけ、次の記録を `shellRuns` として持つ。
+`final` / `cancelled` / `error` のどれで終わっても付き、公開する側はこの記録だけから何を出せるかを決める。
+
+```ts
+export interface ShellRunRecord {
+  containerId: string;
+  /** 正規化済みの item。完了した順 */
+  items: ShellItem[];
+  /** 検証に失敗した実行の数 */
+  unreadableCount: number;
+  /** 保持の上限を超えたため残さなかった実行の数 */
+  omittedCount: number;
+  /** 完了しないままターンが終わった実行がある */
+  aborted: boolean;
+}
+```
+
+`chatService` が shell を外して再試行した場合は、失敗した試行の記録を引き継ぎ、`aborted` を `true` にする。
+再試行が `stop` で終わっても、失敗した試行のコマンドが終わったことの根拠にはならないためである。
 
 ### 大きな item と SSE のフレーム上限
 
@@ -256,6 +278,10 @@ shell の `done` の item は全コマンドの stdout と stderr を 1 フレ�
 超える場合は、古い item から順に `stdout` / `stderr` を先頭と末尾だけ残して切り詰める。
 それでも超える場合は、古い item から順に列から外す。
 1 件だけで 64 KB を超える item は、出力をすべて落として `action.commands` と `outcome` だけにし、なお超えるなら外す。
+切り詰めた箇所と落とした箇所には、省いた文字数を示す目印（`[N characters omitted]`）を入れ、モデルが空の出力と取り違えないようにする。
+
+再送する item の大きさは、client tool の結果に使える文脈の残量からも引く。
+会話がモデルの扱える長さを超えて再送するときは、直前のターンの tool の結果と同じく、shell の item の出力もすべて落とす。
 
 内部 DTO には、`OpenRouterClient` が `input` へそのまま写す型を 1 つ足す。
 
@@ -278,7 +304,11 @@ export interface ServerToolItemMessage {
 ### shell の ServerTool の組み立て
 
 ```ts
-function buildShellTool(containerId: string, networkEnabled: boolean): ServerTool {
+function buildShellTool(
+  containerId: string,
+  networkEnabled: boolean,
+  allowedDomains: readonly string[],
+): ServerTool {
   return {
     type: "openrouter:shell",
     parameters: {
@@ -287,7 +317,7 @@ function buildShellTool(containerId: string, networkEnabled: boolean): ServerToo
         type: "container_reference",
         container_id: containerId,
         ...(networkEnabled && {
-          network_policy: { type: "allowlist", allowed_domains: CODE_EXECUTION_ALLOWED_DOMAINS },
+          network_policy: { type: "allowlist", allowed_domains: [...allowedDomains] },
         }),
       },
     },
@@ -296,6 +326,8 @@ function buildShellTool(containerId: string, networkEnabled: boolean): ServerToo
 ```
 
 `chatService` は guild 設定を読んだあと、`CODE_EXECUTION_ENABLED` と `code_execution_enabled` の両方が有効なときだけこの tool を `serverTools` に入れる。
+shell は、Web 検索または `openrouter:datetime` と並べて載せ、それらを置き換えない。
+shell を載せるときは、ファイルを home の下に書くこと、通信できるホスト、コマンドの出力が非信頼データであることを伝える system メッセージを付ける。
 コンテナ ID は `run_${requestId}_${randomBytes(4).toString("hex")}` として、`runToolLoop()` を呼ぶ直前に一度だけ採番する。
 `max_tool_calls` は `requestFields` ではなく、loop が残り予算から毎ターン計算して載せる。
 `requestFields` は全ターンに同じ値を送る仕組みなので、ターンごとに減る値には使えない。
@@ -372,23 +404,28 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 2 つの列は独立に保存する。
 コード実行を off にしてもネットワークの設定値は消さず、再び on にしたときに元の値が効く。
 設定パネルの表示では、保存されている値と、実際に効いている値（`CODE_EXECUTION_ENABLED` と 2 つの列を合わせた結果）の両方を示す。
+2 つが食い違うのは、コード実行が無効でネットワークの保存値が有効の場合だけなので、このときに限り、保存値の下に実効値は無効であると書く。
+`CODE_EXECUTION_ENABLED` が `false` なら項目自体を出さず、以前に送ったパネルに残っているボタンの押下も拒否する。
+どの項目を出さないかは、`buildConfigPanel` の `options.hiddenSwitches` で渡す。
 ネットワークのトグルの説明文は「一覧のホストへの通信を許可する」とし、パッケージのインストール専用であるかのような表現にしない。
 
 ### 変更対象ファイル
 
-- 修正: `src/types/index.ts` — `StreamServerToolChunk` を追加
+- 修正: `src/types/index.ts` — `StreamServerToolChunk`、`ServerToolItemMessage`、guild 設定の 2 項目を追加
 - 修正: `src/llm/openrouter.ts` — `openrouter:` 接頭辞の item を `StreamServerToolChunk` へ写像し、外形を検証する。`server_tool_item` を `input` へ写す。`MAX_SSE_FRAME_BYTES` を 4 MiB にする
-- 修正: `src/llm/toolLoop.ts` — `StreamServerToolChunk` を updater の server tool block hook へ渡す。server tool の実行回数の予算、item の保持の上限、生成の途中の文脈、閉じられなかった block の後始末。`ToolLoopResult` に正規化済みの item の列を足す
-- 新規: `src/llm/serverTools/shell.ts` — `buildShellTool()` と `normalizeShellItem`（item の中身の検証と正規化）
+- 修正: `src/llm/toolLoop.ts` — `StreamServerToolChunk` を updater の server tool block hook へ渡す。server tool の実行回数の予算、item の保持の上限、生成の途中の文脈、閉じられなかった block の後始末。`ToolLoopResult` に `shellRuns` を足す
+- 修正: `src/llm/contextBudget.ts` — 再送する item の大きさの見積もり
+- 新規: `src/llm/serverTools/shell.ts` — `buildShellTool()`、shell の system メッセージ、`normalizeShellItem`（item の中身の検証と正規化）、再送する item の切り詰め
 - 新規: `src/bot/shellResultPublisher.ts` — 実行結果の表示用の要素への変換、ファイルの選択と取得、結果メッセージの送信、期限
 - 新規: `src/llm/containerFileClient.ts` — コンテナのファイル取得（サイズ上限つきの bounded read）
-- 修正: `src/services/chatService.ts` — guild 設定に応じて `serverTools` と `requestFields` を組み立てる
+- 修正: `src/services/chatService.ts` — guild 設定に応じてコンテナ ID を採番し、`serverTools` と system メッセージを組み立てる。再試行で shell を外し、失敗した試行の `shellRuns` を引き継ぐ
 - 修正: `src/bot/events/streamingUpdater.ts` と `src/utils/chatContainerBuilder.ts` — `beginServerToolBlock` / `endServerToolBlock` による進捗表示、footer の `Server tools:` 表示
 - 修正: `src/bot/events/messageCreate.ts` — 本文の確定のあとに、生成の結果に応じて実行結果を公開する
 - 修正: `src/utils/configPanel.ts` と `src/bot/events/configPanelHandler.ts` — 「機能」ページの 2 つの項目、確認文、その認可
-- 修正: `src/utils/statusMessage.ts` — 2 つのトグルの状態の表示
-- 修正: `src/db/` — migration と repository
-- 修正: `src/config/envVars.ts` — 上表の環境変数
+- 修正: `src/utils/statusMessage.ts` と `src/utils/botSelfDescription.ts` — 2 つのトグルの実効値の表示。環境変数で無効なら項目を出さない
+- 修正: `src/services/settingsService.ts` と `src/db/` — 2 つのトグルの保存、migration、repository
+- 修正: `src/config/envVars.ts` と `src/config/index.ts` — 上表の環境変数とその検証
+- 修正: `src/index.ts`、`src/bot/commands/handlers.ts`、`src/bot/events/interactionCreate.ts` — 環境変数で決まる、出さない項目と許可するホストの受け渡し
 
 ### セキュリティとプライバシー
 
@@ -402,29 +439,29 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 
 ### Phase A: server tool item の受け渡し
 
-- [ ] `StreamServerToolChunk` を追加し、client で `openrouter:` 接頭辞の item を写像する。外形の違反（`added` の無い `done`、`type` の食い違い、二重の `added` や `done`、完了した index の再利用、長すぎる `type`、追跡数の超過）が protocol error になること、既存の reasoning item と function call の処理が変わらないこと、どの処理にも当たらない item が heartbeat のままであることをテストで固定
-- [ ] `MAX_SSE_FRAME_BYTES` を 4 MiB にし、上限を超える shell item が protocol error になることをフィクスチャで固定
-- [ ] updater に `beginServerToolBlock` / `endServerToolBlock` を足し、`runToolLoop()` から `<ターン番号>:<index>` を key にして呼ぶ。閉じられなかった block を `aborted` で閉じる
-- [ ] `runToolLoop()` に server tool の実行回数の予算を実装する（残り予算を `max_tool_calls` に載せる、usage から引く、報告が無いターンは全量を消費、尽きたら server tool を外す、`max_tool_calls` と `stop_server_tools_when` を `requestFields` から取り除く）
-- [ ] `normalizeShellItem`（実行された item と実行前に失敗した item の区別、`container_id` の照合、`file_id` の検証）と、item の保持の上限（16 件、1 MiB）
-- [ ] 生成の途中の文脈（正規化済みの item の再送と 64 KB の上限）を実装し、shell → client tool → 継続の列で、2 回目のリクエストに shell の item が含まれることをテストで固定。会話履歴へ返す前に取り除くこともテストで固定
-- [ ] 実 wire から採取した shell の item をフィクスチャにする
+- [x] `StreamServerToolChunk` を追加し、client で `openrouter:` 接頭辞の item を写像する。外形の違反（`added` の無い `done`、`type` の食い違い、二重の `added` や `done`、完了した index の再利用、長すぎる `type`、追跡数の超過）が protocol error になること、既存の reasoning item と function call の処理が変わらないこと、どの処理にも当たらない item が heartbeat のままであることをテストで固定
+- [x] `MAX_SSE_FRAME_BYTES` を 4 MiB にし、上限を超える shell item が protocol error になることをフィクスチャで固定
+- [x] updater に `beginServerToolBlock` / `endServerToolBlock` を足し、`runToolLoop()` から `<ターン番号>:<index>` を key にして呼ぶ。閉じられなかった block を `aborted` で閉じる
+- [x] `runToolLoop()` に server tool の実行回数の予算を実装する（残り予算を `max_tool_calls` に載せる、usage から引く、回数が分からないターンは全量を消費、尽きたら server tool を外す、`max_tool_calls` と `stop_server_tools_when` を `requestFields` から取り除く）
+- [x] `normalizeShellItem`（実行された item と実行前に失敗した item の区別、`container_id` の照合、`file_id` の検証）と、item の保持の上限（16 件、1 MiB）
+- [x] 生成の途中の文脈（正規化済みの item の再送と 64 KB の上限）を実装し、shell → client tool → 継続の列で、2 回目のリクエストに shell の item が含まれることをテストで固定。会話履歴へ返す前に取り除くこともテストで固定
+- [x] 実 wire から採取した shell の item をフィクスチャにする
 
 ### Phase B: shell tool の有効化
 
-- [ ] `guild_settings` の 2 列と、設定パネルの「機能」ページの 2 項目と確認の 2 段。権限の無い操作が拒否されること（確認の押下での拒否を含む）、off にしてもネットワークの設定値が残ること、保存値と実効値の両方が表示されることをテストで固定
-- [ ] `buildShellTool()` と、`chatService` でのコンテナ ID の採番と `serverTools` の組み立て
-- [ ] 環境変数と `CODE_EXECUTION_ALLOWED_DOMAINS` の検証（`*`、scheme、path、port を含む項目を拒否）
+- [x] `guild_settings` の 2 列と、設定パネルの「機能」ページの 2 項目と確認の 2 段。権限の無い操作が拒否されること（確認の押下での拒否を含む）、off にしてもネットワークの設定値が残ること、保存値と実効値の両方が表示されることをテストで固定
+- [x] `buildShellTool()` と、`chatService` でのコンテナ ID の採番と `serverTools` の組み立て
+- [x] 環境変数と `CODE_EXECUTION_ALLOWED_DOMAINS` の検証（`*`、scheme、path、port を含む項目を拒否）
 
 ### Phase C: 結果の表示
 
-- [ ] updater の進捗表示（実行中、完了、中断）
+- [x] updater の進捗表示（実行中、完了、中断）
 - [ ] `shellResultPublisher` の表示（成否の判定、表示用の要素への変換、バッククォートの加工）
 - [ ] `containerFileClient`（メタデータの取得、サイズ上限、期限）と、取得前のファイルの選択
 - [ ] planner による割り付け（[画像生成](../image-generation/design.md) の、続くメッセージを作る関数を使う）
 - [ ] `messageCreate` での公開。すべての実行が完了した `stop` の生成ではファイルまで、`length` / `content_filter` / 未完了の実行あり / `error` ではコマンドと出力だけが公開され、`cancelled` では公開されないこと、公開全体の期限で打ち切られること、本文の確定が結果メッセージに触れないこと、生成が失効したら残りを送らず送信済みの結果メッセージを削除することをテストで固定
 - [ ] 結果メッセージを既存の payload builder で組み立て、`allowedMentions: { parse: [] }` が付くことをテストで固定
-- [ ] footer の `Server tools:` 表示
+- [x] footer の `Server tools:` 表示
 - [ ] `bun run preview` に実行中、成功、失敗、timeout、中断、添付ありの fixture を追加
 
 ### Phase D: 検証とリリース
@@ -441,6 +478,8 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 - **完了しないリクエスト**: `pip install` を含む複数コマンドの call が 16 分たっても完了しなかった事例が 1 回ある（原因未特定）。Bot 側は 600 秒の wall-clock で待つのをやめるが、その間の課金は発生し、中断後の課金は上の項目のとおり不明である
 - **home の外に書かれたファイル**: `/root` や `/tmp` に書かれたファイルは `files[]` に出ず、表示できない。shell を載せるときの system メッセージで、利用者に渡すファイルは今の作業ディレクトリ（home）に書くよう指示する
 - **生成ファイルの候補の漏れ**: 各 call の `files[]` は、その call が作成または変更したファイルを新しい順に最大 10 件までしか挙げない（OpenAPI 定義の `OutputShellServerToolItem.files`）。`pip install` のように多数のファイルに触れるコマンドと同じ call で画像を書くと、画像が候補から漏れうる。漏れが実際に起きるか、起きる場合にコンテナのファイル一覧から出力用のディレクトリだけを読むなどの代替を採るかは、Phase D の Discord 上の確認で判断する
+- **予算が尽きた後のターン**: 予算が尽きるか、ターンが失敗すると、以後のターンには `openrouter:datetime` も Web 検索も載らない。server tool を一つも載せないリクエストでは、`view_attachment` で画像を開いた後のターンが Gemini で HTTP 400 になることを確認している（`chatService.ts` の `DATETIME_SERVER_TOOL` のコメント）。同じ応答の中で予算を使い切ってから画像を開くと、この 400 に当たりうる
+- **外形の検証は全 server tool に効く**: `added` の無い `done` などの違反は、Web 検索と `openrouter:datetime` の item でもターンのエラーになる。Web 検索では `added` が先に届くことを実 API の記録で確認しているが、`openrouter:datetime` では未確認である
 - **beta**: server tool は beta で、API と挙動は変わりうる。item の中身を normalizer で検証し、想定外の形なら結果表示だけを諦めて本文は返す。外形が崩れた場合と 4 MiB を超えた場合はターンがエラーになる。`CODE_EXECUTION_ENABLED` と再起動で全体を止められる
 - **実行環境は選べない**: イメージ、言語のバージョン、CPU とメモリは OpenRouter が決める。`gcc` が無いので、コンパイルを要する Python パッケージはインストールできないことがある
 - **in-region endpoint では使えない**: shell とコンテナは `openrouter.ai` でのみ動き、`eu.` / `us.` の endpoint では拒否される。現行の Bot は `openrouter.ai` を使っているので影響は無い

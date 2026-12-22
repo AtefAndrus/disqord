@@ -19,6 +19,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
   Tool,
   ToolChoice,
@@ -36,9 +37,26 @@ import {
 } from "./contextBudget";
 import type { ILLMClient } from "./openrouter";
 import { MAX_TOOL_CALL_INDEX } from "./openrouter";
+import {
+  countFailedCommands,
+  dropShellOutput,
+  fitShellItems,
+  normalizeShellItem,
+  SHELL_TOOL_TYPE,
+  type ShellItem,
+  shellItemBytes,
+} from "./serverTools/shell";
 import type { IToolContext, ToolRegistry, ToolRenderPayload } from "./tools/registry";
 import type { INormalizedToolCall } from "./tools/toolHandler";
 import { ToolDispatcher } from "./tools/toolHandler";
+
+/** How one server tool run ended. `aborted` means its turn ended first. */
+export type ServerToolOutcome =
+  | { kind: "finished" }
+  | { kind: "shell"; commands: number; failed: number }
+  | { kind: "sandbox-failed" }
+  | { kind: "unreadable" }
+  | { kind: "aborted" };
 
 /**
  * Streaming updater the loop drives for one assistant turn at a time. See
@@ -47,6 +65,10 @@ import { ToolDispatcher } from "./tools/toolHandler";
  * (not delta) content as it streams in, and exactly one of `commitTurn()` /
  * `abortTurn()` closes it. `beginToolBlock()`/`endToolBlock()` bracket a
  * single tool dispatch and are independent of the turn state machine.
+ * `beginServerToolBlock()`/`endServerToolBlock()` bracket one server tool run
+ * inside a turn. `key` is `<turn>:<output_index>`, since a turn can hold
+ * several runs and `output_index` restarts with every request. Every begun
+ * block is ended before the turn is committed or aborted.
  *
  * Contract: after a successful `beginTurn()`, the loop calls `commitTurn()`
  * or `abortTurn()` exactly once before starting a new turn. If `beginTurn()`
@@ -67,6 +89,8 @@ export interface IToolLoopUpdater {
   abortTurn(reason: string): void | Promise<void>;
   beginToolBlock(name: string): void | Promise<void>;
   endToolBlock(name: string, render?: ToolRenderPayload): void | Promise<void>;
+  beginServerToolBlock(key: string, type: string): void | Promise<void>;
+  endServerToolBlock(key: string, type: string, outcome: ServerToolOutcome): void | Promise<void>;
 }
 
 type TurnUsage = NonNullable<ChatCompletionResponse["usage"]>;
@@ -79,8 +103,19 @@ type TurnUsage = NonNullable<ChatCompletionResponse["usage"]>;
  */
 export type AggregatedUsage = Omit<TurnUsage, "is_byok">;
 
-/** Request fields `runToolLoop()` builds itself; never taken from `requestFields`. */
-const LOOP_OWNED_REQUEST_FIELDS = ["model", "messages", "plugins", "tools", "tool_choice"] as const;
+/**
+ * Request fields never taken from `requestFields`. The loop builds all but the
+ * last itself; `stop_server_tools_when` makes OpenRouter ignore `max_tool_calls`.
+ */
+const LOOP_OWNED_REQUEST_FIELDS = [
+  "model",
+  "messages",
+  "plugins",
+  "tools",
+  "tool_choice",
+  "max_tool_calls",
+  "stop_server_tools_when",
+] as const;
 type LoopOwnedRequestField = (typeof LOOP_OWNED_REQUEST_FIELDS)[number];
 
 /**
@@ -90,10 +125,25 @@ type LoopOwnedRequestField = (typeof LOOP_OWNED_REQUEST_FIELDS)[number];
  */
 export type ToolLoopRequestFields = Omit<ChatCompletionRequest, LoopOwnedRequestField>;
 
+/** The shell runs of one generation, whichever way it ended. */
+export interface ShellRunRecord {
+  containerId: string;
+  /** Normalized items in the order they finished. */
+  items: ShellItem[];
+  /** Finished runs whose item failed validation. */
+  unreadableCount: number;
+  /** Finished runs left out by `MAX_SHELL_ITEMS` or `MAX_SHELL_ITEMS_BYTES`. */
+  omittedCount: number;
+  /** A run had not finished when its turn ended, so its commands may still be running. */
+  aborted: boolean;
+}
+
 export type ToolLoopOutcome = {
   history: ChatMessage[];
   usage?: AggregatedUsage;
   model?: string;
+  /** Absent when no shell command was requested. */
+  shellRuns?: ShellRunRecord;
 } & (
   | {
       status: "final";
@@ -113,6 +163,7 @@ interface ToolLoopAccounting {
   turnCount: number;
   costReportedTurnCount: number;
   model?: string;
+  shellRuns?: ShellRunRecord;
 }
 
 export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
@@ -128,6 +179,8 @@ export interface IToolLoopParams {
   /** Defaults to `new ToolDispatcher(registry)`. */
   dispatcher?: ToolDispatcher;
   serverTools?: ServerTool[];
+  /** The container the shell tool in `serverTools` runs in; its items are checked against it. */
+  shellContainerId?: string;
   ctx: IToolContext;
   updater: IToolLoopUpdater;
   /** Request-level cancellation (stop button). */
@@ -150,6 +203,14 @@ export interface IToolLoopParams {
 
 export const MAX_TURNS = 5;
 export const MAX_TOOL_CALLS_PER_TURN = 8;
+/**
+ * Server tool runs one loop may request, all server tools together. The API's
+ * `max_tool_calls` limits a single request, so each turn is sent what is left.
+ */
+export const SERVER_TOOL_CALL_BUDGET = 8;
+/** Bounds on the shell items one loop keeps; the SSE frame limit bounds only one of them. */
+export const MAX_SHELL_ITEMS = 16;
+export const MAX_SHELL_ITEMS_BYTES = 1024 * 1024;
 /** Hard cap on distinct (by index) tool calls accumulated within a single turn. */
 export const MAX_DISTINCT_TOOL_CALLS_HARD_CAP = 32;
 /** Max UTF-8 bytes held per turn: content + all calls' id/name/args combined. */
@@ -249,6 +310,7 @@ type StreamYield =
   | StreamChunk
   | StreamToolCallChunk
   | StreamReasoningItemChunk
+  | StreamServerToolChunk
   | StreamHeartbeatChunk
   | StreamFinalResult;
 
@@ -262,6 +324,10 @@ function isFinalResult(chunk: StreamYield): chunk is StreamFinalResult {
 
 function isHeartbeatChunk(chunk: StreamYield): chunk is StreamHeartbeatChunk {
   return "heartbeat" in chunk;
+}
+
+function isServerToolChunk(chunk: StreamYield): chunk is StreamServerToolChunk {
+  return "serverTool" in chunk;
 }
 
 function isReasoningItemChunk(chunk: StreamYield): chunk is StreamReasoningItemChunk {
@@ -513,6 +579,85 @@ export function addUsage(
   return base;
 }
 
+/**
+ * Adds a finished shell run to `record` and logs it. The commands and their
+ * output stay out of the log: they are the user's data.
+ */
+function recordShellItem(
+  record: ShellRunRecord,
+  rawItem: Record<string, unknown>,
+  requestId: string,
+): { outcome: ServerToolOutcome; kept?: ShellItem } {
+  const { containerId } = record;
+  const item = normalizeShellItem(rawItem, containerId);
+  if (!item) {
+    record.unreadableCount++;
+    logger.warn("[toolLoop] shell item failed validation", { requestId, containerId });
+    return { outcome: { kind: "unreadable" } };
+  }
+  const executed = "output" in item;
+  logger.info("[toolLoop] shell run finished", {
+    requestId,
+    containerId,
+    status: item.status,
+    commands: item.action?.commands.length ?? 0,
+    ...(executed && {
+      exitCodes: item.output.map(({ outcome }) =>
+        outcome.type === "exit" ? outcome.exit_code : outcome.type,
+      ),
+      outputBytes: item.output.reduce(
+        (total, { stdout, stderr }) => total + byteLen(stdout) + byteLen(stderr),
+        0,
+      ),
+    }),
+  });
+  const outcome: ServerToolOutcome = executed
+    ? { kind: "shell", commands: item.action.commands.length, failed: countFailedCommands(item) }
+    : { kind: "sandbox-failed" };
+  const keptBytes = record.items.reduce((total, kept) => total + shellItemBytes(kept), 0);
+  if (
+    record.items.length >= MAX_SHELL_ITEMS ||
+    keptBytes + shellItemBytes(item) > MAX_SHELL_ITEMS_BYTES
+  ) {
+    record.omittedCount++;
+    return { outcome };
+  }
+  record.items.push(item);
+  return { outcome, kept: item };
+}
+
+/** A shell item to resend, with the index in the history of its turn's assistant message. */
+interface ResentShellItem {
+  assistantIndex: number;
+  item: ShellItem;
+}
+
+/**
+ * The history as sent: each turn's shell items go after its reasoning and
+ * before its function calls. They are kept out of the history itself, which
+ * the caller gets back and which outlives the container.
+ */
+function withShellItems(
+  history: readonly ChatMessage[],
+  resent: readonly ResentShellItem[],
+): ChatMessage[] {
+  if (resent.length === 0) return [...history];
+  const fitted = fitShellItems(resent.map(({ item }) => item));
+  return history.flatMap((message, index): ChatMessage[] => {
+    const items = resent.flatMap(({ assistantIndex }, position): ChatMessage[] => {
+      const item = fitted[position];
+      return assistantIndex === index && item ? [{ role: "server_tool_item", item }] : [];
+    });
+    if (items.length === 0 || message.role !== "assistant") return [message];
+    const { reasoningItems, ...rest } = message;
+    return [
+      ...(reasoningItems ? [{ role: "assistant" as const, content: null, reasoningItems }] : []),
+      ...items,
+      rest,
+    ];
+  });
+}
+
 interface AccumulatedCall {
   index: number;
   id?: string;
@@ -551,6 +696,7 @@ interface RunTurnParams {
   wallMs: number;
   onContent: (fullContentSoFar: string) => void | Promise<void>;
   onGeneratedOutput: () => void;
+  onServerTool: (event: StreamServerToolChunk["serverTool"]) => Promise<void>;
 }
 
 /**
@@ -560,8 +706,16 @@ interface RunTurnParams {
  * variant so the caller can classify cancel > timeout > other deterministically.
  */
 async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
-  const { llmClient, request, requestSignal, idleMs, wallMs, onContent, onGeneratedOutput } =
-    params;
+  const {
+    llmClient,
+    request,
+    requestSignal,
+    idleMs,
+    wallMs,
+    onContent,
+    onGeneratedOutput,
+    onServerTool,
+  } = params;
 
   const transportController = new AbortController();
   const combinedSignal = requestSignal
@@ -704,6 +858,13 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
       }
 
       onGeneratedOutput();
+      if (isServerToolChunk(chunk)) {
+        // Not charged to `accumBytes`: the run is over on OpenRouter's side,
+        // and failing the turn for its size would lose the answer about it.
+        await safeCall(() => onServerTool(chunk.serverTool));
+        continue;
+      }
+
       if (isReasoningItemChunk(chunk)) {
         // Charged like content: each item is under the per-frame limit, but
         // many of them would otherwise grow the turn (and reasoning.md)
@@ -1093,7 +1254,16 @@ async function dispatchCalls(
  */
 export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResult> {
   const accounting: ToolLoopAccounting = { turnCount: 0, costReportedTurnCount: 0 };
-  return { ...(await runTurns(params, accounting)), ...accounting };
+  const outcome = await runTurns(params, accounting);
+  if (accounting.shellRuns) {
+    logger.info("[toolLoop] shell runs of the response", {
+      requestId: params.requestId,
+      containerId: accounting.shellRuns.containerId,
+      status: outcome.status,
+      serverToolCost: outcome.usage?.cost_details?.server_tool_cost,
+    });
+  }
+  return { ...outcome, ...accounting };
 }
 
 async function runTurns(
@@ -1179,7 +1349,7 @@ async function runTurns(
   } catch (error) {
     return { status: "error", error, history };
   }
-  const hasTools = tools.length > 0;
+  const clientOnlyTools = tools.slice(0, clientTools.length);
 
   // The type already excludes the loop-owned fields, but an object with extra
   // keys still satisfies it structurally. Spreading alone would not be enough:
@@ -1215,6 +1385,9 @@ async function runTurns(
   // Set once a turn was resent without the earlier turns' reasoning items.
   let reasoningDropped = false;
 
+  let serverToolCallsLeft = SERVER_TOOL_CALL_BUDGET;
+  const resentShellItems: ResentShellItem[] = [];
+
   // None of the recovery turn after a context overflow, the resend of a
   // rejected final turn, and the resend without reasoning items counts
   // toward MAX_TURNS.
@@ -1236,12 +1409,16 @@ async function runTurns(
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);
     const toolChoice: ToolChoice = finalTurn && !noneRejected ? "none" : "auto";
+    const offersServerTools = serverTools.length > 0 && serverToolCallsLeft > 0;
+    const offeredTools = offersServerTools ? tools : clientOnlyTools;
+    const messages = withShellItems(history, resentShellItems);
     const request: ChatCompletionRequest = {
       ...passthroughFields,
       model,
-      messages: noneRejected ? [...history, ANSWER_NOW_MESSAGE] : [...history],
+      messages: noneRejected ? [...messages, ANSWER_NOW_MESSAGE] : messages,
       ...(plugins && { plugins }),
-      ...(hasTools && { tools, tool_choice: toolChoice }),
+      ...(offeredTools.length > 0 && { tools: offeredTools, tool_choice: toolChoice }),
+      ...(offersServerTools && { max_tool_calls: serverToolCallsLeft }),
     };
 
     await invokeUpdater(() => updater.beginTurn(), requestSignal, updaterCallMs);
@@ -1261,6 +1438,30 @@ async function runTurns(
 
     let textReceived = false;
     let generatedOutput = false;
+    let serverToolSeen = false;
+    const openServerTools = new Map<number, string>();
+    const turnShellItems: ShellItem[] = [];
+    const shellRecord = (type: string): ShellRunRecord | undefined => {
+      if (type !== SHELL_TOOL_TYPE || params.shellContainerId === undefined) return undefined;
+      accounting.shellRuns ??= {
+        containerId: params.shellContainerId,
+        items: [],
+        unreadableCount: 0,
+        omittedCount: 0,
+        aborted: false,
+      };
+      return accounting.shellRuns;
+    };
+    const endServerTool = (
+      index: number,
+      type: string,
+      outcome: ServerToolOutcome,
+    ): Promise<void> =>
+      invokeUpdater(
+        () => updater.endServerToolBlock(`${turn}:${index}`, type, outcome),
+        requestSignal,
+        updaterCallMs,
+      );
     const turnResult = await runTurn({
       llmClient,
       request,
@@ -1274,9 +1475,46 @@ async function runTurns(
       onGeneratedOutput: () => {
         generatedOutput = true;
       },
+      onServerTool: async (event) => {
+        serverToolSeen = true;
+        const { index, type } = event;
+        const record = shellRecord(type);
+        if (event.phase === "started") {
+          openServerTools.set(index, type);
+          await invokeUpdater(
+            () => updater.beginServerToolBlock(`${turn}:${index}`, type),
+            requestSignal,
+            updaterCallMs,
+          );
+          return;
+        }
+        openServerTools.delete(index);
+        const recorded = record && recordShellItem(record, event.item, requestId);
+        if (recorded?.kept) turnShellItems.push(recorded.kept);
+        await endServerTool(index, type, recorded?.outcome ?? { kind: "finished" });
+      },
     });
+    for (const [index, type] of openServerTools) {
+      const record = shellRecord(type);
+      if (record) record.aborted = true;
+      await endServerTool(index, type, { kind: "aborted" });
+    }
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
     aggregatedUsage = addUsage(aggregatedUsage, turnUsage);
+    if (offersServerTools) {
+      // OpenRouter leaves `server_tool_use_details` out when no server tool ran
+      // (two models, 2026-12-22), so a completed turn without it and without an
+      // item used nothing. Whatever else goes unreported counts as all that was
+      // allowed: a failed request can have run its server tools before failing,
+      // and offering them again would run the same shell commands twice.
+      const details = turnUsage?.server_tool_use_details;
+      const ranNone = turnUsage !== undefined && !details && !serverToolSeen;
+      const used =
+        turnResult.kind === "completed"
+          ? (details?.tool_calls_requested ?? (ranNone ? 0 : serverToolCallsLeft))
+          : serverToolCallsLeft;
+      serverToolCallsLeft = Math.max(0, serverToolCallsLeft - used);
+    }
     // A failed server tool can incur charges before returning any usage or generated output.
     if (
       turnResult.kind === "completed" ||
@@ -1354,6 +1592,7 @@ async function runTurns(
             history[index] = { ...message, content: CONTEXT_OVERFLOW_RESULT };
           }
         }
+        for (const entry of resentShellItems) entry.item = dropShellOutput(entry.item);
         console.warn(
           "[toolLoop] context length exceeded; dropping the last tool results and resending",
         );
@@ -1546,6 +1785,12 @@ async function runTurns(
         })),
         ...(reasoningItems.length > 0 && { reasoningItems }),
       };
+      for (const item of turnShellItems) {
+        resentShellItems.push({ assistantIndex: history.length, item });
+      }
+      for (const item of fitShellItems(turnShellItems)) {
+        if (item) budget.charge({ role: "server_tool_item", item });
+      }
       history.push(assistantMessage);
       budget.charge(assistantMessage);
       await decideCommit(updater, "tool_calls", requestSignal, updaterCallMs);

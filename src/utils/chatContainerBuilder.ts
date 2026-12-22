@@ -434,7 +434,7 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/TPS）の " | " 区切り文字列。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Server tools/TPS）の " | " 区切り文字列。
  * showDetails=false または usage 未取得の場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
@@ -471,6 +471,11 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   if (usage.server_tool_use_details?.web_search_requests) {
     const engine = metadata.webSearchEngine ? ` (${metadata.webSearchEngine})` : "";
     details.push(`Searches: ${usage.server_tool_use_details.web_search_requests}${engine}`);
+  }
+  // The total of every metered server tool, already part of `Cost`. Which tool
+  // it went to is not reported, so it is not labelled as the shell's.
+  if (usage.cost_details?.server_tool_cost !== undefined) {
+    details.push(`Server tools: $${usage.cost_details.server_tool_cost.toFixed(6)}`);
   }
   if (usage.completion_tokens && metadata.latency) {
     const tokensPerSecond = usage.completion_tokens / (metadata.latency / 1000);
@@ -734,6 +739,8 @@ function addBadgeAndBody(
 export interface StreamingContainerParams extends ChatContainerBaseParams {
   /** 停止ボタンの custom_id に埋め込む、トリガーとなったユーザー入力メッセージの ID */
   triggerMessageId: MessageId;
+  /** 停止ボタンの横に出す文字列。省略時は `STREAMING_LABEL` */
+  label?: string;
 }
 
 /**
@@ -750,7 +757,7 @@ export function buildStreamingContainer(params: StreamingContainerParams): Conta
     );
     container.addSectionComponents((section) =>
       section
-        .addTextDisplayComponents((td) => td.setContent(STREAMING_LABEL))
+        .addTextDisplayComponents((td) => td.setContent(params.label ?? STREAMING_LABEL))
         .setButtonAccessory(createStopButton(params.triggerMessageId)),
     );
   }

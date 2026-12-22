@@ -34,6 +34,13 @@ export function normalizeFxtwitterApiBase(value: string): string {
 }
 
 /**
+ * A full host name and nothing else. OpenRouter's allowlist takes globs, and
+ * `*.*` opens almost every public host just as `*` does, so no `*` is accepted.
+ */
+const HOST_NAME =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
+
+/**
  * Load .env file manually.
  * Bun's automatic .env loading doesn't work reliably with `bun run` commands.
  * See: https://github.com/oven-sh/bun/issues/23962
@@ -113,6 +120,14 @@ const configSchema = z.object({
   // The values of OpenRouter's WebSearchEngineEnum. A typo fails at startup
   // instead of as an HTTP 400 on every search-enabled reply.
   webSearchEngine: z.enum(["perplexity", "exa", "parallel", "native", "auto", "firecrawl"]),
+  codeExecutionEnabled: z.enum(["true", "false"]).transform((value) => value === "true"),
+  codeExecutionAllowedDomains: z
+    .string()
+    .transform((value) => value.split(",").map((host) => host.trim().toLowerCase()))
+    .refine(
+      (hosts) => hosts.every((host) => HOST_NAME.test(host)),
+      "CODE_EXECUTION_ALLOWED_DOMAINS must be a comma-separated list of exact host names, without wildcard, scheme, path, or port",
+    ),
   fxtwitterApiBase: z.string().transform((value, ctx) => {
     try {
       return normalizeFxtwitterApiBase(value);
@@ -145,6 +160,10 @@ export function loadConfig(): AppConfig {
     logDir: process.env.LOG_DIR,
     logMaxBytes: process.env.LOG_MAX_BYTES,
     webSearchEngine: process.env.WEB_SEARCH_ENGINE || envDefault("WEB_SEARCH_ENGINE"),
+    codeExecutionEnabled:
+      process.env.CODE_EXECUTION_ENABLED || envDefault("CODE_EXECUTION_ENABLED"),
+    codeExecutionAllowedDomains:
+      process.env.CODE_EXECUTION_ALLOWED_DOMAINS || envDefault("CODE_EXECUTION_ALLOWED_DOMAINS"),
     replyGateThreshold: process.env.REPLY_GATE_THRESHOLD || envDefault("REPLY_GATE_THRESHOLD"),
     fxtwitterApiBase: process.env.FXTWITTER_API_BASE || envDefault("FXTWITTER_API_BASE"),
     // Dropped before validation rather than checked by each reader: a

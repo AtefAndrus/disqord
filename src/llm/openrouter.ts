@@ -34,6 +34,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
   WebSearchCall,
   WebSearchResultLink,
@@ -98,8 +99,16 @@ export interface IDecisionsAnswersClient {
  * Maximum UTF-8 byte length for a single SSE line (either a completed
  * `data:`/comment/field line, or the unterminated carry buffer held across
  * reads). Guards against unbounded buffering on a malformed/malicious stream.
+ * 1 MiB is not enough: a finished `openrouter:shell` item carries the stdout
+ * and stderr of every command in one line, 16,384 characters per stream by
+ * default and 65,536 at most, so 32 commands with full output reach it.
  */
-export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+/** Longest `type` of a server tool item the client keeps while the item is open. */
+export const MAX_SERVER_TOOL_TYPE_LENGTH = 64;
+/** Server tool items one response may open. */
+export const MAX_SERVER_TOOL_ITEMS = 32;
 
 /**
  * Fixed per-fragment structural overhead charged to `carryBytes` for every
@@ -108,9 +117,9 @@ export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 1 MiB
  * without it, a stream delivered at a granularity of one byte per `read()`
  * keeps the *actual* carried bytes far under `MAX_SSE_FRAME_BYTES` while
  * `carryParts` still grows by one string object per byte, unboundedly
- * consuming heap and CPU (a 1 MiB carry limit alone permits roughly a
+ * consuming heap and CPU (a 4 MiB carry limit alone permits roughly four
  * million such fragments). Charging a flat cost per fragment bounds fragment
- * *count* itself by `MAX_SSE_FRAME_BYTES` (~32K fragments for a
+ * *count* itself by `MAX_SSE_FRAME_BYTES` (~127K fragments for a
  * one-byte-per-read stream) — this only bites pathologically small reads;
  * normal chunk sizes (hundreds of bytes or more) are unaffected.
  */
@@ -174,6 +183,10 @@ interface SseStreamState {
   // whatever it accumulated, so every way of reaching a terminal "tool_calls"
   // with a call that skipped part of that lifecycle has to fail here.
   functionCalls: Map<number, FunctionCallProgress>;
+  // Every `openrouter:*` item, keyed by `output_index`. An item left open at
+  // the terminal event is not an error here: `toolLoop.ts` reports it as
+  // aborted and the answer is kept.
+  serverTools: Map<number, { type: string; done: boolean }>;
   webSearch: WebSearchTrace;
   // `output_index` of the item the last text delta belonged to. A server
   // tool run between two `message` items leaves their texts adjacent with no
@@ -258,7 +271,7 @@ function readReasoningItem(item: Record<string, unknown>): ResponsesReasoningIte
  * Arrays are excluded: a JSON array is `typeof "object"` but never the
  * intended shape for an event, its `item`, or its `response`.
  */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -282,6 +295,7 @@ export interface ILLMClient {
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     void,
@@ -612,6 +626,9 @@ function toResponsesInput(messages: ChatMessage[]): ResponsesInputItem[] {
           output: message.content,
         });
         break;
+      case "server_tool_item":
+        input.push(message.item);
+        break;
     }
   }
   return input;
@@ -683,6 +700,41 @@ function openFunctionCall(state: SseStreamState, index: number): FunctionCallPro
     );
   }
   return call;
+}
+
+/**
+ * Moves the server tool item at `index` through its one `added` and one
+ * `done`. The bounds apply at `added`: an item that never finishes is held
+ * until the response ends, so nothing later can limit it.
+ */
+function trackServerTool(
+  state: SseStreamState,
+  index: number,
+  type: string,
+  finished: boolean,
+): void {
+  const tracked = state.serverTools.get(index);
+  if (!finished) {
+    if (tracked) {
+      throw new StreamProtocolError(`server tool item at output_index ${index} was added twice`);
+    }
+    if (type.length > MAX_SERVER_TOOL_TYPE_LENGTH) {
+      throw new StreamProtocolError(`server tool item type is ${type.length} characters long`);
+    }
+    if (state.serverTools.size >= MAX_SERVER_TOOL_ITEMS) {
+      throw new StreamProtocolError("too many server tool items in one response");
+    }
+    state.serverTools.set(index, { type, done: false });
+    return;
+  }
+  if (!tracked || tracked.done || tracked.type !== type) {
+    throw new StreamProtocolError(
+      `server tool item at output_index ${index} finished ${
+        !tracked ? "without being added" : tracked.done ? "twice" : "with another type"
+      }`,
+    );
+  }
+  tracked.done = true;
 }
 
 /**
@@ -901,6 +953,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     void,
@@ -987,11 +1040,11 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       // read's own decoded chunk is ever scanned for a terminator — the
       // carry itself is never re-scanned — so a line delivered unterminated
       // across many reads costs O(chunk) per read instead of O(carry-so-far)
-      // per read (which would total O(n^2) CPU by the time the 1 MiB guard
+      // per read (which would total O(n^2) CPU by the time the 4 MiB guard
       // finally trips).
       let carryParts: string[] = [];
       // Running UTF-8 byte length of `carryParts` joined, maintained
-      // incrementally so the 1 MiB guard never needs to re-encode the whole
+      // incrementally so the 4 MiB guard never needs to re-encode the whole
       // carry either.
       let carryBytes = 0;
       const state: SseStreamState = {
@@ -1001,6 +1054,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
         lastUsage: undefined,
         finishReasonSeen: undefined,
         functionCalls: new Map(),
+        serverTools: new Map(),
         webSearch: { calls: [], results: [] },
         lastTextOutputIndex: undefined,
       };
@@ -1162,6 +1216,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     boolean,
@@ -1219,7 +1274,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     try {
       parsedData = JSON.parse(data);
     } catch {
-      throw new StreamProtocolError(`Malformed SSE data frame: ${data}`);
+      throw new StreamProtocolError(`Malformed SSE data frame: ${data.slice(0, 200)}`);
     }
     // A top-level frame that parses but isn't an object (e.g. `null`, a bare
     // number) must not reach the property accesses below (`event.type`,
@@ -1332,22 +1387,34 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       case "response.output_item.added":
       case "response.output_item.done": {
         const item = event.item;
+        // The item itself stays out of the message, which is logged: a shell
+        // item holds the user's commands and their output.
         if (!isPlainObject(item) || typeof item.type !== "string") {
-          throw new StreamProtocolError(
-            `${event.type} carries a malformed item: ${JSON.stringify(item)}`,
-          );
+          throw new StreamProtocolError(`${event.type} carries a malformed item`);
         }
-        if (item.type === "openrouter:web_search" && event.type === "response.output_item.done") {
-          const call = readWebSearchCall(item);
-          if (call) state.webSearch.calls.push(call);
-          break;
+        if (item.type.startsWith("openrouter:")) {
+          const index = readOutputIndex(event.output_index);
+          const { type } = item;
+          const finished = event.type === "response.output_item.done";
+          trackServerTool(state, index, type, finished);
+          if (finished && type === "openrouter:web_search") {
+            const call = readWebSearchCall(item);
+            if (call) state.webSearch.calls.push(call);
+          }
+          yield {
+            serverTool: finished
+              ? { phase: "finished", index, type, item }
+              : { phase: "started", index, type },
+            done: false,
+          };
+          return false;
         }
         if (item.type === "reasoning" && event.type === "response.output_item.done") {
           yield { reasoningItem: readReasoningItem(item), done: false };
           return false;
         }
-        // Every other item type (`message`, `reasoning`, a server tool run
-        // such as `openrouter:datetime`, ...) has nothing for the caller.
+        // Every other item type (`message`, a `reasoning` item just added,
+        // ...) has nothing for the caller.
         if (item.type !== "function_call") break;
 
         const index = readOutputIndex(event.output_index);
@@ -1459,7 +1526,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
 
     // An accepted event with nothing for the caller: lifecycle events
     // (`response.created`, `content_part.added`, `output_text.done`, ...),
-    // reasoning deltas (their text is dropped), server tool progress, and any
+    // reasoning deltas (their text is dropped), and any
     // event type this client does not know. Yielding a heartbeat keeps
     // `toolLoop.ts`'s idle timer measuring what it is meant to measure — a
     // gap in *receiving* — so a reasoning model that streams only reasoning

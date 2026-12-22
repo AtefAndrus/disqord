@@ -112,6 +112,12 @@ export function createMockSettingsService(): ISettingsService {
     setDiscordToolsEnabled: mock((guildId: string, discordToolsEnabled: boolean) =>
       Promise.resolve(settings(guildId, { discordToolsEnabled })),
     ),
+    setCodeExecutionEnabled: mock((guildId: string, codeExecutionEnabled: boolean) =>
+      Promise.resolve(settings(guildId, { codeExecutionEnabled })),
+    ),
+    setCodeExecutionNetworkEnabled: mock((guildId: string, codeExecutionNetworkEnabled: boolean) =>
+      Promise.resolve(settings(guildId, { codeExecutionNetworkEnabled })),
+    ),
     setCronEnabled: mock((guildId: string, cronEnabled: boolean) =>
       Promise.resolve(settings(guildId, { cronEnabled })),
     ),
@@ -155,6 +161,8 @@ export function createMockGuildSettings(overrides?: Partial<GuildSettings>): Gui
     discordToolsEnabled: false,
     cronEnabled: false,
     replyGateEnabled: false,
+    codeExecutionEnabled: false,
+    codeExecutionNetworkEnabled: false,
     createdAt: "2025-01-01T00:00:00.000Z",
     updatedAt: "2025-01-01T00:00:00.000Z",
     ...overrides,

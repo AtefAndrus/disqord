@@ -19,6 +19,8 @@ export type GuildSettingsChanges = Partial<
     | "discordToolsEnabled"
     | "cronEnabled"
     | "replyGateEnabled"
+    | "codeExecutionEnabled"
+    | "codeExecutionNetworkEnabled"
     | "allowedChannels"
     | "adminRoleId"
     | "releaseAnnounceChannelId"
@@ -63,6 +65,8 @@ interface RawGuildSettings {
   discordToolsEnabled: number;
   cronEnabled: number;
   replyGateEnabled: number;
+  codeExecutionEnabled: number;
+  codeExecutionNetworkEnabled: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -99,6 +103,8 @@ function rawToGuildSettings(raw: RawGuildSettings): GuildSettings {
     discordToolsEnabled: Boolean(raw.discordToolsEnabled),
     cronEnabled: Boolean(raw.cronEnabled),
     replyGateEnabled: Boolean(raw.replyGateEnabled),
+    codeExecutionEnabled: Boolean(raw.codeExecutionEnabled),
+    codeExecutionNetworkEnabled: Boolean(raw.codeExecutionNetworkEnabled),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -109,6 +115,7 @@ const SELECT_ROW = `SELECT guild_id as guildId, admin_role_id as adminRoleId, de
   web_search_enabled as webSearchEnabled, reasoning_display_enabled as reasoningDisplayEnabled,
   twitter_expand_enabled as twitterExpandEnabled,
   history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, allowed_channels as allowedChannels,
+  code_execution_enabled as codeExecutionEnabled, code_execution_network_enabled as codeExecutionNetworkEnabled,
   settings_version as settingsVersion, updated_by as updatedBy,
   release_announce_channel_id as releaseAnnounceChannelId,
   llm_params as llmParams, system_prompt as systemPrompt,
@@ -229,7 +236,8 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
              auto_reply_channels = ?, web_search_enabled = ?, reasoning_display_enabled = ?,
              twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, updated_at = ?,
              allowed_channels = ?, admin_role_id = ?, settings_version = ?, updated_by = ?,
-             release_announce_channel_id = ?, llm_params = ?, system_prompt = ?
+             release_announce_channel_id = ?, llm_params = ?, system_prompt = ?,
+             code_execution_enabled = ?, code_execution_network_enabled = ?
          WHERE guild_id = ?`,
       )
       .run(
@@ -252,6 +260,8 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.releaseAnnounceChannelId,
         settings.llmParams,
         settings.systemPrompt,
+        settings.codeExecutionEnabled ? 1 : 0,
+        settings.codeExecutionNetworkEnabled ? 1 : 0,
         settings.guildId,
       );
   }

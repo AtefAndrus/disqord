@@ -104,6 +104,16 @@ export interface ISettingsService {
   ): Promise<GuildSettings>;
   setCronEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
   setReplyGateEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
+  setCodeExecutionEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings>;
+  setCodeExecutionNetworkEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings>;
 }
 
 function asScopedSettings(guild: GuildSettings): ScopedSettings {
@@ -304,6 +314,22 @@ export class SettingsService implements ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings> {
     return this.repo.update(guildId, () => ({ cronEnabled: enabled }), actorId);
+  }
+
+  async setCodeExecutionEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings> {
+    return this.repo.update(guildId, () => ({ codeExecutionEnabled: enabled }), actorId);
+  }
+
+  async setCodeExecutionNetworkEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings> {
+    return this.repo.update(guildId, () => ({ codeExecutionNetworkEnabled: enabled }), actorId);
   }
 
   async setDiscordToolsEnabled(

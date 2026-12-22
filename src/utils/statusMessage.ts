@@ -9,7 +9,7 @@ import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
 import type { ScopedSettings } from "../types/settings";
 import { getChannelResponseMode } from "./autoReplyChannel";
-import { CONFIG_SWITCHES } from "./configPanel";
+import { CONFIG_SWITCHES, type ConfigSwitch, isSwitchEffective } from "./configPanel";
 
 export type GuildPayer = "guild" | "unreadable" | "default" | "none";
 
@@ -22,6 +22,7 @@ interface StatusMessageData {
     payer: GuildPayer;
     channelOverride?: ScopedSettings;
   };
+  hiddenSwitches?: ReadonlySet<ConfigSwitch>;
 }
 
 const PAYER_TEXT: Record<GuildPayer, string> = {
@@ -61,13 +62,19 @@ export function buildStatusMessage(data: StatusMessageData): {
   const guild = data.guild;
   if (guild) {
     const { settings, payer, channelOverride } = guild;
-    const features = Object.values(CONFIG_SWITCHES)
-      .filter(({ field }) => field !== "cronEnabled" && settings[field])
-      .map(({ field, label }) =>
-        field === "replyGateEnabled" && settings.freeModelsOnly
-          ? `${label}（無料モデル限定のため停止中）`
-          : label,
-      );
+    const features = (Object.keys(CONFIG_SWITCHES) as ConfigSwitch[])
+      .filter(
+        (key) =>
+          key !== "cron" && !data.hiddenSwitches?.has(key) && settings[CONFIG_SWITCHES[key].field],
+      )
+      .map((key) => {
+        const { label } = CONFIG_SWITCHES[key];
+        if (key === "reply_gate" && settings.freeModelsOnly)
+          return `${label}（無料モデル限定のため停止中）`;
+        return isSwitchEffective(key, settings)
+          ? label
+          : `${label}（コード実行が無効のため停止中）`;
+      });
     container.addTextDisplayComponents(
       (text) => text.setContent(`**サーバーのモデル**\n\`${settings.defaultModel}\``),
       (text) => text.setContent(`**このチャンネルでの応答**\n${describeResponse(guild)}`),

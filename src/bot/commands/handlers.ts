@@ -31,7 +31,7 @@ import {
   toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
-import { buildConfigPanel } from "../../utils/configPanel";
+import { buildConfigPanel, type ConfigSwitch } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
 import {
   buildCurrentModelContainer,
@@ -71,6 +71,7 @@ export function createCommandHandlers(
   releaseNotes?: ReleaseNotes,
   apiKeyService?: IApiKeyService,
   statsService?: StatsService,
+  hiddenSwitches?: ReadonlySet<ConfigSwitch>,
 ): CommandHandlers {
   return {
     stats: statsService && createStatsHandler(settingsService, statsService),
@@ -239,6 +240,7 @@ export function createCommandHandlers(
       }
       const status = buildStatusMessage({
         version: packageJson.version,
+        hiddenSwitches,
         guild: {
           settings,
           channelId: interaction.channelId,
@@ -262,7 +264,9 @@ export function createCommandHandlers(
         return;
       }
       await interaction.reply(
-        buildConfigPanel("response", await settingsService.getGuildSettings(interaction.guildId)),
+        buildConfigPanel("response", await settingsService.getGuildSettings(interaction.guildId), {
+          hiddenSwitches,
+        }),
       );
     },
 

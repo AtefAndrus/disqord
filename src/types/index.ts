@@ -30,6 +30,8 @@ export interface GuildSettings {
   discordToolsEnabled: boolean;
   cronEnabled: boolean;
   replyGateEnabled: boolean;
+  codeExecutionEnabled: boolean;
+  codeExecutionNetworkEnabled: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -145,11 +147,20 @@ export interface ToolChatMessage {
   tool_call_id: string;
 }
 
+/** Only within one generation: `runToolLoop()` never returns it in its history. */
+export interface ServerToolItemMessage {
+  role: "server_tool_item";
+  item: Record<string, unknown>;
+  /** Never set; it lets `content` be read off any `ChatMessage`. */
+  content?: undefined;
+}
+
 export type ChatMessage =
   | UserChatMessage
   | SystemChatMessage
   | AssistantChatMessage
-  | ToolChatMessage;
+  | ToolChatMessage
+  | ServerToolItemMessage;
 
 export interface ChatCompletionRequest {
   model: string;
@@ -159,6 +170,8 @@ export interface ChatCompletionRequest {
   plugins?: ChatPlugin[];
   tools?: Tool[];
   tool_choice?: ToolChoice;
+  /** Server tool runs this one request may make; client tool calls do not count. */
+  max_tool_calls?: number;
   parallel_tool_calls?: boolean;
   session_id?: string;
   safety_identifier?: string;
@@ -261,7 +274,8 @@ export type ResponsesInputItem =
   | { role: "assistant"; content: string }
   | ResponsesReasoningItem
   | { type: "function_call"; call_id: string; name: string; arguments: string }
-  | { type: "function_call_output"; call_id: string; output: string | ResponsesInputContentPart[] };
+  | { type: "function_call_output"; call_id: string; output: string | ResponsesInputContentPart[] }
+  | Record<string, unknown>;
 
 export interface ResponsesFunctionTool extends FunctionToolDefinition {
   type: "function";
@@ -320,10 +334,21 @@ export interface StreamReasoningItemChunk {
 }
 
 /**
+ * An `openrouter:*` output item. `index` is its `output_index`. The client
+ * checks only the item's envelope; `item` is unvalidated beyond its `type`.
+ */
+export type StreamServerToolChunk = {
+  serverTool:
+    | { phase: "started"; index: number; type: string }
+    | { phase: "finished"; index: number; type: string; item: Record<string, unknown> };
+  done: false;
+};
+
+/**
  * Yielded for an SSE comment line (e.g. OpenRouter's `: OPENROUTER PROCESSING`
  * keep-alive), a non-`data:` field line, or an accepted event that carries
  * no content/tool_call for the caller (lifecycle events, reasoning deltas,
- * server tool items, the terminal event, ...) — it exists so a consumer
+ * the terminal event, ...) — it exists so a consumer
  * measuring inter-chunk gaps (e.g. an idle timeout) observes stream liveness
  * during a heartbeat-only lull instead of mistaking it for a stalled
  * connection. `usage` is populated on the heartbeat yielded for the terminal

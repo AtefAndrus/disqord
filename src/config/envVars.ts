@@ -78,6 +78,20 @@ export const envVarDefinitions: EnvVarDefinition[] = [
     default: "perplexity",
   },
   {
+    name: "CODE_EXECUTION_ENABLED",
+    required: false,
+    description:
+      "コード実行を使えるようにする（true または false）。false ならサーバーの設定に関係なく使わず、設定の項目も出さない",
+    default: "false",
+  },
+  {
+    name: "CODE_EXECUTION_ALLOWED_DOMAINS",
+    required: false,
+    description:
+      "コード実行に通信を許可したサーバーで、サンドボックスから接続できるホスト名（カンマ区切り。`*`、スキーム、パス、ポートは書けない）",
+    default: "pypi.org,files.pythonhosted.org,registry.npmjs.org",
+  },
+  {
     name: "REPLY_GATE_THRESHOLD",
     required: false,
     description: "自動応答の取捨選択で返答する確率のしきい値（0〜1）",

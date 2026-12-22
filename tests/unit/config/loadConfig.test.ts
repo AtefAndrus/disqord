@@ -10,6 +10,8 @@ const KEYS = [
   "WEB_SEARCH_ENGINE",
   "REPLY_GATE_THRESHOLD",
   "FXTWITTER_API_BASE",
+  "CODE_EXECUTION_ENABLED",
+  "CODE_EXECUTION_ALLOWED_DOMAINS",
 ] as const;
 
 describe("loadConfig: E2E_TESTER_BOT_ID", () => {
@@ -160,6 +162,64 @@ describe("loadConfig: FXTWITTER_API_BASE", () => {
   ])("クエリ、フラグメント、userinfo、非http(s)を拒否する: %s", (value) => {
     process.env.FXTWITTER_API_BASE = value;
     expect(() => loadConfig()).toThrow();
+  });
+});
+
+describe("loadConfig: code execution", () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    process.env.DISCORD_TOKEN = "token";
+    process.env.DISCORD_APPLICATION_ID = "1";
+    process.env.OPENROUTER_API_KEY = "key";
+    process.env.NODE_ENV = "development";
+    delete process.env.CODE_EXECUTION_ENABLED;
+    delete process.env.CODE_EXECUTION_ALLOWED_DOMAINS;
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  test("is off by default, with the package registries as the allowlist", () => {
+    expect(loadConfig()).toMatchObject({
+      codeExecutionEnabled: false,
+      codeExecutionAllowedDomains: ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"],
+    });
+  });
+
+  test("turns on only for true", () => {
+    process.env.CODE_EXECUTION_ENABLED = "true";
+    expect(loadConfig().codeExecutionEnabled).toBe(true);
+    process.env.CODE_EXECUTION_ENABLED = "1";
+    expect(() => loadConfig()).toThrow();
+  });
+
+  test("reads exact host names", () => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = "PyPI.org, sub-1.example.test";
+    expect(loadConfig().codeExecutionAllowedDomains).toEqual(["pypi.org", "sub-1.example.test"]);
+  });
+
+  test.each([
+    "*",
+    "*.*",
+    "*.pypi.org",
+    "https://pypi.org",
+    "pypi.org/simple",
+    "pypi.org:443",
+    "user@pypi.org",
+    "localhost",
+    "127.0.0.1",
+    "pypi.org,",
+    "pypi.org,*",
+    "-a.example",
+  ])("rejects %s", (value) => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = value;
+    expect(() => loadConfig()).toThrow("CODE_EXECUTION_ALLOWED_DOMAINS");
   });
 });
 

@@ -4,7 +4,8 @@ import {
   type Message,
   type MessageCreateOptions,
 } from "discord.js";
-import type { IToolLoopUpdater } from "../../llm/toolLoop";
+import { SHELL_TOOL_TYPE } from "../../llm/serverTools/shell";
+import type { IToolLoopUpdater, ServerToolOutcome } from "../../llm/toolLoop";
 import type { ToolRenderPayload } from "../../llm/tools/registry";
 import {
   badgeText,
@@ -116,6 +117,7 @@ export class ChannelReplyDestination implements IReplyDestination<Message> {
 
 const STREAM_UPDATE_INTERVAL = 2000; // 2秒
 const STREAM_NEXT_PAGE_MIN_CHARS = 200;
+const MAX_SHOWN_SHELL_RUNS = 3;
 
 interface FixedStreamingPage {
   end: MessageSourcePosition;
@@ -145,6 +147,7 @@ async function restoreStreamingSection<Page>(
   modelName: string,
   color: number,
   isFinalized: () => boolean,
+  label: string,
 ): Promise<void> {
   if (isFinalized()) return;
   try {
@@ -155,6 +158,7 @@ async function restoreStreamingSection<Page>(
       isFirst,
       isLast: true,
       triggerMessageId: destination.requestId,
+      label,
     });
     await destination.edit(page, container);
   } catch (restoreError) {
@@ -192,6 +196,7 @@ async function updateStreamingMessages<Page>(
   color: number,
   isFinalized: () => boolean,
   minOverflowChars: number,
+  label: string,
 ): Promise<boolean> {
   if (isFinalized()) return false;
 
@@ -200,7 +205,7 @@ async function updateStreamingMessages<Page>(
   const pages = splitPreparedTextIntoMessages(
     prepared.text,
     measureTextBudget(badgeText(modelName)),
-    measureTextBudget(STREAMING_LABEL),
+    measureTextBudget(label),
     lastFixed
       ? { offset: prepared.preparedOffset(lastFixed.end), fence: lastFixed.fence }
       : undefined,
@@ -227,6 +232,7 @@ async function updateStreamingMessages<Page>(
       isFirst,
       isLast,
       triggerMessageId: destination.requestId,
+      label,
     });
 
     const rememberVisiblePage = (): void => {
@@ -271,6 +277,7 @@ async function updateStreamingMessages<Page>(
           modelName,
           color,
           isFinalized,
+          label,
         );
       }
       // 一部の message だけ成功していても（例: message[0] は edit できたが message[1] の send が
@@ -319,6 +326,8 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
   private dirty = false;
   private flushPending = false;
   private lastRenderedText = "";
+  /** What to show for each shell run, by block key, in the order they began. */
+  private readonly shellRuns = new Map<string, string>();
 
   constructor(
     private readonly destination: IReplyDestination<Page>,
@@ -415,6 +424,7 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
           this.color,
           () => this.finalized,
           minOverflowChars,
+          this.streamingLabel(),
         );
         if (rendered) this.lastRenderedText = snapshotText;
 
@@ -470,6 +480,50 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
 
   endToolBlock(_name: string, _render?: ToolRenderPayload): void {
     // 同上。
+  }
+
+  beginServerToolBlock(key: string, type: string): void | Promise<void> {
+    if (type !== SHELL_TOOL_TYPE) return;
+    this.shellRuns.set(key, "実行中");
+    return this.renderProgress();
+  }
+
+  endServerToolBlock(key: string, type: string, outcome: ServerToolOutcome): void | Promise<void> {
+    if (type !== SHELL_TOOL_TYPE) return;
+    this.shellRuns.set(key, describeServerToolOutcome(outcome));
+    return this.renderProgress();
+  }
+
+  /**
+   * Kept out of `text`, which ends up in the final message and would have to
+   * lose these lines again.
+   */
+  private streamingLabel(): string {
+    const lines = [...this.shellRuns.values()].map(
+      (status, index) => `-# コード実行 ${index + 1}: ${status}`,
+    );
+    return [STREAMING_LABEL, ...lines.slice(-MAX_SHOWN_SHELL_RUNS)].join("\n");
+  }
+
+  /** Not throttled: the next chunk can be minutes away while a command runs. */
+  private renderProgress(): Promise<void> {
+    this.flushPending = true;
+    return this.updateInFlight ?? this.startReconciliation(Date.now());
+  }
+}
+
+function describeServerToolOutcome(outcome: ServerToolOutcome): string {
+  switch (outcome.kind) {
+    case "shell":
+      return `完了（${outcome.commands} コマンド${outcome.failed > 0 ? `、うち失敗 ${outcome.failed}` : ""}）`;
+    case "sandbox-failed":
+      return "サンドボックスで失敗しました";
+    case "unreadable":
+      return "実行結果を表示できませんでした";
+    case "aborted":
+      return "中断されました";
+    case "finished":
+      return "完了";
   }
 }
 

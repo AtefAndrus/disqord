@@ -15,12 +15,14 @@ import type {
   ChatMessage,
   StreamChunk,
   StreamFinalResult,
+  StreamServerToolChunk,
   StreamToolCallChunk,
   ToolChatMessage,
 } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
+import { SHELL_CONTAINER_ID, shellItemWithOutput } from "../../helpers/shellFixtures";
 
-type StreamYield = StreamChunk | StreamToolCallChunk | StreamFinalResult;
+type StreamYield = StreamChunk | StreamToolCallChunk | StreamServerToolChunk | StreamFinalResult;
 type TurnScript = () => AsyncGenerator<StreamYield, void, void>;
 
 const ctx: IToolContext = { guildId: "g1", channelId: "c1", userId: "u1" };
@@ -109,6 +111,8 @@ function updater(): IToolLoopUpdater & { aborts: string[]; turns: string[] } {
     },
     beginToolBlock: () => {},
     endToolBlock: () => {},
+    beginServerToolBlock: () => {},
+    endServerToolBlock: () => {},
   };
 }
 
@@ -199,6 +203,44 @@ describe("runToolLoop context budget", () => {
     expect(estimateToolResultTokens(results[0]?.content ?? "")).toBe(budgets[0] as number);
     expect(results[1]?.content).toBe('{"messages":[],"has_more":true}');
     expect(requests.map((request) => request.tool_choice)).toEqual(["auto", "auto", "none"]);
+  });
+
+  test("a shell run to resend leaves less for the tool results", async () => {
+    const budgetAfter = async (stdout: string): Promise<number> => {
+      const budgets: number[] = [];
+      const probe = tool("probe", async (_args, toolCtx) => {
+        budgets.push(toolCtx.resultBudgetTokens ?? Number.NaN);
+        return { llmResult: "ok" };
+      });
+      const type = "openrouter:shell";
+      const { client } = makeClient([
+        scripted(
+          { serverTool: { phase: "started", index: 1, type }, done: false },
+          {
+            serverTool: { phase: "finished", index: 1, type, item: shellItemWithOutput(stdout) },
+            done: false,
+          },
+          {
+            toolCall: { index: 2, id: "call-1", name: "probe", argumentsDelta: "{}" },
+            done: false,
+          },
+          { done: true, fullText: "", finishReason: "tool_calls" },
+        ),
+        answer("done"),
+      ]);
+      await runToolLoop(
+        params(client, [probe], {
+          contextLength: 60_000,
+          requestFields: { max_output_tokens: 1_000 },
+          serverTools: [{ type }],
+          shellContainerId: SHELL_CONTAINER_ID,
+        }),
+      );
+      return budgets[0] ?? Number.NaN;
+    };
+    const short = await budgetAfter("x");
+    const long = await budgetAfter("x".repeat(20_000));
+    expect(short - long).toBeGreaterThan(4_000);
   });
 
   test("result_too_large stops the other calls of the turn and the next turn has no tools", async () => {

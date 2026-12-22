@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import { BadRequestError, WebSearchFailedError } from "../../../src/errors";
+import type { ILLMClient } from "../../../src/llm/openrouter";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createAddReactionTool } from "../../../src/llm/tools/discord/addReaction";
 import { createCreateEventTool } from "../../../src/llm/tools/discord/createEvent";
@@ -14,7 +15,12 @@ import { ToolRegistry } from "../../../src/llm/tools/registry";
 import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
 import { buildChatRequest, ChatService } from "../../../src/services/chatService";
 import { ModelService } from "../../../src/services/modelService";
-import type { ChatCompletionRequest, FunctionTool } from "../../../src/types";
+import type {
+  ChatCompletionRequest,
+  FunctionTool,
+  GuildSettings,
+  ServerTool,
+} from "../../../src/types";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -22,6 +28,7 @@ import {
   createMockSettingsService,
   createMockTweetService,
 } from "../../helpers/mockFactories";
+import { capturedShellItem } from "../../helpers/shellFixtures";
 
 async function* toolCallTurn(): AsyncGenerator<
   | { toolCall: { index: number; id: string; name: string; argumentsDelta: string }; done: false }
@@ -76,12 +83,15 @@ function createUpdater(): IToolLoopUpdater {
     abortTurn: mock(() => {}),
     beginToolBlock: mock(() => {}),
     endToolBlock: mock(() => {}),
+    beginServerToolBlock: mock(() => {}),
+    endServerToolBlock: mock(() => {}),
   };
 }
 
 function createRetryFixture(
   webSearchEnabled = false,
   discordToolsEnabled = false,
+  codeExecution?: { allowedDomains: readonly string[] },
 ): {
   chatService: ChatService;
   llmClient: ReturnType<typeof createMockLLMClient>;
@@ -142,6 +152,9 @@ function createRetryFixture(
     tweetService,
     new ModelService(llmClient),
     createMockApiKeyService(llmClient),
+    undefined,
+    undefined,
+    codeExecution,
   );
   return { chatService, llmClient, requests, readEarlier, registry, settingsService };
 }
@@ -316,6 +329,8 @@ describe("conversation-context request construction", () => {
       abortTurn: mock(() => {}),
       beginToolBlock: mock(() => {}),
       endToolBlock: mock(() => {}),
+      beginServerToolBlock: mock(() => {}),
+      endServerToolBlock: mock(() => {}),
     };
 
     await chatService.generateChatResponse(
@@ -489,6 +504,183 @@ describe("conversation-context request construction", () => {
       tool.type === "function" ? (tool as FunctionTool).function.name : tool.type,
     );
     expect(names).toEqual(expected);
+  });
+
+  describe("code execution", () => {
+    const PAYER = {
+      channelId: "channel",
+      userId: "user",
+      payer: { key: "test-default", source: "default" },
+    } as const;
+    const ALLOWED = { allowedDomains: ["pypi.org"] };
+
+    function shellFixture(
+      settings: Partial<GuildSettings>,
+      codeExecution: typeof ALLOWED | undefined = ALLOWED,
+    ): ReturnType<typeof createRetryFixture> {
+      const fixture = createRetryFixture(false, false, codeExecution);
+      fixture.settingsService.getGuildSettings = mock(async (guildId: string) =>
+        createMockGuildSettings({ guildId, historyEnabled: true, ...settings }),
+      );
+      return fixture;
+    }
+
+    function respond(
+      fixture: ReturnType<typeof createRetryFixture>,
+      ...turns: ((request: ChatCompletionRequest) => ReturnType<ILLMClient["chatStream"]>)[]
+    ): void {
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        const turn = turns[fixture.requests.length - 1];
+        return turn ? turn(request) : finalTurn("answer");
+      });
+    }
+
+    const shellOf = (request: ChatCompletionRequest | undefined): ServerTool | undefined =>
+      request?.tools?.find((tool) => tool.type === "openrouter:shell") as ServerTool | undefined;
+    const containerOf = (request: ChatCompletionRequest | undefined): string => {
+      const parameters = shellOf(request)?.parameters;
+      if (!parameters) throw new Error("the request offers no shell");
+      return (parameters as { environment: { container_id: string } }).environment.container_id;
+    };
+    const instructed = (request: ChatCompletionRequest | undefined): boolean =>
+      request?.messages.some(
+        (message) =>
+          message.role === "system" && String(message.content).includes("シェルのツール"),
+      ) ?? false;
+
+    test.each<[string, boolean, Partial<GuildSettings>, string | undefined, boolean]>([
+      ["the deployment and the guild on", true, { codeExecutionEnabled: true }, undefined, true],
+      ["the guild off", true, {}, undefined, false],
+      ["only the network on", true, { codeExecutionNetworkEnabled: true }, undefined, false],
+      ["the deployment off", false, { codeExecutionEnabled: true }, undefined, false],
+      ["the caller's instructions", true, { codeExecutionEnabled: true }, "explain", false],
+    ])("with %s", async (_label, deployed, settings, systemPrompt, offered) => {
+      const fixture = shellFixture(settings);
+      if (!deployed) {
+        const off = createRetryFixture();
+        off.settingsService.getGuildSettings = fixture.settingsService.getGuildSettings;
+        Object.assign(fixture, off);
+      }
+      respond(fixture);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { ...retryInput(fixture.readEarlier), systemPrompt },
+        "1",
+        createUpdater(),
+        PAYER,
+      );
+      expect(fixture.requests).toHaveLength(1);
+      expect(shellOf(fixture.requests[0]) !== undefined).toBe(offered);
+      expect(instructed(fixture.requests[0])).toBe(offered);
+    });
+
+    test.each([false, true])(
+      "sends the allowlist only while the network switch is on: %p",
+      async (codeExecutionNetworkEnabled) => {
+        const fixture = shellFixture({ codeExecutionEnabled: true, codeExecutionNetworkEnabled });
+        respond(fixture);
+        await fixture.chatService.generateChatResponse(
+          "guild",
+          retryInput(fixture.readEarlier),
+          "1399999999999999999",
+          createUpdater(),
+          PAYER,
+        );
+        expect(shellOf(fixture.requests[0])?.parameters).toEqual({
+          engine: "openrouter",
+          environment: {
+            type: "container_reference",
+            container_id: expect.stringMatching(/^run_1399999999999999999_[0-9a-f]{8}$/),
+            ...(codeExecutionNetworkEnabled && {
+              network_policy: { type: "allowlist", allowed_domains: ["pypi.org"] },
+            }),
+          },
+        });
+      },
+    );
+
+    test("one response keeps its container over its turns; another response to the same message gets a new one", async () => {
+      const fixture = shellFixture({ codeExecutionEnabled: true });
+      respond(fixture, async function* () {
+        for await (const chunk of toolCallTurn()) {
+          // Without usage the turn would count as having spent the whole server tool budget.
+          yield chunk.done
+            ? {
+                ...chunk,
+                usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+              }
+            : chunk;
+        }
+      });
+      for (let i = 0; i < 2; i++) {
+        await fixture.chatService.generateChatResponse(
+          "guild",
+          retryInput(fixture.readEarlier),
+          "1",
+          createUpdater(),
+          PAYER,
+        );
+      }
+      const [first, second, other] = fixture.requests.map(containerOf);
+      expect(second).toBe(first as string);
+      expect(other).not.toBe(first as string);
+    });
+
+    test.each([
+      ["tweet images", badRequestTurn, true],
+      ["web search", webSearchFailedTurn, false],
+    ])("a retry without %s leaves the shell out too", async (_label, failing, keepsSearch) => {
+      const fixture = shellFixture({ codeExecutionEnabled: true, webSearchEnabled: true });
+      respond(fixture, () => failing());
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        retryInput(fixture.readEarlier),
+        "1",
+        createUpdater(),
+        PAYER,
+      );
+      expect(result.status).toBe("final");
+      expect(fixture.requests.map((request) => shellOf(request) !== undefined)).toEqual([
+        true,
+        false,
+      ]);
+      expect(fixture.requests.map(instructed)).toEqual([true, false]);
+      expect(
+        fixture.requests[1]?.tools?.some((tool) => tool.type === "openrouter:web_search") ?? false,
+      ).toBe(keepsSearch);
+    });
+
+    test("reports the runs of a failed attempt as unfinished, and passes the progress on", async () => {
+      const fixture = shellFixture({ codeExecutionEnabled: true });
+      const updater = createUpdater();
+      respond(fixture, async function* (request) {
+        const item = capturedShellItem({ container_id: containerOf(request), files: undefined });
+        const type = "openrouter:shell";
+        yield { serverTool: { phase: "started", index: 0, type }, done: false };
+        yield { serverTool: { phase: "finished", index: 0, type, item }, done: false };
+        yield* badRequestTurn();
+      });
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        retryInput(fixture.readEarlier),
+        "1",
+        updater,
+        PAYER,
+      );
+      expect(result.status).toBe("final");
+      expect(result.shellRuns).toMatchObject({
+        containerId: containerOf(fixture.requests[0]),
+        aborted: true,
+      });
+      expect(result.shellRuns?.items).toHaveLength(1);
+      expect(updater.beginServerToolBlock).toHaveBeenCalledWith("1:0", "openrouter:shell");
+      expect(updater.endServerToolBlock).toHaveBeenCalledWith("1:0", "openrouter:shell", {
+        kind: "shell",
+        commands: 1,
+        failed: 0,
+      });
+    });
   });
 
   test("does not retry tweet images after a client tool was invoked", async () => {

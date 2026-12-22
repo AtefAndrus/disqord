@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
@@ -15,8 +15,10 @@ import {
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
 import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
 import { buildParameterRequestFields, mergeLlmParameterLayer } from "../llm/parameters";
+import { buildShellSystemMessage, buildShellTool } from "../llm/serverTools/shell";
 import type {
   IToolLoopUpdater,
+  ShellRunRecord,
   ToolLoopOutcome,
   ToolLoopRequestFields,
   ToolLoopResult,
@@ -50,6 +52,7 @@ import type {
 import type { ResolvedLlmParameters, ResolvedSettings } from "../types/settings";
 import { isAutoReplyChannel } from "../utils/autoReplyChannel";
 import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
+import type { ConfigSwitch } from "../utils/configPanel";
 import { formatMessageForModel } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
@@ -286,6 +289,9 @@ export class ChatService implements IChatService {
     private readonly apiKeyService: IApiKeyService,
     private readonly usageRepository?: Pick<UsageRepository, "insert">,
     private readonly safetyIdentifierKey?: string,
+    /** Undefined when the deployment has code execution off, whatever a guild has set. */
+    private readonly codeExecution?: { allowedDomains: readonly string[] },
+    private readonly hiddenSwitches?: ReadonlySet<ConfigSwitch>,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -657,6 +663,7 @@ export class ChatService implements IChatService {
               autoReply: this.getAutoReplyAvailability(settings, ctx),
               supportsTools,
               model: selectedModel,
+              hiddenSwitches: this.hiddenSwitches,
             },
             packageJson.version,
             COMMAND_DEFINITIONS,
@@ -664,6 +671,19 @@ export class ChatService implements IChatService {
         });
       }
       if (webSearchInstruction) commonSystemMessages.push(webSearchInstruction);
+      // Not offered when the caller brings its own instructions (/解説), which
+      // ask for an explanation of messages and nothing to compute.
+      const shellNetwork =
+        this.codeExecution && settings.codeExecutionEnabled && !input.systemPrompt
+          ? {
+              enabled: settings.codeExecutionNetworkEnabled,
+              allowedDomains: this.codeExecution.allowedDomains,
+            }
+          : undefined;
+      const shellInstruction = shellNetwork
+        ? buildShellSystemMessage(shellNetwork.enabled, shellNetwork.allowedDomains)
+        : undefined;
+      if (shellInstruction) commonSystemMessages.push(shellInstruction);
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
@@ -705,10 +725,15 @@ export class ChatService implements IChatService {
       // or the web search tool on the query the model chose) is answered
       // again without that input, each at most once, and only while nothing
       // has been shown and no client tool has run: a retry would repeat both.
+      // Either retry also leaves the shell out, because the failed request may
+      // have run its commands already.
       const requestWithout = (images: boolean, search: boolean): ChatCompletionRequest => {
         if (!images && !search) return request;
         const messages = request.messages
-          .filter((message) => !search || message !== webSearchInstruction)
+          .filter(
+            (message) =>
+              message !== shellInstruction && (!search || message !== webSearchInstruction),
+          )
           .map((message) =>
             images && message.role === "user" && Array.isArray(message.content)
               ? {
@@ -724,6 +749,7 @@ export class ChatService implements IChatService {
 
       let dropTweetImages = false;
       let dropWebSearch = false;
+      let shellRuns: ShellRunRecord | undefined;
       while (true) {
         let clientToolInvoked = false;
         const toolContext: ConversationWindowContext["toolContext"] | undefined = conversation
@@ -829,14 +855,19 @@ export class ChatService implements IChatService {
           supportsTools,
           contextLength,
           requestFields,
+          dropTweetImages || dropWebSearch ? undefined : shellNetwork,
           llmClient,
         );
+        shellRuns = result.shellRuns ?? shellRuns;
         usage = addUsage(usage, result.usage);
         model = result.model ?? model;
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
         const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
         if (result.status === "error" && untouched) {
+          // The answer of a retry says nothing about whether the failed
+          // request's commands have finished.
+          if (shellRuns) shellRuns = { ...shellRuns, aborted: true };
           if (
             result.error instanceof BadRequestError &&
             !dropTweetImages &&
@@ -856,10 +887,11 @@ export class ChatService implements IChatService {
             continue;
           }
         }
+        const outcome = { ...result, ...(shellRuns && { shellRuns }) };
         return finish(
-          result.status === "final" && dropWebSearch
-            ? { ...result, webSearchSkipped: true }
-            : result,
+          outcome.status === "final" && dropWebSearch
+            ? { ...outcome, webSearchSkipped: true }
+            : outcome,
         );
       }
     } catch (error) {
@@ -962,8 +994,20 @@ export class ChatService implements IChatService {
     toolsAllowed: boolean,
     contextLength: number | null,
     requestFields: ToolLoopRequestFields,
+    shellNetwork: { enabled: boolean; allowedDomains: readonly string[] } | undefined,
     llmClient: ILLMClient = this.llmClient,
   ): Promise<ToolLoopResult> {
+    const serverTools: ServerTool[] = [];
+    if (webSearchEnabled) serverTools.push(buildWebSearchServerTool(this.webSearchEngine));
+    else if (conversation && toolsAllowed) serverTools.push(DATETIME_SERVER_TOOL);
+    // Random as well as derived from the message: a second generation for the
+    // same message must not find the files or the network policy of the first.
+    const shellContainerId = shellNetwork && `run_${requestId}_${randomBytes(4).toString("hex")}`;
+    if (shellContainerId) {
+      serverTools.push(
+        buildShellTool(shellContainerId, shellNetwork.enabled, shellNetwork.allowedDomains),
+      );
+    }
     return runToolLoop({
       llmClient,
       model: request.model,
@@ -978,9 +1022,8 @@ export class ChatService implements IChatService {
       },
       contextLength,
       registry: this.toolRegistry,
-      ...(webSearchEnabled
-        ? { serverTools: [buildWebSearchServerTool(this.webSearchEngine)] }
-        : conversation && toolsAllowed && { serverTools: [DATETIME_SERVER_TOOL] }),
+      ...(serverTools.length > 0 && { serverTools }),
+      ...(shellContainerId && { shellContainerId }),
       ctx: {
         guildId,
         channelId: ctx.channelId,
@@ -1134,6 +1177,8 @@ function createTrackingUpdater(updater: IToolLoopUpdater): {
       abortTurn: (reason) => updater.abortTurn(reason),
       beginToolBlock: (name) => updater.beginToolBlock(name),
       endToolBlock: (name, render) => updater.endToolBlock(name, render),
+      beginServerToolBlock: (key, type) => updater.beginServerToolBlock(key, type),
+      endServerToolBlock: (key, type, outcome) => updater.endServerToolBlock(key, type, outcome),
     },
   };
 }

@@ -53,6 +53,7 @@ import { ReplyRecordService } from "./services/replyRecordService";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
+import type { ConfigSwitch } from "./utils/configPanel";
 import { createInFlightTracker } from "./utils/inFlight";
 import { createLogFileWriter } from "./utils/logFile";
 import { logger, setLogFileWriter } from "./utils/logger";
@@ -116,6 +117,9 @@ async function bootstrap(): Promise<void> {
   toolRegistry.register(createGetChannelInfoTool());
   toolRegistry.register(createListEventsTool());
   toolRegistry.register(createProposeCronJobTool());
+  const hiddenSwitches: ReadonlySet<ConfigSwitch> = new Set(
+    config.codeExecutionEnabled ? [] : (["code_execution", "code_execution_network"] as const),
+  );
   const chatService = new ChatService(
     llmClient,
     settingsService,
@@ -127,6 +131,10 @@ async function bootstrap(): Promise<void> {
     usageRepository,
     // A secret of this deployment that OpenRouter never receives, unlike the API keys.
     config.discordToken,
+    config.codeExecutionEnabled
+      ? { allowedDomains: config.codeExecutionAllowedDomains }
+      : undefined,
+    hiddenSwitches,
   );
 
   const releaseNotes = await loadReleaseNotes();
@@ -136,6 +144,7 @@ async function bootstrap(): Promise<void> {
     releaseNotes,
     apiKeyService,
     new StatsService(usageRepository),
+    hiddenSwitches,
   );
 
   const client = await createBotClient();
@@ -215,6 +224,7 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     tracker,
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
+    { hiddenSwitches, codeExecutionAllowedDomains: config.codeExecutionAllowedDomains },
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(

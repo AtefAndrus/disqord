@@ -71,6 +71,11 @@ describe("conversation-context migration", () => {
     expect(
       database.query("SELECT name FROM sqlite_master WHERE name = 'reply_records'").get(),
     ).not.toBeNull();
+    expect(
+      database
+        .query("SELECT code_execution_enabled, code_execution_network_enabled FROM guild_settings")
+        .get(),
+    ).toEqual({ code_execution_enabled: 0, code_execution_network_enabled: 0 });
 
     database.query("UPDATE guild_settings SET history_enabled = 1").run();
     applyMigrations(database);

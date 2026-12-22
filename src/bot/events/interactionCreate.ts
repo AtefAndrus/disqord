@@ -24,7 +24,7 @@ import { metrics } from "../../utils/metrics";
 import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
-import { createConfigPanelHandler } from "./configPanelHandler";
+import { createConfigPanelHandler, type DeploymentFeatures } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
@@ -63,6 +63,7 @@ export function createInteractionCreateHandler(
   apiKeyService?: IApiKeyService,
   tracker?: IInFlightTracker,
   explainConversation?: IExplainConversation,
+  deploymentFeatures?: DeploymentFeatures,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -70,6 +71,8 @@ export function createInteractionCreateHandler(
     modelService,
     webSearchEngine,
     apiKeyService,
+    Date.now,
+    deploymentFeatures,
   );
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (

@@ -204,6 +204,8 @@ const updater: IToolLoopUpdater = {
   abortTurn: () => {},
   beginToolBlock: () => {},
   endToolBlock: () => {},
+  beginServerToolBlock: () => {},
+  endServerToolBlock: () => {},
 };
 
 function settingsFor(model: string): GuildSettings {
@@ -226,6 +228,8 @@ function settingsFor(model: string): GuildSettings {
     discordToolsEnabled: true,
     cronEnabled: true,
     replyGateEnabled: false,
+    codeExecutionEnabled: false,
+    codeExecutionNetworkEnabled: false,
     llmParams: null,
     systemPrompt: null,
     createdAt: now,

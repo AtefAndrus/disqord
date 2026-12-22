@@ -37,16 +37,21 @@ import type { ScopedSettingsTarget } from "../../types/settings";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
+  toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
 import {
   buildConfigPanel,
   buildPersonalSettingsPanel,
   buildSettingsModal,
+  buildSwitchConfirmation,
+  CONFIG_SWITCHES,
   type ConfigPage,
+  type ConfigSwitch,
   type EditableSettingItem,
   type IConfigPanelOptions,
   isConfigPage,
+  needsConfirmation,
   parseConfigCustomId,
   parseScopedConfigId,
   scopedEditId,
@@ -101,12 +106,19 @@ interface SettingsDraft {
 
 const DRAFT_TTL_MS = 15 * 60 * 1000;
 
+/** What the environment variables decide about the panel. */
+export interface DeploymentFeatures {
+  hiddenSwitches?: ReadonlySet<ConfigSwitch>;
+  codeExecutionAllowedDomains: readonly string[];
+}
+
 export function createConfigPanelHandler(
   settingsService: ISettingsService,
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
   apiKeys?: IApiKeyService,
   now: () => number = Date.now,
+  features: DeploymentFeatures = { codeExecutionAllowedDomains: [] },
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
 
@@ -122,6 +134,7 @@ export function createConfigPanelHandler(
         settingsService,
         modelService,
         webSearchEngine,
+        features,
         apiKeys,
       );
       return;
@@ -416,6 +429,7 @@ async function handleConfigPanelInteraction(
   settingsService: ISettingsService,
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
+  features: DeploymentFeatures,
   apiKeys?: IApiKeyService,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
@@ -443,6 +457,7 @@ async function handleConfigPanelInteraction(
     };
     let page: ConfigPage = "page" in action ? action.page : "response";
     const options: IConfigPanelOptions = {
+      hiddenSwitches: features.hiddenSwitches,
       channel: (id) => {
         const channel = interaction.guild?.channels.cache.get(id);
         if (!channel) return undefined;
@@ -484,7 +499,10 @@ async function handleConfigPanelInteraction(
           interaction.isChannelSelectMenu() &&
           interaction.values.length === 1) ||
         (action.action === "release-clear" && interaction.isButton()) ||
-        (action.action === "set" && interaction.isButton()) ||
+        ((action.action === "set" || action.action === "confirm") &&
+          interaction.isButton() &&
+          // A panel posted before the deployment turned the feature off still has the button.
+          !features.hiddenSwitches?.has(action.key)) ||
         (action.action === "edit" && interaction.isChannelSelectMenu()) ||
         (action.action === "add" &&
           interaction.isChannelSelectMenu() &&
@@ -505,6 +523,33 @@ async function handleConfigPanelInteraction(
         return;
       }
       const actorId = interaction.user.id;
+      if (action.action === "confirm" && interaction.isButton()) {
+        if (action.key === "code_execution")
+          await settingsService.setCodeExecutionEnabled(guildId, true, actorId);
+        else await settingsService.setCodeExecutionNetworkEnabled(guildId, true, actorId);
+        await interaction.update(
+          toNoticeEditPayload(
+            buildSuccessNoticeContainer(
+              `${CONFIG_SWITCHES[action.key].label}を **有効** にしました。設定パネルの表示は、ページを選び直すと更新されます。`,
+            ),
+          ),
+        );
+        return;
+      }
+      if (
+        action.action === "set" &&
+        action.enabled &&
+        needsConfirmation(action.key) &&
+        !settings[CONFIG_SWITCHES[action.key].field]
+      ) {
+        await interaction.reply(
+          toNoticePayload(
+            buildSwitchConfirmation(action.key, features.codeExecutionAllowedDomains),
+            true,
+          ),
+        );
+        return;
+      }
       if (action.action === "release" || action.action === "release-clear") {
         let channelId: string | null = null;
         if (action.action === "release" && interaction.isChannelSelectMenu()) {
@@ -588,6 +633,12 @@ async function handleConfigPanelInteraction(
             break;
           case "reply_gate":
             await settingsService.setReplyGateEnabled(guildId, enabled, actorId);
+            break;
+          case "code_execution":
+            await settingsService.setCodeExecutionEnabled(guildId, enabled, actorId);
+            break;
+          case "code_execution_network":
+            await settingsService.setCodeExecutionNetworkEnabled(guildId, enabled, actorId);
             break;
         }
       } else if (action.action === "edit" && interaction.isChannelSelectMenu()) {

@@ -367,6 +367,8 @@ describe("createMessageCreateHandler", () => {
       discordToolsEnabled: false,
       cronEnabled: false,
       replyGateEnabled: false,
+      codeExecutionEnabled: false,
+      codeExecutionNetworkEnabled: false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -1247,6 +1249,8 @@ describe("createMessageCreateHandler", () => {
             discordToolsEnabled: false,
             cronEnabled: false,
             replyGateEnabled: false,
+            codeExecutionEnabled: false,
+            codeExecutionNetworkEnabled: false,
             createdAt: "",
             updatedAt: "",
           }),

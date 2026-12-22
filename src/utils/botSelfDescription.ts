@@ -1,7 +1,7 @@
 import type { RESTPostAPIApplicationCommandsJSONBody } from "discord.js";
 import { flattenCommandDefinitions } from "../bot/commands/commandRows";
 import type { GuildSettings } from "../types";
-import { CONFIG_SWITCHES } from "./configPanel";
+import { CONFIG_SWITCHES, type ConfigSwitch, isSwitchEffective } from "./configPanel";
 
 export type AutoReplyAvailability = "off" | "available" | "missing-payer";
 
@@ -19,10 +19,12 @@ export function buildBotSelfDescription(
     autoReply,
     supportsTools,
     model = settings.defaultModel,
+    hiddenSwitches,
   }: {
     autoReply: AutoReplyAvailability;
     supportsTools: boolean;
     model?: string;
+    hiddenSwitches?: ReadonlySet<ConfigSwitch>;
   },
   version: string,
   commands: readonly RESTPostAPIApplicationCommandsJSONBody[],
@@ -30,13 +32,15 @@ export function buildBotSelfDescription(
   const enabled: string[] = [];
   const disabled: string[] = [];
   const unavailable: string[] = [];
-  for (const { field, label, description } of Object.values(CONFIG_SWITCHES)) {
+  for (const key of Object.keys(CONFIG_SWITCHES) as ConfigSwitch[]) {
+    if (hiddenSwitches?.has(key)) continue;
+    const { label, description } = CONFIG_SWITCHES[key];
     const feature = `${label}（${description}）`;
-    if (!settings[field]) {
+    if (!isSwitchEffective(key, settings)) {
       disabled.push(feature);
-    } else if (!supportsTools && field === "discordToolsEnabled") {
+    } else if (!supportsTools && key === "discord_tools") {
       unavailable.push(feature);
-    } else if (!supportsTools && field === "cronEnabled") {
+    } else if (!supportsTools && key === "cron") {
       unavailable.push(`${label}の提案（権限のある利用者は /cron から登録できる。）`);
     } else {
       enabled.push(feature);

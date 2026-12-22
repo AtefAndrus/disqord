@@ -13,6 +13,7 @@ import {
   DiscordStreamingUpdater,
   type OnBotMessageSent,
 } from "../../../../src/bot/events/streamingUpdater";
+import type { ServerToolOutcome } from "../../../../src/llm/toolLoop";
 import {
   badgeText,
   MAX_TOTAL_CHARS_PER_MESSAGE,
@@ -57,6 +58,115 @@ function componentsOf(
   if (!(container instanceof ContainerBuilder)) throw new Error("expected a ContainerBuilder");
   return container.toJSON().components;
 }
+
+describe("DiscordStreamingUpdater — server tool progress", () => {
+  function fixture(editImplementation: () => Promise<void> = async () => {}): {
+    updater: DiscordStreamingUpdater<Message>;
+    edit: ReturnType<typeof mock>;
+    /** The text beside the stop button after the latest edit. */
+    label: () => string;
+    body: () => unknown;
+  } {
+    const edit = mock(editImplementation);
+    const initial = { id: "bot-1", edit } as unknown as Message;
+    const original = { id: "trigger", channel: {} } as unknown as Message;
+    const { updater } = channelUpdater(original, initial, "Model", 0);
+    const components = (): APIContainerComponent["components"] =>
+      componentsOf(edit.mock.calls.at(-1)?.at(0) as unknown as MessageEditOptions);
+    return {
+      updater,
+      edit,
+      label: () => {
+        const section = components().at(-1);
+        if (section?.type !== ComponentType.Section) throw new Error("no stop button section");
+        return section.components[0].content;
+      },
+      body: () => components()[1],
+    };
+  }
+
+  test("shows a run while it is running and how it ended, beside the stop button", async () => {
+    const { updater, label } = fixture();
+    updater.beginTurn();
+    await updater.beginServerToolBlock("0:1", "openrouter:shell");
+    expect(label()).toBe(`${STREAMING_LABEL}\n-# コード実行 1: 実行中`);
+    await updater.endServerToolBlock("0:1", "openrouter:shell", {
+      kind: "shell",
+      commands: 3,
+      failed: 1,
+    });
+    expect(label()).toBe(`${STREAMING_LABEL}\n-# コード実行 1: 完了（3 コマンド、うち失敗 1）`);
+  });
+
+  test.each<[ServerToolOutcome, string]>([
+    [{ kind: "shell", commands: 2, failed: 0 }, "完了（2 コマンド）"],
+    [{ kind: "aborted" }, "中断されました"],
+    [{ kind: "sandbox-failed" }, "サンドボックスで失敗しました"],
+    [{ kind: "unreadable" }, "実行結果を表示できませんでした"],
+  ])("words %j as %s", async (outcome, expected) => {
+    const { updater, label } = fixture();
+    await updater.beginServerToolBlock("0:0", "openrouter:shell");
+    await updater.endServerToolBlock("0:0", "openrouter:shell", outcome);
+    expect(label()).toBe(`${STREAMING_LABEL}\n-# コード実行 1: ${expected}`);
+  });
+
+  test("a run that ends after the final rendering started writes nothing", async () => {
+    const { updater, edit } = fixture();
+    await updater.beginServerToolBlock("0:0", "openrouter:shell");
+    const before = edit.mock.calls.length;
+    updater.markFinalized();
+    await updater.endServerToolBlock("0:0", "openrouter:shell", { kind: "aborted" });
+    expect(edit.mock.calls).toHaveLength(before);
+  });
+
+  test("keeps runs of one response apart by key and shows the latest three", async () => {
+    const { updater, label } = fixture();
+    for (const key of ["0:0", "0:2", "1:0", "1:2"]) {
+      await updater.beginServerToolBlock(key, "openrouter:shell");
+    }
+    await updater.endServerToolBlock("0:2", "openrouter:shell", {
+      kind: "shell",
+      commands: 1,
+      failed: 0,
+    });
+    expect(label().split("\n")).toEqual([
+      STREAMING_LABEL,
+      "-# コード実行 2: 完了（1 コマンド）",
+      "-# コード実行 3: 実行中",
+      "-# コード実行 4: 実行中",
+    ]);
+  });
+
+  test("leaves the answer text alone and shows nothing for other server tools", async () => {
+    const { updater, edit, body } = fixture();
+    await updater.beginServerToolBlock("0:0", "openrouter:web_search");
+    await updater.endServerToolBlock("0:0", "openrouter:web_search", { kind: "finished" });
+    expect(edit).not.toHaveBeenCalled();
+    await updater.stageContent("answer");
+    await updater.beginServerToolBlock("0:1", "openrouter:shell");
+    expect(updater.text).toBe("answer");
+    expect(body()).toMatchObject({ content: "answer" });
+  });
+
+  test("draws a change that arrives while another update is running", async () => {
+    const gate = deferred<void>();
+    const { updater, edit, label } = fixture(() => gate.promise);
+    const begun = updater.beginServerToolBlock("0:0", "openrouter:shell");
+    await Promise.resolve();
+    const ended = updater.endServerToolBlock("0:0", "openrouter:shell", { kind: "aborted" });
+    gate.resolve();
+    await Promise.all([begun, ended]);
+    expect(edit).toHaveBeenCalledTimes(2);
+    expect(label()).toContain("中断されました");
+  });
+
+  test("writes nothing once the final message is being drawn", async () => {
+    const { updater, edit } = fixture();
+    updater.markFinalized();
+    await updater.beginServerToolBlock("0:0", "openrouter:shell");
+    expect(edit).not.toHaveBeenCalled();
+  });
+});
 
 describe("DiscordStreamingUpdater — page boundaries", () => {
   afterEach(() => setSystemTime());

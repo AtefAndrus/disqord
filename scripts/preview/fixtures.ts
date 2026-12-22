@@ -85,6 +85,8 @@ const settings: GuildSettings = {
   discordToolsEnabled: false,
   cronEnabled: true,
   replyGateEnabled: false,
+  codeExecutionEnabled: false,
+  codeExecutionNetworkEnabled: false,
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 };
