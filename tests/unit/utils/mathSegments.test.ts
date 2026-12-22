@@ -161,9 +161,12 @@ describe("inlineMathCode", () => {
     ["x^2", "`x^2`"],
     ["a\n  + b", "`a + b`"],
     ["a`b", "``a`b``"],
-    ["a``b`c", "```a``b`c```"],
-    ["`a", "`` `a ``"],
-    ["a`", "`` a` ``"],
+    ["a``b", "`a``b`"],
+    ["a``b`c", "``a`\u200B`b`c``"],
+    ["a```b`c", "``a```b`c``"],
+    ["`a", "`` `a``"],
+    ["a`", "``a` ``"],
+    ["`a`", "`` `a` ``"],
   ])("%j becomes %j", (tex, code) => {
     expect(inlineMathCode(tex)).toBe(code);
   });
