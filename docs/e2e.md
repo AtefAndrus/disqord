@@ -2,7 +2,7 @@
 
 `bun run e2e` with no names runs the default scenarios.
 The scenarios below run only when named, as does `stop`, which is under Manual checks in [AGENTS.md](../AGENTS.md).
-The `/config` settings each one needs are its `settings` in [scenarios.ts](../scripts/e2e/scenarios.ts): a run that starts the bot sets them, and one with `--no-spawn` only checks them.
+The `/config` settings each one needs are LLM 詳細表示 and its `settings` in [scenarios.ts](../scripts/e2e/scenarios.ts): a run that starts the bot sets them, and one with `--no-spawn` only checks them.
 How a run works, the model it uses, and the rule for choosing scenarios before a merge are in the End-to-end section of [AGENTS.md](../AGENTS.md); where a bullet below says to run more than that rule does, the rule wins.
 
 - `bun run e2e bot-reply-embed bot-reply-v2 bot-reply-tweet` runs only when named.
