@@ -7,6 +7,7 @@ import {
   type ChannelSelectMenuInteraction,
   ComponentType,
   type InteractionReplyOptions,
+  type Message,
   MessageFlags,
   type ModalSubmitInteraction,
   PermissionFlagsBits,
@@ -105,9 +106,12 @@ interface SettingsDraft {
   target: ScopedSettingsTarget;
   value: string;
   expiresAt: number;
+  /** The submission made from the panel itself. Its token can still edit that panel. */
+  panel?: ModalSubmitInteraction;
 }
 
 const DRAFT_TTL_MS = 15 * 60 * 1000;
+const DRAFT_ID_PREFIX = "cfg:draft:";
 const STALE_PANEL_MESSAGE =
   "パネルを表示した後に設定が変わったため、保存しませんでした。最新の一覧でもう一度選んでください。";
 
@@ -319,23 +323,16 @@ export function createConfigPanelHandler(
         return;
       }
       const value = submitting ? (interaction.fields.getTextInputValue("value") ?? "") : null;
-      const stillOnTarget =
-        submitting &&
-        interaction.isFromMessage() &&
-        interaction.message.components.some(
-          (component) =>
-            component.type === ComponentType.Container &&
-            component.components.some(
-              (row) =>
-                row.type === ComponentType.ActionRow &&
-                row.components.some(
-                  (button) =>
-                    button.type === ComponentType.Button &&
-                    button.customId === scopedEditId(action.item, target),
-                ),
-            ),
-        );
-      if (removing || stillOnTarget) await interaction.deferUpdate();
+      const pressedFrom =
+        submitting && interaction.isFromMessage() ? buttonIds(interaction.message) : [];
+      const stillOnTarget = submitting && pressedFrom.includes(scopedEditId(action.item, target));
+      const draftId = pressedFrom.find((id) => id.startsWith(DRAFT_ID_PREFIX));
+      const panel =
+        submitting && stillOnTarget
+          ? interaction
+          : draftId && drafts.get(draftId.slice(DRAFT_ID_PREFIX.length))?.panel;
+      if (interaction.isButton() || (interaction.isFromMessage() && (stillOnTarget || draftId)))
+        await interaction.deferUpdate();
       else {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         privateDeferred = true;
@@ -369,6 +366,7 @@ export function createConfigPanelHandler(
           target,
           value,
           expiresAt: now() + DRAFT_TTL_MS,
+          panel: panel || undefined,
         });
         setTimeout(() => drafts.delete(id), DRAFT_TTL_MS).unref();
         const conflict = error instanceof SettingsConflictError;
@@ -399,7 +397,17 @@ export function createConfigPanelHandler(
         }
         return;
       }
-      await interaction.editReply(await render(target));
+      const payload = await render(target);
+      if (
+        submitting &&
+        draftId &&
+        panel &&
+        (await updatePanel(panel, action.item, target, payload))
+      )
+        await interaction.deleteReply().catch((error: unknown) => {
+          logger.debug("Failed to delete the settings notice", { error });
+        });
+      else await interaction.editReply(payload);
     } catch (error) {
       (isSettingsRejection(error) ? logger.warn : logger.error)(
         "Scoped settings interaction failed",
@@ -415,10 +423,41 @@ export function createConfigPanelHandler(
   };
 }
 
+function buttonIds(message: Message): string[] {
+  return message.components.flatMap((component) =>
+    component.type === ComponentType.Container
+      ? component.components.flatMap((row) =>
+          row.type === ComponentType.ActionRow
+            ? row.components.flatMap((button) =>
+                button.type === ComponentType.Button && button.customId ? [button.customId] : [],
+              )
+            : [],
+        )
+      : [],
+  );
+}
+
+/** Returns false when the panel shows another page or scope by now, or can no longer be edited. */
+async function updatePanel(
+  panel: ModalSubmitInteraction,
+  item: EditableSettingItem,
+  target: ScopedSettingsTarget,
+  payload: ReturnType<typeof buildConfigPanel>,
+): Promise<boolean> {
+  try {
+    if (!buttonIds(await panel.fetchReply()).includes(scopedEditId(item, target))) return false;
+    await panel.editReply(payload);
+    return true;
+  } catch (error) {
+    logger.warn("Failed to update the settings panel after a corrected draft", { error });
+    return false;
+  }
+}
+
 function draftActionRow(id: string): ActionRowBuilder<ButtonBuilder> {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`cfg:draft:${id}`)
+      .setCustomId(`${DRAFT_ID_PREFIX}${id}`)
       .setLabel("入力を修正する")
       .setStyle(ButtonStyle.Primary),
   );
