@@ -88,8 +88,13 @@ async function run(options: Options = {}): Promise<{
   const registry = new ToolRegistry();
   registry.register(createGenerateImageTool());
   const insert = mock(() => {});
+  // The bot's own key, which must not pay for a member's or a guild's image.
+  const defaultClient = Object.assign(createMockLLMClient(), {
+    listModelsWithPricing: llmClient.listModelsWithPricing,
+    generateImage: mock(async () => ({ base64: PNG, cost: 0.02 })),
+  });
   const service = new ChatService(
-    llmClient,
+    defaultClient,
     settingsService,
     registry,
     "perplexity",
@@ -113,8 +118,9 @@ async function run(options: Options = {}): Promise<{
     { text: "draw a cat", rendersArtifacts: options.rendersArtifacts ?? true },
     "42",
     updater,
-    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    { channelId: "channel", userId: "user", payer: { key: "test-user", source: "user" } },
   );
+  expect(defaultClient.generateImage).not.toHaveBeenCalled();
   return {
     result,
     offered: (requests[0]?.tools ?? []).map((tool) =>

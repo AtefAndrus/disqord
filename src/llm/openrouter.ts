@@ -912,8 +912,12 @@ export class OpenRouterClient
         signal,
       });
       if (!response.ok)
-        await this.handleErrorResponse(response, false, () =>
-          readBodyText(response, MAX_IMAGE_ERROR_BYTES).then(JSON.parse),
+        await this.handleErrorResponse(
+          response,
+          false,
+          () => readBodyText(response, MAX_IMAGE_ERROR_BYTES).then(JSON.parse),
+          // The reply that asked for the image still has its answer to write.
+          false,
         );
       const text = await readBodyText(response, MAX_IMAGE_RESPONSE_BYTES);
       let data: unknown;
@@ -1608,6 +1612,7 @@ export class OpenRouterClient
     response: Response,
     logDetails = true,
     readBody: () => Promise<unknown> = () => response.json(),
+    sharesRateLimit = true,
   ): Promise<never> {
     const rawBody: unknown = await readBody().catch(() => ({}));
     const errorBody = (isPlainObject(rawBody) ? rawBody : {}) as OpenRouterErrorResponse;
@@ -1629,7 +1634,7 @@ export class OpenRouterClient
       if (resetHeader) {
         // ユーザーレベル制限 → グローバルフラグセット
         const resetAt = Number.parseInt(resetHeader, 10);
-        this.rateLimitResetAt = resetAt;
+        if (sharesRateLimit) this.rateLimitResetAt = resetAt;
         retryAfterSeconds = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000));
       }
       // ヘッダーなし（プロバイダー制限）→ フラグセットしない
