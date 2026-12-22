@@ -365,9 +365,12 @@ if (sets.includes("extra")) {
       ...productionThreads.flatMap(({ prefix, thread }) => casesFromThread(thread, prefix)),
     ].map((c) => c.id),
   );
-  const clash = extra.find((c) => builtIn.has(c.id));
+  const clash = extra.find(
+    (c, i) => builtIn.has(c.id) || extra.findIndex((other) => other.id === c.id) !== i,
+  );
   // The id is left out of the message, since it can name a test case.
-  if (clash) throw new Error("--extra: a case reuses the id of a built-in case");
+  if (clash)
+    throw new Error("--extra: a case reuses the id of a built-in case or another extra case");
   cases.push(...extra.map((c) => ({ set: "extra" as const, split: "train" as const, c })));
 }
 if (sets.includes("original")) {
@@ -399,6 +402,7 @@ cases.splice(
       splits.includes(split) && (!only || (split === "train" && only.includes(c.id))),
   ),
 );
+if (cases.length === 0) throw new Error("no case matches --sets, --split, and --only");
 
 const client = new OpenRouterClient(apiKey);
 const targets = models.length > 0 ? models : [REPLY_GATE_MODEL];

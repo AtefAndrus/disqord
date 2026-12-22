@@ -68,6 +68,8 @@ class RecordingClient extends OpenRouterClient {
   calls: string[] = [];
   cutOffMidCall = false;
   unnamedCalls = false;
+  /** Set when the response ran out of tokens or was filtered, which the tool loop still reports as final. */
+  truncated: string | undefined;
 
   override async *chatStream(
     request: ChatCompletionRequest,
@@ -91,6 +93,11 @@ class RecordingClient extends OpenRouterClient {
         continue;
       }
       if (chunk.done && started) this.cutOffMidCall = true;
+      if (
+        chunk.done &&
+        (chunk.finishReason === "length" || chunk.finishReason === "content_filter")
+      )
+        this.truncated = chunk.finishReason;
       yield chunk;
     }
   }
@@ -289,13 +296,15 @@ async function runCase(
     ? "cut off in the middle of a function call"
     : client.unnamedCalls
       ? "every function call lacked a name"
-      : calls.length > 0 || outcome.status === "final"
-        ? undefined
-        : outcome.status === "error"
-          ? outcome.error instanceof Error
-            ? outcome.error.message
-            : String(outcome.error)
-          : outcome.status;
+      : client.truncated
+        ? `ended by ${client.truncated}`
+        : calls.length > 0 || outcome.status === "final"
+          ? undefined
+          : outcome.status === "error"
+            ? outcome.error instanceof Error
+              ? outcome.error.message
+              : String(outcome.error)
+            : outcome.status;
   return {
     c,
     calls,
