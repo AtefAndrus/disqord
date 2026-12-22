@@ -34,13 +34,15 @@ export function buildBotSelfDescription(
   const unavailable: string[] = [];
   for (const [, { field, label, description }] of visibleSwitches(hiddenSwitches)) {
     const feature = `${label}（${description}）`;
-    if (!settings[field]) {
+    if (!settings[field] || (field === "messageSearchEnabled" && !settings.historyEnabled)) {
       disabled.push(feature);
     } else if (field === "transcriptionEnabled" && settings.freeModelsOnly) {
       disabled.push(`${label}（無料モデル限定のため停止中）`);
     } else if (
       !supportsTools &&
-      (field === "discordToolsEnabled" || field === "imageGenerationEnabled")
+      (field === "discordToolsEnabled" ||
+        field === "messageSearchEnabled" ||
+        field === "imageGenerationEnabled")
     ) {
       unavailable.push(feature);
     } else if (!supportsTools && field === "cronEnabled") {

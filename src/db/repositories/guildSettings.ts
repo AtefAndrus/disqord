@@ -16,6 +16,7 @@ export type GuildSettingsChanges = Partial<
     | "reasoningDisplayEnabled"
     | "twitterExpandEnabled"
     | "historyEnabled"
+    | "messageSearchEnabled"
     | "discordToolsEnabled"
     | "cronEnabled"
     | "replyGateEnabled"
@@ -62,6 +63,7 @@ interface RawGuildSettings {
   reasoningDisplayEnabled: number;
   twitterExpandEnabled: number;
   historyEnabled: number;
+  messageSearchEnabled: number;
   discordToolsEnabled: number;
   cronEnabled: number;
   replyGateEnabled: number;
@@ -100,6 +102,7 @@ function rawToGuildSettings(raw: RawGuildSettings): GuildSettings {
     reasoningDisplayEnabled: Boolean(raw.reasoningDisplayEnabled),
     twitterExpandEnabled: Boolean(raw.twitterExpandEnabled ?? 1),
     historyEnabled: Boolean(raw.historyEnabled),
+    messageSearchEnabled: Boolean(raw.messageSearchEnabled),
     discordToolsEnabled: Boolean(raw.discordToolsEnabled),
     cronEnabled: Boolean(raw.cronEnabled),
     replyGateEnabled: Boolean(raw.replyGateEnabled),
@@ -117,7 +120,7 @@ const SELECT_ROW = `SELECT guild_id as guildId, admin_role_id as adminRoleId, de
   history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, image_generation_enabled as imageGenerationEnabled, transcription_enabled as transcriptionEnabled, allowed_channels as allowedChannels,
   settings_version as settingsVersion, updated_by as updatedBy,
   release_announce_channel_id as releaseAnnounceChannelId,
-  llm_params as llmParams, system_prompt as systemPrompt,
+  llm_params as llmParams, system_prompt as systemPrompt, message_search_enabled as messageSearchEnabled,
   created_at as createdAt, updated_at as updatedAt
   FROM guild_settings WHERE guild_id = ?`;
 
@@ -235,7 +238,8 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
              auto_reply_channels = ?, web_search_enabled = ?, reasoning_display_enabled = ?,
              twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, image_generation_enabled = ?, transcription_enabled = ?, updated_at = ?,
              allowed_channels = ?, admin_role_id = ?, settings_version = ?, updated_by = ?,
-             release_announce_channel_id = ?, llm_params = ?, system_prompt = ?
+             release_announce_channel_id = ?, llm_params = ?, system_prompt = ?,
+             message_search_enabled = ?
          WHERE guild_id = ?`,
       )
       .run(
@@ -260,6 +264,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.releaseAnnounceChannelId,
         settings.llmParams,
         settings.systemPrompt,
+        settings.messageSearchEnabled ? 1 : 0,
         settings.guildId,
       );
   }

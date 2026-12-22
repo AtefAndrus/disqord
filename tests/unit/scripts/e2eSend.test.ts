@@ -32,7 +32,7 @@ test("the sticker scenario sends a real sticker ID and asks for its name", async
     ]);
   });
   expect(
-    await selected.before?.("channel", request, { databasePath: "", testerBotId: "tester" }),
+    await selected.before?.("channel", request, { databasePath: "", testerBotId: "tester" }, "bot"),
   ).toEqual([]);
   expect(messagePayload(selected, "bot")).toMatchObject({
     content: expect.stringContaining("<@bot>"),

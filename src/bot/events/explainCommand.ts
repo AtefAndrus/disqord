@@ -15,6 +15,7 @@ import {
 } from "discord.js";
 import { isChannelAllowed } from "../../db/repositories/cronRepository";
 import { AppError } from "../../errors";
+import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import {
@@ -638,6 +639,7 @@ export async function handleExplainCommand(
         usage: result.usage,
         webSearchEngine,
         audioSeconds: result.audioSeconds,
+        fetchCount: countFetchedPages(result.webFetches),
         note:
           [
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,

@@ -115,6 +115,9 @@ export function createMockSettingsService(): ISettingsService {
     setHistoryEnabled: mock((guildId: string, historyEnabled: boolean) =>
       Promise.resolve(settings(guildId, { historyEnabled })),
     ),
+    setMessageSearchEnabled: mock((guildId: string, messageSearchEnabled: boolean) =>
+      Promise.resolve(settings(guildId, { messageSearchEnabled })),
+    ),
     setDiscordToolsEnabled: mock((guildId: string, discordToolsEnabled: boolean) =>
       Promise.resolve(settings(guildId, { discordToolsEnabled })),
     ),
@@ -158,6 +161,7 @@ export function createMockGuildSettings(overrides?: Partial<GuildSettings>): Gui
     reasoningDisplayEnabled: false,
     twitterExpandEnabled: true,
     historyEnabled: false,
+    messageSearchEnabled: false,
     discordToolsEnabled: false,
     cronEnabled: false,
     replyGateEnabled: false,

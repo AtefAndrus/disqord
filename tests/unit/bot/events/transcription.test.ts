@@ -51,6 +51,8 @@ interface Options {
   /** What the bot may do in the channel; everything when omitted. */
   permissions?: bigint[];
   closing?: AbortController;
+  /** The message arrived while the bot was down and is answered after the start. */
+  recovered?: boolean;
 }
 
 async function run(options: Options = {}) {
@@ -80,6 +82,7 @@ async function run(options: Options = {}) {
     return options.gate ?? "reply";
   });
   const deletePendingWithoutPages = mock(async () => true);
+  const finalize = mock(async () => true);
   const records = {
     createPending: mock(async () => {
       order.push("pending");
@@ -89,7 +92,7 @@ async function run(options: Options = {}) {
     findByTrigger: () => ({}),
     appendPage: mock(async () => ({ recorded: true, finalized: false })),
     removePage: mock(async () => true),
-    finalize: mock(async () => true),
+    finalize,
     saveGenerations: mock(async () => true),
   } as unknown as IReplyRecordService;
   const settings = createMockGuildSettings({
@@ -167,12 +170,13 @@ async function run(options: Options = {}) {
       replyRecordService: records,
       replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
     },
-  )(message as never);
+  )(message as never, options.recovered ? () => true : undefined);
   return {
     order,
     transcribe,
     judge,
     deletePendingWithoutPages,
+    finalize,
     input: generate.mock.calls[0]?.[1] as ChatUserInput | undefined,
     replied: JSON.stringify(reply.mock.calls),
     shown: shown.join("\n"),
@@ -271,6 +275,19 @@ describe("audio in a message to the bot", () => {
     expect(result.input).toBeUndefined();
     expect(result.replied).toContain("voice-message.ogg");
     expect(result.deletePendingWithoutPages).toHaveBeenCalledWith("message");
+  });
+
+  test("a missed message whose transcription failed keeps its record and is told nothing", async () => {
+    const result = await run({
+      recovered: true,
+      transcribe: async () => {
+        throw new Error("lost");
+      },
+    });
+    expect(result.transcribe).toHaveBeenCalledTimes(1);
+    expect(result.finalize).toHaveBeenCalledWith("message", "failed", 0);
+    expect(result.deletePendingWithoutPages).not.toHaveBeenCalled();
+    expect(result.replied).toBe("[]");
   });
 });
 

@@ -27,6 +27,7 @@ export interface GuildSettings {
   reasoningDisplayEnabled: boolean;
   twitterExpandEnabled: boolean;
   historyEnabled: boolean;
+  messageSearchEnabled: boolean;
   discordToolsEnabled: boolean;
   cronEnabled: boolean;
   replyGateEnabled: boolean;
@@ -60,6 +61,8 @@ export interface OpenRouterModel {
     completion: string;
     image?: string;
     request?: string;
+    /** Per token written to the prompt cache; absent or "0" when writing is not charged. */
+    input_cache_write?: string;
   };
   inputModalities: string[];
   outputModalities: string[];
@@ -78,9 +81,16 @@ export interface OpenRouterDefaultParameters {
   repetition_penalty?: number | null;
 }
 
+/** `ttl` is left out: Anthropic's 5 minutes and OpenAI's 30 minutes are the cheapest writes. */
+export interface PromptCacheBreakpoint {
+  mode: "explicit";
+}
+
 export interface TextContentPart {
   type: "text";
   text: string;
+  /** Marks the end of a prefix for the provider to cache. */
+  prompt_cache_breakpoint?: PromptCacheBreakpoint;
 }
 
 export interface ImageContentPart {
@@ -192,6 +202,7 @@ export interface ChatCompletionResponse {
   model?: string;
   provider?: string;
   webSearch?: WebSearchTrace;
+  webFetches?: WebFetchCall[];
   choices: {
     message: {
       role: "assistant";
@@ -244,7 +255,7 @@ export type ServerToolUseDetails = {
 // `ChatCompletionRequest` / `ChatCompletionResponse` shapes above. ----
 
 export type ResponsesInputContentPart =
-  | { type: "input_text"; text: string }
+  | { type: "input_text"; text: string; prompt_cache_breakpoint?: PromptCacheBreakpoint }
   | { type: "input_image"; image_url: string; detail: "auto" }
   | { type: "input_file"; filename: string; file_data: string };
 
@@ -336,6 +347,19 @@ export interface StreamReasoningItemChunk {
 }
 
 /**
+ * A server tool's output item, yielded as it arrives so that a run that
+ * finished is known even when the stream fails afterwards. `index` is its
+ * `output_index`. The client checks only the item's envelope; `item` is
+ * unvalidated beyond its `type`.
+ */
+export type StreamServerToolChunk = {
+  serverTool:
+    | { phase: "started"; index: number; type: string }
+    | { phase: "finished"; index: number; type: string; item: Record<string, unknown> };
+  done: false;
+};
+
+/**
  * Yielded for an SSE comment line (e.g. OpenRouter's `: OPENROUTER PROCESSING`
  * keep-alive), a non-`data:` field line, or an accepted event that carries
  * no content/tool_call for the caller (lifecycle events, reasoning deltas,
@@ -391,4 +415,12 @@ export interface WebSearchResultLink {
 export interface WebSearchTrace {
   calls: WebSearchCall[];
   results: WebSearchResultLink[];
+}
+
+/** One `openrouter:web_fetch` call, reduced to what may be logged. */
+export interface WebFetchCall {
+  host: string;
+  status: string;
+  /** Absent on a fetch refused before any HTTP response. */
+  httpStatus?: number;
 }

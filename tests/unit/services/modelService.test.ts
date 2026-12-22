@@ -39,7 +39,7 @@ describe("ModelService", () => {
       name: "Paid Model 2",
       created: 1670000000,
       contextLength: 32768,
-      pricing: { prompt: "0.01", completion: "0.02" },
+      pricing: { prompt: "0.01", completion: "0.02", input_cache_write: "0.0125" },
       inputModalities: ["text"],
       outputModalities: ["text"],
     },
@@ -91,6 +91,16 @@ describe("ModelService", () => {
     refresh.resolve([mockModels[1]]);
     await modelService.getAllModels();
     expect(modelService.getAutocompleteModels(false)).toEqual([mockModels[1]]);
+  });
+
+  test("cached details never start a request, and stay readable after they expire", async () => {
+    expect(modelService.getCachedModelDetails("free-model-1")).toBeNull();
+    expect(mockLLMClient.listModelsWithPricing).not.toHaveBeenCalled();
+    await modelService.getAllModels();
+    now += 3_600_000;
+    expect(modelService.getCachedModelDetails("free-model-1")?.id).toBe("free-model-1");
+    expect(modelService.getCachedModelDetails("unknown")).toBeNull();
+    expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
   });
 
   describe("getAllModels", () => {
@@ -223,6 +233,14 @@ describe("ModelService", () => {
         defaultParameters: { temperature: 0.5, top_p: null },
         supportsTools: true,
       });
+    });
+
+    test("keeps the cache write price only when the model has one", async () => {
+      const priced = await modelService.getModelDetails("paid-model-2");
+      const unpriced = await modelService.getModelDetails("paid-model-1");
+
+      expect(priced?.pricing.input_cache_write).toBe("0.0125");
+      expect(unpriced?.pricing).not.toHaveProperty("input_cache_write");
     });
 
     test("returns isFree=true for free model", async () => {

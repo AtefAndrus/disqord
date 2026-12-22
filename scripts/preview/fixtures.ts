@@ -11,6 +11,7 @@ import { EXPLAIN_RESTARTING_MESSAGE } from "../../src/bot/commands/explain";
 import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import { buildStatsContainers } from "../../src/bot/commands/stats";
 import { buildConnectionNotice } from "../../src/bot/events/connectHandler";
+import { buildReportedNotice, buildReportPanel } from "../../src/bot/events/reportReplyCommand";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
@@ -86,6 +87,7 @@ const settings: GuildSettings = {
   reasoningDisplayEnabled: true,
   twitterExpandEnabled: true,
   historyEnabled: false,
+  messageSearchEnabled: false,
   discordToolsEnabled: false,
   cronEnabled: true,
   replyGateEnabled: false,
@@ -192,6 +194,15 @@ export function buildFixtures(): IFixture[] {
     title: "再起動中に解説を実行",
     note: "実行した本人にだけ見える案内",
     messages: packContainers([buildErrorContainer(EXPLAIN_RESTARTING_MESSAGE)]),
+  });
+  fixtures.push({
+    id: "message-report",
+    title: "アプリ → 返答を報告",
+    note: "実行した本人にだけ見える、理由を選ぶ画面と報告した後の表示",
+    messages: packContainers([
+      buildReportPanel(TRIGGER_MESSAGE_ID),
+      buildReportedNotice(TRIGGER_MESSAGE_ID, "wrong_facts"),
+    ]),
   });
   for (const page of Object.keys(CONFIG_PAGES) as ConfigPage[]) {
     if (page === "prompts") continue;

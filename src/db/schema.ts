@@ -23,6 +23,7 @@ export function applyMigrations(db: Database): void {
       completion_tokens INTEGER,
       total_tokens INTEGER,
       cached_tokens INTEGER,
+      cache_write_tokens INTEGER,
       reasoning_tokens INTEGER,
       web_search_requests INTEGER,
       cost REAL,
@@ -41,6 +42,15 @@ export function applyMigrations(db: Database): void {
     ) {
       db.run(`ALTER TABLE usage_logs ADD COLUMN ${column} REAL`);
     }
+  }
+  // No default: rows from before the column hold an unknown amount, not 0.
+  if (
+    !db
+      .query<{ name: string }, []>("PRAGMA table_info(usage_logs)")
+      .all()
+      .some((column) => column.name === "cache_write_tokens")
+  ) {
+    db.run("ALTER TABLE usage_logs ADD COLUMN cache_write_tokens INTEGER");
   }
   db.run("CREATE INDEX IF NOT EXISTS idx_usage_guild ON usage_logs(guild_id, created_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_logs(user_id, created_at)");
@@ -213,6 +223,7 @@ export function applyMigrations(db: Database): void {
     ["release_announce_channel_id", "TEXT"],
     ["llm_params", "TEXT"],
     ["system_prompt", "TEXT"],
+    ["message_search_enabled", "INTEGER NOT NULL DEFAULT 0"],
   ]) {
     if (!columnsAfterHistory.some((column) => column.name === name)) {
       db.run(`ALTER TABLE guild_settings ADD COLUMN ${name} ${definition}`);
@@ -296,7 +307,32 @@ export function applyMigrations(db: Database): void {
     db.run(
       "ALTER TABLE reply_generations ADD COLUMN key_source TEXT NOT NULL DEFAULT 'default' CHECK (key_source IN ('user','guild','default'))",
     );
+  const recordColumns = db.query<{ name: string }, []>("PRAGMA table_info(reply_records)").all();
+  if (!recordColumns.some((column) => column.name === "recovered"))
+    db.run(
+      "ALTER TABLE reply_records ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0,1))",
+    );
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_records_finalized ON reply_records(finalized_at)");
+  if (
+    !db
+      .query<{ name: string }, []>("PRAGMA table_info(reply_records)")
+      .all()
+      .some((column) => column.name === "model")
+  )
+    db.run("ALTER TABLE reply_records ADD COLUMN model TEXT");
+  // AUTOINCREMENT, or a deleted report's ID could later open the conversation of another report.
+  // No CHECK on reason: SQLite can add a value to one only by rebuilding the table.
+  db.run(`
+    CREATE TABLE IF NOT EXISTS reply_reports (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      trigger_msg_id  TEXT NOT NULL REFERENCES reply_records(trigger_msg_id) ON DELETE CASCADE,
+      reporter_id     TEXT NOT NULL,
+      reason          TEXT NOT NULL,
+      reported_at     INTEGER NOT NULL,
+      UNIQUE (trigger_msg_id, reporter_id)
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS idx_reply_reports_reported ON reply_reports(reported_at)");
   db.run(`CREATE TABLE IF NOT EXISTS cron_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,
     user_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL,
