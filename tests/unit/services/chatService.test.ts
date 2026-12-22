@@ -1751,11 +1751,10 @@ describe("ChatService", () => {
         ctx,
       );
       const sent = requests(fixture);
-      expect(
-        sent.map(
-          ({ tools }) => tools?.some(({ type }) => type === "openrouter:web_search") ?? false,
-        ),
-      ).toEqual([true, false]);
+      expect(sent.map(({ tools }) => (tools ?? []).map(({ type }) => type))).toEqual([
+        ["openrouter:web_search"],
+        [],
+      ]);
       expect(sent.map(marked)).toEqual([
         ["user: [m3] Prior: before"],
         ["user: [m3] Prior: before"],
