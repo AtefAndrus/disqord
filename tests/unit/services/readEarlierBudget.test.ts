@@ -161,6 +161,7 @@ describe("read_earlier_messages without the 24-hour limit", () => {
       status: "completed",
       pageCount: 1,
       finalizedAt: NOW - 3 * DAY_MS + 5_000,
+      settledAt: NOW - 3 * DAY_MS + 5_000,
       createdAt: NOW - 3 * DAY_MS,
     };
     const target = message("800", new Date(NOW - 30 * DAY_MS).toISOString());
@@ -203,6 +204,7 @@ describe("read_earlier_messages paging under a deadline", () => {
       status: "completed",
       pageCount: 1,
       finalizedAt: NOW - 2_000,
+      settledAt: NOW - 2_000,
       createdAt: NOW - 3_000,
     };
     const page = [
@@ -300,6 +302,7 @@ describe("fetched messages shared across the response", () => {
       status: "completed",
       pageCount: 2,
       finalizedAt: NOW - 5_000,
+      settledAt: NOW - 5_000,
       createdAt: NOW - 6_000,
     };
     const fetchQueries: string[] = [];

@@ -114,6 +114,7 @@ describe("message create reply-record funnel", () => {
           pageCount: 1,
           createdAt: 1,
           finalizedAt: 2,
+          settledAt: 2,
         })) as IReplyRecordService["findByTrigger"];
       }
 

@@ -1,9 +1,12 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, mock, test } from "bun:test";
 import type {
   IReplyRecordRepository,
   ReplyPage,
   ReplyRecord,
 } from "../../../src/db/repositories/replyRecord";
+import { ReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
+import { applyMigrations } from "../../../src/db/schema";
 import type {
   DiscordMessageFetchResult,
   DiscordMessageListResult,
@@ -49,6 +52,7 @@ function record(status: ReplyRecord["status"] = "completed"): ReplyRecord {
     status,
     pageCount: 1,
     finalizedAt: currentTimestampMs - 1_000,
+    settledAt: currentTimestampMs - 1_000,
     createdAt: currentTimestampMs - 2_000,
   };
 }
@@ -102,6 +106,7 @@ describe("MessageEligibilityService", () => {
       page,
       {
         currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
         botUserId: "bot",
         channelId: "channel",
       },
@@ -126,7 +131,12 @@ describe("MessageEligibilityService", () => {
 
     const result = await service.evaluate(
       trigger,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map([["trigger", trigger]]),
     );
@@ -169,7 +179,12 @@ describe("MessageEligibilityService", () => {
     const budget = new DiscordRestBudget();
     const cache: MessageEligibilityCache = new Map();
     const externalDeletions: MessageEligibilityExternalDeletionSet = new Set();
-    const input = { currentTimestampMs, botUserId: "bot", channelId: "channel" };
+    const input = {
+      currentTimestampMs,
+      readStartedAtMs: currentTimestampMs,
+      botUserId: "bot",
+      channelId: "channel",
+    };
 
     const pageResult = await service.evaluate(
       page,
@@ -204,7 +219,12 @@ describe("MessageEligibilityService", () => {
     );
     const cache: MessageEligibilityCache = new Map();
     const externalDeletions: MessageEligibilityExternalDeletionSet = new Set();
-    const input = { currentTimestampMs, botUserId: "bot", channelId: "channel" };
+    const input = {
+      currentTimestampMs,
+      readStartedAtMs: currentTimestampMs,
+      botUserId: "bot",
+      channelId: "channel",
+    };
 
     const triggerResult = await service.evaluate(
       trigger,
@@ -262,7 +282,12 @@ describe("MessageEligibilityService", () => {
 
     const result = await service.evaluate(
       trigger,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map(),
       new Map(),
@@ -290,6 +315,7 @@ describe("MessageEligibilityService", () => {
       trigger,
       {
         currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
         botUserId: "bot",
         e2eTesterBotId: "tester",
         nodeEnv: "development",
@@ -311,7 +337,12 @@ describe("MessageEligibilityService", () => {
 
     const result = await service.evaluate(
       trigger,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map([["trigger", trigger]]),
     );
@@ -332,7 +363,12 @@ describe("MessageEligibilityService", () => {
 
     const result = await service.evaluate(
       trigger,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map([["trigger", trigger]]),
     );
@@ -353,7 +389,12 @@ describe("MessageEligibilityService", () => {
 
     const result = await service.evaluate(
       trigger,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map([["trigger", trigger]]),
     );
@@ -379,14 +420,24 @@ describe("MessageEligibilityService", () => {
 
     await service.evaluate(
       trigger,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map([["trigger", trigger]]),
       cache,
     );
     await service.evaluate(
       page,
-      { currentTimestampMs, botUserId: "bot", channelId: "channel" },
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
+        botUserId: "bot",
+        channelId: "channel",
+      },
       budget,
       new Map([["trigger", trigger]]),
       cache,
@@ -408,7 +459,12 @@ describe("MessageEligibilityService", () => {
     );
     const cache: MessageEligibilityCache = new Map();
     const externalDeletions: MessageEligibilityExternalDeletionSet = new Set();
-    const input = { currentTimestampMs, botUserId: "bot", channelId: "channel" };
+    const input = {
+      currentTimestampMs,
+      readStartedAtMs: currentTimestampMs,
+      botUserId: "bot",
+      channelId: "channel",
+    };
 
     const first = await service.evaluate(page, input, budget, new Map(), cache, externalDeletions);
     const second = await service.evaluate(
@@ -450,7 +506,12 @@ describe("MessageEligibilityService", () => {
       },
     );
     const cache: MessageEligibilityCache = new Map();
-    const input = { currentTimestampMs, botUserId: "bot", channelId: "channel" };
+    const input = {
+      currentTimestampMs,
+      readStartedAtMs: currentTimestampMs,
+      botUserId: "bot",
+      channelId: "channel",
+    };
     const known = new Map([["page", page]]);
 
     const first = await service.evaluate(page, input, budget, known, cache);
@@ -463,4 +524,43 @@ describe("MessageEligibilityService", () => {
     expect(second.reason).toBe("human");
     expect(triggerFetches).toBe(2);
   });
+
+  test.each(["before the reading", "during the reading", "still running"] as const)(
+    "a page read around a regeneration that is %s",
+    async (when) => {
+      const trigger = human("1");
+      const page = botPage("2");
+      const database = new Database(":memory:");
+      applyMigrations(database);
+      const repository = new ReplyRecordRepository(database);
+      repository.createPending({ triggerMsgId: "1", channelId: "channel", guildId: "guild" });
+      repository.appendPage("1", "2");
+      repository.finalize("1", "completed", 1, currentTimestampMs - 5_000);
+      const regenerate = (): void => {
+        repository.reopenLatest("1", currentTimestampMs - 5_000);
+        if (when !== "still running")
+          repository.finalize("1", "completed", 1, currentTimestampMs - 500);
+      };
+      if (when === "before the reading") regenerate();
+      const reader: IDiscordMessageReader = {
+        list: async () => ({ status: "ok", messages: [] }),
+        fetch: async (_channelId, messageId) => {
+          if (messageId === "2" && when !== "before the reading") regenerate();
+          return { status: "found", message: messageId === "1" ? trigger : page };
+        },
+      };
+      const result = await new MessageEligibilityService(reader, repository).evaluate(
+        page,
+        {
+          currentTimestampMs,
+          readStartedAtMs:
+            when === "before the reading" ? currentTimestampMs - 400 : currentTimestampMs - 1_000,
+          botUserId: "bot",
+          channelId: "channel",
+        },
+        new DiscordRestBudget(),
+      );
+      expect(result.eligible).toBe(when === "before the reading");
+    },
+  );
 });

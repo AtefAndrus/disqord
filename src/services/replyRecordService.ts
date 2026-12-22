@@ -22,7 +22,7 @@ export interface IReplyRecordService {
     status: Exclude<ReplyRecordStatus, "pending">,
     pageCount: number,
   ): Promise<boolean>;
-  reopenLatest(triggerMsgId: string): Promise<boolean>;
+  reopenLatest(triggerMsgId: string, settledAt: number | null): Promise<boolean>;
   findLatestReply(channelId: string): ReplyRecord | null;
   findByTrigger(triggerMsgId: string): ReplyRecord | null;
   findByPage(pageMsgId: string): ReplyRecord | null;
@@ -116,9 +116,9 @@ export class ReplyRecordService implements IReplyRecordService {
     }
   }
 
-  async reopenLatest(triggerMsgId: string): Promise<boolean> {
+  async reopenLatest(triggerMsgId: string, settledAt: number | null): Promise<boolean> {
     try {
-      return this.repository.reopenLatest(triggerMsgId);
+      return this.repository.reopenLatest(triggerMsgId, settledAt);
     } catch (error) {
       console.error("[replyRecord] reopenLatest failed", operationError(error));
       return false;

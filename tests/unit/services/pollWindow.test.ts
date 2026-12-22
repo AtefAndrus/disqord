@@ -158,6 +158,7 @@ function replyTo(triggerId: string, pageId: string): StoredReply {
       status: "completed",
       pageCount: 1,
       finalizedAt: NOW - 50_000,
+      settledAt: NOW - 50_000,
       createdAt: NOW - 60_000,
     },
     pages: [{ pageMsgId: pageId, triggerMsgId: triggerId, seq: 0 }],
@@ -352,7 +353,12 @@ test("read_earlier_messages cuts a poll that alone exceeds the result budget", a
 });
 
 describe("poll eligibility when a check cannot finish", () => {
-  const evaluationInput = { currentTimestampMs: NOW, botUserId: "bot", channelId: "channel" };
+  const evaluationInput = {
+    currentTimestampMs: NOW,
+    readStartedAtMs: NOW,
+    botUserId: "bot",
+    channelId: "channel",
+  };
 
   test("leaves out a notice whose poll cannot be fetched within the REST limit", async () => {
     const service = new MessageEligibilityService(

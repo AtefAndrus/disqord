@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -595,6 +595,10 @@ describe("e2e scenarios: check", () => {
 });
 
 describe("regenerate button", () => {
+  afterEach(() => {
+    mock.restore();
+  });
+
   function finalPage(id: string, regenerateMessageId?: string): DiscordMessage {
     return {
       ...page(id, []),
@@ -623,19 +627,24 @@ describe("regenerate button", () => {
     expect(check("chat", [finalPage("chat-page", "1")])).toEqual([]);
 
     const tweet = SCENARIOS.find((s) => s.name === "tweet");
-    const verify = (shown: DiscordMessage): Promise<string[]> | undefined =>
+    const sleep = spyOn(Bun, "sleep").mockResolvedValue(undefined);
+    const verify = (...reads: DiscordMessage[]): Promise<string[]> | undefined =>
       tweet?.verify?.(
         "trigger",
         "channel",
         async (path) => {
           expect(path).toBe("/channels/channel/messages/chat-page");
-          return Response.json(shown);
+          return Response.json(reads.length > 1 ? reads.shift() : reads[0]);
         },
         "bot",
         env,
       );
-    expect(await verify(finalPage("chat-page"))).toEqual([]);
-    expect(await verify(finalPage("chat-page", "1"))).toHaveLength(1);
+    const [withButton, without] = [finalPage("chat-page", "1"), finalPage("chat-page")];
+    expect(await verify(without)).toEqual([]);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(await verify(withButton, withButton, without)).toEqual([]);
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(await verify(withButton)).toHaveLength(1);
   });
 });
 

@@ -6,6 +6,7 @@ import {
   type ButtonInteraction,
   ComponentType,
   DiscordAPIError,
+  type GuildMember,
   type Message,
   MessageFlags,
   PermissionFlagsBits,
@@ -13,6 +14,7 @@ import {
 } from "discord.js";
 import type { ReplyRecord } from "../../db/repositories/replyRecord";
 import type { IChatService } from "../../services/chatService";
+import { checkPostAccess } from "../../services/messageAuthorization";
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import { REGENERATE_BUTTON_PREFIX } from "../../utils/buttonBuilder";
 import { buildErrorContainer, toNoticePayload } from "../../utils/chatContainerBuilder";
@@ -24,6 +26,7 @@ import type { ReplyRegeneration } from "./messageCreate";
 export const REGENERATE_REFUSED_TITLE = "回答を作り直せません";
 const NOT_LATEST_MESSAGE = "作り直せるのは、このチャンネルの最後の返答だけです。";
 const PENDING_MESSAGE = "この返答は生成中です。";
+const REPLACED_MESSAGE = "この返答は、ほかの操作で作り直されました。";
 const DELETED_MESSAGE = "元の発言か返答の一部が削除されているため、作り直せません。";
 
 function isUnknown(error: unknown, code: RESTJSONErrorCodes): boolean {
@@ -79,8 +82,11 @@ export function withoutRegenerateButton(
   return found ? stripped : undefined;
 }
 
-/** Best effort: a button left behind is refused, and removed again, when someone presses it. */
-async function removeRegenerateButton(page: Message): Promise<void> {
+/**
+ * Rewrites `page` with the content it holds, so it has to be fresh from Discord. Best effort: a
+ * button left behind is refused, and removed again, when someone presses it.
+ */
+export async function removeRegenerateButton(page: Message): Promise<void> {
   try {
     const components = withoutRegenerateButton(
       page.components.map((component) => component.toJSON()),
@@ -100,29 +106,39 @@ async function removeRegenerateButton(page: Message): Promise<void> {
   }
 }
 
+type ReplyLookup = Pick<IReplyRecordService, "findByTrigger" | "listPages">;
+
+async function clearPage(
+  channel: Message["channel"],
+  records: ReplyLookup,
+  triggerId: string,
+  pageId: string,
+): Promise<void> {
+  const before = records.findByTrigger(triggerId);
+  // A pending reply shows the stop button, and draws its own last page when it ends.
+  if (before?.status === "pending") return;
+  try {
+    const page = await channel.messages.fetch({ message: pageId, force: true, cache: false });
+    // A regeneration that started or ended meanwhile has made what was read outdated.
+    const after = records.findByTrigger(triggerId);
+    if (after?.status === "pending" || after?.settledAt !== before?.settledAt) return;
+    await removeRegenerateButton(page);
+  } catch (error) {
+    logger.warn("Failed to read a reply to remove its regenerate button", {
+      error: error instanceof Error ? error.name : typeof error,
+      messageId: pageId,
+    });
+  }
+}
+
 /** Removes the button of `reply` once a newer reply has started. */
 export async function clearRegenerateButton(
   channel: Message["channel"],
-  records: Pick<IReplyRecordService, "listPages">,
+  records: ReplyLookup,
   reply: ReplyRecord,
 ): Promise<void> {
-  // A pending reply shows the stop button, and draws its own last page when it ends.
-  if (reply.status === "pending") return;
   const lastPage = records.listPages(reply.triggerMsgId).at(-1);
-  if (!lastPage) return;
-  try {
-    const page = await channel.messages.fetch({
-      message: lastPage.pageMsgId,
-      force: true,
-      cache: false,
-    });
-    await removeRegenerateButton(page);
-  } catch (error) {
-    logger.warn("Failed to read the previous reply to remove its regenerate button", {
-      error: error instanceof Error ? error.name : typeof error,
-      messageId: lastPage.pageMsgId,
-    });
-  }
+  if (lastPage) await clearPage(channel, records, reply.triggerMsgId, lastPage.pageMsgId);
 }
 
 export function createRegenerateHandler(
@@ -130,32 +146,39 @@ export function createRegenerateHandler(
   chatService: Pick<IChatService, "isClosing">,
   respond: (message: Message, regeneration: ReplyRegeneration) => Promise<void>,
 ): (interaction: ButtonInteraction) => Promise<void> {
-  const regenerate = async (interaction: ButtonInteraction): Promise<void> => {
-    const triggerId = interaction.customId.slice(REGENERATE_BUTTON_PREFIX.length);
+  const regenerate = async (
+    interaction: ButtonInteraction,
+    triggerId: string,
+    pressed: ReplyRecord | null,
+  ): Promise<void> => {
     const notify: ReplyRegeneration["notify"] = (container) =>
       interaction.followUp(toNoticePayload(container, true));
     const refuse = async (reason: string): Promise<void> => {
       await notify(buildErrorContainer(reason, REGENERATE_REFUSED_TITLE));
     };
+    if (chatService.isClosing) return refuse(EXPLAIN_RESTARTING_MESSAGE);
+    const { guild } = interaction;
+    const channel = interaction.channel ?? (await guild?.channels.fetch(interaction.channelId));
+    if (!guild || !channel?.isTextBased() || channel.isDMBased())
+      return refuse("このチャンネルを読めません。");
+
     const refuseForGood = async (reason: string): Promise<void> => {
-      await Promise.all([refuse(reason), removeRegenerateButton(interaction.message)]);
+      await Promise.all([
+        refuse(reason),
+        clearPage(channel, records, triggerId, interaction.message.id),
+      ]);
     };
     /** Undefined when the reply can be answered again. */
     const refusal = (): (() => Promise<void>) | undefined => {
       if (records.findLatestReply(interaction.channelId)?.triggerMsgId !== triggerId)
         return () => refuseForGood(NOT_LATEST_MESSAGE);
-      if (records.findByTrigger(triggerId)?.status === "pending")
-        return () => refuse(PENDING_MESSAGE);
+      const record = records.findByTrigger(triggerId);
+      if (record?.status === "pending") return () => refuse(PENDING_MESSAGE);
+      if (record?.settledAt !== pressed?.settledAt) return () => refuse(REPLACED_MESSAGE);
       return undefined;
     };
-
-    if (chatService.isClosing) return refuse(EXPLAIN_RESTARTING_MESSAGE);
     const refused = refusal();
     if (refused) return refused();
-
-    const { guild } = interaction;
-    const channel = interaction.channel ?? (await guild?.channels.fetch(interaction.channelId));
-    if (!guild || !channel?.isTextBased()) return refuse("このチャンネルを読めません。");
 
     let message: Message;
     const pages: Message[] = [];
@@ -171,22 +194,29 @@ export function createRegenerateHandler(
       for (const page of records.listPages(triggerId)) pages.push(await fetch(page.pageMsgId));
     } catch (error) {
       if (!isUnknown(error, RESTJSONErrorCodes.UnknownMessage)) throw error;
-      return refuseForGood(DELETED_MESSAGE);
+      // Another press may be shortening the reply right now.
+      return (refusal() ?? (() => refuseForGood(DELETED_MESSAGE)))();
     }
+    let member: GuildMember;
     try {
       // A message read over REST carries no member, and the permission checks read `message.member`
       // from the cache this fills.
-      await guild.members.fetch({ user: message.author.id, force: true });
+      member = await guild.members.fetch({ user: message.author.id, force: true });
     } catch (error) {
       if (!isUnknown(error, RESTJSONErrorCodes.UnknownMember)) throw error;
       return refuse("質問した人がサーバーにいないため、作り直せません。");
     }
+    const access = await checkPostAccess(channel, member);
+    if (access === "denied")
+      return refuse("質問した人が今このチャンネルに投稿できないため、作り直せません。");
+    if (access !== "allowed")
+      return refuse("質問した人がこのチャンネルに投稿できるかを確認できませんでした。");
 
     await respond(message, {
       pages,
       notify,
       begin: async () => {
-        if (await records.reopenLatest(triggerId)) {
+        if (await records.reopenLatest(triggerId, pressed?.settledAt ?? null)) {
           logger.info("Regenerating a reply", {
             guildId: guild.id,
             messageId: triggerId,
@@ -201,9 +231,12 @@ export function createRegenerateHandler(
   };
 
   return async (interaction): Promise<void> => {
+    const triggerId = interaction.customId.slice(REGENERATE_BUTTON_PREFIX.length);
+    // Before anything is awaited: this is the answer the person saw when they pressed.
+    const pressed = records.findByTrigger(triggerId);
     try {
       await interaction.deferUpdate();
-      await regenerate(interaction);
+      await regenerate(interaction, triggerId, pressed);
     } catch (error) {
       logger.error("Failed to regenerate a reply", {
         error: error instanceof Error ? error.name : typeof error,

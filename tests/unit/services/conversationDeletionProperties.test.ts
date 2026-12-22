@@ -437,6 +437,7 @@ function makeRecord(
       status: "pending",
       pageCount: null,
       finalizedAt: null,
+      settledAt: null,
       createdAt: NOW - 2_000,
     };
   }
@@ -448,6 +449,7 @@ function makeRecord(
       status: "failed",
       pageCount,
       finalizedAt: null,
+      settledAt: null,
       createdAt: NOW - 2_000,
     };
   }
@@ -464,6 +466,7 @@ function makeRecord(
     status,
     pageCount: variant === "completed-mismatch" ? pageCount + 1 : pageCount,
     finalizedAt,
+    settledAt: finalizedAt,
     createdAt: NOW - 2_000,
   };
 }

@@ -991,4 +991,26 @@ describe("regenerating into existing pages", () => {
       }
     },
   );
+
+  test("a fatal cleanup counts the pages it wrote, and keeps the rest when it wrote none", async () => {
+    const { pages, original } = existingPages(3);
+    const fail = async (): Promise<never> => {
+      throw new Error("Unknown Message");
+    };
+    (pages[0].edit as unknown as ReturnType<typeof mock>).mockImplementation(fail);
+    const deleted: string[] = [];
+    const cleanup = (text: string): Promise<number> =>
+      cleanupBotMessagesOnFatalError(
+        new ChannelReplyDestination(original, pages, async ({ id }) => {
+          deleted.push(id);
+        }),
+        text,
+        "model",
+        0,
+      );
+    expect(await cleanup("短い")).toBe(0);
+    expect(deleted).toEqual([]);
+    expect(await cleanup("a".repeat(5_000))).toBe(1);
+    expect(deleted).toEqual(["page-3"]);
+  });
 });

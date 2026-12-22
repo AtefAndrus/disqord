@@ -696,6 +696,7 @@ function replyRepository(): IReplyRecordRepository {
     pageCount: 2,
     createdAt: NOW - 2000,
     finalizedAt: NOW - 500,
+    settledAt: NOW - 500,
   };
   repository.findByTrigger = mock((id) => (id === "100" ? record : null));
   repository.findByPage = mock((id) => (["101", "102"].includes(id) ? record : null));

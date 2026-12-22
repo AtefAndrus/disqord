@@ -1003,11 +1003,15 @@ export const SCENARIOS: Scenario[] = [
     // Only a reply of the same run: an earlier one may be missing from this bot's database.
     verify: async (_triggerId, channelId, request) => {
       if (!chatLastPageId) return [];
-      const page = await request(`/channels/${channelId}/messages/${chatLastPageId}`);
-      if (!page.ok) return [`cannot read the chat reply: HTTP ${page.status}`];
-      return hasButton(((await page.json()) as DiscordMessage).components, REGENERATE_BUTTON_PREFIX)
-        ? ["the chat reply still has its regenerate button after the next reply"]
-        : [];
+      // The bot removes it in the background, so it can outlast the new reply for a moment.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        if (attempt > 0) await Bun.sleep(1_000);
+        const page = await request(`/channels/${channelId}/messages/${chatLastPageId}`);
+        if (!page.ok) return [`cannot read the chat reply: HTTP ${page.status}`];
+        const { components } = (await page.json()) as DiscordMessage;
+        if (!hasButton(components, REGENERATE_BUTTON_PREFIX)) return [];
+      }
+      return ["the chat reply still has its regenerate button after the next reply"];
     },
   },
   {

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   type APIMessageTopLevelComponent,
   type ButtonInteraction,
@@ -8,6 +8,7 @@ import {
   ComponentType,
   DiscordAPIError,
   type Message,
+  MessageFlags,
   MessageType,
   PermissionFlagsBits,
   PermissionsBitField,
@@ -15,6 +16,7 @@ import {
 } from "discord.js";
 import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
 import {
+  clearRegenerateButton,
   createRegenerateHandler,
   withoutRegenerateButton,
 } from "../../../../src/bot/events/regenerateButton";
@@ -77,6 +79,7 @@ describe("regenerate button", () => {
   let records: ReplyRecordService;
   let messages: Map<string, Message>;
   let nextId: number;
+  let askerPermissions: bigint;
   let settings: GuildSettings;
   let generate: Generate;
   let members: Set<string>;
@@ -93,6 +96,9 @@ describe("regenerate button", () => {
     type: ChannelType.GuildText,
     isThread: () => false,
     isTextBased: () => true,
+    isDMBased: () => false,
+    permissionsFor: ({ id }: { id: string }) =>
+      new PermissionsBitField(id === ASKER ? askerPermissions : PermissionsBitField.All),
     messages: {
       fetch: mock(async ({ message }: { message: string }) => {
         const found = messages.get(message);
@@ -110,7 +116,7 @@ describe("regenerate button", () => {
       me: null,
       fetch: mock(async ({ user }: { user: string }) => {
         if (!members.has(user)) throw unknown(RESTJSONErrorCodes.UnknownMember);
-        return { id: user };
+        return { id: user, isCommunicationDisabled: () => false };
       }),
     },
     channels: { fetch: mock(async () => channel) },
@@ -182,7 +188,9 @@ describe("regenerate button", () => {
       message: messages.get(lastPage),
       deferred: true,
       deferUpdate: mock(async () => {}),
-      followUp: mock(async (payload: unknown) => {
+      followUp: mock(async (payload: { flags: number }) => {
+        // Whatever the button has to say is for the person who pressed it only.
+        expect(payload.flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
         notices.push(JSON.stringify(payload));
       }),
     } as unknown as ButtonInteraction;
@@ -208,6 +216,7 @@ describe("regenerate button", () => {
     records = new ReplyRecordService(repository);
     messages = new Map();
     nextId = 1000;
+    askerPermissions = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages;
     members = new Set([ASKER, OTHER]);
     settings = createMockGuildSettings({ showLlmDetails: false });
     send = mock(async (payload: Parameters<typeof addPage>[0]) => addPage(payload));
@@ -318,6 +327,139 @@ describe("regenerate button", () => {
     expect([...first.notices, ...second.notices]).toHaveLength(1);
   });
 
+  test("a press that is overtaken by a finished regeneration does not generate again", async () => {
+    const trigger = await reply("一ページ");
+    (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+    const gate = Promise.withResolvers<void>();
+    guild.members.fetch.mockImplementationOnce(async ({ user }) => {
+      await gate.promise;
+      return { id: user, isCommunicationDisabled: () => false };
+    });
+    const slow = press(trigger.id);
+    const slowRun = onPress(slow.interaction);
+    await Bun.sleep(0);
+    expect(guild.members.fetch).toHaveBeenCalled();
+    generate = answer("c".repeat(5_000));
+    await onPress(press(trigger.id).interaction);
+    gate.resolve();
+    await slowRun;
+
+    expect(chatService.generateChatResponse).toHaveBeenCalledTimes(1);
+    expect(slow.notices.join()).toContain("ほかの操作で作り直されました");
+    expect(shown().every((page) => page.includes("cccc"))).toBe(true);
+    expect(records.findByTrigger(trigger.id)?.pageCount).toBe(2);
+    expect(withButton()).toBe(1);
+  });
+
+  test("removing the button never writes back content that a regeneration has replaced", async () => {
+    const trigger = await reply("一つ目");
+    const record = records.findByTrigger(trigger.id);
+    const page = messages.get(records.listPages(trigger.id)[0]?.pageMsgId ?? "") as Page;
+    const old = page.json;
+    const edit = mock(async () => {});
+    for (const ends of [true, false]) {
+      channel.messages.fetch.mockImplementationOnce(async () => {
+        const settledAt = records.findByTrigger(trigger.id)?.settledAt ?? null;
+        expect(repository.reopenLatest(trigger.id, settledAt)).toBe(true);
+        if (ends) repository.finalize(trigger.id, "completed", 1);
+        return { id: page.id, components: old.map((c) => ({ toJSON: () => c })), edit } as never;
+      });
+      if (record) await clearRegenerateButton(channel as never, records, record);
+    }
+    expect(edit).not.toHaveBeenCalled();
+  });
+
+  test("refusing a stale press leaves a reply that is being generated alone", async () => {
+    const trigger = await reply("一つ目");
+    const { interaction, notices } = press(trigger.id);
+    const edit = interaction.message.edit as unknown as ReturnType<typeof mock>;
+    repository.reopenLatest(trigger.id, records.findByTrigger(trigger.id)?.settledAt ?? null);
+    repository.createPending({ triggerMsgId: "5000", channelId: CHANNEL, guildId: "1" });
+    repository.appendPage("5000", "5001");
+    edit.mockClear();
+    await onPress(interaction);
+    expect(notices.join()).toContain("最後の返答だけ");
+    expect(edit).not.toHaveBeenCalled();
+  });
+
+  test("a moderator cannot spend for an asker who can no longer post in the channel", async () => {
+    const trigger = await reply();
+    (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+    askerPermissions = PermissionFlagsBits.ViewChannel;
+    const { interaction, notices } = press(trigger.id, {
+      user: OTHER,
+      permissions: PermissionFlagsBits.ManageMessages,
+    });
+    await onPress(interaction);
+    expect(notices.join()).toContain("今このチャンネルに投稿できない");
+    expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+    expect(shown()[0]).toContain("最初の回答");
+  });
+
+  test("generation starts while another page is still being cleared, whose edit stays first", async () => {
+    const trigger = await reply("a".repeat(5_000));
+    const second = messages.get(records.listPages(trigger.id)[1]?.pageMsgId ?? "") as Page;
+    const edit = second.edit as unknown as ReturnType<typeof mock>;
+    const write = edit.getMockImplementation() as (payload: unknown) => Promise<void>;
+    const gate = Promise.withResolvers<void>();
+    edit.mockImplementationOnce(async (payload: unknown) => {
+      await gate.promise;
+      await write(payload);
+    });
+    const started = Promise.withResolvers<void>();
+    generate = async (updater, input, ctx) => {
+      started.resolve();
+      return answer("d".repeat(5_000))(updater, input, ctx);
+    };
+    const run = onPress(press(trigger.id).interaction);
+    await started.promise;
+    await Bun.sleep(0);
+    gate.resolve();
+    await run;
+    expect(shown()[1]).toContain("dddd");
+    expect(withButton()).toBe(1);
+  });
+
+  test("keeps the other pages when the first one is gone and nothing can be shown on it", async () => {
+    const trigger = await reply("a".repeat(5_000));
+    const [first, second] = records.listPages(trigger.id).map(({ pageMsgId }) => pageMsgId);
+    const edit = messages.get(first ?? "")?.edit as unknown as ReturnType<typeof mock>;
+    edit.mockImplementation(async () => {
+      throw unknown(RESTJSONErrorCodes.UnknownMessage);
+    });
+    const { interaction, notices } = press(trigger.id);
+    await onPress(interaction);
+    expect(messages.has(second ?? "")).toBe(true);
+    expect(records.findByTrigger(trigger.id)).toMatchObject({ status: "failed", pageCount: 0 });
+    expect(notices).toHaveLength(1);
+  });
+
+  test.each(["when the answer ends", "while streaming"])(
+    "a reply with a page that could not be recorded %s gets no button",
+    async (when) => {
+      const append = spyOn(repository, "appendPage");
+      const original = append.getMockImplementation() ?? ReplyRecordRepository.prototype.appendPage;
+      append.mockImplementation((triggerId, pageId) => {
+        if (records.listPages(triggerId).length > 0) throw new Error("disk full");
+        return original.call(repository, triggerId, pageId);
+      });
+      const text = "a".repeat(5_000);
+      generate = async (updater, input, ctx) => {
+        if (when === "while streaming") {
+          updater.beginTurn();
+          await updater.stageContent(text);
+          await updater.commitTurn("tool_calls");
+          expect(shown()).toHaveLength(2);
+          return answer("終わり")(updater, input, ctx);
+        }
+        return answer(text)(updater, input, ctx);
+      };
+      await onMessage(ask());
+      expect(shown()).toHaveLength(2);
+      expect(withButton()).toBe(0);
+    },
+  );
+
   test("refuses anyone but the asker and members with Manage Messages", async () => {
     const trigger = await reply();
     const { interaction, notices } = press(trigger.id, {
@@ -350,7 +492,7 @@ describe("regenerate button", () => {
     guild.members.fetch.mockImplementationOnce(async ({ user }) => {
       repository.createPending({ triggerMsgId: "5000", channelId: CHANNEL, guildId: "1" });
       repository.appendPage("5000", "5001");
-      return { id: user };
+      return { id: user, isCommunicationDisabled: () => false };
     });
     const { interaction, notices } = press(trigger.id);
     await onPress(interaction);

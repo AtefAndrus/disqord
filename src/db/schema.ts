@@ -249,7 +249,9 @@ export function applyMigrations(db: Database): void {
       status          TEXT NOT NULL CHECK(status IN ('pending','completed','stopped','failed')),
       page_count      INTEGER,                  -- 確定時の総ページ数。初回の確定までは NULL
       finalized_at    INTEGER,                  -- 初回の確定時刻（ms）。それまでは NULL
-      created_at      INTEGER NOT NULL
+      created_at      INTEGER NOT NULL,
+      settled_at      INTEGER,                  -- 最後の確定時刻（ms）。確定のたびに必ず増える
+      first_page_id   INTEGER                   -- 最初のページの message ID。ページが無ければ NULL
     )
   `);
   db.run(`
@@ -277,7 +279,19 @@ export function applyMigrations(db: Database): void {
       "ALTER TABLE reply_generations ADD COLUMN key_source TEXT NOT NULL DEFAULT 'default' CHECK (key_source IN ('user','guild','default'))",
     );
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_records_finalized ON reply_records(finalized_at)");
-  db.run("CREATE INDEX IF NOT EXISTS idx_reply_records_channel ON reply_records(channel_id)");
+  const recordColumns = db.query<{ name: string }, []>("PRAGMA table_info(reply_records)").all();
+  for (const name of ["settled_at", "first_page_id"])
+    if (!recordColumns.some((column) => column.name === name))
+      db.run(`ALTER TABLE reply_records ADD COLUMN ${name} INTEGER`);
+  // On every start, not only when the column is added: a previous version that is still running
+  // against the same database records pages without it.
+  db.run(`UPDATE reply_records SET first_page_id = (
+      SELECT CAST(page_msg_id AS INTEGER) FROM reply_pages
+      WHERE reply_pages.trigger_msg_id = reply_records.trigger_msg_id AND seq = 0
+    ) WHERE first_page_id IS NULL`);
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_reply_records_latest ON reply_records(channel_id, first_page_id)",
+  );
   db.run(`CREATE TABLE IF NOT EXISTS cron_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,
     user_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL,

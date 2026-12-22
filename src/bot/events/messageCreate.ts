@@ -63,7 +63,11 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
-import { clearRegenerateButton, REGENERATE_REFUSED_TITLE } from "./regenerateButton";
+import {
+  clearRegenerateButton,
+  REGENERATE_REFUSED_TITLE,
+  removeRegenerateButton,
+} from "./regenerateButton";
 import {
   buildFinishReasonNote,
   ChannelReplyDestination,
@@ -220,26 +224,19 @@ async function showRegenerating(
 ): Promise<void> {
   const [first, ...rest] = destination.messages;
   await destination.edit(first, firstPage);
-  for (const page of rest) {
-    try {
-      await destination.edit(
-        page,
-        buildStreamingContainer({
-          text: STREAMING_LABEL,
-          modelName,
-          color,
-          isFirst: false,
-          isLast: false,
-          triggerMessageId: destination.requestId,
-        }),
-      );
-    } catch (error) {
-      logger.warn("Failed to clear a page before regenerating it", {
-        error: operationError(error),
-        messageId: page.id,
-      });
-    }
-  }
+  // The first page shows the stop button by now, which does nothing until the generation starts.
+  for (const page of rest)
+    destination.editInBackground(
+      page,
+      buildStreamingContainer({
+        text: STREAMING_LABEL,
+        modelName,
+        color,
+        isFirst: false,
+        isLast: false,
+        triggerMessageId: destination.requestId,
+      }),
+    );
 }
 
 export function createDeleteOwnMessage(
@@ -761,13 +758,21 @@ export function createMessageCreateHandler(
       modelName,
       color,
     );
+    // A regeneration rewrites the recorded pages only, so it would leave this one behind.
+    let hasUnrecordedPage = false;
     const botMessageCreated = async (botMessage: Message): Promise<void> => {
       if (!replyRecordCreated || !options.replyRecordService) return;
       const result = await options.replyRecordService.appendPage(message.id, botMessage.id);
-      if (result.finalized) await deleteMessage(botMessage);
+      if (result.finalized) {
+        await deleteMessage(botMessage);
+        return;
+      }
+      if (!result.recorded) hasUnrecordedPage = true;
+      if (hasUnrecordedPage) await removeRegenerateButton(botMessage);
     };
     const isLatestReply = (): boolean =>
       replyRecordCreated &&
+      !hasUnrecordedPage &&
       options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
