@@ -1816,15 +1816,15 @@ export const SCENARIOS: Scenario[] = [
       const messages = (await response.json()) as Array<
         DiscordMessage & { message_reference?: { message_id?: string } }
       >;
-      // On one page: the bot can also answer other missed mentions during the run, with the same note.
+      // On one page: the bot can also answer other missed mentions during the run.
       return messages.some(
         (message) =>
           message.author.id === botId &&
           message.message_reference?.message_id === triggerId &&
-          footerOf(message)?.startsWith("Bot の停止中に届いた発言への返答"),
+          USAGE_FOOTER.test(footerOf(message) ?? ""),
       )
         ? []
-        : ["no reply to the missed mention has the late-reply note in its footer"];
+        : ["no message with a usage footer replies to the missed mention"];
     },
     cleanup: deleteUnansweredMention,
   },

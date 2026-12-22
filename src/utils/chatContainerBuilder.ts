@@ -549,7 +549,6 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
-  note?: string,
 ): string {
   const label = {
     user: "Stopped",
@@ -557,8 +556,7 @@ export function buildStoppedFooterText(
     deadline: "Stopped (time limit)",
   }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
-  const stopped = receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
-  return note ? `${stopped} | ${note}` : stopped;
+  return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
 }
 
 /**
@@ -1007,7 +1005,6 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   receivedChars: number;
   /** As in `FinalContainerParams`. */
   regenerateMessageId?: MessageId;
-  note?: string;
 }
 
 /**
@@ -1025,12 +1022,7 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
     );
     container.addTextDisplayComponents((td) =>
       td.setContent(
-        buildStoppedFooterText(
-          params.elapsedSeconds,
-          params.receivedChars,
-          params.reason,
-          params.note,
-        ),
+        buildStoppedFooterText(params.elapsedSeconds, params.receivedChars, params.reason),
       ),
     );
   }

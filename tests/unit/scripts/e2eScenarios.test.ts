@@ -45,7 +45,6 @@ import {
 const USAGE = "Tokens: 1+2=3 | Cost: $0.000001 | Model: vendor/model-x | Time: 0.0s | Provider: P";
 const IMAGE_ONLY_USAGE = "Cost: $0.020000 | Model: vendor/model-x | Time: 9.4s | Images: 1";
 const STOPPED = "🛑 Stopped | 4.9s | 360字";
-const LATE_NOTE = "Bot の停止中に届いた発言への返答";
 const RESTART_STOPPED = "🛑 Stopped by restart | 4.9s | 360字";
 
 /** A page shaped the way the renderer shapes it: texts, then Separator + footer when there is one. */
@@ -589,13 +588,12 @@ describe("e2e scenarios: check", () => {
     expect(scenario?.manual).toBe(true);
     expect(scenario?.postBeforeStart).toBe(true);
     expect(scenario?.timeoutMs).toBeUndefined();
-    expect(check("missed-mention", [page("1", ["了解"], `${LATE_NOTE} | ${USAGE}`)])).toEqual([]);
-    expect(check("missed-mention", [page("1", ["了解"], LATE_NOTE)])).not.toEqual([]);
+    expect(check("missed-mention", [page("1", ["了解"], USAGE)])).toEqual([]);
+    expect(check("missed-mention", [page("1", ["了解"])])).not.toEqual([]);
   });
 
-  test("missed-mention: the reply to the mention has to carry the note itself", async () => {
+  test("missed-mention: the finished reply has to refer to the mention itself", async () => {
     const scenario = SCENARIOS.find((item) => item.name === "missed-mention");
-    const noted = `${LATE_NOTE} | ${USAGE}`;
     const replyTo = (reference: string | undefined, sent: DiscordMessage): DiscordMessage =>
       Object.assign(sent, { message_reference: { message_id: reference } });
     const verify = async (...newestFirst: DiscordMessage[]): Promise<string[] | undefined> =>
@@ -603,15 +601,14 @@ describe("e2e scenarios: check", () => {
         databasePath: ":memory:",
         testerBotId: "tester",
       });
-    const answer = replyTo("trigger", page("3", ["了解"], noted));
-    const toAnother = replyTo("other", page("4", ["了解"], noted));
+    const answer = replyTo("trigger", page("3", ["了解"], USAGE));
+    const toAnother = replyTo("other", page("4", ["了解"], USAGE));
     expect(await verify(answer)).toEqual([]);
     expect(await verify(toAnother, answer)).toEqual([]);
     expect(await verify(toAnother)).not.toEqual([]);
     expect(await verify(toAnother, replyTo("trigger", page("3", ["エラー"])))).not.toEqual([]);
-    expect(await verify(replyTo("trigger", page("3", ["了解"], USAGE)))).not.toEqual([]);
-    expect(await verify(replyTo("trigger", page("3", [LATE_NOTE], USAGE)))).not.toEqual([]);
-    expect(await verify(replyTo(undefined, page("3", ["了解"], noted)))).not.toEqual([]);
+    expect(await verify(replyTo("trigger", page("3", [USAGE])))).not.toEqual([]);
+    expect(await verify(replyTo(undefined, page("3", ["了解"], USAGE)))).not.toEqual([]);
   });
 
   test("long: 最終ページの footer が n/n で、メッセージ数と一致しなければ通らない", () => {

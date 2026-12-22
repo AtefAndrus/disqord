@@ -630,9 +630,6 @@ describe("chatContainerBuilder", () => {
 
     test("受信文字数がある場合は末尾に「NNN字」を追加する", () => {
       expect(buildStoppedFooterText(12.34, 840)).toBe("🛑 Stopped | 12.3s | 840字");
-      expect(buildStoppedFooterText(12.34, 840, "user", "注記")).toBe(
-        "🛑 Stopped | 12.3s | 840字 | 注記",
-      );
     });
   });
 
