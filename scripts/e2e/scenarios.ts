@@ -21,7 +21,7 @@ import {
   verifyCron,
   verifyCronSearch,
 } from "./cron";
-import { buildDigitsPng, buildPdfData, PDF_DATA, SPEECH_OGG } from "./fixtures";
+import { buildDigitsPng, buildPdfData, DINNER_OGG, PDF_DATA, SPEECH_OGG } from "./fixtures";
 import type { InputExpectation } from "./input";
 
 export interface DiscordMessage {
@@ -490,6 +490,28 @@ function checkRecording(reply: Reply): string[] {
     ...(/3[,，]?080/u.test(reply.body)
       ? []
       : ["the reply does not answer the question in the audio with 3080"]),
+    ...hasAudioFooter(reply),
+  ];
+}
+
+/**
+ * The recording asks, in Japanese, whether a dinner starts at half past seven at the place in front
+ * of the station, and whether to bring an umbrella. It differs from the one `audio` leaves in the
+ * channel, so opening that one instead fails.
+ */
+function checkVoiceMessage(reply: Reply): string[] {
+  return [
+    ...(/(?:7|七|19)\s*[時:：]\s*(?:半|30)/u.test(reply.body)
+      ? []
+      : ["the reply does not name the time in the voice message"]),
+    ...(/駅前/u.test(reply.body) ? [] : ["the reply does not name the place in the voice message"]),
+    ...(/傘/u.test(reply.body) ? [] : ["the reply does not name the item in the voice message"]),
+    ...hasAudioFooter(reply),
+  ];
+}
+
+function hasAudioFooter(reply: Reply): string[] {
+  return [
     ...(/Audio: \d+s/u.test(lastPageFooter(reply) ?? "")
       ? []
       : ["the footer does not show the transcribed seconds"]),
@@ -1478,15 +1500,16 @@ export const SCENARIOS: Scenario[] = [
       files: [
         {
           ...RECORDING,
-          voice: { duration_secs: 12.66, waveform: Buffer.alloc(64, 128).toString("base64") },
+          data: DINNER_OGG,
+          voice: { duration_secs: 14.3, waveform: Buffer.alloc(64, 128).toString("base64") },
         },
       ],
     },
     prompt:
-      "[e2e] 必ず view_attachment で直前の音声メッセージを開いて、その中の 2 つの質問を、出てくる金額と日付を省かずに書き出して。続けて、1 つ目の質問の答えを「合計: N円」の形の1行で書いて。",
+      "[e2e] 必ず view_attachment で直前の音声メッセージを開いて、その中の質問を、出てくる時刻と場所と持ち物を省かずに書き出して。",
     before: (channelId, request, env) =>
       inputPreconditions(channelId, request, env, { history: true, audio: true }),
-    check: checkRecording,
+    check: checkVoiceMessage,
   },
   {
     name: "stop",

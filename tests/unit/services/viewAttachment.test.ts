@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { IReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import type { ITranscriptionClient } from "../../../src/llm/openrouter";
 import { createViewAttachmentTool } from "../../../src/llm/tools/viewAttachment";
@@ -171,6 +171,58 @@ describe("view_attachment", () => {
       expect(reader.fetch).not.toHaveBeenCalled();
     },
   );
+
+  test("an image is given up on after 30 seconds while the capability check hangs", async () => {
+    const original = humanWithAttachments();
+    const deadline = new AbortController();
+    const waiting = Promise.withResolvers<void>();
+    const service = new ConversationWindowService(
+      {
+        list: async () => ({ status: "ok", messages: [original] }),
+        fetch: async () => ({ status: "found", message: original }),
+      },
+      records(),
+      () => now,
+      () => {
+        waiting.resolve();
+        return new Promise(() => {});
+      },
+    );
+    const context = await service.build({
+      current: {
+        ...original,
+        id: "101",
+        attachments: [],
+        timestamp: new Date(now + 1_000).toISOString(),
+      },
+      guildId: "guild",
+      userId: "user",
+      botUserId: "bot",
+      botUser: {},
+      channel: {},
+      historyEnabled: true,
+      authorize: async () => true,
+    });
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+      ms === 30_000 ? deadline.signal : timeout(ms),
+    );
+    try {
+      const pending = context?.toolContext.viewAttachment(
+        "m1",
+        1,
+        "model",
+        new AbortController().signal,
+      );
+      await waiting.promise;
+      deadline.abort();
+      expect(await Promise.race([pending, Bun.sleep(200)])).toBe(
+        '{"error":"attachment_unavailable"}',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   test("pins the attachment ID when a fresh message reorders attachments", async () => {
     const original = humanWithAttachments();

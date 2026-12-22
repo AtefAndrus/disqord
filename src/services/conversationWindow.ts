@@ -1565,7 +1565,8 @@ export class ConversationWindowService {
       return result;
     }
     if (attachment.kind === "image") {
-      const capable = await this.imageCapability(model);
+      const capable = await untilAborted(this.imageCapability(model), signal);
+      if (signal.aborted) return '{"error":"attachment_unavailable"}';
       if (!capable) {
         const result = '{"error":"model_does_not_support_images"}';
         state.attachmentResults.set(cacheKey, result);

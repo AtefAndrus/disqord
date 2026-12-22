@@ -87,6 +87,19 @@ function check(name: string, messages: DiscordMessage[]): string[] {
   return scenario.check(toReply(messages));
 }
 
+test("the two recordings are told apart, so opening the other scenario's fails", () => {
+  const footer = `${USAGE} | Audio: 15s`;
+  const price =
+    "3,500円のものを2割引きで買うといくらですか。12月24日は営業していますか。\n合計: 3,080円";
+  const dinner =
+    "明日の飲み会は7時半から、駅前の店で合っていますか。傘を持っていくほうがいいですか。";
+  expect(check("audio", [page("1", [price], footer)])).toEqual([]);
+  expect(check("voice-history", [page("1", [dinner], footer)])).toEqual([]);
+  expect(check("audio", [page("1", [dinner], footer)])).not.toEqual([]);
+  expect(check("voice-history", [page("1", [price], footer)])).not.toEqual([]);
+  expect(check("voice-history", [page("1", [dinner], USAGE)])).not.toEqual([]);
+});
+
 test("discord-tools cleanup removes its event with the bot token and removes thread and pin after a failed verification", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-tools");
   if (!scenario?.cleanup) throw new Error("discord-tools cleanup missing");

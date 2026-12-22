@@ -45,8 +45,9 @@ export type AudioAvailability = "on" | "disabled" | "free-only";
 export function audioAvailability(
   settings: Pick<GuildSettings, "transcriptionEnabled" | "freeModelsOnly">,
 ): AudioAvailability {
-  if (!settings.transcriptionEnabled) return "disabled";
-  return settings.freeModelsOnly ? "free-only" : "on";
+  // First, because turning transcription on would not help such a guild.
+  if (settings.freeModelsOnly) return "free-only";
+  return settings.transcriptionEnabled ? "on" : "disabled";
 }
 
 export const SUPPORTED_IMAGE_MIME: ReadonlySet<string> = new Set([

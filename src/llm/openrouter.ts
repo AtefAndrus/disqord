@@ -986,7 +986,14 @@ export class OpenRouterClient
         }),
         signal,
       });
-      if (!response.ok) await this.handleErrorResponse(response, false);
+      if (!response.ok)
+        await this.handleErrorResponse(
+          response,
+          false,
+          undefined,
+          // The conversation, and every other one on this key, still has its answers to write.
+          false,
+        );
       const data: unknown = JSON.parse(
         await readBodyText(response, MAX_TRANSCRIPTION_RESPONSE_BYTES),
       );

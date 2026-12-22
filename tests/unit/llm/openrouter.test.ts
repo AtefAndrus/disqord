@@ -260,6 +260,17 @@ describe("OpenRouterClient", () => {
       },
     );
 
+    test("a rate limit on a recording leaves the client free to answer", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("{}", {
+          status: 429,
+          headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) },
+        }),
+      );
+      await expect(client.transcribe(request)).rejects.toBeInstanceOf(RateLimitError);
+      expect(client.isRateLimited()).toBe(false);
+    });
+
     test("a refusal is an AppError whose text is not logged, and a body without text is an error", async () => {
       mockFetch.mockResolvedValueOnce(
         new Response(JSON.stringify({ error: { message: "bad SECRET-SPEECH" } }), { status: 400 }),

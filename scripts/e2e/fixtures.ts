@@ -100,3 +100,8 @@ export const PDF_DATA: Uint8Array<ArrayBuffer> = buildPdfData("The secret word i
 export const SPEECH_OGG: Uint8Array<ArrayBuffer> = new Uint8Array(
   readFileSync(new URL("./numbers.ogg", import.meta.url)),
 );
+
+/** The same kind of recording, 14.3 seconds, with other words. */
+export const DINNER_OGG: Uint8Array<ArrayBuffer> = new Uint8Array(
+  readFileSync(new URL("./dinner.ogg", import.meta.url)),
+);

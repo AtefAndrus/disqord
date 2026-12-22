@@ -4,7 +4,7 @@ import {
   createMessageCreateHandler,
   toRawDiscordMessage,
 } from "../../../../src/bot/events/messageCreate";
-import type { ITranscriptionClient } from "../../../../src/llm/openrouter";
+import { type ITranscriptionClient, OpenRouterClient } from "../../../../src/llm/openrouter";
 import type { ChatUserInput, IChatService } from "../../../../src/services/chatService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
 import type { GuildSettings } from "../../../../src/types";
@@ -37,11 +37,14 @@ interface Options {
   pending?: boolean;
   /** Shutdown starts while the first recording is being transcribed. */
   closesDuringTranscription?: boolean;
+  /** Uses the real client, so that `fetch` receives what it sends. */
+  realClient?: boolean;
+  closing?: AbortController;
 }
 
 async function run(options: Options = {}) {
   const order: string[] = [];
-  const closing = new AbortController();
+  const closing = options.closing ?? new AbortController();
   const transcribe = mock<ITranscriptionClient["transcribe"]>(async (...args) => {
     order.push("transcribe");
     if (options.closesDuringTranscription) closing.abort();
@@ -137,7 +140,11 @@ async function run(options: Options = {}) {
       supportsTools: async () => false,
       getModelDetails: async () => null,
     } as never,
-    createMockApiKeyService(Object.assign(createMockLLMClient(), { transcribe })),
+    createMockApiKeyService(
+      options.realClient
+        ? new OpenRouterClient("test-key")
+        : Object.assign(createMockLLMClient(), { transcribe }),
+    ),
     {
       replyRecordService: records,
       replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
@@ -190,7 +197,12 @@ describe("audio in a message to the bot", () => {
 
   test.each<[string, Partial<GuildSettings>, string]>([
     ["the setting is off", { transcriptionEnabled: false }, "「音声の文字起こし」を有効にすると"],
-    ["the guild is free-only", { freeModelsOnly: true }, "無料モデル"],
+    ["the guild is free-only", { freeModelsOnly: true }, "無料モデル限定のサーバーでは"],
+    [
+      "the setting is off in a free-only guild, where turning it on would not help",
+      { freeModelsOnly: true, transcriptionEnabled: false },
+      "無料モデル限定のサーバーでは",
+    ],
   ])("nothing is sent when %s", async (_name, settings, notice) => {
     const { transcribe, input, replied } = await run({ settings });
     expect(transcribe).not.toHaveBeenCalled();
@@ -232,6 +244,23 @@ test.each([undefined, "reply"] as const)(
     expect(result.replied).toBe("[]");
   },
 );
+
+test("a shutdown aborts the upload in progress", async () => {
+  const closing = new AbortController();
+  let upload: AbortSignal | null | undefined;
+  globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+    if (!String(url).endsWith("/audio/transcriptions"))
+      return new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } });
+    upload = init?.signal;
+    closing.abort();
+    if (!upload?.aborted) return Response.json({ text: "heard" });
+    throw upload.reason;
+  }) as unknown as typeof fetch;
+  const result = await run({ realClient: true, closing });
+  expect(upload?.aborted).toBe(true);
+  expect(result.input).toBeUndefined();
+  expect(result.replied).toBe("[]");
+});
 
 describe("audio in an auto-reply channel", () => {
   test("the gate judges the transcript, and an answer does not transcribe it again", async () => {

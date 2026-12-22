@@ -769,8 +769,10 @@ describe("解説する", () => {
       { transcriptionEnabled: true },
     );
     f.chatService.cancelAll.mockImplementation(() => f.closing.abort());
-    const transcribe = mock<ITranscriptionClient["transcribe"]>(async () => {
+    let upload: AbortSignal | undefined;
+    const transcribe = mock<ITranscriptionClient["transcribe"]>(async (_request, signal) => {
       f.chatService.cancelAll();
+      upload = signal;
       return { text: "heard" };
     });
     f.apiKeyService.clientFor = mock(() => ({ transcribe }) as never);
@@ -780,6 +782,7 @@ describe("解説する", () => {
       generations: [],
     }));
     await f.run();
+    expect(upload?.aborted).toBe(true);
     expect(transcribe).toHaveBeenCalledTimes(1);
     expect(f.visible.get("@original")).toContain("Stopped by restart");
     expect(f.visible.get("@original")).not.toContain("添付ファイルエラー");

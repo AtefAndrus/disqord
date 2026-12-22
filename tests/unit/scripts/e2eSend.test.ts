@@ -259,7 +259,7 @@ test("voice-history posts a voice message: the flag, no text, and the length and
       {
         id: 0,
         filename: "voice-message.ogg",
-        duration_secs: 12.66,
+        duration_secs: 14.3,
         waveform: expect.stringMatching(/^[A-Za-z0-9+/]+=*$/),
       },
     ],
