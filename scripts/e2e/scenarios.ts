@@ -1450,22 +1450,22 @@ export const SCENARIOS: Scenario[] = [
     before: recordEarlierMentions,
     postBeforeStart: true,
     prompt: "[e2e] 「了解」とだけ答えて。",
-    check: (reply) => [
-      ...((lastPageFooter(reply) ?? "").startsWith("Bot の停止中に届いた発言への返答")
-        ? []
-        : ["the last page footer does not start with the late-reply note"]),
-      ...hasUsageFooter(reply),
-    ],
+    check: hasUsageFooter,
     verify: async (triggerId, channelId, request, botId) => {
       const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
       if (!response.ok) return [`cannot read the reply's reference: HTTP ${response.status}`];
       const messages = (await response.json()) as Array<
         DiscordMessage & { message_reference?: { message_id?: string } }
       >;
-      const first = messages.filter((message) => message.author.id === botId).at(-1);
-      return first?.message_reference?.message_id === triggerId
+      // On one page: the bot can also answer other missed mentions during the run, with the same note.
+      return messages.some(
+        (message) =>
+          message.author.id === botId &&
+          message.message_reference?.message_id === triggerId &&
+          footerOf(message)?.startsWith("Bot の停止中に届いた発言への返答"),
+      )
         ? []
-        : ["the first page is not a reply to the missed mention"];
+        : ["no reply to the missed mention has the late-reply note in its footer"];
     },
     cleanup: deleteUnansweredMention,
   },

@@ -107,8 +107,14 @@ class FakeDiscord {
   readonly privateThreads = new Map<string, string[]>();
   /** Users with ManageThreads, who read private threads without being in them. */
   readonly moderators = new Set<string>();
-  /** Permissions taken away, by `<channel>:<user>`. */
+  /** Permissions taken away, by `<channel>:<user>`. Those of a thread are its parent's. */
   readonly denied = new Map<string, bigint>();
+  /** The same, for changes that reached Discord only: the cache gets them when the channel is fetched. */
+  readonly unseen = new Map<string, bigint>();
+  readonly lockedThreads = new Set<string>();
+  /** Channels fetched from Discord rather than taken from the cache. */
+  readonly channelReads: string[] = [];
+  threadMemberReads = 0;
   onHistoryRead: () => void = () => {};
   onCheck: () => void = () => {};
   onMemberRead: () => void = () => {};
@@ -135,11 +141,14 @@ class FakeDiscord {
           PermissionFlagsBits.ViewChannel,
           PermissionFlagsBits.ReadMessageHistory,
           PermissionFlagsBits.Connect,
+          parentId ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
           ...(this.moderators.has(member.id) ? [PermissionFlagsBits.ManageThreads] : []),
-        ]).remove(this.denied.get(`${id}:${member.id}`) ?? 0n),
+        ]).remove(this.denied.get(`${parentId ?? id}:${member.id}`) ?? 0n),
+      locked: this.lockedThreads.has(id),
       joined: this.privateThreads.get(id)?.includes(BOT) === true,
       members: {
         fetch: async ({ member }: { member: string }) => {
+          this.threadMemberReads++;
           if (!this.privateThreads.get(id)?.includes(member))
             throw Object.assign(new Error("Unknown Member"), { status: 404 });
         },
@@ -204,7 +213,12 @@ class FakeDiscord {
       ws: { shards: new Collection([[0, { id: 0, lastPingTimestamp: NOW }]]) },
       guilds: { cache: new Map([...this.guilds.keys()].map((id) => [id, this.guild(id)])) },
       channels: {
-        fetch: async (channelId: string) => {
+        fetch: async (channelId: string, { force = false }: { force?: boolean } = {}) => {
+          if (force) {
+            this.channelReads.push(channelId);
+            for (const [key, permission] of this.unseen)
+              if (key.startsWith(`${channelId}:`)) this.denied.set(key, permission);
+          }
           for (const [id, guild] of this.guilds)
             if (guild.messages.some((item) => item.channelId === channelId))
               return this.channel(id, channelId);
@@ -509,20 +523,65 @@ describe("MissedMessageRecovery", () => {
     });
 
     test.each([
-      [50, []],
-      [51, ['"unfinishedChannels":1']],
+      [25, []],
+      [26, ['"unfinishedChannels":1']],
     ])("a guild with %i active channels", async (count, logged) => {
       const mentions = channelIds(count).map((channelId, index) =>
         mention(NOW - (index + 1) * 1000, `user-${index}`, {
           channelId,
-          mentions: index === 0 || index >= 49 ? [BOT] : [],
+          mentions: index === 0 || index >= 24 ? [BOT] : [],
         }),
       );
       discord.add("g1", mentions);
-      expect(await run()).toEqual([mentions[49]?.id, mentions[0]?.id] as string[]);
-      expect(discord.historyReads).toEqual(channelIds(50));
+      expect(await run()).toEqual([mentions[24]?.id, mentions[0]?.id] as string[]);
+      expect(discord.historyReads).toEqual(channelIds(25));
       expect(warnings).toHaveLength(logged.length);
       for (const text of logged) expect(warnings[0]).toContain(text);
+    });
+
+    test("a guild that uses up its pages still gets five answers in private threads", async () => {
+      const threads = channelIds(26);
+      const missed = threads.map((channelId, index) =>
+        mention(NOW - (index + 1) * 1000, `user-${index}`, { channelId }),
+      );
+      threads.forEach((id, index) => {
+        discord.privateThreads.set(id, [BOT, `user-${index}`]);
+      });
+      discord.add("g1", missed, Object.fromEntries(threads.map((id) => [id, "parent"])));
+      expect(await run()).toEqual(
+        missed
+          .slice(20, 25)
+          .reverse()
+          .map(({ id }) => id),
+      );
+      const { historyReads, checks, memberReads, channelReads, threadMemberReads } = discord;
+      expect(
+        [historyReads, checks, memberReads, channelReads].flat().length + threadMemberReads,
+      ).toBe(50);
+    });
+
+    test("messages that end without a record stop at the requests of the guild", async () => {
+      settings = { autoReplyChannels: ["auto"] };
+      botState.writeLastReceivedAt(NOW - 5 * MINUTE);
+      const other = mention(NOW - MINUTE, "alice", { channelId: "g2-general" });
+      discord.add(
+        "g1",
+        Array.from({ length: 100 }, (_, index) =>
+          mention(NOW - (index + 1) * 1000, `user-${index}`, { channelId: "auto", mentions: [] }),
+        ),
+      );
+      discord.add("g2", [other]);
+      const handled: string[] = [];
+      const { client } = start((id) => {
+        handled.push(id);
+      });
+      await ready(client);
+      // Two pages to find them, then three requests each: history, author, and channel.
+      expect(handled).toHaveLength(16 + 1);
+      expect(handled.at(-1)).toBe(other.id);
+      expect(discord.checks.filter((id) => id === "auto")).toHaveLength(16);
+      expect(discord.memberReads).toHaveLength(16 + 1);
+      expect(warnings.join("\n")).toContain('"count":84,"limit":"requests"');
     });
 
     test("a channel that fails keeps the pages it gave, and the others are still read", async () => {
@@ -594,6 +653,55 @@ describe("MissedMessageRecovery", () => {
       const readable = moderator || botInThread.length > 0;
       expect(await run()).toEqual(readable ? [mentioned.id, posted.id] : []);
       expect(discord.historyReads.length > 0).toBe(readable);
+    });
+
+    const { SendMessages, SendMessagesInThreads, ManageThreads } = PermissionFlagsBits;
+
+    test.each([
+      ["a channel", "general", undefined, SendMessages],
+      ["a thread", "thread", "general", SendMessagesInThreads],
+    ])("%s the bot cannot post in is not read", async (_name, channelId, parent, permission) => {
+      discord.denied.set(`general:${BOT}`, permission);
+      discord.add(
+        "g1",
+        [mention(NOW - MINUTE, "alice", { channelId })],
+        parent ? { [channelId]: parent } : {},
+      );
+      expect(await run()).toEqual([]);
+      expect(discord.historyReads).toEqual([]);
+    });
+
+    test("a thread does not need the permission to post in its parent", async () => {
+      const missed = mention(NOW - MINUTE, "alice", { channelId: "thread" });
+      discord.denied.set(`general:${BOT}`, SendMessages);
+      discord.add("g1", [missed], { thread: "general" });
+      expect(await run()).toEqual([missed.id]);
+    });
+
+    test.each([
+      ["without", false],
+      ["with", true],
+    ])("a locked thread %s ManageThreads", async (_name, moderator) => {
+      const missed = mention(NOW - MINUTE, "alice", { channelId: "thread" });
+      discord.lockedThreads.add("thread");
+      if (moderator) discord.moderators.add(BOT);
+      else discord.denied.set(`general:${BOT}`, ManageThreads);
+      discord.add("g1", [missed], { thread: "general" });
+      expect(await run()).toEqual(moderator ? [missed.id] : []);
+    });
+
+    test.each([
+      ["the author can no longer read", "general", "alice", ViewChannel],
+      ["the bot can no longer post in", "general", BOT, SendMessages],
+      ["the author can no longer read as a thread", "thread", "alice", ViewChannel],
+    ])("a channel that %s, unknown to the cache", async (_name, channelId, user, permission) => {
+      const other = mention(NOW - MINUTE, "bob", { channelId: "random" });
+      discord.add("g1", [mention(NOW - 2 * MINUTE, "alice", { channelId }), other], {
+        thread: "general",
+      });
+      discord.unseen.set(`general:${user}`, permission);
+      expect(await run()).toEqual([other.id]);
+      expect(discord.historyReads).toContain(channelId);
     });
 
     test("a text channel does not need Connect", async () => {
@@ -669,7 +777,7 @@ describe("MissedMessageRecovery", () => {
 
     test("are read with their threads from the last receipt less the margin", async () => {
       botState.writeLastReceivedAt(NOW - 3 * MINUTE);
-      const start = NOW - 3 * MINUTE - RECEIPT_MARGIN_MS;
+      const start = NOW - 5 * MINUTE;
       const inside = post(start + 1000, "alice");
       const inThread = post(NOW - MINUTE, "bob", "thread");
       discord.add(

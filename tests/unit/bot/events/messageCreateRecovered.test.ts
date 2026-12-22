@@ -53,6 +53,8 @@ describe("a message recovered after the bot was down", () => {
       /** Shutdown begins while the conversation window is being built. */
       closesDuringWindow?: boolean;
       stopped?: boolean;
+      /** The answer is not finished before this resolves. */
+      hold?: Promise<void>;
     } = {},
   ) {
     const edits: string[] = [];
@@ -87,13 +89,16 @@ describe("a message recovered after the bot was down", () => {
       ...options.message,
     } as unknown as Message;
     const chat = { isClosing: options.closing ?? false };
-    const generate = mock(async (_guildId: string, _input: ChatUserInput) => ({
-      status: options.stopped ? "cancelled" : "final",
-      text: "答え",
-      finishReason: "stop",
-      history: [],
-      generations: [],
-    }));
+    const generate = mock(async (_guildId: string, _input: ChatUserInput) => {
+      await options.hold;
+      return {
+        status: options.stopped ? "cancelled" : "final",
+        text: "答え",
+        finishReason: "stop",
+        history: [],
+        generations: [],
+      };
+    });
     const judge = mock<IReplyGateService["judge"]>(async () => options.decision ?? "reply");
     const build = mock(async (_input: BuildConversationWindowInput) => {
       if (options.closesDuringWindow) chat.isClosing = true;
@@ -184,18 +189,30 @@ describe("a message recovered after the bot was down", () => {
     expect(fixture.generate.mock.calls[0]?.[1].missedAt).toBeUndefined();
   });
 
-  test("is left alone once the normal path has it, and the other way round", async () => {
-    const fixture = setup();
-    await fixture.handler(fixture.message);
-    await fixture.recover();
-    expect(fixture.generate).toHaveBeenCalledTimes(1);
-
-    records.deleteByGuild("guild");
-    const reversed = setup();
-    await reversed.recover();
-    await reversed.handler(reversed.message);
-    expect(reversed.generate).toHaveBeenCalledTimes(1);
-  });
+  test.each(["normal", "recovered"])(
+    "is left alone while the %s path is still answering it, and afterwards",
+    async (first) => {
+      const hold = Promise.withResolvers<void>();
+      const fixture = setup({ hold: hold.promise });
+      const normal = (): Promise<void> => fixture.handler(fixture.message);
+      const [winner, loser] =
+        first === "normal" ? [normal, fixture.recover] : [fixture.recover, normal];
+      const answering = winner();
+      for (let turn = 0; turn < 50 && fixture.generate.mock.calls.length === 0; turn++)
+        await Bun.sleep(0);
+      expect(records.findByTrigger("trigger")?.status).toBe("pending");
+      // Not awaited before the release: a second answer would wait for it as well.
+      const second = loser();
+      await Bun.sleep(5);
+      expect(fixture.generate).toHaveBeenCalledTimes(1);
+      hold.resolve();
+      await Promise.all([answering, second]);
+      await loser();
+      expect(fixture.generate).toHaveBeenCalledTimes(1);
+      expect(records.findByTrigger("trigger")?.status).toBe("completed");
+      expect(records.listPages("trigger")).toHaveLength(1);
+    },
+  );
 
   test("keeps the note when it is stopped", async () => {
     const recovered = setup({ stopped: true });

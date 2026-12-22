@@ -36,7 +36,12 @@ export const RECEIPT_MARGIN_MS = 2 * 60 * 1000;
 /** Keeps one busy channel from using up the pages of its guild. */
 const MAX_PAGES_PER_CHANNEL = 8;
 /** One second's worth of the 50 requests per second that Discord allows a bot over all routes. */
-const MAX_PAGES_PER_GUILD = 50;
+const MAX_REQUESTS_PER_GUILD = 50;
+/** The following history, the author, the channel, its parent, and the author's thread membership. */
+const MAX_REQUESTS_PER_CHECK = 5;
+/** Leaves enough to check as many messages as can be answered, or a guild this busy would get no answer. */
+const MAX_PAGES_PER_GUILD =
+  MAX_REQUESTS_PER_GUILD - MAX_RECOVERED_PER_GUILD * MAX_REQUESTS_PER_CHECK;
 const HISTORY_PAGE_SIZE = 100;
 
 interface Candidate {
@@ -81,13 +86,18 @@ function canRead(channel: GuildTextBasedChannel, member: GuildMember): boolean {
   );
 }
 
-/** Thread permissions come from the parent channel, so membership of a private thread is checked apart. */
-function canBotRead(channel: GuildTextBasedChannel, me: GuildMember): boolean {
+/**
+ * Read and post. Thread permissions come from the parent channel, so the state of the thread itself
+ * (private without the bot, or locked) is checked apart.
+ */
+function canBotAnswer(channel: GuildTextBasedChannel, me: GuildMember): boolean {
+  if (!canRead(channel, me)) return false;
+  const permissions = channel.permissionsFor(me);
+  if (!channel.isThread()) return permissions?.has(PermissionFlagsBits.SendMessages) === true;
   return (
-    canRead(channel, me) &&
-    (channel.type !== ChannelType.PrivateThread ||
-      channel.joined ||
-      channel.permissionsFor(me)?.has(PermissionFlagsBits.ManageThreads) === true)
+    permissions?.has(PermissionFlagsBits.SendMessagesInThreads) === true &&
+    (permissions.has(PermissionFlagsBits.ManageThreads) ||
+      (!channel.locked && (channel.type !== ChannelType.PrivateThread || channel.joined)))
   );
 }
 
@@ -195,9 +205,10 @@ export class MissedMessageRecovery {
   ): Promise<void> {
     const settings = await this.settingsService.getGuildSettings(guild.id);
     const me = guild.members.me ?? (await guild.members.fetchMe());
-    const found = (await this.findCandidates(guild, me, settings, period, autoReplyAfter)).sort(
-      byId,
-    );
+    const pages = new DiscordRestBudget(MAX_PAGES_PER_GUILD);
+    const found = (
+      await this.findCandidates(guild, me, settings, period, autoReplyAfter, pages)
+    ).sort(byId);
     // Answered messages take part here: with them filtered out first, an earlier message of the
     // same author would become the last one and get an answer of its own.
     const last = new Map(found.map((item) => [`${item.channelId}:${item.authorId}`, item]));
@@ -205,6 +216,7 @@ export class MissedMessageRecovery {
       .sort(byId)
       .filter((target) => this.records.isRecoverable(target.id));
 
+    const requests = new DiscordRestBudget(MAX_REQUESTS_PER_GUILD - pages.used);
     let attempted = 0;
     for (const [index, target] of targets.entries()) {
       if (this.isClosing()) return;
@@ -218,13 +230,22 @@ export class MissedMessageRecovery {
         return;
       }
       try {
-        await this.recoverMessage(guild, me, target, answerBy);
+        await this.recoverMessage(guild, me, target, answerBy, requests);
       } catch (error) {
         logger.warn("Failed to recover a missed message", {
           guildId: guild.id,
           messageId: target.id,
           error,
         });
+      }
+      // Messages that end without a record, as those nobody pays for, never reach the count above.
+      if (requests.refused) {
+        logger.warn("Missed messages over the limit are not answered", {
+          guildId: guild.id,
+          count: targets.length - index,
+          limit: "requests",
+        });
+        return;
       }
       if (!this.records.isRecoverable(target.id)) attempted++;
     }
@@ -243,11 +264,12 @@ export class MissedMessageRecovery {
     me: GuildMember,
     target: Candidate,
     answerBy: number,
+    requests: DiscordRestBudget,
   ): Promise<void> {
-    const channel = await this.client.channels.fetch(target.channelId);
-    if (!channel?.isTextBased() || channel.isDMBased() || !canBotRead(channel, me)) return;
+    const cached = guild.channels.cache.get(target.channelId);
+    if (!cached?.isTextBased() || !canBotAnswer(cached, me) || !requests.consume()) return;
     // Not the messages already read: those end at READY, and a stopping process can reply after it.
-    const following = await channel.messages.fetch({
+    const following = await cached.messages.fetch({
       after: String(BigInt(target.id) - 1n),
       limit: HISTORY_PAGE_SIZE,
       cache: false,
@@ -267,22 +289,32 @@ export class MissedMessageRecovery {
       logger.info("Missed message already answered", { messageId: target.id });
       return;
     }
-    if (this.mustStop(target, answerBy)) return;
+    if (this.mustStop(target, answerBy) || !requests.consume()) return;
     // Forced: role changes are among the events missed while the bot was down. Cached: a message
     // read over REST takes its member from the cache.
     const author = await guild.members.fetch({ user: target.authorId, force: true });
-    const access = canRead(channel, author)
-      ? await checkConversationAccess(
-          {
-            channel: channel as unknown as AuthorizationChannelLike,
-            author: message.author,
-            member: author,
-            client: this.client,
-          },
-          me,
-          new DiscordRestBudget(1),
-        )
-      : "denied";
+    // Forced as well: the connection can have dropped since READY, and overwrites changed meanwhile.
+    // A thread takes its permissions from its parent.
+    if (cached.isThread()) {
+      if (!cached.parentId || !requests.consume()) return;
+      await this.client.channels.fetch(cached.parentId, { force: true });
+    }
+    if (!requests.consume()) return;
+    const channel = await this.client.channels.fetch(target.channelId, { force: true });
+    if (!channel?.isTextBased() || channel.isDMBased()) return;
+    const access =
+      canBotAnswer(channel, me) && canRead(channel, author)
+        ? await checkConversationAccess(
+            {
+              channel: channel as unknown as AuthorizationChannelLike,
+              author: message.author,
+              member: author,
+              client: this.client,
+            },
+            me,
+            requests,
+          )
+        : "denied";
     if (access !== "allowed") {
       logger.info("Missed message not answered", { messageId: target.id, access });
       return;
@@ -299,6 +331,7 @@ export class MissedMessageRecovery {
     settings: GuildSettings,
     period: Period,
     autoReplyAfter: string | null,
+    pages: DiscordRestBudget,
   ): Promise<Candidate[]> {
     const modeOf = (channel: GuildTextBasedChannel): ReturnType<typeof getChannelResponseMode> =>
       getChannelResponseMode(settings, channel.id, channel.isThread() ? channel.parentId : null);
@@ -309,11 +342,10 @@ export class MissedMessageRecovery {
           !!channel.lastMessageId &&
           compareIds(channel.lastMessageId, period.after) > 0 &&
           modeOf(channel) !== "blocked" &&
-          canBotRead(channel, me),
+          canBotAnswer(channel, me),
       )
       .sort((left, right) => compareIds(right.lastMessageId ?? "", left.lastMessageId ?? ""));
     const found: Candidate[] = [];
-    const pages = new DiscordRestBudget(MAX_PAGES_PER_GUILD);
     for (const [index, channel] of channels.entries()) {
       const automaticAfter = modeOf(channel) === "automatic" ? autoReplyAfter : null;
       try {
