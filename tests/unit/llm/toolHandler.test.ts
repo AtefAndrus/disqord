@@ -752,7 +752,7 @@ describe("ToolDispatcher result budget", () => {
   test("passes a video on when 40,000 tokens and the framing fit", async () => {
     const parts = [{ type: "input_video" as const, video_url: "data:video/mp4;base64,AA" }];
     const needed = estimateToolResultTokens(parts);
-    expect(needed).toBeGreaterThanOrEqual(40_000);
+    expect(needed).toBe(40_008);
     const fits = await dispatchWith(async () => ({ llmResult: parts }), needed);
     expect(fits.status).toBe("ok");
     expect(fits.toolMessage.content).toEqual(parts);
