@@ -157,8 +157,24 @@ export const CONFIG_SWITCHES = {
     label: "定期実行",
     description: "登録したプロンプトを指定時刻に実行して投稿します。",
   },
+  image_generation: {
+    page: "features",
+    field: "imageGenerationEnabled",
+    label: "画像生成",
+    description: "頼まれたときに画像を作って返信に付けます。1 枚ごとに費用が発生します。",
+  },
 } as const;
 export type ConfigSwitch = keyof typeof CONFIG_SWITCHES;
+/** Switches of features the deployment turned off: shown nowhere, their stored values left alone. */
+export type HiddenSwitches = ReadonlySet<ConfigSwitch>;
+
+export function visibleSwitches(
+  hidden?: HiddenSwitches,
+): [ConfigSwitch, (typeof CONFIG_SWITCHES)[ConfigSwitch]][] {
+  return (Object.keys(CONFIG_SWITCHES) as ConfigSwitch[])
+    .filter((key) => !hidden?.has(key))
+    .map((key) => [key, CONFIG_SWITCHES[key]]);
+}
 /** The most options a select can hold or preselect. */
 export const CHANNEL_SELECT_LIMIT = 25;
 export type ChannelList = "auto" | "allowed";
@@ -273,6 +289,7 @@ export interface IConfigPanelOptions {
   channel?: (id: string) => { name: string | null; parentId: string | null } | undefined;
   guildConnection?: ConnectionStatus;
   scopedSettings?: ScopedSettingsView;
+  hiddenSwitches?: HiddenSwitches;
 }
 
 export function buildConfigPanel(
@@ -306,8 +323,7 @@ export function buildConfigPanel(
   container.addTextDisplayComponents((text) =>
     text.setContent(`${lastChange}## 設定 · ${CONFIG_PAGES[page]}`),
   );
-  for (const key of Object.keys(CONFIG_SWITCHES) as ConfigSwitch[]) {
-    const entry = CONFIG_SWITCHES[key];
+  for (const [key, entry] of visibleSwitches(options.hiddenSwitches)) {
     if (entry.page !== page) continue;
     const enabled = settings[entry.field];
     container.addSectionComponents((section) =>

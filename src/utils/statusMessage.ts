@@ -9,7 +9,7 @@ import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
 import type { ScopedSettings } from "../types/settings";
 import { getChannelResponseMode } from "./autoReplyChannel";
-import { CONFIG_SWITCHES } from "./configPanel";
+import { type HiddenSwitches, visibleSwitches } from "./configPanel";
 
 export type GuildPayer = "guild" | "unreadable" | "default" | "none";
 
@@ -21,6 +21,7 @@ interface StatusMessageData {
     parentChannelId?: string | null;
     payer: GuildPayer;
     channelOverride?: ScopedSettings;
+    hiddenSwitches?: HiddenSwitches;
   };
 }
 
@@ -61,9 +62,9 @@ export function buildStatusMessage(data: StatusMessageData): {
   const guild = data.guild;
   if (guild) {
     const { settings, payer, channelOverride } = guild;
-    const features = Object.values(CONFIG_SWITCHES)
-      .filter(({ field }) => field !== "cronEnabled" && settings[field])
-      .map(({ field, label }) =>
+    const features = visibleSwitches(guild.hiddenSwitches)
+      .filter(([, { field }]) => field !== "cronEnabled" && settings[field])
+      .map(([, { field, label }]) =>
         field === "replyGateEnabled" && settings.freeModelsOnly
           ? `${label}（無料モデル限定のため停止中）`
           : label,

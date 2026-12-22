@@ -754,6 +754,7 @@ export function createMessageCreateHandler(
                 options.webSearchEngine ?? "perplexity",
               ),
             }),
+          rendersArtifacts: true,
         },
         message.id,
         updater,
@@ -819,6 +820,7 @@ export function createMessageCreateHandler(
         latency,
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
+        imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
         note:
           [
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
@@ -841,8 +843,9 @@ export function createMessageCreateHandler(
       // 使うと commit 済み preamble が最終描画から消えてしまう（tool 未登録時は preamble が無く
       // updater.text === result.text になるため挙動は変わらない）。
       // OpenRouter が空文字列で完了した場合、setContent("") の同期 throw を避けるためフォールバックする
+      // （画像などを返した回答は本文が空でも応答なしではないため、空のまま渡す）
       // 検索結果のリンクは本文の後ろに足してから分割し、長い回答では最終ページに載るようにする
-      const answerText = updater.text || "（応答なし）";
+      const answerText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
       const finalText = appendReplyNotes(answerText, resultLinks);
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
@@ -862,6 +865,7 @@ export function createMessageCreateHandler(
         metadata,
         reasoningText,
         result.model ?? selectedModel,
+        { artifacts: result.artifacts, warnings: result.warnings },
       );
       if (replyRecordCreated) {
         await options.replyRecordService?.finalize(message.id, "completed", renderedPageCount);

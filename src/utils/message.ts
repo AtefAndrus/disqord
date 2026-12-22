@@ -34,3 +34,17 @@ export function splitIntoChunks(content: string): string[] {
 
   return chunks;
 }
+
+/**
+ * Cuts `text` to at most `maxLength` UTF-16 units, the length discord.js
+ * checks, counting the ellipsis and never splitting a surrogate pair.
+ */
+export function ellipsizeUtf16(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  let result = "";
+  for (const codePoint of text) {
+    if (result.length + codePoint.length > maxLength - 1) break;
+    result += codePoint;
+  }
+  return `${result}…`;
+}
