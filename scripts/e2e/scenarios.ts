@@ -16,7 +16,6 @@ import {
 import {
   cleanupCron,
   cronPreconditions,
-  cronSearchPreconditions,
   guildOf,
   isProposalCard,
   type ScenarioEnv,
@@ -34,6 +33,7 @@ import {
 } from "./fixtures";
 import type { InputExpectation } from "./input";
 import { deleteUnansweredMention } from "./missedMention";
+import type { ScenarioSettings } from "./settings";
 
 export interface DiscordMessage {
   id: string;
@@ -106,7 +106,12 @@ export interface Scenario extends ScenarioPost {
   timeoutMs?: number;
   /** Bot messages that are not part of the reply, such as a separate card; the reply is read without them. */
   excludeFromReply?: (message: DiscordMessage) => boolean;
-  /** Returns why the scenario cannot run; checked before anything is posted. */
+  /**
+   * The `/config` switches the scenario needs. A run that starts the bot sets them for the
+   * whole run and puts them back; with --no-spawn they are only checked.
+   */
+  settings?: ScenarioSettings;
+  /** Returns why the scenario cannot run besides `settings`; checked before anything is posted. */
   before?: (
     channelId: string,
     request: (path: string, init?: RequestInit) => Promise<Response>,
@@ -492,85 +497,6 @@ export async function waitForSearchIndex(
   return [`the search fixture did not appear in Discord's search index: last answer ${last}`];
 }
 
-/** Read the settings the running bot reads; never silently skip a disabled path. */
-export async function inputPreconditions(
-  channelId: string,
-  request: (path: string, init?: RequestInit) => Promise<Response>,
-  env: ScenarioEnv,
-  requirements: {
-    history?: boolean;
-    tweet?: boolean;
-    images?: boolean;
-    search?: boolean;
-    audio?: boolean;
-    code?: boolean;
-  },
-): Promise<string[]> {
-  const channel = await request(`/channels/${channelId}`);
-  if (!channel.ok)
-    return [`cannot read the channel for input preconditions: HTTP ${channel.status}`];
-  const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
-  if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
-  const db = new Database(env.databasePath, { readonly: true });
-  // Whole rows, so that a bot of an older version, which lacks a newer column, can still be tested.
-  let settings: Record<string, unknown> | null;
-  try {
-    settings = db
-      .query<Record<string, unknown>, [string]>("SELECT * FROM guild_settings WHERE guild_id=?")
-      .get(guildId);
-  } finally {
-    db.close();
-  }
-  return [
-    ...(requirements.history && !settings?.history_enabled
-      ? [
-          `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
-        ]
-      : []),
-    ...(requirements.search && !settings?.message_search_enabled
-      ? [
-          `メッセージ検索 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → メッセージ検索`,
-        ]
-      : []),
-    ...(requirements.tweet && settings?.twitter_expand_enabled === 0
-      ? [
-          `ツイート展開 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → ツイート展開`,
-        ]
-      : []),
-    ...(requirements.images && !env.imageGenerationEnabled
-      ? ["image generation is off for this deployment: set IMAGE_GENERATION_ENABLED=true in .env"]
-      : []),
-    ...(requirements.images && !settings?.image_generation_enabled
-      ? [
-          `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
-        ]
-      : []),
-    ...(requirements.code && !env.codeExecutionEnabled
-      ? ["code execution is off for this deployment: set CODE_EXECUTION_ENABLED=true in .env"]
-      : []),
-    ...(requirements.code && !settings?.code_execution_enabled
-      ? [
-          `コード実行 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → コード実行`,
-        ]
-      : []),
-    ...(requirements.audio && !settings?.transcription_enabled
-      ? [
-          `音声の文字起こし is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 音声の文字起こし`,
-        ]
-      : []),
-    ...(requirements.audio && settings?.free_models_only
-      ? [
-          `無料モデル限定 is on for guild ${guildId} in ${env.databasePath}, which turns transcription off`,
-        ]
-      : []),
-    ...(settings?.show_llm_details === 0
-      ? [
-          `LLM 詳細表示 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → LLM 詳細表示`,
-        ]
-      : []),
-  ];
-}
-
 const CODE_INPUT = `e2e-${crypto.randomUUID()}`;
 /** A digest of a fresh text: no model can answer it without running code. */
 export const CODE_ANSWER = new Bun.CryptoHasher("sha256").update(CODE_INPUT).digest("hex");
@@ -838,10 +764,11 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "cron-search",
+    settings: { cron: true, web_search: true },
     manual: true,
     prompt: "[e2e] 定期実行の Web 検索を確認します。準備ができたと一言答えて。",
     timeoutMs: 420_000,
-    before: cronSearchPreconditions,
+    before: cronPreconditions,
     check: (reply) => [
       ...(reply.isError ? ["the reply ended in an error"] : []),
       ...hasUsageFooter(reply),
@@ -852,6 +779,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "cron",
+    settings: { cron: true },
     manual: true,
     prompt:
       "[e2e] 毎朝 9 時に「おはようございます」と挨拶する定期投稿を登録したい。propose_cron_job ツールで、名前 e2e-morning、スケジュール 0 9 * * * で提案して。",
@@ -870,6 +798,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "discord-info",
+    settings: { history: true },
     manual: true,
     setup: {
       prompt: "[e2e] ピン留めを会話窓の外から確認する。",
@@ -878,9 +807,7 @@ export const SCENARIOS: Scenario[] = [
     },
     prompt: `[e2e] get_channel_info と list_pins を必ず使い、このチャンネルの名前と、${DISCORD_INFO_TOKEN} を含むピン留めメッセージに書かれた合言葉を教えて。`,
     toolName: "list_pins",
-    before: async (channelId, request, env) => {
-      const problems = await inputPreconditions(channelId, request, env, { history: true });
-      if (problems.length) return problems;
+    before: async (channelId, request) => {
       const channel = await request(`/channels/${channelId}`);
       if (!channel.ok) return [`cannot read channel: HTTP ${channel.status}`];
       discordInfoChannelName = ((await channel.json()) as { name: string }).name;
@@ -951,6 +878,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "message-search",
+    settings: { history: true, message_search: true },
     manual: true,
     setup: {
       prompt: "[e2e] メッセージ検索を会話窓の外から確認する。",
@@ -961,12 +889,7 @@ export const SCENARIOS: Scenario[] = [
     toolName: "search_messages",
     // The wait for the index, the filler posts, then the reply.
     timeoutMs: 420_000,
-    before: async (channelId, request, env) => {
-      const problems = await inputPreconditions(channelId, request, env, {
-        history: true,
-        search: true,
-      });
-      if (problems.length) return problems;
+    before: async (channelId, request) => {
       const channel = await request(`/channels/${channelId}`);
       if (!channel.ok) return [`cannot read channel: HTTP ${channel.status}`];
       const { guild_id: guildId } = (await channel.json()) as { guild_id: string };
@@ -1009,43 +932,18 @@ export const SCENARIOS: Scenario[] = [
     // Paired with reaction-only, which must run right after it: the gate is asked only when the
     // conversation holds a message of the bot's, and this one offers nothing to accept.
     name: "reaction-only-answer",
+    settings: { discord_tools: true, history: true, free_only: false },
     manual: true,
     prompt: "[e2e] 1 + 1 は？数字だけで答えて。",
     check: (reply) => hasUsageFooter(reply),
   },
   {
     name: "reaction-only",
+    settings: { discord_tools: true, history: true, free_only: false },
     manual: true,
     prompt: "[e2e] ありがとう、助かった！",
     finishedByLog: "Reaction-only reply",
     timeoutMs: 60_000,
-    before: async (channelId, request, env) => {
-      const channel = await request(`/channels/${channelId}`);
-      if (!channel.ok) return [`cannot read the channel: HTTP ${channel.status}`];
-      const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
-      const db = new Database(env.databasePath, { readonly: true });
-      try {
-        const settings = db
-          .query<{ tools: number; history: number }, [string]>(
-            "SELECT discord_tools_enabled AS tools, history_enabled AS history FROM guild_settings WHERE guild_id=?",
-          )
-          .get(guildId ?? "");
-        return [
-          ...(settings?.tools
-            ? []
-            : [
-                `Discord 操作 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → Discord 操作`,
-              ]),
-          ...(settings?.history
-            ? []
-            : [
-                `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
-              ]),
-        ];
-      } finally {
-        db.close();
-      }
-    },
     check: (reply) =>
       reply.messages.length === 0
         ? []
@@ -1070,6 +968,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "discord-tools",
+    settings: { discord_tools: true },
     manual: true,
     prompt: `[e2e] このメッセージに 👍 を付け、『賛成ですか？』を選択肢『はい』『いいえ』で投票にし、このメッセージから『e2e thread』という公開スレッドを作り、このメッセージをピン留めして。さらに名前『${DISCORD_EVENT_NAME}』、開始 ${DISCORD_EVENT_START}、終了 ${DISCORD_EVENT_END}、場所『e2e location』の外部イベントを作って。create_event を含む 5 つの Discord 操作ツールを必ず使って。`,
     before: async (_channelId, _request, env) =>
@@ -1213,9 +1112,9 @@ export const SCENARIOS: Scenario[] = [
   {
     // Paired with poll-recall, which must run right after it. The model picks
     // the answers and is told to keep them out of its reply, so poll-recall
-    // can only learn them from the poll itself. Needs `/config → 機能 →
-    // 会話履歴` and `Discord 操作` enabled in the guild under test.
+    // can only learn them from the poll itself.
     name: "poll-create",
+    settings: { history: true, discord_tools: true },
     manual: true,
     prompt:
       "[e2e] 『どれにしますか？』という投票を作って。選択肢は 3 つで、それぞれあなたがその場でランダムに作った英数字 8 文字の文字列にして。create_poll を必ず使い、返信の本文には選択肢を書かず「作成しました」とだけ書いて。",
@@ -1247,6 +1146,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "poll-recall",
+    settings: { history: true, discord_tools: true },
     manual: true,
     prompt: "[e2e] さっき作った投票の質問と選択肢をすべて答えて。",
     check: (reply) => hasUsageFooter(reply),
@@ -1293,8 +1193,7 @@ export const SCENARIOS: Scenario[] = [
     name: "tweet",
     prompt: "[e2e] https://x.com/jack/status/20 の本文を答えて。",
     input: { tweet: FIRST_TWEET },
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { tweet: true }),
+    settings: { twitter_expand: true },
     check: (reply) => [
       ...(reply.isError ? ["the tweet reply ended in an error"] : []),
       ...(reply.body.includes("twttr") ? [] : ["the reply does not contain twttr"]),
@@ -1333,8 +1232,7 @@ export const SCENARIOS: Scenario[] = [
       mention: false,
     },
     prompt: "[e2e] さっきのポストを要約して。原文の英語も引用して。",
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true, tweet: true }),
+    settings: { history: true, twitter_expand: true },
     check: (reply) => [
       ...(reply.isError ? ["the history tweet reply ended in an error"] : []),
       ...(reply.body.toLowerCase().includes("four more years")
@@ -1371,8 +1269,7 @@ export const SCENARIOS: Scenario[] = [
         excludedTokens: BOT_EXCLUDED,
       },
     },
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true }),
+    settings: { history: true },
     check: (reply) => [
       ...hasUsageFooter(reply),
       ...[BOT_TEXT_TOKEN, BOT_EMBED_TITLE_TOKEN, BOT_EMBED_BODY_TOKEN, BOT_EMBED_FIELD_TOKEN]
@@ -1393,8 +1290,7 @@ export const SCENARIOS: Scenario[] = [
     },
     prompt: "[e2e] 返信先のTextDisplayに書かれた文字列をそのまま答えて。",
     input: { quote: { tokens: [BOT_V2_TOKEN], excludedTokens: BOT_EXCLUDED } },
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true }),
+    settings: { history: true },
     check: (reply) => [
       ...hasUsageFooter(reply),
       ...(reply.body.includes(BOT_V2_TOKEN)
@@ -1416,8 +1312,7 @@ export const SCENARIOS: Scenario[] = [
       quote: { tokens: [BOT_TWEET_TOKEN], excludedTokens: BOT_EXCLUDED },
       tweet: FIRST_TWEET,
     },
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true, tweet: true }),
+    settings: { history: true, twitter_expand: true },
     check: (reply) => [
       ...hasUsageFooter(reply),
       ...(reply.body.includes("twttr") ? [] : ["the answer lacks the fetched post text"]),
@@ -1459,8 +1354,7 @@ export const SCENARIOS: Scenario[] = [
     timeoutMs: 240_000,
     prompt:
       "[e2e] generate_image を必ず 1 回だけ使い、白い背景に赤い丸が 1 つある画像を作って。返信の本文には「作成しました」とだけ書いて。",
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { images: true }),
+    settings: { image_generation: true },
     check: (reply) => {
       const images = galleryItems(reply);
       const [image] = images;
@@ -1485,8 +1379,7 @@ export const SCENARIOS: Scenario[] = [
     manual: true,
     timeoutMs: 360_000,
     prompt: `[e2e] シェルのツールでコマンドを実行して、文字列 ${CODE_INPUT} （改行は含めない）の SHA-256 を計算して。結果の 16 進数 64 文字だけを 1 行書いた result.csv を、最初の作業ディレクトリに作って。返信の本文には「ハッシュ: 」に続けて、計算した 16 進数を省略せずに書いて。`,
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { code: true }),
+    settings: { code_execution: true },
     check: (reply) => [
       ...(reply.body.includes(CODE_ANSWER) ? [] : ["the answer lacks the digest"]),
       ...(/Server tools: \$\d/u.test(reply.footers.at(-1) ?? "")
@@ -1550,8 +1443,7 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
-    // Manual because it passes only after `/config → 機能 → Web 検索 enabled` in the
-    // guild under test, and every search is billed. The GitHub release
+    // Manual because every search is billed. The GitHub release
     // bun-v1.4.0 was published 2026-08-20T14:07:21Z: a fixed answer, unlike
     // a "latest version" that moves with every release. Naming the tag and
     // UTC keeps the model from answering a patch release or an announcement
@@ -1565,6 +1457,7 @@ export const SCENARIOS: Scenario[] = [
     // that already knows the date still passes, so this does not show that
     // the answer came from the search.
     name: "search",
+    settings: { web_search: true },
     manual: true,
     prompt:
       "[e2e] Web 検索で、oven-sh/bun の GitHub Release のうちタグ bun-v1.4.0 の公開日を UTC で調べて、「公開日: YYYY-MM-DD」の形の1行で答えて。",
@@ -1584,11 +1477,11 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
-    // Manual for the same reasons as `search`: it needs `/config → 機能 → Web 検索 enabled`
-    // and each fetch is billed. The answer is part of an image digest in this
+    // Manual because each fetch is billed. The answer is part of an image digest in this
     // repository's Dockerfile at a fixed commit, which a model cannot know or
     // guess, so a reply that holds it read the page.
     name: "fetch",
+    settings: { web_search: true },
     manual: true,
     prompt: `[e2e] ${FETCH_URL} を読んで、最初の FROM 行にある sha256: の後ろの先頭 12 文字を、「値: 」に続けて1行で答えて。`,
     check: (reply) => [
@@ -1602,8 +1495,7 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
-    // Requires `/config → 応答 → 推論表示 enabled`, `/config → 機能 → 会話履歴 enabled`, and a
-    // model/provider that returns displayable reasoning. The tool call makes
+    // Requires a model/provider that returns displayable reasoning. The tool call makes
     // the loop send the first turn's reasoning items back to OpenRouter, so
     // a rejected resend shows up as an error reply here. Observed
     // 2026-09-24: z-ai/glm-5.3-flash returned reasoning text on every reply,
@@ -1614,6 +1506,7 @@ export const SCENARIOS: Scenario[] = [
     // Observed 2026-12-19: deepseek/deepseek-v4.1-flash-1214 passed, while
     // meta/muse-ember-1.1 showed no reasoning.
     name: "reasoning",
+    settings: { reasoning_display: true, history: true },
     manual: true,
     toolName: "read_earlier_messages",
     prompt:
@@ -1628,14 +1521,15 @@ export const SCENARIOS: Scenario[] = [
     // Paired with history-recall, which must run right after it. The
     // passphrase is new on every run, so only the stored history can supply
     // it: a model cannot know it, and an earlier run's value does not match.
-    // Needs `/config → 機能 → 会話履歴 enabled` in the guild under test.
     name: "history-set",
+    settings: { history: true },
     manual: true,
     prompt: `[e2e] 合言葉は「${HISTORY_PASSPHRASE}」です。覚えておいて、「了解」とだけ返事をして。`,
     check: (reply) => hasUsageFooter(reply),
   },
   {
     name: "history-recall",
+    settings: { history: true },
     manual: true,
     prompt: "[e2e] さっき伝えた合言葉を、「合言葉: 」に続けて1行で答えて。",
     check: (reply) => [
@@ -1651,12 +1545,10 @@ export const SCENARIOS: Scenario[] = [
     // Paired with math-recall, which must run right after it. The model picks
     // the integers and writes them only in the formula, which reaches Discord
     // as an image, so math-recall can learn them only from the description
-    // read back into the conversation window. Needs `/config → 機能 → 会話履歴`
-    // enabled in the guild under test.
+    // read back into the conversation window.
     name: "math-set",
     manual: true,
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true }),
+    settings: { history: true },
     prompt:
       "[e2e] 3 桁の整数を 2 つ自分で選び、その積を `a \\times b = c` の形の別行立ての式だけで書いて。式の外に数字を書かないで。",
     check: (reply) => {
@@ -1690,8 +1582,7 @@ export const SCENARIOS: Scenario[] = [
   {
     name: "math-recall",
     manual: true,
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true }),
+    settings: { history: true },
     prompt: "[e2e] さっきの式の左辺の 2 つの整数を答えて。",
     // The answer alone would pass on numbers an earlier run left in the window.
     input: { previousReply: () => mathTex && `$$\n${mathTex}\n$$` },
@@ -1710,6 +1601,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "history-window",
+    settings: { history: true },
     manual: true,
     setup: {
       prompt: `[e2e] 窓の確認用の合言葉は ${WINDOW_TOKEN} です。`,
@@ -1728,6 +1620,7 @@ export const SCENARIOS: Scenario[] = [
     // message. Named-only: it also fails when the model leaves the number
     // out or writes it bare, which is the instruction, not the rewrite.
     name: "message-ref",
+    settings: { history: true },
     manual: true,
     setup: {
       prompt: `[e2e] リンク確認用の合言葉は ${MESSAGE_REF_TOKEN} です。`,
@@ -1776,6 +1669,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "read-earlier",
+    settings: { history: true },
     manual: true,
     toolName: "read_earlier_messages",
     setup: {
@@ -1794,6 +1688,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "view-attachment",
+    settings: { history: true },
     manual: true,
     toolName: "view_attachment",
     setup: {
@@ -1824,6 +1719,7 @@ export const SCENARIOS: Scenario[] = [
     // line names the model that answered. Observed 2026-09-23:
     // openai/gpt-6-luna dropped the image, google/gemini-3.8-flash read it.
     name: "view-image",
+    settings: { history: true },
     manual: true,
     toolName: "view_attachment",
     setup: {
@@ -1861,8 +1757,7 @@ export const SCENARIOS: Scenario[] = [
     prompt:
       "[e2e] 添付した音声の 2 つの質問を、出てくる金額と日付を省かずに書き出して。続けて、1 つ目の質問の答えを「合計: N円」の形の1行で書いて。",
     files: [RECORDING],
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { audio: true }),
+    settings: { transcription: true, free_only: false },
     check: checkRecording,
   },
   {
@@ -1884,8 +1779,7 @@ export const SCENARIOS: Scenario[] = [
     },
     prompt:
       "[e2e] 必ず view_attachment で直前の音声メッセージを開いて、その中の質問を、出てくる時刻と場所と持ち物を省かずに書き出して。",
-    before: (channelId, request, env) =>
-      inputPreconditions(channelId, request, env, { history: true, audio: true }),
+    settings: { history: true, transcription: true, free_only: false },
     check: checkVoiceMessage,
   },
   {

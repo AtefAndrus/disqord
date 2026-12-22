@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { botContextMarker } from "../../../scripts/e2e/input";
 import {
   type DiscordMessage,
-  inputPreconditions,
   requireGuildSettings,
   SCENARIOS,
   type Scenario,
@@ -195,56 +194,6 @@ test("a run is refused without a database, which is not created, or without the 
       db.close();
     }
   } finally {
-    rmSync(dir, { recursive: true });
-  }
-});
-
-test("input preconditions identify disabled history, tweet expansion, and reply footer without changing settings", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "disqord-e2e-input-"));
-  const databasePath = join(dir, "bot.db");
-  const db = new Database(databasePath);
-  try {
-    db.run("PRAGMA synchronous = OFF");
-    applyMigrations(db);
-    db.run(
-      "INSERT INTO guild_settings (guild_id, default_model, history_enabled, twitter_expand_enabled, show_llm_details) VALUES ('guild', 'm', 0, 0, 0)",
-    );
-    const request = mock(async (): Promise<Response> => Response.json({ guild_id: "guild" }));
-    const env = { databasePath, testerBotId: "tester" };
-    const blockers = await inputPreconditions("channel", request, env, {
-      history: true,
-      tweet: true,
-    });
-    expect(blockers).toHaveLength(3);
-    expect(blockers.join("\n")).toContain("会話履歴 is off");
-    expect(blockers.join("\n")).toContain("ツイート展開 is off");
-    expect(blockers.join("\n")).toContain("LLM 詳細表示 is off");
-    db.run(
-      "UPDATE guild_settings SET history_enabled=1, twitter_expand_enabled=1, show_llm_details=1",
-    );
-    expect(
-      await inputPreconditions("channel", request, env, { history: true, tweet: true }),
-    ).toEqual([]);
-    // A bot of an older version has no column for a newer setting.
-    db.run("ALTER TABLE guild_settings DROP COLUMN image_generation_enabled");
-    expect(await inputPreconditions("channel", request, env, { tweet: true })).toEqual([]);
-    // Missing guild settings have the production defaults: history off, tweet expansion and details on.
-    db.run("DELETE FROM guild_settings");
-    expect(
-      await inputPreconditions("channel", request, env, { history: true, tweet: true }),
-    ).toHaveLength(1);
-    expect(await inputPreconditions("channel", request, env, { tweet: true })).toEqual([]);
-    expect((await inputPreconditions("channel", request, env, { audio: true })).join()).toContain(
-      "音声の文字起こし is off",
-    );
-    expect(
-      await inputPreconditions("channel", async () => new Response(null, { status: 403 }), env, {}),
-    ).toEqual(["cannot read the channel for input preconditions: HTTP 403"]);
-    expect(await inputPreconditions("channel", async () => Response.json({}), env, {})).toEqual([
-      "E2E_CHANNEL_ID is not a guild channel",
-    ]);
-  } finally {
-    db.close();
     rmSync(dir, { recursive: true });
   }
 });
