@@ -369,14 +369,17 @@ describe("config panel interactions", () => {
     });
 
     test("reports the save as done when the notice is already dismissed", async () => {
-      const { draftId } = await failFromPanel();
+      const { panel, draftId } = await failFromPanel();
       const press = interaction(draftId);
       await handler(press as unknown as Interaction);
       const submit = interaction("cfg:modal:llmParams:guild:0", "modal", ['{"temperature":0.5}']);
       submit.message = messageWithButtons(draftId);
       submit.deleteReply.mockRejectedValue(new Error("Unknown Message"));
       await handler(submit as unknown as Interaction);
+      expect(submit.deleteReply).toHaveBeenCalledTimes(1);
       expect(submit.followUp).not.toHaveBeenCalled();
+      expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
+      expect(await service.getScopedSettings("guild", guild)).toMatchObject({ version: 1 });
     });
 
     test.each([
@@ -384,6 +387,13 @@ describe("config panel interactions", () => {
         "shows another page by now",
         (panel: ReturnType<typeof interaction>) =>
           panel.fetchReply.mockResolvedValue(messageWithButtons("cfg:page")),
+      ],
+      [
+        "shows the same setting of a channel by now",
+        (panel: ReturnType<typeof interaction>) =>
+          panel.fetchReply.mockResolvedValue(
+            messageWithButtons(scopedEditId("llmParams", { scope: "channel", channelId: "101" })),
+          ),
       ],
       [
         "can no longer be edited",

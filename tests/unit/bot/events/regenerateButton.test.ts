@@ -404,8 +404,40 @@ describe("regenerate button", () => {
       await remove(trigger);
       await onMessage(trigger);
       expect(send).not.toHaveBeenCalled();
+      expect(trigger.reply).not.toHaveBeenCalled();
       expect(chatService.generateChatResponse).not.toHaveBeenCalled();
       expect(records.findByTrigger(trigger.id)).toBeNull();
+    });
+
+    test("a message that would only be refused gets no notice", async () => {
+      const kept = ask("<@30>");
+      await onMessage(kept);
+      expect(kept.reply).toHaveBeenCalledTimes(1);
+      const trigger = ask("<@30>");
+      await remove(trigger);
+      await onMessage(trigger);
+      expect(trigger.reply).not.toHaveBeenCalled();
+    });
+
+    test("while a regeneration clears the old answer, the reply ends as stopped", async () => {
+      const error = spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        const trigger = await reply();
+        (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+        const { interaction, notices } = press(trigger.id);
+        const page = messages.get(records.listPages(trigger.id)[0]?.pageMsgId ?? "") as Page;
+        (page.edit as unknown as ReturnType<typeof mock>).mockImplementationOnce(async () => {
+          await remove(trigger);
+          throw unknown(RESTJSONErrorCodes.UnknownMessage);
+        });
+        await onPress(interaction);
+        expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+        expect(records.findByTrigger(trigger.id)?.status).toBe("stopped");
+        expect(shown()).toEqual([]);
+        expect(notices).toEqual([]);
+      } finally {
+        error.mockRestore();
+      }
     });
 
     test("before the reply gate, the paid judgment is not asked", async () => {
@@ -429,6 +461,7 @@ describe("regenerate button", () => {
       await onMessage(trigger);
       expect(cancelRequest).toHaveBeenCalledWith(trigger.id);
       expect(send).not.toHaveBeenCalled();
+      expect(trigger.reply).not.toHaveBeenCalled();
       expect(records.findByTrigger(trigger.id)).toBeNull();
     });
 

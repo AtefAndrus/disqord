@@ -859,7 +859,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     note: "数式は本文の位置、生成した画像は本文の下",
     messages: await buildFinalMessages(
       "円の面積です。\n$$S = \\pi r^2$$\n図も描きました。",
-      { ...mathMetadata, imageCount: 1 },
+      { ...mathMetadata, imageCount: 1, imageModel: "demo/image-model" },
       { artifacts: demoImages(1) },
     ),
   });

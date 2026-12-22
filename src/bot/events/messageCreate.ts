@@ -373,12 +373,13 @@ export function createMessageCreateHandler(
     earlier?: readonly MessageFragment[],
   ): Promise<void> {
     const recovered = claimRecovered !== undefined;
+    const isDeleted = (): boolean => options.replyDeletion?.isDeleted(message.id) ?? false;
     // Another process can refuse the same message in its normal path, where no record is there to
     // stop the second refusal, and a refusal that arrives late helps nobody.
     const refuse = async (container: ContainerBuilder): Promise<void> => {
       if (regeneration) await regeneration.notify(container);
       else if (recovered) logger.info("Missed message not answered", { messageId: message.id });
-      else await message.reply(toComponentsV2ReplyPayload(container));
+      else if (!isDeleted()) await message.reply(toComponentsV2ReplyPayload(container));
     };
     const refuseRegeneration = async (reason: string): Promise<void> => {
       await regeneration?.notify(buildErrorContainer(reason, REGENERATE_REFUSED_TITLE));
@@ -706,7 +707,6 @@ export function createMessageCreateHandler(
       return;
     }
 
-    const isDeleted = (): boolean => options.replyDeletion?.isDeleted(message.id) ?? false;
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
@@ -787,6 +787,7 @@ export function createMessageCreateHandler(
     }
     // Nothing is posted about a recording the shutdown cut off, as for the replies below.
     if (transcription && chatService.isClosing) return;
+    if (isDeleted()) return endDeleted();
     const withTranscript = (id: string, text: string): string =>
       [text, transcripts.get(id)].filter(Boolean).join("\n");
     const lastText = withTranscript(message.id, inputText);
@@ -1308,7 +1309,7 @@ export function createMessageCreateHandler(
       if (replyRecordCreated) {
         await options.replyRecordService?.finalize(
           message.id,
-          "failed",
+          isDeleted() ? "stopped" : "failed",
           renderedPageCount,
           selectedModel,
         );

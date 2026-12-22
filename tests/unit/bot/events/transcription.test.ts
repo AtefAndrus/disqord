@@ -46,6 +46,8 @@ interface Options {
   pending?: boolean;
   /** Shutdown starts while the first recording is being transcribed. */
   closesDuringTranscription?: boolean;
+  /** The message is deleted during that time. */
+  deletedDuringTranscription?: boolean;
   /** Uses the real client, so that `fetch` receives what it sends. */
   realClient?: boolean;
   channelType?: ChannelType;
@@ -58,10 +60,12 @@ interface Options {
 
 async function run(options: Options = {}) {
   const order: string[] = [];
+  let deleted = false;
   const closing = options.closing ?? new AbortController();
   const transcribe = mock<ITranscriptionClient["transcribe"]>(async (...args) => {
     order.push("transcribe");
     if (options.closesDuringTranscription) closing.abort();
+    if (options.deletedDuringTranscription) deleted = true;
     return options.transcribe?.(...args) ?? { text: "明日の予定は", seconds: 12, cost: 0.001 };
   });
   const generate = mock<IChatService["generateChatResponse"]>(
@@ -172,6 +176,7 @@ async function run(options: Options = {}) {
       replyRecordService: records,
       mediaModels: createMockMediaModels(),
       replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+      replyDeletion: { isDeleted: () => deleted } as never,
     },
   )(message as never, options.recovered ? () => true : undefined);
   return {
@@ -311,6 +316,26 @@ test.each([undefined, "reply"] as const)(
     expect(result.judge).not.toHaveBeenCalled();
     expect(result.input).toBeUndefined();
     expect(result.replied).toBe("[]");
+  },
+);
+
+test.each([
+  ["transcribed", undefined],
+  [
+    "that cannot be transcribed",
+    async () => {
+      throw new Error("no speech");
+    },
+  ],
+] as const)(
+  "a message deleted during a recording %s asks nothing and posts nothing",
+  async (_name, transcribe) => {
+    const result = await run({ gate: "reply", deletedDuringTranscription: true, transcribe });
+    expect(result.transcribe).toHaveBeenCalledTimes(1);
+    expect(result.judge).not.toHaveBeenCalled();
+    expect(result.input).toBeUndefined();
+    expect(result.replied).toBe("[]");
+    expect(result.deletePendingWithoutPages).toHaveBeenCalledTimes(1);
   },
 );
 
