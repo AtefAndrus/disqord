@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from "bun:test";
 import {
   createStopper,
   DeadlineError,
+  stopThenRestore,
   waitForLogOrReply,
   waitForReply,
   waitForStreaming,
@@ -178,6 +179,26 @@ describe("createStopper", () => {
     await stopping;
 
     expect(child.kill).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("stopThenRestore", () => {
+  test("bot の終了を待ってから戻し、停止が失敗しても戻す", async () => {
+    const calls: string[] = [];
+    const restore = (): void => {
+      calls.push("restore");
+    };
+    await stopThenRestore(async () => {
+      await Bun.sleep(0);
+      calls.push("stopped");
+    }, restore);
+    expect(calls).toEqual(["stopped", "restore"]);
+    await expect(
+      stopThenRestore(() => Promise.reject(new Error("kill failed")), restore),
+    ).rejects.toThrow("kill failed");
+    expect(calls).toEqual(["stopped", "restore", "restore"]);
+    await stopThenRestore(undefined, restore);
+    expect(calls).toHaveLength(4);
   });
 });
 

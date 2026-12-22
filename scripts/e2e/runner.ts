@@ -127,3 +127,15 @@ export function createStopper(
     return stopping;
   };
 }
+
+/** The bot reads its settings on every request, so they are put back only once it has stopped. */
+export async function stopThenRestore(
+  stop: (() => Promise<void>) | undefined,
+  restore: () => void,
+): Promise<void> {
+  try {
+    await stop?.();
+  } finally {
+    restore();
+  }
+}

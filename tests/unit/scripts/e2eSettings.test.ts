@@ -176,6 +176,7 @@ describe("applySettings", () => {
     addJob("guild", "paused");
     const restore = applySettings(databasePath, "guild", { cron: true });
     expect(row()?.cron_enabled).toBe(1);
+    expect(log).toHaveBeenLastCalledWith("  settings: 定期実行 on for this run");
     restore();
     addJob("guild", "active");
     log.mockClear();
@@ -184,6 +185,9 @@ describe("applySettings", () => {
     );
     expect(row()).toMatchObject({ cron_enabled: 0, history_enabled: 0 });
     expect(log).not.toHaveBeenCalled();
+    // The jobs already run in this guild, so the run changes nothing for them.
+    db.run("UPDATE guild_settings SET cron_enabled=1 WHERE guild_id='guild'");
+    expect(() => applySettings(databasePath, "guild", { cron: true })).not.toThrow();
   });
 
   test("names the values to set by hand when they cannot be put back", () => {

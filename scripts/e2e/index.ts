@@ -45,6 +45,7 @@ import { printRecoveryLog, recordEarlierMentions } from "./missedMention";
 import {
   createStopper,
   DeadlineError,
+  stopThenRestore,
   waitForLogOrReply,
   waitForReply,
   waitForStreaming,
@@ -157,8 +158,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
         interrupt.cleanup?.().catch(() => undefined),
         Bun.sleep(INTERRUPT_CLEANUP_TIMEOUT_MS),
       ]);
-      await interrupt.stopBot?.();
-      lateCleanup();
+      await stopThenRestore(interrupt.stopBot, lateCleanup);
       process.exit(130);
     })();
   });
@@ -596,8 +596,7 @@ async function main(): Promise<number> {
     }
   } finally {
     // Not `bot?.stop()`: a bot that failed while starting is known only here.
-    await interrupt.stopBot?.();
-    lateCleanup();
+    await stopThenRestore(interrupt.stopBot, lateCleanup);
   }
   for (const line of formatCostSummary(costs, await usageDelta(usageBefore, costs))) {
     console.log(line);
@@ -631,9 +630,6 @@ async function usageDelta(
 }
 
 process.exit(
-  await main().finally(async () => {
-    // lateCleanup runs inside main only once the bot has started; a failure before that ends here.
-    await interrupt.stopBot?.();
-    restoreSettings();
-  }),
+  // lateCleanup runs inside main only once the bot has started; a failure before that ends here.
+  await main().finally(() => stopThenRestore(interrupt.stopBot, () => restoreSettings())),
 );
