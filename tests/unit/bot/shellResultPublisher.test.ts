@@ -269,6 +269,13 @@ describe("one shell run as a message", () => {
     }
   });
 
+  test("a call that lists tens of thousands of commands is shown without holding up the bot", () => {
+    const commands = Array.from({ length: 100_000 }, () => "a");
+    const text = shownText(run(commands, []));
+    expect(text.length).toBeLessThanOrEqual(3_800);
+    expect(text).toMatch(/-# ほか \d+ コマンド/);
+  }, 2_000);
+
   test("offers no file for output that is shown whole", () => {
     expect(buildShellRunContainer(run(["cmd"], [output({ stdout: "5050" })]), 1).shortened).toBe(
       false,

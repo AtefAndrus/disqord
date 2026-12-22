@@ -163,6 +163,9 @@ export function buildShellRunContainer(
       break;
     }
     if (maxChars !== SHOWN_CHARS.at(-1)) continue;
+    // A command takes at least the 10 characters of its fence, so no more of them can fit. Taking
+    // away the rest one by one would hold up the bot when a call lists tens of thousands.
+    blocks.splice(MAX_TOTAL_CHARS_PER_MESSAGE / 10);
     while (blocks.length > 0 && !isWithinMessage(compose(blocks, true))) blocks.pop();
     text = compose(blocks, true);
   }
