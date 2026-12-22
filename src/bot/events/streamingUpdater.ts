@@ -613,6 +613,7 @@ export async function updateStoppedMessages<Page>(
   return chunks.length;
 }
 
+/** Returns how many pages the reply is left with; a page that could not be sent is not one. */
 export async function cleanupBotMessagesOnFatalError<Page>(
   destination: IReplyDestination<Page>,
   fullText: string,
@@ -633,7 +634,7 @@ export async function cleanupBotMessagesOnFatalError<Page>(
       metadata: { showDetails: false },
     });
     try {
-      if (!(await writePage(destination, i, container))) return i;
+      if (!(await writePage(destination, i, container))) break;
     } catch (error) {
       logger.warn("Failed to clean up a bot message", { error });
     }
@@ -647,5 +648,5 @@ export async function cleanupBotMessagesOnFatalError<Page>(
     }
   }
 
-  return chunks.length;
+  return destination.messages.length;
 }

@@ -182,6 +182,24 @@ describe("rewriteOutsideMath", () => {
     expect(rewriteOutsideMath(link, rewrite)).toBe("[$x$ <:ok:1>](https://example.com/:ok:)");
   });
 
+  test.each([
+    ["a message number in a spoiler", "||$$a_{[m1]}$$||"],
+    ["a shortcode in a spoiler", "||\\[a :ok: b\\]||"],
+    ["a message number in a link's label", "[$$a_{[m1]}$$](https://example.com/)"],
+    ["a shortcode in a link's label", "[$$a :ok: b$$](https://example.com/)"],
+  ])("leaves display math that stays text as written: %s", (_name, enclosed) => {
+    expect(rewriteOutsideMath(enclosed, rewrite)).toBe(enclosed);
+    expect(rewriteOutsideMath(`:ok: ${enclosed} :ok:`, rewrite)).toBe(
+      `<:ok:1> ${enclosed} <:ok:1>`,
+    );
+  });
+
+  test("the prose beside math in a spoiler is still rewritten", () => {
+    expect(rewriteOutsideMath("||[m1] :ok: $$[m1]$$||", rewrite)).toBe(
+      `||${rewrite("[m1] :ok:")} $$[m1]$$||`,
+    );
+  });
+
   test("text without math goes through unchanged", () => {
     expect(rewriteOutsideMath("$5 と `$x$` :ok:", rewrite)).toBe("$5 と `$x$` <:ok:1>");
   });

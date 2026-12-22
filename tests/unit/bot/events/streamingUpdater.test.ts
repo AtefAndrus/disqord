@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, type Mock, mock, setSystemTime, spyOn, test } from "bun:test";
 import {
   type APIContainerComponent,
   ComponentType,
@@ -861,6 +861,7 @@ describe("updateFinalMessages — artifacts", () => {
   function replyWith(edit: (payload: MessageEditOptions) => Promise<Message>): {
     destination: ChannelReplyDestination;
     edits: MessageEditOptions[];
+    send: Mock<() => Promise<Message>>;
   } {
     const edits: MessageEditOptions[] = [];
     const page = {
@@ -870,8 +871,9 @@ describe("updateFinalMessages — artifacts", () => {
         return edit(payload);
       }),
     } as unknown as Message;
-    const original = { id: "1", channel: { send: mock(async () => page) } } as unknown as Message;
-    return { destination: new ChannelReplyDestination(original, page), edits };
+    const send = mock(async () => page);
+    const original = { id: "1", channel: { send } } as unknown as Message;
+    return { destination: new ChannelReplyDestination(original, page), edits, send };
   }
 
   test("a page Discord refuses is written again without the image and with a warning", async () => {
@@ -1011,5 +1013,30 @@ describe("updateFinalMessages — artifacts", () => {
     expect(componentsOf(edits[0] ?? {})[1]).toMatchObject({
       content: "上\n```tex\na+b\n```\n下 `c`\n$$未完",
     });
+  });
+
+  // The TeX fits one page as written, and only its code blocks overflow it.
+  const overflowing = `${"w".repeat(3550)}${"\n$$x$$".repeat(20)}`;
+
+  test.each([
+    ["one page overflows", overflowing],
+    ["several pages overflow", "w".repeat(12_000)],
+  ])(
+    "the cleanup counts only the pages that exist when every send is refused: %s",
+    async (_name, text) => {
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      const { destination, edits, send } = replyWith(async () => ({}) as Message);
+      send.mockRejectedValue(apiError(403));
+      expect(await cleanupBotMessagesOnFatalError(destination, text, "model", 0)).toBe(1);
+      expect(send).toHaveBeenCalled();
+      expect(edits).toHaveLength(1);
+      expect(destination.messages).toHaveLength(1);
+      warn.mockRestore();
+    },
+  );
+
+  test("the cleanup counts a page it sent", async () => {
+    const { destination } = replyWith(async () => ({}) as Message);
+    expect(await cleanupBotMessagesOnFatalError(destination, overflowing, "model", 0)).toBe(2);
   });
 });

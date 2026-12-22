@@ -3369,6 +3369,32 @@ describe("createMessageCreateHandler", () => {
       expect(mockReply).toHaveBeenCalled();
     });
 
+    test("コードブロックにした数式が 2 ページ目へあふれ、その送信がすべて拒否されたら、実在する 1 ページだけを記録する", async () => {
+      (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+        createMockChatResponseFn(`${"w".repeat(3550)}${"\n$$x$$".repeat(20)}`),
+      );
+      let sendCount = 0;
+      (mockSend as ReturnType<typeof mock>).mockImplementation(() =>
+        ++sendCount === 1
+          ? Promise.resolve(mockBotMessage)
+          : Promise.reject(new Error("simulated send failure")),
+      );
+      const replyRecordService = gateRecords();
+
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+        { replyRecordService },
+      )(mockMessage as never);
+
+      // The final render and the cleanup each tried the second page.
+      expect(sendCount).toBe(3);
+      expect(replyRecordService.finalize).toHaveBeenCalledTimes(1);
+      expect(replyRecordService.finalize).toHaveBeenCalledWith("msg-123", "failed", 1);
+    });
+
     test("フォールバック cleanup 経路で delete が失敗した場合、中立プレースホルダーへのeditにフォールバックする", async () => {
       // mockBotMessage("bot-msg-123")のdeleteを強制失敗させる
       deleteShouldFail = (id) => id === "bot-msg-123";

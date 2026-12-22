@@ -188,9 +188,9 @@ export async function renderMathPng(
 }
 
 /**
- * Gives an image to every formula of the answer that can be drawn in time. No page gets
- * more than `maxPerPage`, so that a page of many formulas does not use up the time of the
- * pages after it.
+ * Gives an image to every formula of the answer that can be drawn in time. Only the first
+ * `maxPerPage` formulas of a page are tried, whether or not they can be drawn, so that a
+ * page of many formulas does not use up the time of the pages after it.
  */
 export async function drawMathImages(
   pages: readonly (readonly MathPagePart[])[],
@@ -203,15 +203,21 @@ export async function drawMathImages(
   let count = 0;
   for (const page of pages) {
     const parts: MathPagePart[] = [];
-    let room = maxPerPage;
+    let tried = 0;
     for (const part of page) {
-      const png =
-        part.kind === "math" && room > 0 ? await renderMathPng(part.tex, deadline, now) : undefined;
-      if (part.kind !== "math" || !png) {
+      if (part.kind !== "math" || tried >= maxPerPage) {
         parts.push(part);
         continue;
       }
-      room--;
+      tried++;
+      // Drawing blocks the thread, and awaiting it alone would run only microtasks between
+      // formulas: Discord's heartbeat and other replies would wait for the whole answer.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const png = await renderMathPng(part.tex, deadline, now);
+      if (!png) {
+        parts.push(part);
+        continue;
+      }
       const filename = `${MATH_IMAGE_PREFIX}${requestId}_${++count}.png`;
       parts.push({
         ...part,

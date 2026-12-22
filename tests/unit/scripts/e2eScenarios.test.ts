@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PermissionFlagsBits } from "discord.js";
 import { cronPreconditions, isProposalCard, type ScenarioEnv } from "../../../scripts/e2e/cron";
+import { checkInput, type InputObservation } from "../../../scripts/e2e/input";
 import {
   costOf,
   type DiscordMessage,
@@ -32,6 +33,7 @@ import {
 } from "../../../src/utils/chatContainerBuilder";
 
 const USAGE = "Tokens: 1+2=3 | Cost: $0.000001 | Model: vendor/model-x | Time: 0.0s | Provider: P";
+const IMAGE_ONLY_USAGE = "Cost: $0.020000 | Model: vendor/model-x | Time: 9.4s | Images: 1";
 const STOPPED = "🛑 Stopped | 4.9s | 360字";
 const RESTART_STOPPED = "🛑 Stopped by restart | 4.9s | 360字";
 
@@ -422,6 +424,9 @@ describe("e2e scenarios: 完了判定", () => {
   test("最終ページの footer が usage か停止表示なら完了と見なす", () => {
     expect(isFinished(toReply([page("1", ["本文"], USAGE)]))).toBe(true);
     expect(isFinished(toReply([page("1", ["本文"], STOPPED)]))).toBe(true);
+    // 会話の使用量が無く、画像の費用だけがある返答
+    expect(isFinished(toReply([page("1", [], IMAGE_ONLY_USAGE)]))).toBe(true);
+    expect(isFinished(toReply([page("1", [], `ページ 2/2 | ${IMAGE_ONLY_USAGE}`)]))).toBe(true);
     // ページ番号だけの footer（非最終ページ）は完了の根拠にならない
     expect(isFinished(toReply([page("1", ["本文"], "ページ 1/2")]))).toBe(false);
   });
@@ -628,6 +633,23 @@ describe("costOf", () => {
   });
 });
 
+test("image-generate は Tokens の無い footer を認め、使用量の無い footer は認めない", () => {
+  const generated = (footer: string): DiscordMessage[] => {
+    const message = page("1", ["**Model:** m"], footer);
+    const container = message.components?.[0] as { components: unknown[] };
+    container.components.splice(1, 0, {
+      type: 12,
+      items: [
+        { media: { url: "https://cdn.discordapp.com/attachments/1/2/img_1_1.png", width: 100 } },
+      ],
+    });
+    return [message];
+  };
+  expect(check("image-generate", generated(IMAGE_ONLY_USAGE))).toEqual([]);
+  expect(check("image-generate", generated(`${USAGE} | Images: 1`))).toEqual([]);
+  expect(check("image-generate", generated("Images: 1"))).not.toEqual([]);
+});
+
 describe("math-set と math-recall", () => {
   const mathReply = (
     description: string,
@@ -665,6 +687,36 @@ describe("math-set と math-recall", () => {
     expect(check("math-recall", answer("`456` と `123` です"))).toEqual([]);
     expect(check("math-recall", [mathReply("123, 456")])).toEqual([]);
     expect(check("math-recall", answer("123 と 4567 です"))).not.toEqual([]);
+  });
+
+  test("math-recall は、直前の返答の TeX が送信内容に入ったことを確かめる", () => {
+    const scenario = SCENARIOS.find((item) => item.name === "math-recall");
+    const expectation = scenario?.input;
+    if (!expectation) throw new Error("math-recall input assertion missing");
+    const marker = "[e2e-input:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee]";
+    const problems = (...history: InputObservation): string[] =>
+      checkInput(expectation, {
+        marker,
+        observations: [[...history, { role: "user", text: `[current] tester: 答えて\n${marker}` }]],
+      });
+    const reply = (text: string): InputObservation[number] => ({
+      role: "assistant",
+      text: `[m2] assistant: ${text}`,
+    });
+    const recalled = reply(`$$\n${product}\n$$`);
+
+    expect(check("math-set", [mathReply(product)])).toEqual([]);
+    expect(problems({ role: "user", text: "[m1] tester: 書いて" }, recalled)).toEqual([]);
+    expect(problems(reply("（空）"))).toHaveLength(1);
+    expect(problems({ ...recalled, role: "user" })).toHaveLength(1);
+    // 前回の実行が残した同じ式では通らない
+    expect(problems(recalled, reply("123 と 456"))).toHaveLength(1);
+    expect(checkInput(expectation, { marker })).toEqual([
+      "cannot verify LLM input under --no-spawn: child preload is unavailable",
+    ]);
+
+    expect(check("math-set", [mathReply("a \\times b = c")])).not.toEqual([]);
+    expect(problems(recalled)).toHaveLength(1);
   });
 
   test.each([

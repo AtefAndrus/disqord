@@ -267,6 +267,8 @@ export function snapshotKey(reply: Reply): string {
 }
 
 const USAGE_FOOTER = /Tokens: \d+\+\d+=\d+/;
+/** The bot leaves `Tokens:` out when only generated images reported a usage. */
+const DETAILS_FOOTER = /(?:^|\| )(?:Tokens: \d+\+\d+=\d+|Cost: \$\d+\.\d+)(?= \||$)/u;
 const STOPPED_FOOTER = /^🛑 Stopped \| \d+(\.\d+)?s/u;
 const RESTART_STOPPED_FOOTER = /^🛑 Stopped by restart \| \d+(\.\d+)?s/u;
 
@@ -291,7 +293,7 @@ export function isFinished(reply: Reply): boolean {
   const footer = lastPageFooter(reply);
   return (
     footer !== undefined &&
-    (USAGE_FOOTER.test(footer) ||
+    (DETAILS_FOOTER.test(footer) ||
       STOPPED_FOOTER.test(footer) ||
       RESTART_STOPPED_FOOTER.test(footer))
   );
@@ -380,8 +382,9 @@ function randomSixDigits(): string {
 /** Exported so that the unit tests can build a reply that reads the image correctly. */
 export const IMAGE_TOKEN = randomSixDigits();
 const VIEW_IMAGE_TOKEN = randomSixDigits();
-/** What math-set read from its image, for math-recall to ask back. */
+/** What math-set read from its image, for math-recall to ask back and to find in the LLM input. */
 let mathFactors: string[] = [];
+let mathTex: string | undefined;
 const DISCORD_INFO_TOKEN = `PIN-${crypto.randomUUID()}`;
 const DISCORD_INFO_SECRET = crypto.randomUUID();
 let discordInfoFixtureId: string | undefined;
@@ -1163,7 +1166,9 @@ export const SCENARIOS: Scenario[] = [
         ...(reply.footers.at(-1)?.includes("Images: 1")
           ? []
           : ["the footer does not say Images: 1"]),
-        ...hasUsageFooter(reply),
+        ...(DETAILS_FOOTER.test(lastPageFooter(reply) ?? "")
+          ? []
+          : ["the last page has no usage footer with Tokens or Cost"]),
       ];
     },
   },
@@ -1314,6 +1319,7 @@ export const SCENARIOS: Scenario[] = [
       "[e2e] 3 桁の整数を 2 つ自分で選び、その積を `a \\times b = c` の形の別行立ての式だけで書いて。式の外に数字を書かないで。",
     check: (reply) => {
       mathFactors = [];
+      mathTex = undefined;
       const image = galleryItems(reply).find(({ media }) =>
         /\/math_[^/?]+(?:\?|$)/u.test(media?.url ?? ""),
       );
@@ -1332,6 +1338,7 @@ export const SCENARIOS: Scenario[] = [
         return [`the text holds ${leaked.join(", ")}, so math-recall would prove nothing`];
       }
       mathFactors = factors;
+      mathTex = image.description;
       return [
         ...(image.media?.width ? [] : ["Discord could not read the math image"]),
         ...hasUsageFooter(reply),
@@ -1344,6 +1351,8 @@ export const SCENARIOS: Scenario[] = [
     before: (channelId, request, env) =>
       inputPreconditions(channelId, request, env, { history: true }),
     prompt: "[e2e] さっきの式の左辺の 2 つの整数を答えて。",
+    // The answer alone would pass on numbers an earlier run left in the window.
+    input: { previousReply: () => mathTex && `$$\n${mathTex}\n$$` },
     check: (reply) => {
       if (mathFactors.length === 0) return ["no integers to check (math-set must pass first)"];
       // The model may answer with another display formula, whose text is in the description.

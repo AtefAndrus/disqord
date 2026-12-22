@@ -201,25 +201,40 @@ describe("drawMathImages", () => {
     });
   });
 
-  test("a page over its limit leaves the time for the pages after it", async () => {
+  test("tries only the first formulas of a page, counting those it cannot draw", async () => {
     const pages = await drawMathImages(
       [[math("a"), math("\\foo"), math("b"), math("c")], [math("d")]],
       "req",
       2,
     );
     expect(namesOf(pages)).toEqual([
-      ["math_req_1.png", undefined, "math_req_2.png", undefined],
-      ["math_req_3.png"],
+      ["math_req_1.png", undefined, undefined, undefined],
+      ["math_req_2.png"],
     ]);
   });
 
+  test("lets timers run between the formulas", async () => {
+    const events: string[] = [];
+    let isStart = true;
+    // The clock is read once at the start and then before each formula.
+    const now = (): number => {
+      if (!isStart) {
+        events.push("formula");
+        setTimeout(() => events.push("timer"), 0);
+      }
+      isStart = false;
+      return 0;
+    };
+    await drawMathImages([[math("a"), math("\\foo")], [math("b")]], "req", 10, now);
+    expect(events).toEqual(["formula", "timer", "formula", "timer", "formula"]);
+  });
+
   test("all formulas share one deadline", async () => {
-    let time = 0;
-    const pages = await drawMathImages([[math("a")], [math("b")], [math("c")]], "req", 10, () => {
-      time += MATH_RENDER_BUDGET_MS / 2;
-      return time;
-    });
-    expect(namesOf(pages)[0]).toEqual(["math_req_1.png"]);
-    expect(namesOf(pages)[2]).toEqual([undefined]);
+    // Read at the start, then before each formula.
+    const times = [5_000, 5_000, 7_999, 8_000];
+    const now = (): number => times.shift() ?? Number.NaN;
+    const pages = await drawMathImages([[math("a")], [math("b")], [math("c")]], "req", 10, now);
+    expect(namesOf(pages)).toEqual([["math_req_1.png"], ["math_req_2.png"], [undefined]]);
+    expect(times).toEqual([]);
   });
 });

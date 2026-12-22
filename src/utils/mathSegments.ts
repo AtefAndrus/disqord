@@ -103,8 +103,14 @@ function readEnclosureAt(
   return link && { end: link.labelEnd, resume: cursor + link.text.length };
 }
 
-function findMath(text: string): (MathSpan & { start: number })[] {
-  const spans: (MathSpan & { start: number })[] = [];
+interface FoundMath extends MathSpan {
+  start: number;
+  /** Inside a spoiler or a link's label. */
+  enclosed: boolean;
+}
+
+function findMath(text: string): FoundMath[] {
+  const spans: FoundMath[] = [];
   let insideUnclosedFence = false;
 
   transformOutsideCodeFences(text, (outside, offset) => {
@@ -118,9 +124,8 @@ function findMath(text: string): (MathSpan & { start: number })[] {
       }
       const math = readMathAt(outside, cursor, enclosure?.end ?? outside.length, unclosed);
       if (math) {
-        // An image or a code block would show a spoiler's content and break a link's label.
-        if (math.tex && !(math.kind === "display" && enclosure))
-          spans.push({ ...math, start: offset + cursor });
+        if (math.tex)
+          spans.push({ ...math, start: offset + cursor, enclosed: enclosure !== undefined });
         cursor += math.length;
         continue;
       }
@@ -158,7 +163,9 @@ export function splitMathSegments(source: string): MathSegment[] {
   const text = source.replaceAll("\r\n", "\n");
   const segments: MathSegment[] = [];
   let flushed = 0;
-  for (const { start, kind, tex, length } of findMath(text)) {
+  for (const { start, kind, tex, length, enclosed } of findMath(text)) {
+    // An image or a code block would show a spoiler's content and break a link's label.
+    if (kind === "display" && enclosed) continue;
     if (start > flushed) segments.push({ kind: "text", text: text.slice(flushed, start) });
     segments.push({ kind, tex });
     flushed = start + length;

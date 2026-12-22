@@ -12,6 +12,11 @@ export interface InputExpectation {
   /** Hidden fixture tokens, never copied into the trigger. */
   quote?: { tokens: string[]; excludedTokens: string[] };
   tweet?: { id: string; text: string };
+  /**
+   * Text the bot's last reply before the trigger must hold as the model reads it. A
+   * function, because the scenario that ran before decides it; undefined fails.
+   */
+  previousReply?: () => string | undefined;
 }
 
 export interface InputEvidence {
@@ -154,6 +159,13 @@ export function checkInput(expectation: InputExpectation, evidence: InputEvidenc
       if (input.some((message) => message.text.includes(token)))
         problems.push("an unrelated Bot message leaked into the normal history window");
     }
+  }
+  if (expectation.previousReply) {
+    const expected = expectation.previousReply();
+    // Only the last one: an older run's reply in the window can hold the same text.
+    const previous = input.findLast((message) => message.role === "assistant");
+    if (!expected || !previous?.text.includes(expected))
+      problems.push("the bot's previous reply in the LLM input lacks what its page showed");
   }
   if (expectation.tweet) {
     const { id, text } = expectation.tweet;
