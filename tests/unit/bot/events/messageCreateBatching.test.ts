@@ -395,7 +395,8 @@ describe("consecutive messages of one person", () => {
     const sleep = spyOn(Bun, "sleep").mockImplementation(() => embed.promise);
     const bot = setup({ settings: { historyEnabled: false } });
     await bot.post("10", "これ見て");
-    await bot.post("11", "https://tenor.com/view/x", { mentioned: true });
+    const mention = await bot.post("11", "https://tenor.com/view/x", { mentioned: true });
+    await bot.receive(mention);
     expect(sleep).toHaveBeenCalledTimes(1);
     await bot.wait();
     expect(bot.generate).not.toHaveBeenCalled();

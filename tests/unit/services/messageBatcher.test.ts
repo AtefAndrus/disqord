@@ -118,9 +118,9 @@ describe("MessageBatcher", () => {
   test("a taken batch never settles", async () => {
     add(fragment("1"));
     add(fragment("2"));
-    const taken = batcher.take("channel", "user");
-    expect(taken.map(({ message }) => message.id)).toEqual(["1", "2"]);
-    expect(batcher.take("channel", "user")).toEqual([]);
+    const taken = batcher.takeFor(fragment("3").message);
+    expect(taken?.map(({ message }) => message.id)).toEqual(["1", "2"]);
+    expect(batcher.takeFor(fragment("4").message)).toEqual([]);
     await advance(15_000);
     expect(ended).toEqual({ "1": null, "2": null });
   });
@@ -160,9 +160,9 @@ describe("MessageBatcher", () => {
 
   test("a message that took a batch does not take the next one", async () => {
     add(fragment("1"));
-    expect(batcher.take("channel", "user", "2")).toHaveLength(1);
+    expect(batcher.takeFor(fragment("2").message)).toHaveLength(1);
     add(fragment("3"));
-    expect(batcher.take("channel", "user", "2")).toEqual([]);
+    expect(batcher.takeFor(fragment("2").message)).toBeUndefined();
     expect(batcher.has("2")).toBe(false);
     await advance(2_000);
     expect(ended).toEqual({ "1": null, "3": ["3"] });

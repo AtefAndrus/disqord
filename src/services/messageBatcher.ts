@@ -55,15 +55,20 @@ export class MessageBatcher {
     });
   }
 
-  /** Removes the waiting batch. A message that answers it, `by`, takes only once. */
-  take(channelId: string, authorId: string, by?: string): MessageFragment[] {
-    if (by !== undefined) {
-      // Its event can arrive again while the first one still waits for an embed, and what is
-      // waiting by then is newer. Kept apart from the messages of a batch, which `has` answers for.
-      const taker = `by:${by}`;
-      if (this.has(taker)) return [];
-      this.seen.set(taker, this.now() + REMEMBER_MS);
-    }
+  /**
+   * Removes the waiting batch for a message that answers it, or returns undefined when that message
+   * did so before: its event can arrive again while the first one still waits for an embed, and what
+   * is waiting by then is newer.
+   */
+  takeFor({ id, channelId, author }: Message): MessageFragment[] | undefined {
+    // Kept apart from the messages of a batch, which `has` answers for.
+    const taker = `by:${id}`;
+    if (this.has(taker)) return undefined;
+    this.seen.set(taker, this.now() + REMEMBER_MS);
+    return this.take(channelId, author.id);
+  }
+
+  private take(channelId: string, authorId: string): MessageFragment[] {
     const key = this.key(channelId, authorId);
     const batch = this.batches.get(key);
     if (!batch) return [];

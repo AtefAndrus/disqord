@@ -413,8 +413,11 @@ export function createMessageCreateHandler(
         message.attachments.size > 0 ||
         rawMessage.sticker_items?.length ||
         message.poll)
-    )
-      fragments = options.batcher?.take(message.channelId, message.author.id, message.id) ?? [];
+    ) {
+      const taken = options.batcher ? options.batcher.takeFor(message) : [];
+      if (!taken) return;
+      fragments = taken;
+    }
     if (isMention) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
     const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
