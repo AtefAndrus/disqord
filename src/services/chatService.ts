@@ -231,16 +231,16 @@ export function buildChatRequest(
 }
 
 /**
- * Gemini also honours the breakpoint and gets cheaper, but requests that carry
- * one took about two seconds longer to answer, even when nothing was
- * cached (google/gemini-3.5-flash-lite, 2026-12-22). OpenAI models without a
- * write price predate explicit breakpoints and cache on their own.
+ * Gemini also gets cheaper with the breakpoint, but its complete, unstreamed
+ * responses took about two seconds longer, even when nothing was cached
+ * (google/gemini-3.5-flash-lite, 2026-12-22). The write price leaves out the
+ * OpenAI models from before explicit breakpoints; "0" marks a free feature.
  */
 function takesCacheBreakpoint(details: ModelDetails | null): boolean {
   return (
     details !== null &&
     /^(anthropic|openai)\//.test(details.id) &&
-    details.pricing.input_cache_write !== undefined
+    Number(details.pricing.input_cache_write) > 0
   );
 }
 
@@ -264,6 +264,15 @@ function withCacheBreakpoint(messages: ChatMessage[]): ChatMessage[] {
         }
       : message,
   );
+}
+
+/** For a reply in which some request's cache writes are unknown: the others' sum is not the total. */
+function withoutCacheWrites(
+  usage: ChatCompletionResponse["usage"],
+): ChatCompletionResponse["usage"] {
+  if (!usage?.prompt_tokens_details) return usage;
+  const { cache_write_tokens: _partial, ...details } = usage.prompt_tokens_details;
+  return { ...usage, prompt_tokens_details: details };
 }
 
 function buildHistoryMessages(
@@ -481,6 +490,7 @@ export class ChatService implements IChatService {
       if (!search || !(error instanceof WebSearchFailedError)) throw error;
       webSearchSkipped = true;
       response = await client.chat(request(false), signal, undefined, onResponse);
+      response.usage = withoutCacheWrites(response.usage);
     } finally {
       if (responseReceived) {
         this.recordUsage({
@@ -559,6 +569,7 @@ export class ChatService implements IChatService {
     let usage: ToolLoopResult["usage"];
     let turnCount = 0;
     let costReportedTurnCount = 0;
+    let cacheWritesUnknown = false;
     let images: ImageGenerationSession | undefined;
     const finish = (result: ToolLoopOutcome): GeneratedReply => {
       if (images?.cost !== undefined) {
@@ -569,6 +580,7 @@ export class ChatService implements IChatService {
           cost: images.cost,
         });
       }
+      if (cacheWritesUnknown) usage = withoutCacheWrites(usage);
       if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
@@ -904,6 +916,7 @@ export class ChatService implements IChatService {
         const {
           turnCount: attemptTurns,
           costReportedTurnCount: attemptCostReportedTurns,
+          cacheWritesUnknown: attemptCacheWritesUnknown,
           ...result
         } = await this.runChatLoop(
           requestWithout(dropTweetImages, dropWebSearch),
@@ -929,6 +942,7 @@ export class ChatService implements IChatService {
         model = result.model ?? model;
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
+        cacheWritesUnknown ||= attemptCacheWritesUnknown === true;
         const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
         if (result.status === "error" && untouched) {
           if (

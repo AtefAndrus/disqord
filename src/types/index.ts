@@ -59,7 +59,7 @@ export interface OpenRouterModel {
     completion: string;
     image?: string;
     request?: string;
-    /** Absent when the model has no charge for writing to the prompt cache. */
+    /** Per token written to the prompt cache; absent or "0" when writing is not charged. */
     input_cache_write?: string;
   };
   inputModalities: string[];
