@@ -22,8 +22,9 @@ run = [
     if [ "$main" != "$root" ] && [ -f "$main/.env" ]; then cp "$main/.env" .env; else cp .env.example .env; fi
   fi
   if [ "$main" != "$root" ] && [ ! -f data/disqord.db ] && [ -f "$main/data/disqord.db" ] && command -v sqlite3 >/dev/null; then
-    mkdir -p data && sqlite3 "$main/data/disqord.db" ".backup data/disqord.db"
-    sqlite3 data/disqord.db "update guild_settings set release_announce_channel_id = null" || { rm -f data/disqord.db; exit 1; }
+    mkdir -p data && sqlite3 "$main/data/disqord.db" ".backup data/disqord.db.tmp" &&
+      sqlite3 data/disqord.db.tmp "update guild_settings set release_announce_channel_id = null" &&
+      mv data/disqord.db.tmp data/disqord.db
   fi
   """,
 ]
