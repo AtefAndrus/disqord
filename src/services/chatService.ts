@@ -118,6 +118,8 @@ export interface ChatUserInput {
   rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
+  /** When the message was posted, if it arrived while the bot was down and is answered late. */
+  missedAt?: number;
 }
 
 export interface ChatRequestContext {
@@ -239,11 +241,57 @@ export function buildChatRequest(
   };
 }
 
+/**
+ * Gemini also gets cheaper with the breakpoint, but its complete, unstreamed
+ * responses took about two seconds longer, even with no caching recorded
+ * (google/gemini-3.5-flash-lite, 2026-12-22). The write price leaves out the
+ * OpenAI models from before explicit breakpoints; "0" marks a free feature.
+ */
+function takesCacheBreakpoint(details: ModelDetails | null): boolean {
+  return (
+    details !== null &&
+    /^(anthropic|openai)\//.test(details.id) &&
+    Number(details.pricing.input_cache_write) > 0
+  );
+}
+
+/**
+ * Marks the last `user` message, not simply the last message: OpenAI accepts
+ * the marker on an `assistant` message and ignores it.
+ */
+function withCacheBreakpoint(messages: ChatMessage[]): ChatMessage[] {
+  const index = messages.findLastIndex((message) => message.role === "user");
+  return messages.map((message, i) =>
+    i === index && message.role === "user" && typeof message.content === "string"
+      ? {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: message.content,
+              prompt_cache_breakpoint: { mode: "explicit" },
+            },
+          ],
+        }
+      : message,
+  );
+}
+
+/** For a reply in which some request's cache writes are unknown: the others' sum is not the total. */
+function withoutCacheWrites(
+  usage: ChatCompletionResponse["usage"],
+): ChatCompletionResponse["usage"] {
+  if (!usage?.prompt_tokens_details) return usage;
+  const { cache_write_tokens: _partial, ...details } = usage.prompt_tokens_details;
+  return { ...usage, prompt_tokens_details: details };
+}
+
 function buildHistoryMessages(
   input: ChatUserInput,
   tweetParts: ChatMessageContent[],
   leadingSystemMessages: ChatMessage[],
   volatileSystemMessages: ChatMessage[],
+  cacheBreakpoint: boolean,
 ): ChatMessage[] {
   const conversation = input.conversation;
   if (!conversation) return buildChatMessages(input, tweetParts);
@@ -279,8 +327,9 @@ function buildHistoryMessages(
         ];
   return [
     ...leadingSystemMessages,
-    ...quoted,
-    ...replyTarget,
+    ...(cacheBreakpoint
+      ? withCacheBreakpoint([...quoted, ...replyTarget])
+      : [...quoted, ...replyTarget]),
     ...volatileSystemMessages,
     { role: "user", content: currentContent },
   ];
@@ -472,6 +521,7 @@ export class ChatService implements IChatService {
           retried = true;
         }
       }
+      if (retried) response.usage = withoutCacheWrites(response.usage);
     } finally {
       if (responseReceived) {
         this.recordUsage({
@@ -558,6 +608,7 @@ export class ChatService implements IChatService {
     let usage: ToolLoopResult["usage"];
     let turnCount = 0;
     let costReportedTurnCount = 0;
+    let cacheWritesUnknown = false;
     const webFetches: WebFetchCall[] = [];
     let images: ImageGenerationSession | undefined;
     const finish = (result: ToolLoopOutcome): GeneratedReply => {
@@ -569,6 +620,7 @@ export class ChatService implements IChatService {
           cost: images.cost,
         });
       }
+      if (cacheWritesUnknown) usage = withoutCacheWrites(usage);
       if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
@@ -768,6 +820,7 @@ export class ChatService implements IChatService {
           : []),
         buildDateTimeSystemMessage(new Date(), settings.webSearchEnabled),
         ...(input.autoReply ? [buildAutoReplySystemMessage()] : []),
+        ...(input.missedAt !== undefined ? [buildMissedMessageSystemMessage(input.missedAt)] : []),
       ];
       const buildWithoutHistory = (): ChatCompletionRequest =>
         buildChatRequest(selectedModel, input, tweetParts, [
@@ -781,7 +834,13 @@ export class ChatService implements IChatService {
             selectedModel,
             input,
             tweetParts,
-            buildHistoryMessages(input, tweetParts, leadingSystemMessages, volatileSystemMessages),
+            buildHistoryMessages(
+              input,
+              tweetParts,
+              leadingSystemMessages,
+              volatileSystemMessages,
+              takesCacheBreakpoint(details),
+            ),
             supportsTools,
           )
         : buildWithoutHistory();
@@ -928,6 +987,7 @@ export class ChatService implements IChatService {
         const {
           turnCount: attemptTurns,
           costReportedTurnCount: attemptCostReportedTurns,
+          cacheWritesUnknown: attemptCacheWritesUnknown,
           webFetches: attemptWebFetches = [],
           ...result
         } = await this.runChatLoop(
@@ -955,6 +1015,7 @@ export class ChatService implements IChatService {
         model = result.model ?? model;
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
+        cacheWritesUnknown ||= attemptCacheWritesUnknown === true;
         webFetches.push(...attemptWebFetches);
         const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
         if (result.status === "error" && untouched) {
@@ -1132,7 +1193,9 @@ export class ChatService implements IChatService {
       registry: this.toolRegistry,
       ...(webTools.length > 0
         ? { serverTools: webTools }
-        : conversation && toolsAllowed && { serverTools: [DATETIME_SERVER_TOOL] }),
+        : conversation &&
+          toolsAllowed &&
+          !request.model.startsWith("anthropic/") && { serverTools: [DATETIME_SERVER_TOOL] }),
       ctx: {
         guildId,
         channelId: ctx.channelId,
@@ -1228,6 +1291,11 @@ function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatM
  * The tool has no charge beyond token usage, and with the date already in the
  * system prompt the models called it in 2 of 48 requests, both asking for the
  * time of day.
+ *
+ * Not sent to Anthropic models: with this tool or `openrouter:web_search` in
+ * the request OpenRouter ignored the cache breakpoint and wrote the whole
+ * prompt to the cache, so the next reply read nothing
+ * (anthropic/claude-haiku-5.5, 2026-12-22; other models not measured).
  */
 const DATETIME_SERVER_TOOL: ServerTool = {
   type: "openrouter:datetime",
@@ -1257,6 +1325,13 @@ function buildAutoReplySystemMessage(): ChatMessage {
     role: "system",
     content:
       "今回の発言は Bot へのメンションが無く、自動応答の判定で返答すると決まったものである。Bot に向けた発言ではない可能性がある。役に立つ内容を返し、返答を誘う問いかけで締めないこと。返答するかは自動応答の判定が決めるので、今後の返答のしかた（黙る、呼ばれたときだけ返すなど）を約束しないこと。",
+  };
+}
+
+function buildMissedMessageSystemMessage(postedAt: number): ChatMessage {
+  return {
+    role: "system",
+    content: `今回の発言は ${dateTimeFormat.format(postedAt)} (JST) に投稿され、Bot の停止中に届いたので、遅れて返答している。発言の「今日」「さっき」などの時を表す言葉は、現在日時ではなく投稿日時を基準に解釈すること。遅れた返答であることは返答の下に表示されるので、本文で断らないこと。`,
   };
 }
 

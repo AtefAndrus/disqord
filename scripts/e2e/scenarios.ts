@@ -22,6 +22,7 @@ import {
 } from "./cron";
 import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
 import type { InputExpectation } from "./input";
+import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
 
 export interface DiscordMessage {
   id: string;
@@ -62,6 +63,8 @@ export interface Scenario extends ScenarioPost {
   /** Run only when named on the command line. */
   manual?: boolean;
   stopBotWhileStreaming?: boolean;
+  /** The bot is started only after the prompt is posted, so the scenario runs alone. */
+  postBeforeStart?: boolean;
   /** The reply may post nothing, so the scenario ends at this line of the bot's log (or at a finished page). */
   finishedByLog?: string;
   /** What the person running the script has to do in Discord, printed once the prompt is sent. */
@@ -88,6 +91,7 @@ export interface Scenario extends ScenarioPost {
     channelId: string,
     request: (path: string, init?: RequestInit) => Promise<Response>,
     env: ScenarioEnv,
+    botId: string,
   ) => Promise<string[]>;
   /** Returns the reasons the reply is wrong; empty means it passed. */
   check: (reply: Reply) => string[];
@@ -1557,5 +1561,30 @@ export const SCENARIOS: Scenario[] = [
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []
         : ["the reply did not end with the restart-stopped footer"],
+  },
+  {
+    name: "missed-mention",
+    manual: true,
+    before: recordEarlierMentions,
+    postBeforeStart: true,
+    prompt: "[e2e] 「了解」とだけ答えて。",
+    check: hasUsageFooter,
+    verify: async (triggerId, channelId, request, botId) => {
+      const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+      if (!response.ok) return [`cannot read the reply's reference: HTTP ${response.status}`];
+      const messages = (await response.json()) as Array<
+        DiscordMessage & { message_reference?: { message_id?: string } }
+      >;
+      // On one page: the bot can also answer other missed mentions during the run, with the same note.
+      return messages.some(
+        (message) =>
+          message.author.id === botId &&
+          message.message_reference?.message_id === triggerId &&
+          footerOf(message)?.startsWith("Bot の停止中に届いた発言への返答"),
+      )
+        ? []
+        : ["no reply to the missed mention has the late-reply note in its footer"];
+    },
+    cleanup: deleteUnansweredMention,
   },
 ];

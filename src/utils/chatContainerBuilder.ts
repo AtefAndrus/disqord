@@ -440,7 +440,7 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Fetches/Images/TPS）の " | " 区切り文字列。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Fetches/Images/TPS）の " | " 区切り文字列。
  * showDetails=false の場合と、usage 未取得で取得したページも無い場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
@@ -468,6 +468,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   }
   if (usage.prompt_tokens_details?.cached_tokens) {
     details.push(`Cached: ${usage.prompt_tokens_details.cached_tokens}`);
+  }
+  if (usage.prompt_tokens_details?.cache_write_tokens) {
+    details.push(`Cache write: ${usage.prompt_tokens_details.cache_write_tokens}`);
   }
   if (usage.completion_tokens_details?.reasoning_tokens) {
     details.push(`Reasoning: ${usage.completion_tokens_details.reasoning_tokens}`);
@@ -530,6 +533,7 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
+  note?: string,
 ): string {
   const label = {
     user: "Stopped",
@@ -537,7 +541,8 @@ export function buildStoppedFooterText(
     deadline: "Stopped (time limit)",
   }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
-  return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  const stopped = receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  return note ? `${stopped} | ${note}` : stopped;
 }
 
 /**
@@ -940,6 +945,7 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   elapsedSeconds: number;
   /** 受信済み文字数（Abort 時点までに届いた実テキスト長）。0 なら footer に含めない */
   receivedChars: number;
+  note?: string;
 }
 
 /**
@@ -957,7 +963,12 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
     );
     container.addTextDisplayComponents((td) =>
       td.setContent(
-        buildStoppedFooterText(params.elapsedSeconds, params.receivedChars, params.reason),
+        buildStoppedFooterText(
+          params.elapsedSeconds,
+          params.receivedChars,
+          params.reason,
+          params.note,
+        ),
       ),
     );
   }

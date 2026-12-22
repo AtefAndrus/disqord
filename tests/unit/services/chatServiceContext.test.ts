@@ -84,6 +84,7 @@ function createRetryFixture(
   webSearchEnabled = false,
   discordToolsEnabled = false,
   contextLength = 128_000,
+  model = "test-model:fixture",
 ): {
   chatService: ChatService;
   llmClient: ReturnType<typeof createMockLLMClient>;
@@ -95,7 +96,7 @@ function createRetryFixture(
   const llmClient = createMockLLMClient();
   llmClient.listModelsWithPricing = mock(async () => [
     {
-      id: "test-model:fixture",
+      id: model,
       name: "Fixture",
       created: 0,
       contextLength,
@@ -109,6 +110,7 @@ function createRetryFixture(
   settingsService.getGuildSettings = mock(async (guildId: string) =>
     createMockGuildSettings({
       guildId,
+      defaultModel: model,
       historyEnabled: true,
       webSearchEnabled,
       discordToolsEnabled,
@@ -238,6 +240,37 @@ describe("conversation-context request construction", () => {
     const system = (fixture.requests[0]?.messages ?? []).filter((m) => m.role === "system");
     expect(system.some((m) => String(m.content).includes("自動応答の判定"))).toBe(sent);
   });
+
+  test.each([true, false])(
+    "a missed message carries its posting time next to the current time (history %s)",
+    async (withHistory) => {
+      const fixture = createRetryFixture(false, false);
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        return finalTurn("answer");
+      });
+      const input = retryInput(fixture.readEarlier);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        {
+          ...input,
+          text: "question",
+          ...(!withHistory && { conversation: undefined }),
+          missedAt: Date.UTC(2026, 11, 22, 3, 4, 0),
+        },
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+      const system = (fixture.requests[0]?.messages ?? [])
+        .filter((m) => m.role === "system")
+        .map((m) => String(m.content));
+      expect(system.filter((text) => text.startsWith("現在日時"))).toHaveLength(1);
+      const missed = system.find((text) => text.includes("Bot の停止中に届いた"));
+      expect(missed).toContain("2026/12/22");
+      expect(missed).toContain("12:04");
+    },
+  );
 
   test("without history, an auto-reply still gets the instruction", async () => {
     const llmClient = createMockLLMClient();
@@ -551,10 +584,12 @@ describe("conversation-context request construction", () => {
   });
 
   test.each([
-    [false, ["read_earlier_messages", "openrouter:datetime"]],
-    [true, ["read_earlier_messages", "openrouter:web_search"]],
-  ])("sends one server tool with the client tools (web search %p)", async (webSearch, expected) => {
-    const fixture = createRetryFixture(webSearch);
+    ["test-model:fixture", false, ["read_earlier_messages", "openrouter:datetime"]],
+    ["test-model:fixture", true, ["read_earlier_messages", "openrouter:web_search"]],
+    ["anthropic/claude-haiku-5.5", false, ["read_earlier_messages"]],
+    ["anthropic/claude-haiku-5.5", true, ["read_earlier_messages", "openrouter:web_search"]],
+  ])("sends the server tools of %s (web search %p)", async (model, webSearch, expected) => {
+    const fixture = createRetryFixture(webSearch, false, 128_000, model);
     fixture.llmClient.chatStream = mock((request) => {
       fixture.requests.push(request);
       return finalTurn("answer");

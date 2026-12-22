@@ -2369,7 +2369,7 @@ describe("createMessageCreateHandler", () => {
         replyRecordService,
       },
     )(mockMessage as never);
-    expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1);
+    expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1, "test-model:fixture");
   });
 
   test("does not send the initial message once shutdown has begun", async () => {
