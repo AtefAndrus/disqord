@@ -282,7 +282,7 @@ OpenRouter が `instructions` と `input` 内の system 項目を、OpenAI 以�
 - [x] 「自分の設定」のパネル（user スコープ、本人にだけ見える）
 - [x] 設定パネルの modal の仕組み（バージョンの比較と保存を同じトランザクションで行うこと、下書き、「入力を修正する」）を、[設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「modal の下書き」の仕様どおりに実装する
 - [x] modal の handler の単体テスト（書き込み時の認可、バージョンの衝突、入力エラー、下書きの期限切れと本人以外の押下）
-- [ ] 手動確認: PC とスマホで、プロンプトとパラメータを modal で編集し、入力エラーからの「入力を修正する」と版の衝突の表示を確かめる
+- [x] 手動確認: PC とスマホで、プロンプトとパラメータを modal で編集し、入力エラーからの「入力を修正する」とほかの人の変更と重なったときの表示を確認する
 - [x] プロンプトの適用
 - [x] `/status` に channel 上書きを表示
 - [ ] `docs/changes/settings-hierarchy/` 削除（リリース完了時、git 履歴がアーカイブ）

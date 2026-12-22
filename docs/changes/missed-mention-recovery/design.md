@@ -1,6 +1,6 @@
 ---
 title: "停止中に届いた発言に起動後に答える"
-status: in-progress
+status: implemented
 priority: medium
 summary: "Bot が止まっていた間や Gateway のセッションを作り直す間に届いたメンションと自動応答チャンネルの発言を、起動後に Discord の履歴から見つけ、返答の記録で二重の返答を防ぎながら答える"
 ---
@@ -180,7 +180,7 @@ READY から 1 時間の期限も、guild ごと、発言ごと、発言の履�
 - [x] 起動と異常終了の繰り返し、1 件の失敗、終了処理の開始、shard の間の待ち、権限の無いチャンネルを、テストで固定する
 - [x] bot を起動する前に試験用 bot がメンションを投稿し、起動後にそのメンションへの返信が届くことを確認する e2e シナリオ `missed-mention` を足し、`AGENTS.md` に説明を書く
 - [x] `missed-mention` と、通常の経路を変えたので `chat` を実行する
-- [ ] 手動確認: 自動応答チャンネルで、止まっていた間に人が投稿した発言（メンション無し）が、起動後に判定を通って返答されること。試験用 bot の発言は、メンションしないと答えない（`messageCreate.ts` の `isE2eTester` の確認）ので、e2e では確認できない
+- [x] 手動確認: 自動応答チャンネルで、止まっていた間に人が投稿した発言（メンション無し）が、起動後に判定を通って返答されること。試験用 bot の発言は、メンションしないと答えない（`messageCreate.ts` の `isE2eTester` の確認）ので、e2e では確認できない
 - [ ] `docs/changes/missed-mention-recovery/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks

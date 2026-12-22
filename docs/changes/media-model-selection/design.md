@@ -1,6 +1,6 @@
 ---
 title: "画像生成と文字起こしのモデルの選択"
-status: in-progress
+status: implemented
 priority: medium
 summary: "画像生成のモデルをサーバー、チャンネル、ユーザーごとに、文字起こしのモデルをサーバーごとに選べるようにする"
 ---
@@ -174,7 +174,7 @@ ID が 100 文字を超えるモデルも、Discord の選択肢の値に入ら�
 - [x] `TRANSCRIPTION_ZDR_REQUIRED`
 - [x] README と、画像生成、音声と動画の入力の設計の、モデルの決め方の説明を直す
 - [x] PR の前に、`bun run e2e chat audio voice-history image-generate` を、サーバーのモデルを選んだ状態で実行する
-- [ ] 手動確認: `/model kind:画像生成` の補完と変更、`/config` の「モデルを選ぶ」の一覧とページ送りを、実際のクライアントで操作する
+- [x] 手動確認: `/model kind:画像生成` の補完と変更、`/config` の「モデルを選ぶ」の一覧とページ送りを、実際のクライアントで操作する
 - [ ] `docs/changes/media-model-selection/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
