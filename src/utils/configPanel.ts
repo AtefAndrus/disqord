@@ -798,6 +798,10 @@ type ModelItem = "model" | "imageModel";
 export type EditableSettingItem = Exclude<SettingItem, ModelItem>;
 export type EditableSettingForm = "systemPrompt" | ParameterForm;
 
+function isSettingForm(name: string): name is EditableSettingForm {
+  return name === "systemPrompt" || Object.hasOwn(PARAMETER_FORM_LABELS, name);
+}
+
 export function settingItemForForm(form: EditableSettingForm): EditableSettingItem {
   return form === "systemPrompt" ? "systemPrompt" : "llmParams";
 }
@@ -840,53 +844,30 @@ export function parseScopedConfigId(
   if (value === "cfg:prompts:channel") return { action: "channel" };
   const draft = /^cfg:draft:([\w-]{12})$/.exec(value);
   if (draft) return { action: "draft", id: draft[1] };
-  const remove =
-    /^cfg:prompts:remove:(model|imageModel|llmParams|systemPrompt):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
+  const match =
+    /^cfg:(modal|prompts:edit|prompts:remove):(\w+):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
       value,
     );
-  if (remove) {
-    const [, item, rawTarget, argument] = remove;
-    const [scope, id] = rawTarget.split(":");
-    if ((scope === "user") !== (argument !== undefined)) return undefined;
-    const target: ScopedSettingsTarget =
-      scope === "channel"
-        ? { scope, channelId: id }
-        : scope === "user"
-          ? { scope, userId: argument }
-          : { scope: "guild" };
-    if (item === "model" && target.scope === "guild") return undefined;
-    return { action: "remove", item: item as SettingItem, target };
-  }
-  const formMatch =
-    /^cfg:(prompts:edit:|modal:)(systemPrompt|sampling|output):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
-      value,
-    );
-  if (!formMatch) return undefined;
-  const [, prefix, form, rawTarget, argument] = formMatch;
+  if (!match) return undefined;
+  const [, action, name, rawTarget, argument] = match;
   const [scope, id] = rawTarget.split(":");
-  if (prefix === "modal:") {
-    if (argument === undefined || !Number.isSafeInteger(Number(argument))) return undefined;
-    const target: ScopedSettingsTarget =
-      scope === "channel"
-        ? { scope, channelId: id }
-        : scope === "user"
-          ? { scope, userId: actorId }
-          : { scope: "guild" };
-    return {
-      action: "submit",
-      form: form as EditableSettingForm,
-      target,
-      version: Number(argument),
-    };
-  }
-  if ((scope === "user") !== (argument !== undefined)) return undefined;
   const target: ScopedSettingsTarget =
     scope === "channel"
       ? { scope, channelId: id }
       : scope === "user"
-        ? { scope, userId: argument }
+        ? { scope, userId: action === "modal" ? actorId : argument }
         : { scope: "guild" };
-  return { action: "edit", form: form as EditableSettingForm, target };
+  if (action === "modal") {
+    const version = Number(argument);
+    if (!isSettingForm(name) || !Number.isSafeInteger(version)) return undefined;
+    return { action: "submit", form: name, target, version };
+  }
+  if ((scope === "user") !== (argument !== undefined)) return undefined;
+  if (action === "prompts:edit")
+    return isSettingForm(name) ? { action: "edit", form: name, target } : undefined;
+  if (!Object.hasOwn(SETTING_LABELS, name) || (name === "model" && scope === "guild"))
+    return undefined;
+  return { action: "remove", item: name as SettingItem, target };
 }
 
 export function scopedEditId(form: EditableSettingForm, target: ScopedSettingsTarget): string {

@@ -34,6 +34,8 @@ import { createMockApiKeyService, createMockMediaModels } from "../../../helpers
 
 type FieldValues = string[] | Record<string, string | string[]>;
 
+const SELECT_FIELDS = ["reasoning_effort", "verbosity"];
+
 function interaction(
   customId: string,
   kind = "button",
@@ -83,10 +85,13 @@ function interaction(
     fields: {
       getTextInputValue: mock((id: string) => {
         if (Array.isArray(values)) return values[0];
+        // discord.js throws when a field is read as another kind of component.
+        if (SELECT_FIELDS.includes(id)) throw new TypeError(`${id} is not a text input`);
         const value = values[id];
         return typeof value === "string" ? value : "";
       }),
       getStringSelectValues: mock((id: string) => {
+        if (!SELECT_FIELDS.includes(id)) throw new TypeError(`${id} is not a select menu`);
         if (Array.isArray(values)) return [];
         const value = values[id];
         if (value === undefined) return [];

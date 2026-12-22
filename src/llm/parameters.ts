@@ -83,27 +83,20 @@ export const PARAMETER_FORMS: Record<ParameterForm, readonly ParameterKey[]> = p
 
 interface ParameterBounds {
   integer: boolean;
-  minimum?: number;
-  exclusiveMinimum?: number;
+  minimum: number;
   maximum?: number;
   enumValues?: readonly string[];
 }
 
 function readParameterBounds(key: ParameterKey): ParameterBounds {
   const json = z.toJSONSchema(PARAMETERS[key].schema);
-  const enumValues = Array.isArray(json.enum)
-    ? json.enum.filter((value): value is string => typeof value === "string")
-    : undefined;
-  const maximum =
-    typeof json.maximum === "number" && json.maximum < Number.MAX_SAFE_INTEGER
-      ? json.maximum
-      : undefined;
+  const { exclusiveMinimum, maximum } = json;
   return {
     integer: json.type === "integer",
-    minimum: typeof json.minimum === "number" ? json.minimum : undefined,
-    exclusiveMinimum: typeof json.exclusiveMinimum === "number" ? json.exclusiveMinimum : undefined,
-    maximum,
-    enumValues,
+    minimum: typeof exclusiveMinimum === "number" ? exclusiveMinimum + 1 : (json.minimum ?? 0),
+    // Zod gives every integer the largest safe one as its maximum.
+    maximum: maximum !== undefined && maximum < Number.MAX_SAFE_INTEGER ? maximum : undefined,
+    enumValues: json.enum?.map(String),
   };
 }
 
@@ -112,52 +105,14 @@ const PARAMETER_BOUNDS = Object.fromEntries(
 ) as Record<ParameterKey, ParameterBounds>;
 
 function parameterRange(key: ParameterKey): string {
-  const bounds = PARAMETER_BOUNDS[key];
-  if (bounds.enumValues) return `${bounds.enumValues.join("、")} のいずれか`;
-  if (bounds.minimum !== undefined) {
-    if (bounds.maximum !== undefined) {
-      return `${bounds.minimum}〜${bounds.maximum}${bounds.integer ? " の整数" : ""}`;
-    }
-    return `${bounds.minimum} 以上の${bounds.integer ? "整数" : "数"}`;
-  }
-  if (bounds.exclusiveMinimum !== undefined) {
-    if (bounds.integer) {
-      const minimum = bounds.exclusiveMinimum + 1;
-      return bounds.maximum !== undefined
-        ? `${minimum}〜${bounds.maximum} の整数`
-        : `${minimum} 以上の整数`;
-    }
-    return `${bounds.exclusiveMinimum} より大きい数`;
-  }
-  if (bounds.maximum !== undefined) {
-    return `${bounds.maximum} 以下の${bounds.integer ? "整数" : "数"}`;
-  }
-  return bounds.integer ? "整数" : "数";
+  const { integer, minimum, maximum, enumValues } = PARAMETER_BOUNDS[key];
+  if (enumValues) return `${enumValues.join("、")} のいずれか`;
+  const range = maximum === undefined ? `${minimum} 以上` : `${minimum} から ${maximum} `;
+  return `${range}の${integer ? "整数" : "数"}`;
 }
 
 function invalidParameterMessage(key: ParameterKey): string {
-  const bounds = PARAMETER_BOUNDS[key];
-  if (bounds.enumValues) {
-    return `\`${key}\` は ${bounds.enumValues.join("、")} のいずれかで入力してください。`;
-  }
-  const unit = bounds.integer ? "整数" : "数";
-  if (bounds.minimum !== undefined && bounds.maximum !== undefined) {
-    return `\`${key}\` は ${bounds.minimum} から ${bounds.maximum} の${unit}で入力してください。`;
-  }
-  if (bounds.minimum !== undefined) {
-    return `\`${key}\` は ${bounds.minimum} 以上の${unit}で入力してください。`;
-  }
-  if (bounds.exclusiveMinimum !== undefined) {
-    const minimum = bounds.integer ? bounds.exclusiveMinimum + 1 : bounds.exclusiveMinimum;
-    if (bounds.integer) {
-      return `\`${key}\` は ${minimum} 以上の${unit}で入力してください。`;
-    }
-    return `\`${key}\` は ${minimum} より大きい${unit}で入力してください。`;
-  }
-  if (bounds.maximum !== undefined) {
-    return `\`${key}\` は ${bounds.maximum} 以下の${unit}で入力してください。`;
-  }
-  return `\`${key}\` は${unit}で入力してください。`;
+  return `\`${key}\` は ${parameterRange(key)}で入力してください。`;
 }
 
 export interface ParameterField {
@@ -185,7 +140,8 @@ export function parameterFields(form: ParameterForm): ParameterField[] {
 }
 
 export type ParameterFormValues = Partial<Record<ParameterKey, string>>;
-const PARAMETER_NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+// The exponent is how a very small stored value is written back into the field.
+const PARAMETER_NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 export function parseParameterFormValues(
   form: ParameterForm,

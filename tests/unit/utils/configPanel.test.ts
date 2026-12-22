@@ -451,6 +451,10 @@ describe("LLM parameter forms", () => {
     }
     expect(parseScopedConfigId("cfg:prompts:edit:llmParams:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:modal:llmParams:guild:0", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:modal:sampling:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:edit:sampling:user", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:sampling:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:model:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:remove:llmParams:guild", "actor")).toEqual({
       action: "remove",
       item: "llmParams",
@@ -520,6 +524,17 @@ describe("LLM parameter forms", () => {
     );
     expect(invalidDraft.components[0].component?.value).toBe("0x10");
     expect(invalidDraft.components[1].component?.options?.[0].default).toBe(true);
+
+    const draft = modalJson(
+      buildSettingsModal("output", { scope: "guild" }, 0, JSON.stringify({ verbosity: "low" }), {
+        reasoning_effort: "high",
+        verbosity: "unset",
+      }),
+    );
+    const chosen = (index: number) =>
+      draft.components[index].component?.options?.filter((option) => option.default);
+    expect(chosen(1)).toEqual([expect.objectContaining({ value: "high" })]);
+    expect(chosen(3)).toEqual([expect.objectContaining({ value: "unset" })]);
 
     const systemPrompt = modalJson(
       buildSettingsModal("systemPrompt", { scope: "user", userId: "200" }, 4, "keep this"),

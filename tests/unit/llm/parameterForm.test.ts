@@ -8,6 +8,7 @@ import {
   parameterFields,
   parseParameterFormValues,
 } from "../../../src/llm/parameters";
+import { buildSettingsModal } from "../../../src/utils/configPanel";
 
 describe("LLM parameter forms", () => {
   test("puts every parameter in exactly one form and keeps every description within Discord's limit", () => {
@@ -40,7 +41,9 @@ describe("LLM parameter forms", () => {
 
   test("derives the accepted ranges in descriptions and errors from the parameter schemas", () => {
     const temperature = parameterFields("sampling").find((field) => field.key === "temperature");
-    expect(temperature?.description).toBe("0〜2。高いほど表現がばらつく。空欄なら上書きしない。");
+    expect(temperature?.description).toBe(
+      "0 から 2 の数。高いほど表現がばらつく。空欄なら上書きしない。",
+    );
     expect(
       parameterFields("output").find((field) => field.key === "max_output_tokens")?.description,
     ).toStartWith("1 以上の整数。");
@@ -67,7 +70,23 @@ describe("LLM parameter forms", () => {
     ).toEqual({ value: { temperature: 0.7, frequency_penalty: -1.5 } });
   });
 
-  test.each(["0x10", "1e3", "Infinity", "NaN", "1,000", "1_000"])(
+  test.each([0, 9e-7])("takes back the stored value %p as the form shows it", (temperature) => {
+    const field = JSON.parse(
+      JSON.stringify(
+        buildSettingsModal(
+          "sampling",
+          { scope: "guild" },
+          0,
+          JSON.stringify({ temperature }),
+        ).toJSON(),
+      ),
+    ).components[0].component;
+    expect(parseParameterFormValues("sampling", { temperature: field.value })).toEqual({
+      value: { temperature },
+    });
+  });
+
+  test.each(["0x1", "0b1", "Infinity", "NaN", "1,0", "1_0", "1e"])(
     "rejects %s rather than accepting what Number() accepts",
     (input) => {
       expect(parseParameterFormValues("sampling", { temperature: input })).toEqual({
@@ -101,5 +120,6 @@ describe("LLM parameter forms", () => {
         "\n",
       ),
     ).toBe("`temperature` 0.7");
+    expect(formatParameterValues({ temperature: 0, top_k: 0 })).toBe("`temperature` 0、`top_k` 0");
   });
 });
