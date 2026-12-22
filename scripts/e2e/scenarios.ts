@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
+import { RECOVERED_NOTE } from "../../src/bot/events/messageCreate";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
@@ -62,6 +63,8 @@ export interface Scenario extends ScenarioPost {
   /** Run only when named on the command line. */
   manual?: boolean;
   stopBotWhileStreaming?: boolean;
+  /** The bot is started only after the prompt is posted, so the scenario runs alone. */
+  postBeforeStart?: boolean;
   /** The reply may post nothing, so the scenario ends at this line of the bot's log (or at a finished page). */
   finishedByLog?: string;
   /** What the person running the script has to do in Discord, printed once the prompt is sent. */
@@ -1402,5 +1405,28 @@ export const SCENARIOS: Scenario[] = [
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []
         : ["the reply did not end with the restart-stopped footer"],
+  },
+  {
+    name: "missed-mention",
+    manual: true,
+    postBeforeStart: true,
+    prompt: "[e2e] 「了解」とだけ答えて。",
+    check: (reply) => [
+      ...((lastPageFooter(reply) ?? "").startsWith(RECOVERED_NOTE)
+        ? []
+        : [`the last page footer does not start with ${RECOVERED_NOTE}`]),
+      ...hasUsageFooter(reply),
+    ],
+    verify: async (triggerId, channelId, request, botId) => {
+      const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+      if (!response.ok) return [`cannot read the reply's reference: HTTP ${response.status}`];
+      const messages = (await response.json()) as Array<
+        DiscordMessage & { message_reference?: { message_id?: string } }
+      >;
+      const first = messages.filter((message) => message.author.id === botId).at(-1);
+      return first?.message_reference?.message_id === triggerId
+        ? []
+        : ["the first page is not a reply to the missed mention"];
+    },
   },
 ];

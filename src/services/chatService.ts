@@ -102,6 +102,8 @@ export interface ChatUserInput {
   cron?: CronToolContext;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
+  /** When the message was posted, if it arrived while the bot was down and is answered late. */
+  missedAt?: number;
 }
 
 export interface ChatRequestContext {
@@ -683,6 +685,7 @@ export class ChatService implements IChatService {
           : []),
         buildDateTimeSystemMessage(new Date(), settings.webSearchEnabled),
         ...(input.autoReply ? [buildAutoReplySystemMessage()] : []),
+        ...(input.missedAt !== undefined ? [buildMissedMessageSystemMessage(input.missedAt)] : []),
       ];
       const buildWithoutHistory = (): ChatCompletionRequest =>
         buildChatRequest(selectedModel, input, tweetParts, [
@@ -1103,6 +1106,13 @@ function buildAutoReplySystemMessage(): ChatMessage {
     role: "system",
     content:
       "今回の発言は Bot へのメンションが無く、自動応答の判定で返答すると決まったものである。Bot に向けた発言ではない可能性がある。役に立つ内容を返し、返答を誘う問いかけで締めないこと。返答するかは自動応答の判定が決めるので、今後の返答のしかた（黙る、呼ばれたときだけ返すなど）を約束しないこと。",
+  };
+}
+
+function buildMissedMessageSystemMessage(postedAt: number): ChatMessage {
+  return {
+    role: "system",
+    content: `今回の発言は ${dateTimeFormat.format(postedAt)} (JST) に投稿され、Bot の停止中に届いたので、遅れて返答している。発言の「今日」「さっき」などの時を表す言葉は、現在日時ではなく投稿日時を基準に解釈すること。遅れた返答であることは返答の下に表示されるので、本文で断らないこと。`,
   };
 }
 

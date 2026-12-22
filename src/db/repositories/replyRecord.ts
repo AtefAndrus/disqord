@@ -34,6 +34,14 @@ export interface CreateReplyRecordInput {
   createdAt?: number;
 }
 
+/** What the recovery of missed messages does with reply records. */
+export interface IRecoveryRecords {
+  /** False once the message has any record other than one its process died on, before a page, in the normal path. */
+  isRecoverable(triggerMsgId: string): boolean;
+  /** Takes the message's only recovery attempt; false when another path or an earlier recovery has it. */
+  claimRecovered(input: CreateReplyRecordInput): boolean;
+}
+
 export interface IReplyRecordRepository {
   deletePendingWithoutPages(triggerMsgId: string): boolean;
   createPending(input: CreateReplyRecordInput): boolean;
@@ -72,6 +80,10 @@ interface RawReplyPage {
   seq: number;
 }
 
+// Only markPendingFailed leaves a failed record without a page count.
+const DIED_BEFORE_PAGE = `status = 'failed' AND page_count IS NULL AND recovered = 0
+  AND NOT EXISTS (SELECT 1 FROM reply_pages WHERE reply_pages.trigger_msg_id = reply_records.trigger_msg_id)`;
+
 const SELECT_RECORD = `
   SELECT reply_records.trigger_msg_id as triggerMsgId,
          reply_records.channel_id as channelId,
@@ -87,7 +99,7 @@ function toReplyRecord(row: RawReplyRecord): ReplyRecord {
   return row;
 }
 
-export class ReplyRecordRepository implements IReplyRecordRepository {
+export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryRecords {
   private readonly createPendingInTransaction: {
     immediate: (input: CreateReplyRecordInput) => boolean;
   };
@@ -108,6 +120,29 @@ export class ReplyRecordRepository implements IReplyRecordRepository {
 
   createPending(input: CreateReplyRecordInput): boolean {
     return this.createPendingInTransaction.immediate(input);
+  }
+
+  isRecoverable(triggerMsgId: string): boolean {
+    return (
+      this.db
+        .query(`SELECT 1 FROM reply_records WHERE trigger_msg_id = ? AND NOT (${DIED_BEFORE_PAGE})`)
+        .get(triggerMsgId) === null
+    );
+  }
+
+  claimRecovered(input: CreateReplyRecordInput): boolean {
+    return (
+      this.db
+        .query(
+          `INSERT INTO reply_records
+             (trigger_msg_id, channel_id, guild_id, status, page_count, finalized_at, created_at, recovered)
+           VALUES (?, ?, ?, 'pending', NULL, NULL, ?, 1)
+           ON CONFLICT(trigger_msg_id) DO UPDATE SET status = 'pending', recovered = 1
+           WHERE ${DIED_BEFORE_PAGE}`,
+        )
+        .run(input.triggerMsgId, input.channelId, input.guildId, input.createdAt ?? Date.now())
+        .changes > 0
+    );
   }
 
   deletePendingWithoutPages(triggerMsgId: string): boolean {

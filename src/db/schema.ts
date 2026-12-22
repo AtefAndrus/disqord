@@ -266,6 +266,11 @@ export function applyMigrations(db: Database): void {
     db.run(
       "ALTER TABLE reply_generations ADD COLUMN key_source TEXT NOT NULL DEFAULT 'default' CHECK (key_source IN ('user','guild','default'))",
     );
+  const recordColumns = db.query<{ name: string }, []>("PRAGMA table_info(reply_records)").all();
+  if (!recordColumns.some((column) => column.name === "recovered"))
+    db.run(
+      "ALTER TABLE reply_records ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0,1))",
+    );
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_records_finalized ON reply_records(finalized_at)");
   db.run(`CREATE TABLE IF NOT EXISTS cron_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,

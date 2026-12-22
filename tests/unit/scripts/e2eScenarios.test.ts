@@ -20,6 +20,7 @@ import {
   toReply,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
+import { RECOVERED_NOTE } from "../../../src/bot/events/messageCreate";
 import { applyMigrations } from "../../../src/db/schema";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../../src/services/conversationWindow";
 import { EmbedColors } from "../../../src/types/embed";
@@ -544,6 +545,35 @@ describe("e2e scenarios: check", () => {
     const scenario = SCENARIOS.find((item) => item.name === "shutdown");
     expect(scenario?.manual).toBe(true);
     expect(scenario?.stopBotWhileStreaming).toBe(true);
+  });
+
+  test("missed-mention: the note is required in the last page's footer, next to the usage", () => {
+    const noted = `${RECOVERED_NOTE} | ${USAGE}`;
+    expect(check("missed-mention", [page("1", ["了解"], noted)])).toEqual([]);
+    expect(check("missed-mention", [page("1", ["了解"], USAGE)])).not.toEqual([]);
+    expect(check("missed-mention", [page("1", [RECOVERED_NOTE], USAGE)])).not.toEqual([]);
+    expect(check("missed-mention", [page("1", ["了解"], RECOVERED_NOTE)])).not.toEqual([]);
+  });
+
+  test("missed-mention: runs only when named, and the first page has to reply to the mention", async () => {
+    const scenario = SCENARIOS.find((item) => item.name === "missed-mention");
+    expect(scenario?.manual).toBe(true);
+    expect(scenario?.postBeforeStart).toBe(true);
+    const verify = async (reference: string | undefined): Promise<string[] | undefined> =>
+      scenario?.verify?.(
+        "trigger",
+        "channel",
+        async () =>
+          Response.json([
+            page("3", ["2 ページ目"], USAGE),
+            { ...page("2", ["了解"]), message_reference: { message_id: reference } },
+          ]),
+        "bot",
+        { databasePath: ":memory:", testerBotId: "tester" },
+      );
+    expect(await verify("trigger")).toEqual([]);
+    expect(await verify("other")).not.toEqual([]);
+    expect(await verify(undefined)).not.toEqual([]);
   });
 
   test("long: 最終ページの footer が n/n で、メッセージ数と一致しなければ通らない", () => {

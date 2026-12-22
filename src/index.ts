@@ -40,6 +40,7 @@ import { ConversationWindowService, WINDOW_REBUILD_AFTER_MS } from "./services/c
 import { CronService, startCronService } from "./services/cronService";
 import { CryptoService } from "./services/cryptoService";
 import { DiscordMessageReader, type DiscordRestClient } from "./services/discordMessageReader";
+import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
 import { ModelService } from "./services/modelService";
 import { ReactionGateService } from "./services/reactionGateService";
 import {
@@ -217,8 +218,9 @@ async function bootstrap(): Promise<void> {
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
   );
 
+  const botState = new BotStateRepository(db);
   const releaseAnnouncer = new ReleaseAnnouncer(
-    new BotStateRepository(db),
+    botState,
     settingsService,
     () => client.guilds.cache.keys(),
     createReleaseSender(client),
@@ -256,6 +258,20 @@ async function bootstrap(): Promise<void> {
   logger.info("Slash commands registered");
 
   const isGatewayConnected = trackGatewayConnection(client);
+  const missedMessages = new MissedMessageRecovery(
+    client,
+    settingsService,
+    replyRecordRepository,
+    botState,
+    isGatewayConnected,
+    (message, claim) => {
+      const work = messageCreateHandler(message, claim);
+      tracker.track(work);
+      return work;
+    },
+    () => shuttingDown,
+    config.e2eTesterBotId,
+  );
   await client.login(config.discordToken);
   logger.info("Bot logged in");
 
@@ -272,12 +288,16 @@ async function bootstrap(): Promise<void> {
     WINDOW_REBUILD_AFTER_MS,
   );
   windowSweepTimer.unref();
+  const receiptTimer = setInterval(() => missedMessages.recordReceipt(), RECEIPT_INTERVAL_MS);
+  receiptTimer.unref();
 
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Received ${signal}, shutting down gracefully...`);
     clearInterval(windowSweepTimer);
+    clearInterval(receiptTimer);
+    missedMessages.recordReceipt();
     httpServer.stop();
     chatService.cancelAll();
     const [unsettled] = await Promise.all([
