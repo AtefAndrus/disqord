@@ -225,6 +225,19 @@ function readUrlCitation(annotation: unknown): WebSearchResultLink | undefined {
   };
 }
 
+/**
+ * Whether a failed response shows that the model had answered or a server tool
+ * had run. No item event has to precede it: the failure can be the only event
+ * of the stream.
+ */
+function reportsOutput({ output, usage }: Record<string, unknown>): boolean {
+  if (Array.isArray(output) && output.length > 0) return true;
+  if (!isPlainObject(usage)) return false;
+  const details = usage.server_tool_use_details;
+  const counts = [usage.output_tokens, ...(isPlainObject(details) ? Object.values(details) : [])];
+  return counts.some((count) => typeof count === "number" && count > 0);
+}
+
 function finishedWebSearch(state: SseStreamState): WebSearchTrace | undefined {
   const { calls, results } = state.webSearch;
   return calls.length > 0 || results.length > 0 ? { calls, results } : undefined;
@@ -1374,8 +1387,8 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       case "response.output_item.added":
       case "response.output_item.done": {
         const item = event.item;
-        // The item itself stays out of the message, which is logged: a shell
-        // item holds the user's commands and their output.
+        // The item itself stays out of the error message: a shell item holds
+        // the user's commands and their output.
         if (!isPlainObject(item) || typeof item.type !== "string") {
           throw new StreamProtocolError(`${event.type} carries a malformed item`);
         }
@@ -1392,7 +1405,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
           };
           return false;
         }
-        if (state.shellItems.get(event.output_index as number) === false) {
+        if (state.shellItems.has(event.output_index as number)) {
           throw new StreamProtocolError(
             `shell item at output_index ${event.output_index} changed its type`,
           );
@@ -1408,7 +1421,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
           if (event.type === "response.output_item.done") {
             yield { reasoningItem: readReasoningItem(item), done: false };
           } else {
-            yield { heartbeat: true, done: false, reasoning: true };
+            yield { heartbeat: true, done: false, outputArrived: true };
           }
           return false;
         }
@@ -1523,6 +1536,9 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
             `response.failed carries a malformed response: ${JSON.stringify(event.response)}`,
           );
         }
+        if (reportsOutput(event.response)) {
+          yield { heartbeat: true, done: false, outputArrived: true };
+        }
         this.throwForFailedResponse(event.response); // always throws
       }
     }
@@ -1541,7 +1557,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     yield {
       heartbeat: true,
       done: false,
-      ...(event.type.startsWith("response.reasoning") && { reasoning: true }),
+      ...(event.type.startsWith("response.reasoning") && { outputArrived: true }),
     };
     return false;
   }

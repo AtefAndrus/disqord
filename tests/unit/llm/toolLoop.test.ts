@@ -882,7 +882,7 @@ describe("runToolLoop: server tool budget", () => {
     ["a started shell run", [serverToolStarted(0)]],
     ["a web search", [serverToolSeen("openrouter:web_search")]],
     ["a datetime call", [serverToolSeen("openrouter:datetime")]],
-    ["reasoning", [{ heartbeat: true, done: false, reasoning: true }]],
+    ["reasoning", [{ heartbeat: true, done: false, outputArrived: true }]],
     ["a reasoning item", [reasoningItem({ type: "reasoning", id: "rs", summary: [] })]],
   ];
 
@@ -963,20 +963,53 @@ describe("runToolLoop: server tool budget", () => {
     },
   );
 
-  test.each(RESENDS)(
-    "with nothing received, the resend for %s keeps the shell only after a 400",
-    async (_label, turns, error) => {
+  test.each<[string, number | undefined]>([
+    ["a context overflow", SERVER_TOOL_CALL_BUDGET],
+    ['a rejected tool_choice "none"', SERVER_TOOL_CALL_BUDGET],
+    ["a turn no endpoint can serve", undefined],
+  ])(
+    "with nothing received, the resend for %s offers the shell with a limit of %p",
+    async (resend, limit) => {
+      const [, turns, error] = RESENDS.find(([label]) => label === resend) ?? [];
+      if (!turns || !error) throw new Error(`no resend case named ${resend}`);
       const { client, requests } = makeClient([
         ...turns.map((chunks) => scripted(...chunks)),
         failing(error),
         scripted(...answer()),
       ]);
       expectFinal(await runToolLoop(shellParams(client)));
-      const kept = error instanceof BadRequestError;
-      expect(offers(requests).at(-1)).toBe(kept);
-      expect(limits(requests).at(-1)).toBe(kept ? SERVER_TOOL_CALL_BUDGET : undefined);
+      expect(offers(requests).at(-1)).toBe(limit !== undefined);
+      expect(limits(requests).at(-1)).toBe(limit);
     },
   );
+
+  test("a failed response that reports a shell run is not resent with the shell", async () => {
+    const real = new OpenRouterClient("test-key");
+    const originalFetch = globalThis.fetch;
+    const failed = {
+      type: "response.failed",
+      response: {
+        status: "failed",
+        error_type: "context_length_exceeded",
+        error: { code: "invalid_prompt", message: "too long" },
+        output: [capturedShellItem()],
+      },
+    };
+    globalThis.fetch = mock(
+      async () => new Response(`data: ${JSON.stringify(failed)}\n\n`),
+    ) as unknown as typeof fetch;
+    try {
+      const { client, requests } = makeClient([
+        scripted(...callsEcho("call_1")),
+        (request, signal) => real.chatStream(request, signal) as ReturnType<TurnScript>,
+        scripted(...answer()),
+      ]);
+      expectFinal(await runToolLoop(shellParams(client)));
+      expect(offers(requests)).toEqual([true, true, false]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 
   test("the datetime tool stays, without a limit, once the budget is spent", async () => {
     const datetime = { type: "openrouter:datetime", parameters: { timezone: "Asia/Tokyo" } };
@@ -1029,6 +1062,7 @@ describe("runToolLoop: server tool budget", () => {
     ],
     ["more searches than are left", "native", { web_search_requests: 9 }, undefined],
     ["no search count to go by", "native", {}, undefined],
+    ["other calls when no search was seen", "native", { tool_calls_requested: 2 }, 6],
   ])("counts %s", async (_label, engine, details, left) => {
     const { client, requests } = makeClient([
       scripted(...callsEcho("call_1", { ...usage1(1), server_tool_use_details: details })),
@@ -1041,6 +1075,31 @@ describe("runToolLoop: server tool budget", () => {
     );
     expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, left]);
   });
+
+  test.each<[string, string, StreamYield[], Partial<StreamFinalResult>]>([
+    ["native", "its item", [serverToolSeen("web_search_call")], {}],
+    ["auto", "its item", [serverToolSeen("openrouter:web_search")], {}],
+    ["native", "its citations", [], { webSearch: { calls: [], results: [{ url: "https://a" }] } }],
+  ])(
+    "a search of the %s engine known from %s spends all when only other calls are counted",
+    async (engine, _label, seen, extra) => {
+      const usage = usageWithCalls(2);
+      const { client, requests } = makeClient([
+        scripted(
+          ...seen,
+          ...callsEcho("call_1").slice(0, 1),
+          final({ finishReason: "tool_calls", usage, ...extra }),
+        ),
+        scripted(...answer()),
+      ]);
+      expectFinal(
+        await runToolLoop(
+          shellParams(client, { serverTools: [search(engine), { type: "openrouter:shell" }] }),
+        ),
+      );
+      expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, undefined]);
+    },
+  );
 
   test("a native search count says nothing about a shell run that goes uncounted", async () => {
     const usage = { ...usage1(1), server_tool_use_details: { web_search_requests: 1 } };

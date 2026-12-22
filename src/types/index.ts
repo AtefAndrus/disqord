@@ -362,13 +362,14 @@ export type StreamServerToolChunk = {
  * `StreamFinalResult` — unreachable if the caller cancels or the stream
  * errors between this heartbeat and the terminal chunk — so surfacing it
  * here lets a caller keep the last-known usage even when the turn never
- * reaches completion. `reasoning` marks an event of the model's reasoning,
- * whose text reaches the caller only with the finished item.
+ * reaches completion. `outputArrived` says that the model has produced output
+ * which this chunk does not carry: reasoning still being streamed, or what a
+ * failed response reports to have run.
  */
 export interface StreamHeartbeatChunk {
   heartbeat: true;
   done: false;
-  reasoning?: true;
+  outputArrived?: true;
   usage?: ChatCompletionResponse["usage"];
 }
 

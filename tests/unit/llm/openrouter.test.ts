@@ -1644,7 +1644,7 @@ describe("OpenRouterClient", () => {
 
         expect(results.filter(isToolCallChunk)).toEqual([]);
         expect(results.slice(0, 3)).toEqual([
-          { heartbeat: true, done: false, reasoning: true },
+          { heartbeat: true, done: false, outputArrived: true },
           { serverTool: { phase: "seen", type: "openrouter:datetime" }, done: false },
           { heartbeat: true, done: false },
         ]);
@@ -1738,6 +1738,17 @@ describe("OpenRouterClient", () => {
           "added twice",
           [shellEvent("added", 0), shellEvent("done", 0), shellEvent("added", 0)],
         ],
+        ...["function_call", "message", "reasoning", "openrouter:datetime"].map(
+          (type): [string, string, Record<string, unknown>[]] => [
+            `完了した index の ${type} による再利用`,
+            "changed its type",
+            [
+              shellEvent("added", 0),
+              shellEvent("done", 0),
+              shellEvent("added", 0, { type, call_id: "call_1", name: "f" }),
+            ],
+          ],
+        ),
         ["範囲外の output_index", "output_index", [shellEvent("added", -1)]],
         ["output_index の欠落", "output_index", [shellEvent("added", undefined)]],
         [
@@ -1801,6 +1812,47 @@ describe("OpenRouterClient", () => {
           const results = await drain(client.chatStream(REQUEST));
 
           expect(results[0]).toEqual({ serverTool: { phase: "seen", type }, done: false });
+        },
+      );
+
+      const failure = { code: 400, message: "too long" };
+      test.each<[string, Record<string, unknown>, boolean]>([
+        ["shell の item", { output: [shellItemWithOutput("done")] }, true],
+        [
+          "server tool の回数",
+          { usage: { server_tool_use_details: { tool_calls_requested: 1 } } },
+          true,
+        ],
+        ["出力のトークン数", { output: [], usage: { output_tokens: 3 } }, true],
+        [
+          "空の output と 0 の usage",
+          {
+            output: [],
+            usage: { output_tokens: 0, server_tool_use_details: { tool_calls_requested: 0 } },
+          },
+          false,
+        ],
+        ["null の output と usage", { output: null, usage: null }, false],
+        ["output も usage も無いこと", {}, false],
+      ])(
+        "%s を持つ response.failed は、出力が届いたかを知らせてから失敗する",
+        async (_label, fields, arrived) => {
+          respondWithEvents([
+            { type: "response.failed", response: { status: "failed", error: failure, ...fields } },
+          ]);
+          const chunks: unknown[] = [];
+
+          const error = await (async () => {
+            for await (const chunk of client.chatStream(REQUEST)) chunks.push(chunk);
+          })().then(
+            () => undefined,
+            (thrown: unknown) => thrown,
+          );
+
+          expect(error).toBeInstanceOf(BadRequestError);
+          expect(chunks).toEqual(
+            arrived ? [{ heartbeat: true, done: false, outputArrived: true }] : [],
+          );
         },
       );
 
@@ -2239,7 +2291,7 @@ describe("OpenRouterClient", () => {
           const results = await drain(client.chatStream(REQUEST));
 
           expect(results.filter(isHeartbeatChunk)).toEqual([
-            { heartbeat: true, done: false, reasoning: true },
+            { heartbeat: true, done: false, outputArrived: true },
           ]);
           expect(results.filter(isContentChunk)).toEqual([]);
           expect((results.find(isFinalResult) as StreamFinalResult).fullText).toBe("");

@@ -607,7 +607,8 @@ export function addUsage(
 
 /**
  * Adds a finished shell run to `record` and logs it. The commands and their
- * output stay out of the log: they are the user's data.
+ * output stay out of these entries: they are the user's data. An upstream
+ * error that quotes the request can still log them (`openrouter.ts`).
  */
 function recordShellItem(
   record: ShellRunRecord,
@@ -656,6 +657,13 @@ function recordShellItem(
   return { outcome, kept: item };
 }
 
+/** Which server tools' items a turn has received. */
+interface ServerToolsSeen {
+  any: boolean;
+  shell: boolean;
+  search: boolean;
+}
+
 /**
  * Server tool runs of a completed turn, or undefined when they are unknown,
  * which spends all that was allowed.
@@ -665,17 +673,18 @@ function recordShellItem(
  */
 function countServerToolCalls(
   final: StreamFinalResult,
-  seen: ReadonlySet<string>,
+  seen: ServerToolsSeen,
   searchesCountApart: boolean,
 ): number | undefined {
   if (!final.usage) return undefined;
+  // Citations are a search's results, so they show one even without its item.
+  const searched = seen.search || final.webSearch !== undefined;
   const details = final.usage.server_tool_use_details;
-  if (!details) return seen.size > 0 ? undefined : 0;
+  if (!details) return seen.any || searched ? undefined : 0;
   const { tool_calls_requested: requested, web_search_requests: searches } = details;
   if (!searchesCountApart) return requested;
-  if (requested === undefined && (seen.has(SHELL_TOOL_TYPE) || searches === undefined)) {
-    return undefined;
-  }
+  if (requested === undefined && (seen.shell || searches === undefined)) return undefined;
+  if (searches === undefined && searched) return undefined;
   return (requested ?? 0) + (searches ?? 0);
 }
 
@@ -920,7 +929,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         if (chunk.usage !== undefined) {
           lastHeartbeatUsage = chunk.usage;
         }
-        if (chunk.reasoning) outputArrived = true;
+        if (chunk.outputArrived) outputArrived = true;
         continue;
       }
 
@@ -1526,7 +1535,7 @@ async function runTurns(
 
     let textReceived = false;
     let generatedOutput = false;
-    const serverToolsSeen = new Set<string>();
+    const serverToolsSeen: ServerToolsSeen = { any: false, shell: false, search: false };
     const openServerTools = new Map<number, string>();
     const turnShellItems: ShellItem[] = [];
     const shellRecord = (type: string): ShellRunRecord | undefined => {
@@ -1564,7 +1573,12 @@ async function runTurns(
         generatedOutput = true;
       },
       onServerTool: async (event) => {
-        serverToolsSeen.add(event.type);
+        serverToolsSeen.any = true;
+        if (event.type === SHELL_TOOL_TYPE) serverToolsSeen.shell = true;
+        // The second is a provider's own search (openapi.json, `OutputItems`).
+        if (event.type === "openrouter:web_search" || event.type === "web_search_call") {
+          serverToolsSeen.search = true;
+        }
         if (event.phase === "seen") return;
         const { index, type } = event;
         const record = shellRecord(type);
