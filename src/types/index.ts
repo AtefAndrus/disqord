@@ -59,6 +59,8 @@ export interface OpenRouterModel {
     completion: string;
     image?: string;
     request?: string;
+    /** Absent when the model has no charge for writing to the prompt cache. */
+    input_cache_write?: string;
   };
   inputModalities: string[];
   outputModalities: string[];
@@ -77,9 +79,16 @@ export interface OpenRouterDefaultParameters {
   repetition_penalty?: number | null;
 }
 
+/** `ttl` is left out: Anthropic's 5 minutes and OpenAI's 30 minutes are the cheapest writes. */
+export interface PromptCacheBreakpoint {
+  mode: "explicit";
+}
+
 export interface TextContentPart {
   type: "text";
   text: string;
+  /** Marks the end of a prefix for the provider to cache. */
+  prompt_cache_breakpoint?: PromptCacheBreakpoint;
 }
 
 export interface ImageContentPart {
@@ -243,7 +252,7 @@ export type ServerToolUseDetails = {
 // `ChatCompletionRequest` / `ChatCompletionResponse` shapes above. ----
 
 export type ResponsesInputContentPart =
-  | { type: "input_text"; text: string }
+  | { type: "input_text"; text: string; prompt_cache_breakpoint?: PromptCacheBreakpoint }
   | { type: "input_image"; image_url: string; detail: "auto" }
   | { type: "input_file"; filename: string; file_data: string };
 

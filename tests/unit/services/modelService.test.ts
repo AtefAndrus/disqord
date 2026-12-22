@@ -39,7 +39,7 @@ describe("ModelService", () => {
       name: "Paid Model 2",
       created: 1670000000,
       contextLength: 32768,
-      pricing: { prompt: "0.01", completion: "0.02" },
+      pricing: { prompt: "0.01", completion: "0.02", input_cache_write: "0.0125" },
       inputModalities: ["text"],
       outputModalities: ["text"],
     },
@@ -223,6 +223,14 @@ describe("ModelService", () => {
         defaultParameters: { temperature: 0.5, top_p: null },
         supportsTools: true,
       });
+    });
+
+    test("keeps the cache write price only when the model has one", async () => {
+      const priced = await modelService.getModelDetails("paid-model-2");
+      const unpriced = await modelService.getModelDetails("paid-model-1");
+
+      expect(priced?.pricing.input_cache_write).toBe("0.0125");
+      expect(unpriced?.pricing).not.toHaveProperty("input_cache_write");
     });
 
     test("returns isFree=true for free model", async () => {

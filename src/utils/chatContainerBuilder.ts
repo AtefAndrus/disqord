@@ -438,7 +438,7 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Images/TPS）の " | " 区切り文字列。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Images/TPS）の " | " 区切り文字列。
  * showDetails=false または usage 未取得の場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
@@ -466,6 +466,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   }
   if (usage.prompt_tokens_details?.cached_tokens) {
     details.push(`Cached: ${usage.prompt_tokens_details.cached_tokens}`);
+  }
+  if (usage.prompt_tokens_details?.cache_write_tokens) {
+    details.push(`Cache write: ${usage.prompt_tokens_details.cache_write_tokens}`);
   }
   if (usage.completion_tokens_details?.reasoning_tokens) {
     details.push(`Reasoning: ${usage.completion_tokens_details.reasoning_tokens}`);

@@ -230,11 +230,48 @@ export function buildChatRequest(
   };
 }
 
+/**
+ * Gemini also honours the breakpoint and gets cheaper, but requests that carry
+ * one took about two seconds longer to answer, even when nothing was
+ * cached (google/gemini-3.5-flash-lite, 2026-12-22). OpenAI models without a
+ * write price predate explicit breakpoints and cache on their own.
+ */
+function takesCacheBreakpoint(details: ModelDetails | null): boolean {
+  return (
+    details !== null &&
+    /^(anthropic|openai)\//.test(details.id) &&
+    details.pricing.input_cache_write !== undefined
+  );
+}
+
+/**
+ * Marks the last `user` message, not simply the last message: OpenAI accepts
+ * the marker on an `assistant` message and ignores it.
+ */
+function withCacheBreakpoint(messages: ChatMessage[]): ChatMessage[] {
+  const index = messages.findLastIndex((message) => message.role === "user");
+  return messages.map((message, i) =>
+    i === index && message.role === "user" && typeof message.content === "string"
+      ? {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: message.content,
+              prompt_cache_breakpoint: { mode: "explicit" },
+            },
+          ],
+        }
+      : message,
+  );
+}
+
 function buildHistoryMessages(
   input: ChatUserInput,
   tweetParts: ChatMessageContent[],
   leadingSystemMessages: ChatMessage[],
   volatileSystemMessages: ChatMessage[],
+  cacheBreakpoint: boolean,
 ): ChatMessage[] {
   const conversation = input.conversation;
   if (!conversation) return buildChatMessages(input, tweetParts);
@@ -270,8 +307,9 @@ function buildHistoryMessages(
         ];
   return [
     ...leadingSystemMessages,
-    ...quoted,
-    ...replyTarget,
+    ...(cacheBreakpoint
+      ? withCacheBreakpoint([...quoted, ...replyTarget])
+      : [...quoted, ...replyTarget]),
     ...volatileSystemMessages,
     { role: "user", content: currentContent },
   ];
@@ -737,7 +775,13 @@ export class ChatService implements IChatService {
             selectedModel,
             input,
             tweetParts,
-            buildHistoryMessages(input, tweetParts, leadingSystemMessages, volatileSystemMessages),
+            buildHistoryMessages(
+              input,
+              tweetParts,
+              leadingSystemMessages,
+              volatileSystemMessages,
+              takesCacheBreakpoint(details),
+            ),
             supportsTools,
           )
         : buildWithoutHistory();

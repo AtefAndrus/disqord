@@ -10,6 +10,7 @@ import {
   ApiKeyUnreadableError,
   AppError,
   BadRequestError,
+  ContextLengthExceededError,
   RateLimitError,
   WebSearchFailedError,
 } from "../../../src/errors";
@@ -30,6 +31,7 @@ import { TWEET_FETCH_DEADLINE_MS, TweetService } from "../../../src/services/twe
 import type {
   ChatCompletionRequest,
   GuildSettings,
+  OpenRouterModel,
   StreamChunk,
   StreamFinalResult,
   StreamHeartbeatChunk,
@@ -1508,6 +1510,228 @@ describe("ChatService", () => {
     expect(request.messages[6]?.content).toContain("検索結果の日付が現在日時と整合するなら");
     expect(request.messages[6]?.content).not.toContain("あなたは知らない");
     expect(request.messages[7]?.content).toBe("[current] Current: now");
+  });
+
+  describe("prompt cache breakpoint", () => {
+    const payer = { key: "test-default", source: "default" as const };
+    const ctx = { channelId: "channel", userId: "user", payer };
+    const model = (id: string, input_cache_write?: string): OpenRouterModel => ({
+      id,
+      name: id,
+      created: 0,
+      contextLength: 128_000,
+      pricing: {
+        prompt: "1",
+        completion: "1",
+        ...(input_cache_write !== undefined && { input_cache_write }),
+      },
+      inputModalities: ["text", "image"],
+      outputModalities: ["text"],
+      supportedParameters: ["tools"],
+    });
+    const cachingFixture = (listed: OpenRouterModel | null, defaultModel: string): ChatFixture => {
+      const fixture = createFixture({ historyEnabled: true, defaultModel });
+      fixture.llmClient.listModelsWithPricing = mock(async () => (listed ? [listed] : []));
+      return fixture;
+    };
+    const requests = (fixture: ChatFixture): ChatCompletionRequest[] =>
+      fixture.llmClient.chatStream.mock.calls.map(([request]) => request as ChatCompletionRequest);
+    /** The first line of every marked message. */
+    const marked = (request: ChatCompletionRequest | undefined): string[] =>
+      (request?.messages ?? []).flatMap((message) =>
+        Array.isArray(message.content)
+          ? message.content.flatMap((part) =>
+              "prompt_cache_breakpoint" in part && "text" in part
+                ? [`${message.role}: ${part.text.split("\n", 1)[0]}`]
+                : [],
+            )
+          : [],
+      );
+
+    test.each(["anthropic/claude-haiku-5.5", "openai/gpt-6-luna"])(
+      "%s gets one, on the last user message of the window and not on the bot's reply after it",
+      async (id) => {
+        const fixture = cachingFixture(model(id, "0.00000125"), id);
+        await fixture.chatService.generateChatResponse(
+          "guild",
+          { text: "now", conversation: conversationContext() },
+          "request",
+          createUpdater(),
+          ctx,
+        );
+        const [request] = requests(fixture);
+        expect(marked(request)).toEqual(["user: [m1] Prior: before"]);
+        expect(request?.messages.map((message) => message.role).slice(-4)).toEqual([
+          "user",
+          "assistant",
+          "system",
+          "user",
+        ]);
+        expect(request?.messages.at(-4)?.content).toEqual([
+          {
+            type: "text",
+            text: expect.stringContaining("添付 m1/1: PDF"),
+            prompt_cache_breakpoint: { mode: "explicit" },
+          },
+        ]);
+        expect(request).not.toHaveProperty("cache_control");
+        expect(request).not.toHaveProperty("prompt_cache_options");
+      },
+    );
+
+    test.each([
+      ["an OpenAI model without a write price", model("openai/gpt-4o"), "openai/gpt-4o"],
+      ["Gemini", model("google/gemini-3.5-flash-lite", "1"), "google/gemini-3.5-flash-lite"],
+      ["another provider with a write price", model("qwen/qwen-max", "1"), "qwen/qwen-max"],
+      ["an unknown model", null, "anthropic/claude-haiku-5.5"],
+    ] as const)("%s keeps plain text messages", async (_label, listed, defaultModel) => {
+      const fixture = cachingFixture(listed, defaultModel);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: conversationContext() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      const [request] = requests(fixture);
+      expect(request?.messages.every((message) => typeof message.content === "string")).toBe(true);
+    });
+
+    test.each([
+      ["user", "user: [m3] Prior: target"],
+      ["assistant", "user: [m1] Prior: before"],
+    ] as const)("a %s reply target outside the window", async (kind, expected) => {
+      const fixture = cachingFixture(
+        model("anthropic/claude-haiku-5.5", "1"),
+        "anthropic/claude-haiku-5.5",
+      );
+      const conversation = conversationContext();
+      const prior = conversation.messages[0];
+      if (!prior) throw new Error("prior fixture missing");
+      conversation.replyTarget = { ...prior, id: "3", kind, ref: "m3", text: "target" };
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      expect(marked(requests(fixture)[0])).toEqual([expected]);
+    });
+
+    test("is left out when there is no user message before the current one", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      const conversation = conversationContext();
+      conversation.messages = conversation.messages.filter(({ kind }) => kind === "assistant");
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      expect(marked(requests(fixture)[0])).toEqual([]);
+    });
+
+    test("is left out of replies without history and of scheduled replies", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", background: { text: "reference", instruction: "use it" } },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      await fixture.chatService.generateScheduledResponse(
+        scheduledJob(false),
+        new AbortController().signal,
+      );
+      expect(marked(requests(fixture)[0])).toEqual([]);
+      const [scheduled] = fixture.llmClient.chat.mock.calls[0] as [ChatCompletionRequest];
+      expect(marked(scheduled)).toEqual([]);
+    });
+
+    test("stays on the same message when a rejected tweet image is dropped", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      const image = {
+        type: "image_url" as const,
+        image_url: { url: "https://pbs.twimg.com/test.jpg" },
+      };
+      fixture.tweetService.extractTweetIds = mock(() => ["20"]);
+      fixture.tweetService.expandTweets = mock(async () => ({
+        status: "expanded" as const,
+        parts: [image],
+        textParts: [],
+        imageParts: [image],
+        loadedPostIds: ["20"],
+      }));
+      let attempt = 0;
+      // biome-ignore lint/correctness/useYield: the first attempt fails before any chunk
+      fixture.llmClient.chatStream = mock(async function* () {
+        attempt += 1;
+        throw new BadRequestError(attempt === 1 ? "image rejected" : "stop here");
+      });
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: conversationContext() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      const sent = requests(fixture);
+      expect(sent.map((request) => JSON.stringify(request).includes("test.jpg"))).toEqual([
+        true,
+        false,
+      ]);
+      expect(sent.map(marked)).toEqual([
+        ["user: [m1] Prior: before"],
+        ["user: [m1] Prior: before"],
+      ]);
+    });
+
+    test("stays on the same message across tool turns and a context overflow", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      fixture.toolRegistry.register(new ReadEarlierMessagesTool());
+      let turn = 0;
+      fixture.llmClient.chatStream = mock(async function* () {
+        turn += 1;
+        if (turn === 1) {
+          yield {
+            toolCall: {
+              index: 0,
+              id: "call",
+              name: "read_earlier_messages",
+              argumentsDelta: '{"count":1}',
+            },
+            done: false,
+          } satisfies StreamToolCallChunk;
+          yield {
+            done: true,
+            fullText: "",
+            finishReason: "tool_calls",
+          } satisfies StreamFinalResult;
+          return;
+        }
+        if (turn === 2) throw new ContextLengthExceededError("too long");
+        yield { content: "done", done: false } satisfies StreamChunk;
+        yield { done: true, fullText: "done", finishReason: "stop" } satisfies StreamFinalResult;
+      });
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: conversationContext() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      expect(result.status).toBe("final");
+      const sent = requests(fixture);
+      expect(sent).toHaveLength(3);
+      for (const request of sent) expect(marked(request)).toEqual(["user: [m1] Prior: before"]);
+    });
   });
 
   test.each([

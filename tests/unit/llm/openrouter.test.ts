@@ -779,6 +779,39 @@ describe("OpenRouterClient", () => {
       expect(body.plugins).toEqual([{ id: "file-parser", pdf: { engine: "cloudflare-ai" } }]);
     });
 
+    test("区切りの目印は、付けたテキストの input_text にだけ prompt_cache_breakpoint として載る", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve({}),
+      });
+
+      await client.chat({
+        model: "test-model",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "window", prompt_cache_breakpoint: { mode: "explicit" } },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "now" }] },
+        ],
+      });
+
+      const body = JSON.parse((mockFetch.mock.calls[0][1] as RequestInit).body as string) as {
+        input: unknown;
+      };
+      expect(body.input).toEqual([
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "window", prompt_cache_breakpoint: { mode: "explicit" } },
+          ],
+        },
+        { role: "user", content: [{ type: "input_text", text: "now" }] },
+      ]);
+    });
+
     test("tools が未指定の場合は body の JSON に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,

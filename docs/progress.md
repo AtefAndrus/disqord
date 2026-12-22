@@ -18,7 +18,7 @@
 | [数式を画像で表示する](changes/math-rendering/design.md) | 中 | planned | 返答の別行立ての数式を PNG にして本文の該当位置に差し込み、文中の数式はコードの表記にする |
 | [サーバー内のメッセージ検索ツール](changes/message-search-tool/design.md) | 中 | investigating | Discord の Search Guild Messages をクライアントツールにし、会話の窓より前やほかのチャンネルの発言を、依頼した人が読める範囲で探せるようにする |
 | [停止中に届いた発言に起動後に答える](changes/missed-mention-recovery/design.md) | 中 | investigating | Bot が止まっていた間や Gateway のセッションを作り直す間に届いたメンションと自動応答チャンネルの発言を、起動後に Discord の履歴から見つけ、返答の記録で二重の返答を防ぎながら答える |
-| [プロンプトキャッシュの指定](changes/prompt-caching/design.md) | 中 | investigating | 応答のリクエストにプロンプトキャッシュの指定（cache_control、prompt_cache_breakpoint など）を足すかを、リクエストのどこが変わらないかの分析と、ヒット率と書き込み費用の実測で決める |
+| [プロンプトキャッシュの指定](changes/prompt-caching/design.md) | 中 | in-progress | 会話履歴を読む返答のリクエストで、Anthropic と OpenAI のモデルにだけ会話の窓の終わりへキャッシュの区切り（prompt_cache_breakpoint）を付け、書き込み量を footer と使用量の記録に残す |
 | [返答への不満の記録と本番の監査](changes/quality-feedback/design.md) | 中 | investigating | 利用者が返答への不満を伝える手段と、運営者が返答とその前後の会話を DisQord 自身で監査する手段を、扱う発言の範囲と保存の有無を決めてから作る |
 | [推論を折りたたみで表示する](changes/reasoning-collapsible/design.md) | 中 | planned | 返答の推論を、黒塗りの文字の代わりに Discord の折りたたみコンポーネント（Collapsible）で表示する |
 | [同じ人の続けての発言をまとめて判定する](changes/reply-message-batching/design.md) | 中 | investigating | 自動応答チャンネルで、同じ人が続けて送った発言を少し待ってから最後の発言を起点にまとめて判定し、本文の無いメンションでは次の発言を待って答える |

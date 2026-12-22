@@ -80,9 +80,9 @@ export class UsageRepository {
       .query(`
         INSERT INTO usage_logs (
           guild_id, user_id, channel_id, source, model, outcome, usage_complete,
-          prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens,
-          web_search_requests, cost, server_tool_cost, key_source, latency_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_write_tokens,
+          reasoning_tokens, web_search_requests, cost, server_tool_cost, key_source, latency_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         log.guildId,
@@ -96,6 +96,7 @@ export class UsageRepository {
         usage?.completion_tokens ?? null,
         usage?.total_tokens ?? null,
         usage?.prompt_tokens_details?.cached_tokens ?? null,
+        usage?.prompt_tokens_details?.cache_write_tokens ?? null,
         usage?.completion_tokens_details?.reasoning_tokens ?? null,
         usage?.server_tool_use_details?.web_search_requests ?? null,
         usage?.cost ?? null,
