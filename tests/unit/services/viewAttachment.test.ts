@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import type { IReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import type { ITranscriptionClient } from "../../../src/llm/openrouter";
+import { createViewAttachmentTool } from "../../../src/llm/tools/viewAttachment";
 import { ConversationWindowService } from "../../../src/services/conversationWindow";
 import type {
   DiscordMessageFetchResult,
@@ -304,6 +305,12 @@ describe("view_attachment", () => {
         );
       return { first: await view(), second: await view(), transcribe };
     }
+
+    test("is offered only on the condition that transcription is on", () => {
+      const { description } = createViewAttachmentTool();
+      expect(description).toContain("Only where audio transcription is enabled");
+      expect(description.split("Only where")[0]).not.toContain("audio");
+    });
 
     test("comes back as a transcript, once", async () => {
       const { first, second, transcribe } = await open();

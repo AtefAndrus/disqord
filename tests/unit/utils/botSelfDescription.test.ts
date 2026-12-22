@@ -74,6 +74,23 @@ describe("buildBotSelfDescription", () => {
   });
 
   test.each([
+    [{ transcriptionEnabled: true }, "このサーバーで有効な機能"],
+    [{ transcriptionEnabled: false }, "このサーバーで無効な機能"],
+    [{ transcriptionEnabled: true, freeModelsOnly: true }, "このサーバーで無効な機能"],
+  ])("lists transcription as enabled only where audio is transcribed: %j", (settings, heading) => {
+    const lines = buildBotSelfDescription(
+      createMockGuildSettings(settings),
+      { autoReply: "off", supportsTools: true },
+      "1.20.1",
+      commands,
+    )
+      .split("\n")
+      .filter((line) => line.includes("音声の文字起こし"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith(heading);
+  });
+
+  test.each([
     ["off", "このチャンネルでの呼び出しにはメンションが必要"],
     ["available", "メンションの無い発言にも返答する"],
     ["missing-payer", "支払い先が無いため、今はメンションの無い発言には返答しない"],

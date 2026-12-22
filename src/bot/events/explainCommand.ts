@@ -551,10 +551,11 @@ export async function handleExplainCommand(
     const transcribed = await transcription?.transcribeAll(
       interaction.targetId,
       attachmentResult.audio,
-      transcriptionStop.signal,
+      AbortSignal.any([transcriptionStop.signal, chatService.closingSignal]),
     );
     if (expired) return;
-    if (transcribed?.rejected.length) {
+    // During shutdown the request below comes back cancelled and shows the restart, not a failure.
+    if (transcribed?.rejected.length && !chatService.isClosing) {
       await destination.edit(ORIGINAL_REPLY, rejectedContainer(transcribed.rejected));
       return;
     }

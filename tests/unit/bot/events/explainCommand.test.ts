@@ -157,6 +157,7 @@ function fixture(
       return finalResult();
     },
   );
+  const closing = new AbortController();
   const cancelAll = mock(() => {});
   const chatService = {
     generateChatResponse: generate,
@@ -165,6 +166,7 @@ function fixture(
     get isClosing(): boolean {
       return cancelAll.mock.calls.length > 0;
     },
+    closingSignal: closing.signal,
   } satisfies IChatService;
   return {
     interaction,
@@ -174,6 +176,7 @@ function fixture(
     fetchChannel,
     apiKeyService,
     chatService,
+    closing,
     run: () =>
       handleExplainCommand(
         interaction,
@@ -747,6 +750,39 @@ describe("解説する", () => {
       expect(f.generate).not.toHaveBeenCalled();
       expect(f.visible.get("@original")).toContain("解説が制限時間に達しました。");
     });
+  });
+
+  test("a shutdown stops the transcription and shows the restart, not a failure", async () => {
+    setSystemTime(NOW);
+    globalThis.fetch = mock(
+      async () => new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } }),
+    ) as unknown as typeof fetch;
+    const recording = (id: string) => ({
+      id,
+      filename: `${id}.ogg`,
+      url: `https://cdn.discordapp.com/attachments/1/${id}.ogg`,
+      content_type: "audio/ogg",
+      size: 1,
+    });
+    const f = fixture(
+      { type: MessageType.Default, content: "", attachments: [recording("a"), recording("b")] },
+      { transcriptionEnabled: true },
+    );
+    f.chatService.cancelAll.mockImplementation(() => f.closing.abort());
+    const transcribe = mock<ITranscriptionClient["transcribe"]>(async () => {
+      f.chatService.cancelAll();
+      return { text: "heard" };
+    });
+    f.apiKeyService.clientFor = mock(() => ({ transcribe }) as never);
+    f.generate.mockImplementation(async () => ({
+      status: "cancelled",
+      history: [],
+      generations: [],
+    }));
+    await f.run();
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(f.visible.get("@original")).toContain("Stopped by restart");
+    expect(f.visible.get("@original")).not.toContain("添付ファイルエラー");
   });
 
   test.each([

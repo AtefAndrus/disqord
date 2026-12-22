@@ -517,7 +517,13 @@ export function createMessageCreateHandler(
     // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
     const audio = prepared?.audio ?? transcribableAudio(message.attachments, audioUse);
-    const transcribed = await transcription?.transcribeAll(message.id, audio);
+    const transcribed = await transcription?.transcribeAll(
+      message.id,
+      audio,
+      chatService.closingSignal,
+    );
+    // Nothing is posted about a recording the shutdown cut off, as for the replies below.
+    if (transcribed && chatService.isClosing) return;
     const requestText = [inputText, ...(transcribed?.texts ?? [])].filter(Boolean).join("\n");
 
     const botName = message.guild.members.me?.displayName ?? message.client.user.username;

@@ -280,7 +280,11 @@ export function transcribableAudio(
   availability: AudioAvailability,
 ): IAttachmentInput[] {
   const all = [...attachments.values()];
-  return all.some((attachment) => metadataRejection(attachment, availability))
+  const pdfBytes = all
+    .filter(({ contentType }) => contentType !== null && SUPPORTED_FILE_MIME.has(contentType))
+    .reduce((total, { size }) => total + (size ?? 0), 0);
+  return pdfBytes > MAX_TOTAL_PDF_BYTES ||
+    all.some((attachment) => metadataRejection(attachment, availability))
     ? []
     : all.filter(({ contentType }) => audioFormat(contentType));
 }

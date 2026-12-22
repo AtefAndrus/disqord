@@ -35,12 +35,16 @@ interface Options {
   gate?: "reply" | "silent";
   transcribe?: ITranscriptionClient["transcribe"];
   pending?: boolean;
+  /** Shutdown starts while the first recording is being transcribed. */
+  closesDuringTranscription?: boolean;
 }
 
 async function run(options: Options = {}) {
   const order: string[] = [];
+  const closing = new AbortController();
   const transcribe = mock<ITranscriptionClient["transcribe"]>(async (...args) => {
     order.push("transcribe");
+    if (options.closesDuringTranscription) closing.abort();
     return options.transcribe?.(...args) ?? { text: "明日の予定は", seconds: 12, cost: 0.001 };
   });
   const generate = mock<IChatService["generateChatResponse"]>(
@@ -118,7 +122,10 @@ async function run(options: Options = {}) {
       generateChatResponse: generate,
       cancelRequest: () => false,
       cancelAll: () => {},
-      isClosing: false,
+      get isClosing() {
+        return closing.signal.aborted;
+      },
+      closingSignal: closing.signal,
     },
     { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
     {
@@ -211,6 +218,21 @@ describe("audio in a message to the bot", () => {
   });
 });
 
+test.each([undefined, "reply"] as const)(
+  "a shutdown during the first recording sends no other, asks nothing, and posts nothing (gate: %s)",
+  async (gate) => {
+    const result = await run({
+      gate,
+      attachments: [VOICE, { ...VOICE, id: "second" }],
+      closesDuringTranscription: true,
+    });
+    expect(result.transcribe).toHaveBeenCalledTimes(1);
+    expect(result.judge).not.toHaveBeenCalled();
+    expect(result.input).toBeUndefined();
+    expect(result.replied).toBe("[]");
+  },
+);
+
 describe("audio in an auto-reply channel", () => {
   test("the gate judges the transcript, and an answer does not transcribe it again", async () => {
     const result = await run({ gate: "reply" });
@@ -218,6 +240,22 @@ describe("audio in an auto-reply channel", () => {
     expect(JSON.stringify(result.judge.mock.calls[0]?.[0].state)).toContain("明日の予定は");
     expect(result.input?.text).toBe(HEARD);
     expect(result.transcribe).toHaveBeenCalledTimes(1);
+  });
+
+  test("PDFs over the combined limit stop the transcription, as they stop the reply", async () => {
+    const pdf = (id: string) => ({
+      ...VOICE,
+      id,
+      name: `${id}.pdf`,
+      contentType: "application/pdf",
+      size: 15 * 1024 * 1024,
+    });
+    const { transcribe, judge } = await run({
+      gate: "silent",
+      attachments: [VOICE, pdf("a"), pdf("b"), pdf("c")],
+    });
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(judge).toHaveBeenCalledTimes(1);
   });
 
   test("silence stays silent, also when the transcription failed", async () => {

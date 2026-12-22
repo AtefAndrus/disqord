@@ -2,10 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { BadRequestError } from "../../../src/errors";
 import type { ITranscriptionClient } from "../../../src/llm/openrouter";
 import { type IAttachmentInput, MAX_AUDIO_BYTES } from "../../../src/services/attachmentParser";
-import {
-  TRANSCRIPTION_MODEL,
-  TranscriptionSession,
-} from "../../../src/services/transcriptionSession";
+import { TranscriptionSession } from "../../../src/services/transcriptionSession";
 
 const originalFetch = globalThis.fetch;
 type Transcribe = ITranscriptionClient["transcribe"];
@@ -59,7 +56,7 @@ describe("TranscriptionSession", () => {
     expect(await session.transcribe("m", audio("a"))).toEqual({ text: "こんにちは" });
     expect(transcribe).toHaveBeenCalledTimes(1);
     expect(transcribe.mock.calls[0]?.[0]).toEqual({
-      model: TRANSCRIPTION_MODEL,
+      model: "microsoft/mai-transcribe-2.5",
       audio: "AQID",
       format: "ogg",
     });

@@ -10,7 +10,7 @@ import {
   type RejectedAttachment,
 } from "./attachmentParser";
 
-export const TRANSCRIPTION_MODEL = "microsoft/mai-transcribe-2.5";
+const TRANSCRIPTION_MODEL = "microsoft/mai-transcribe-2.5";
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 /** OpenRouter's own upstream timeout is 60 seconds; past it no transcript can arrive. */
 const REQUEST_TIMEOUT_MS = 65_000;

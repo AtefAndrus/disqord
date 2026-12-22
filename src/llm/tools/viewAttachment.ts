@@ -14,7 +14,8 @@ interface ViewAttachmentArguments {
 export class ViewAttachmentTool implements IClientTool<ViewAttachmentArguments> {
   readonly name = "view_attachment";
   readonly description =
-    "Open one PNG, JPEG, GIF, WebP, PDF, or audio attachment from a message already shown in this response. Audio is returned as a transcript.";
+    "Open one PNG, JPEG, GIF, WebP, or PDF attachment from a message already shown in this response. " +
+    "Only where audio transcription is enabled for the server, it also opens an audio attachment and returns its transcript.";
   // A transcription can take over a minute; the conversation window bounds everything else sooner.
   readonly timeoutMs = MAX_TOOL_TIMEOUT_MS;
   readonly parameters: Record<string, unknown> = {

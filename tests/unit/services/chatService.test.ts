@@ -2240,6 +2240,7 @@ describe("ChatService", () => {
       });
     });
     expect(fixture.chatService.isClosing).toBe(false);
+    expect(fixture.chatService.closingSignal.aborted).toBe(false);
     const replies = ["first", "second"].map((requestId) =>
       fixture.chatService.generateChatResponse(
         "guild-123",
@@ -2256,6 +2257,7 @@ describe("ChatService", () => {
     await started.promise;
     fixture.chatService.cancelAll();
     expect(fixture.chatService.isClosing).toBe(true);
+    expect(fixture.chatService.closingSignal.aborted).toBe(true);
     expect(signals.every((signal) => signal.aborted)).toBe(true);
     expect((await Promise.all(replies)).map((reply) => reply.status)).toEqual([
       "cancelled",

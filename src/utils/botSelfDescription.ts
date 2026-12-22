@@ -36,6 +36,8 @@ export function buildBotSelfDescription(
     const feature = `${label}（${description}）`;
     if (!settings[field]) {
       disabled.push(feature);
+    } else if (field === "transcriptionEnabled" && settings.freeModelsOnly) {
+      disabled.push(`${label}（無料モデル限定のため停止中）`);
     } else if (
       !supportsTools &&
       (field === "discordToolsEnabled" || field === "imageGenerationEnabled")

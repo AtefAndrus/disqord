@@ -396,6 +396,9 @@ describe("parseAttachments", () => {
     const image = { ...voice, id: "2", contentType: "image/png" };
     expect(transcribableAudio([voice, image], "on")).toEqual([voice]);
     expect(transcribableAudio([voice, { ...image, contentType: "text/plain" }], "on")).toEqual([]);
+    const pdf = { ...voice, id: "3", contentType: "application/pdf", size: MAX_PDF_BYTES };
+    expect(transcribableAudio([voice, pdf, pdf], "on")).toEqual([voice]);
+    expect(transcribableAudio([voice, pdf, pdf, { ...pdf, size: 1 }], "on")).toEqual([]);
   });
 
   test("the rejection tells who can turn transcription on, and lists audio only where it is on", () => {

@@ -144,6 +144,8 @@ export interface IChatService {
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
+  /** Aborted once `isClosing` is true, for work that runs before a request is made here. */
+  readonly closingSignal: AbortSignal;
 }
 
 function pickDefaultPrompt(parts: ChatMessageContent[]): string {
@@ -284,14 +286,18 @@ function buildHistoryMessages(
 
 export class ChatService implements IChatService {
   private readonly activeRequests = new Map<MessageId, AbortController>();
-  private closing = false;
+  private readonly closing = new AbortController();
 
   get isClosing(): boolean {
-    return this.closing;
+    return this.closing.signal.aborted;
+  }
+
+  get closingSignal(): AbortSignal {
+    return this.closing.signal;
   }
 
   cancelAll(): void {
-    this.closing = true;
+    this.closing.abort();
     for (const controller of this.activeRequests.values()) controller.abort();
     this.activeRequests.clear();
   }
@@ -519,7 +525,7 @@ export class ChatService implements IChatService {
     };
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
-    if (this.closing) return { ...cancelled, generations };
+    if (this.isClosing) return { ...cancelled, generations };
     const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
