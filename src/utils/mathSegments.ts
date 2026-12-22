@@ -112,10 +112,23 @@ interface FoundMath extends MathSpan {
 function findMath(text: string): FoundMath[] {
   const spans: FoundMath[] = [];
   let insideUnclosedFence = false;
+  let spoilerAcrossFence = false;
+  let lastBars = -1;
+  transformOutsideCodeFences(text, (outside, offset) => {
+    const index = outside.lastIndexOf("||");
+    if (index !== -1) lastBars = offset + index;
+    return outside;
+  });
 
   transformOutsideCodeFences(text, (outside, offset) => {
     const unclosed = new Map<string, number>();
+    const toEnd = { end: outside.length, resume: outside.length };
     let enclosure: { end: number; resume: number } | undefined;
+    if (spoilerAcrossFence) {
+      const end = findClosing(outside, 0, "||", outside.length);
+      spoilerAcrossFence = end === -1;
+      enclosure = spoilerAcrossFence ? toEnd : { end, resume: end + 2 };
+    }
     for (let cursor = 0; cursor < outside.length && !insideUnclosedFence; ) {
       if (enclosure && cursor >= enclosure.end) {
         cursor = Math.max(cursor, enclosure.resume);
@@ -142,6 +155,11 @@ function findMath(text: string): FoundMath[] {
       }
       if (!enclosure) {
         enclosure = readEnclosureAt(outside, cursor);
+        // A spoiler can hold a code block, which ends this piece of the text before the closing bars.
+        if (!enclosure && outside.startsWith("||", cursor) && lastBars >= offset + outside.length) {
+          spoilerAcrossFence = true;
+          enclosure = toEnd;
+        }
         if (enclosure) {
           cursor += outside[cursor] === "[" ? 1 : 2;
           continue;

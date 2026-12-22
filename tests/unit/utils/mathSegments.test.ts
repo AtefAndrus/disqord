@@ -110,6 +110,8 @@ describe("splitMathSegments", () => {
   test.each([
     ["bars in inline code", "||`a||b` $$x$$||"],
     ["bars at its start", "||||a $$x$$||"],
+    ["a code block in it", "||例\n```\na\n```\n$$x$$||"],
+    ["two code blocks in it", "||例\n```\na\n```\nb\n```\nc\n```\n$$x$$||"],
     ["an earlier spoiler around a URL", "||https://e.test|| と ||$$x$$||"],
     ["an unclosed longer run of backticks", "||``` a `` b||`` $$x$$||"],
   ])("a spoiler hides its display math after %s", (_name, source) => {
@@ -132,6 +134,13 @@ describe("splitMathSegments", () => {
       inline("x"),
       text(" $$y$$](https://e.test/$z$)"),
     ]);
+  });
+
+  test.each([
+    ["the spoiler around a code block closed", "||a\n```\nb\n```\nc|| $$x$$"],
+    ["bars that nothing closes outside the code", "a || b\n```\nc || d\n```\n$$x$$"],
+  ])("display math is drawn after %s", (_name, source) => {
+    expect(splitMathSegments(source).at(-1)).toEqual(display("x"));
   });
 
   test("bars inside math do not open a spoiler", () => {
