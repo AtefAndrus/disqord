@@ -71,6 +71,49 @@ describe("ReplyRecordRepository", () => {
     expect(repository.listPages("trigger")).toHaveLength(1);
   });
 
+  function finishedReply(triggerMsgId: string, pageMsgId: string, channelId = "channel"): void {
+    repository.createPending({ triggerMsgId, channelId, guildId: "guild" });
+    repository.appendPage(triggerMsgId, pageMsgId);
+    repository.finalize(triggerMsgId, "completed", 1, 100);
+  }
+
+  test("finds the latest reply by its first page, as a number, and only among replies with pages", () => {
+    finishedReply("1", "999");
+    finishedReply("3", "1000");
+    finishedReply("2", "1001");
+    finishedReply("other", "5000", "other-channel");
+    repository.createPending({ triggerMsgId: "4", channelId: "channel", guildId: "guild" });
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("2");
+    expect(repository.findLatestReply("empty-channel")).toBeNull();
+
+    repository.reopenLatest("2");
+    repository.appendPage("4", "2000");
+    repository.appendPage("2", "3000");
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("4");
+  });
+
+  test("reopens only the latest finished reply, once, and keeps its first finalized time", () => {
+    finishedReply("1", "1001");
+    finishedReply("2", "1002");
+    repository.appendGenerations("2", [{ id: "old", keySource: "default", serverTools: false }]);
+
+    expect(repository.reopenLatest("1")).toBe(false);
+    expect(repository.reopenLatest("missing")).toBe(false);
+    expect(repository.reopenLatest("2")).toBe(true);
+    expect(repository.reopenLatest("2")).toBe(false);
+    expect(repository.findByTrigger("1")?.status).toBe("completed");
+    expect(repository.findByTrigger("2")?.status).toBe("pending");
+    expect(repository.listGenerations("2")).toEqual([]);
+
+    expect(repository.appendPage("2", "1003")).toBe(true);
+    expect(repository.finalize("2", "stopped", 2, 500)).toBe(true);
+    expect(repository.findByTrigger("2")).toMatchObject({
+      status: "stopped",
+      pageCount: 2,
+      finalizedAt: 100,
+    });
+  });
+
   test("marks pending records failed and keeps records of any age", () => {
     repository.createPending({
       triggerMsgId: "pending",

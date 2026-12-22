@@ -1,4 +1,4 @@
-import { type Message, MessageType, type Poll } from "discord.js";
+import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
 import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
@@ -41,6 +41,7 @@ import {
   buildFinalContainer,
   buildStreamingContainer,
   type FinalMetadata,
+  STREAMING_LABEL,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
   toComponentsV2ReplyPayload,
@@ -62,6 +63,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
+import { clearRegenerateButton, REGENERATE_REFUSED_TITLE } from "./regenerateButton";
 import {
   buildFinishReasonNote,
   ChannelReplyDestination,
@@ -197,6 +199,49 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
   };
 }
 
+/** A run of the message handler that answers `message` again in the pages of its finished reply. */
+export interface ReplyRegeneration {
+  /** The reply's messages, in page order. */
+  pages: readonly Message[];
+  /** Takes the reply record back to pending. False, after telling the presser, when it no longer can be. */
+  begin(): Promise<boolean>;
+  /** Shows a problem to the person who pressed the button only. */
+  notify(container: ContainerBuilder): Promise<unknown>;
+}
+
+const REGENERATION_FAILED_NOTE = "-# ⚠️ 回答を作り直せませんでした";
+
+/** Clears every page of the old answer, so that none of it shows beside the new one. */
+async function showRegenerating(
+  destination: ChannelReplyDestination,
+  firstPage: ContainerBuilder,
+  modelName: string,
+  color: number,
+): Promise<void> {
+  const [first, ...rest] = destination.messages;
+  await destination.edit(first, firstPage);
+  for (const page of rest) {
+    try {
+      await destination.edit(
+        page,
+        buildStreamingContainer({
+          text: STREAMING_LABEL,
+          modelName,
+          color,
+          isFirst: false,
+          isLast: false,
+          triggerMessageId: destination.requestId,
+        }),
+      );
+    } catch (error) {
+      logger.warn("Failed to clear a page before regenerating it", {
+        error: operationError(error),
+        messageId: page.id,
+      });
+    }
+  }
+}
+
 export function createDeleteOwnMessage(
   replyRecordService: IReplyRecordService | undefined,
   triggerMessageId: string | undefined,
@@ -268,7 +313,18 @@ export function createMessageCreateHandler(
   const answeredWithReaction = new Set<string>();
   const getGuildEmojis = createGuildEmojiCache();
 
-  return async function onMessageCreate(message: Message): Promise<void> {
+  return async function onMessageCreate(
+    message: Message,
+    regeneration?: ReplyRegeneration,
+  ): Promise<void> {
+    const showError = async (container: ContainerBuilder): Promise<void> => {
+      if (regeneration) await regeneration.notify(container);
+      else await message.reply(toComponentsV2ReplyPayload(container));
+    };
+    const refuseRegeneration = async (reason: string): Promise<void> => {
+      await regeneration?.notify(buildErrorContainer(reason, REGENERATE_REFUSED_TITLE));
+    };
+
     // Bots are ignored, with one exception: the e2e tester bot, so that
     // `bun run e2e` can drive the real message path. This bot's own messages
     // stay ignored even if the tester id is misconfigured to its own id,
@@ -299,10 +355,18 @@ export function createMessageCreateHandler(
     const settings = await settingsService.getGuildSettings(message.guild.id);
     const parentChannelId = message.channel.isThread() ? message.channel.parentId : null;
     const responseMode = getChannelResponseMode(settings, message.channel.id, parentChannelId);
-    if (responseMode === "blocked") return;
+    if (responseMode === "blocked") {
+      await refuseRegeneration("今の設定では、このチャンネルで返答しません。");
+      return;
+    }
     // discord.js の has() は @everyone と @here にも true を返すため、対象から外す。
     const isMention = message.mentions.has(botId, { ignoreEveryone: true });
-    if (!isMention && responseMode === "mention-only") return;
+    if (!isMention && responseMode === "mention-only") {
+      await refuseRegeneration(
+        "元の発言にメンションが無く、今の設定ではこのチャンネルで自動応答しません。",
+      );
+      return;
+    }
 
     const directMention = message.mentions.has(botId, { ignoreEveryone: true, ignoreRoles: true });
     let payer: ResolvedApiKey | null;
@@ -313,25 +377,27 @@ export function createMessageCreateHandler(
     } catch (error) {
       if (!(error instanceof ApiKeyUnreadableError)) throw error;
       logger.warn("OpenRouter key unreadable", { guildId: message.guild.id });
-      if (directMention)
-        await message.reply(toComponentsV2ReplyPayload(buildErrorContainer(error.userMessage)));
+      if (directMention || regeneration) await showError(buildErrorContainer(error.userMessage));
       return;
     }
     if (!payer) {
-      if (directMention)
-        await message.reply(
-          toComponentsV2ReplyPayload(
-            buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
-          ),
+      if (regeneration)
+        await refuseRegeneration(
+          "元の発言への返答に使える OpenRouter の接続がありません。質問した人の `/account` か、サーバーの接続を確認してください。",
+        );
+      else if (directMention)
+        await showError(
+          buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
         );
       return;
     }
 
-    const gated =
+    const autoReply =
       !isMention &&
       settings.replyGateEnabled &&
       !settings.freeModelsOnly &&
       options.replyGate !== undefined;
+    const gated = autoReply && !regeneration;
     if (gated && options.replyGate?.wasSilenced(message.id)) return;
 
     // メンションの場合のみメンション部分を除去
@@ -396,13 +462,13 @@ export function createMessageCreateHandler(
           `添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n${rejectionLines}`,
           "添付ファイルエラー",
         );
-        await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        await showError(errorContainer);
         return;
       }
 
       if (!inputText && attachmentResult.parts.length === 0) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
-        await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        await showError(errorContainer);
         return;
       }
 
@@ -421,7 +487,7 @@ export function createMessageCreateHandler(
         modelService,
       );
       if (resolved.modelError) {
-        await message.reply(toComponentsV2ReplyPayload(buildErrorContainer(resolved.modelError)));
+        await showError(buildErrorContainer(resolved.modelError));
         return;
       }
       const model = resolved.model.value;
@@ -440,7 +506,7 @@ export function createMessageCreateHandler(
             `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
           );
-          await message.reply(toComponentsV2ReplyPayload(errorContainer));
+          await showError(errorContainer);
           return;
         }
         if (capable === true && hasExpressionImages) {
@@ -455,12 +521,12 @@ export function createMessageCreateHandler(
 
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
-    let replyRecordCreated = false;
+    let replyRecordCreated = regeneration !== undefined;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
     // when the first one ends and deletes its record, and that can also land while this awaits, after
     // createPending saw the record and before findByTrigger looks for it.
     if (answeredWithReaction.has(message.id)) return;
-    if (options.replyRecordService) {
+    if (options.replyRecordService && !regeneration) {
       replyRecordCreated = await options.replyRecordService.createPending({
         triggerMsgId: message.id,
         channelId: message.channel.id,
@@ -592,6 +658,7 @@ export function createMessageCreateHandler(
     // cuts the text after naming the mention, so that is the length that has to fit.
     const judgedText = isMention ? expressions.text : inputText;
     if (
+      !regeneration &&
       options.reactionGate &&
       judgedConversation &&
       (!rawMessage.message_reference?.message_id || judgedConversation.replyTarget) &&
@@ -699,6 +766,12 @@ export function createMessageCreateHandler(
       const result = await options.replyRecordService.appendPage(message.id, botMessage.id);
       if (result.finalized) await deleteMessage(botMessage);
     };
+    const isLatestReply = (): boolean =>
+      replyRecordCreated &&
+      options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
+    // Right before the first write to Discord: nothing that can end this run early comes after it,
+    // so the record cannot be left pending over an answer that is still shown.
+    if (regeneration && !(await regeneration.begin())) return;
     let generations: ReplyGeneration[] | undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
@@ -710,15 +783,27 @@ export function createMessageCreateHandler(
         isLast: true,
         triggerMessageId: message.id,
       });
-      const initialBotMessage = await message.channel.send(toComponentsV2Payload(initialContainer));
+      const initialPages = regeneration?.pages ?? [
+        await message.channel.send(toComponentsV2Payload(initialContainer)),
+      ];
       destination = new ChannelReplyDestination(
         message,
-        initialBotMessage,
+        initialPages,
         deleteMessage,
         botMessageCreated,
+        isLatestReply,
       );
       updater = new DiscordStreamingUpdater(destination, modelName, color, transformWithPositions);
-      await botMessageCreated(initialBotMessage);
+      if (regeneration) {
+        await showRegenerating(destination, initialContainer, modelName, color);
+      } else {
+        const previous = replyRecordCreated
+          ? options.replyRecordService?.findLatestReply(message.channel.id)
+          : undefined;
+        await botMessageCreated(initialPages[0]);
+        if (previous && options.replyRecordService)
+          void clearRegenerateButton(message.channel, options.replyRecordService, previous);
+      }
 
       const startTime = Date.now();
       const result = await chatService.generateChatResponse(
@@ -731,7 +816,7 @@ export function createMessageCreateHandler(
           }),
           authorLabel: authorNames(rawMessage.author).label,
           // Also when the judgment failed and fell back to replying: the message still did not call the bot.
-          ...(gated && { autoReply: true }),
+          ...(autoReply && { autoReply: true }),
           ...(conversation && { conversation }),
           ...(conversation && {
             discordInfo: new DiscordInfoService(
@@ -890,11 +975,17 @@ export function createMessageCreateHandler(
       updater?.markFinalized();
 
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
+      const partialText = updater
+        ? transformText
+          ? transformText(updater.text)
+          : updater.text
+        : "";
       const renderedPageCount =
         destination && updater
           ? await cleanupBotMessagesOnFatalError(
               destination,
-              transformText ? transformText(updater.text) : updater.text,
+              // The old answer is gone from the pages, so one has to stay and say what happened.
+              regeneration ? appendReplyNotes(partialText, REGENERATION_FAILED_NOTE) : partialText,
               modelName,
               color,
             )
@@ -912,7 +1003,7 @@ export function createMessageCreateHandler(
 
       try {
         const errorContainer = buildErrorContainer(`${userMessage}\n\nエラーID: \`${errorId}\``);
-        await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        await showError(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {
           error: operationError(replyError),

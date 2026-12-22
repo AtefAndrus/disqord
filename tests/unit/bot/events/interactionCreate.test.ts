@@ -248,6 +248,31 @@ describe("interactionCreate: 停止ボタン", () => {
       expect(settingsService.getGuildSettings).not.toHaveBeenCalled();
     },
   );
+  test("再生成ボタンは再生成の処理に渡し、終了処理が待てるように登録する", async () => {
+    const regenerate = mock(async () => {});
+    const track = mock((_work: Promise<unknown>) => {});
+    const handler = createInteractionCreateHandler(
+      {} as CommandHandlers,
+      {} as ISettingsService,
+      {} as IModelService,
+      {} as IChatService,
+      "perplexity",
+      {} as ICronService,
+      undefined,
+      undefined,
+      { track, drain: async () => 0 },
+      undefined,
+      undefined,
+      regenerate,
+    );
+    const interaction = buttonInteraction("regenerate_response_1234567890");
+
+    await handler(interaction as never);
+
+    expect(regenerate).toHaveBeenCalledWith(interaction);
+    expect(track).toHaveBeenCalledTimes(1);
+  });
+
   test("停止対象があれば deferUpdate する", async () => {
     const cancelRequest = mock(() => true);
     const handler = createInteractionCreateHandler(

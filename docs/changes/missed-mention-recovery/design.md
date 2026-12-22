@@ -21,7 +21,7 @@ Gateway の接続が切れた場合、Discord が取りこぼしたイベント�
 
 - 連携: [reply-message-batching](../reply-message-batching/design.md) — 同じ人の続けての発言を、最後の発言を起点にまとめて扱う考え方を共有する。本 change でも、止まっていた間の同じ人の複数の発言には最後の発言だけで答える
 - 連携: [gateway-health-check](../gateway-health-check/design.md) — Gateway の無応答を検出して再起動すると、その間に届いた発言を本 change が拾う。本 change が記録する「発言を受け取れていた最後の時刻」は、無応答の判定と同じく Gateway の接続状態から決める
-- 連携: [conversation-regeneration](../conversation-regeneration/design.md) — 再起動で止まった返答（`stopped`）は、本 change も再生成も答え直さない。再生成のボタンは完了した返答の最終ページにだけ付く（同 design の「操作の入口」）ので、最初の生成が止まった返答には押すボタンが無い
+- 連携: [conversation-regeneration](../conversation-regeneration/design.md) — 再起動で止まった返答（`stopped`）は、本 change では答え直さない。ページが残っていて、チャンネルの最後の返答であれば再生成のボタンが付くので、答え直しが欲しい人はそのボタンを押す
 
 ## Goals / Non-Goals
 

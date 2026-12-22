@@ -7,6 +7,7 @@ import { createInspectInputHandler } from "./bot/events/inspectInputCommand";
 import { createInteractionCreateHandler } from "./bot/events/interactionCreate";
 import { createMessageCreateHandler } from "./bot/events/messageCreate";
 import { onReady } from "./bot/events/ready";
+import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
@@ -224,6 +225,7 @@ async function bootstrap(): Promise<void> {
     tracker,
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
     hiddenSwitches,
+    createRegenerateHandler(replyRecordService, chatService, messageCreateHandler),
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(

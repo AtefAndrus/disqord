@@ -194,6 +194,14 @@ class ScenarioRecords implements IReplyRecordRepository {
     return true;
   }
 
+  reopenLatest(): boolean {
+    return false;
+  }
+
+  findLatestReply(): ReplyRecord | null {
+    return null;
+  }
+
   findByTrigger(triggerMsgId: string): ReplyRecord | null {
     return this.state.records.get(triggerMsgId) ?? null;
   }

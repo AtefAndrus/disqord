@@ -239,6 +239,15 @@ describe("Discord message normalization", () => {
     ).toBe("answer");
   });
 
+  test("footer の後ろの再生成ボタンは、本文にも footer にも影響しない", () => {
+    const page = botPage("1", "answer", "Tokens: 1+1=2");
+    const [container] = page.components as { components: unknown[] }[];
+    container?.components.push({ type: 1, components: [{ type: 2, label: "再生成" }] });
+
+    expect(extractComponentsV2Footer(page)).toBe("Tokens: 1+1=2");
+    expect(extractComponentsV2ReplyBody(page, true)).toBe("answer");
+  });
+
   test("本文の区切り線は --- として読み戻し、末尾にあっても footer と取り違えない", () => {
     const page: RawDiscordMessage = {
       id: "1",

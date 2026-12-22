@@ -594,6 +594,51 @@ describe("e2e scenarios: check", () => {
   });
 });
 
+describe("regenerate button", () => {
+  function finalPage(id: string, regenerateMessageId?: string): DiscordMessage {
+    return {
+      ...page(id, []),
+      components: [
+        buildFinalContainer({
+          color: 0x123456,
+          isFirst: true,
+          isLast: true,
+          modelName: "Model X",
+          text: "接続確認OK",
+          metadata: {
+            showDetails: true,
+            provider: "P",
+            usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+          },
+          regenerateMessageId,
+        }).toJSON(),
+      ],
+    };
+  }
+
+  test("chat needs the button, and tweet needs it gone from the chat reply", async () => {
+    expect(check("chat", [finalPage("chat-page")])).toEqual([
+      "the last page has no regenerate button",
+    ]);
+    expect(check("chat", [finalPage("chat-page", "1")])).toEqual([]);
+
+    const tweet = SCENARIOS.find((s) => s.name === "tweet");
+    const verify = (shown: DiscordMessage): Promise<string[]> | undefined =>
+      tweet?.verify?.(
+        "trigger",
+        "channel",
+        async (path) => {
+          expect(path).toBe("/channels/channel/messages/chat-page");
+          return Response.json(shown);
+        },
+        "bot",
+        env,
+      );
+    expect(await verify(finalPage("chat-page"))).toEqual([]);
+    expect(await verify(finalPage("chat-page", "1"))).toHaveLength(1);
+  });
+});
+
 describe("costOf", () => {
   test("実際の footer から、全ターン合算の Cost を最終ページで読む", () => {
     const container = buildFinalContainer({

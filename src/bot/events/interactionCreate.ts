@@ -12,6 +12,7 @@ import type { IChatService } from "../../services/chatService";
 import type { ICronService } from "../../services/cronService";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
+import { REGENERATE_BUTTON_PREFIX } from "../../utils/buttonBuilder";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
@@ -65,6 +66,7 @@ export function createInteractionCreateHandler(
   tracker?: IInFlightTracker,
   explainConversation?: IExplainConversation,
   hiddenSwitches?: HiddenSwitches,
+  regenerate?: (interaction: ButtonInteraction) => Promise<void>,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -120,6 +122,14 @@ export function createInteractionCreateHandler(
         // As with the command below, only the deferral itself can fail here without a reply.
         logger.error("LLM input retry failed", { error });
       }
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith(REGENERATE_BUTTON_PREFIX)) {
+      if (!regenerate) return;
+      const regeneration = regenerate(interaction);
+      tracker?.track(regeneration);
+      await regeneration;
       return;
     }
 

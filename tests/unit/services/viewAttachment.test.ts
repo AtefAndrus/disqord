@@ -49,6 +49,8 @@ function records(): IReplyRecordRepository {
     finalize: () => true,
     findByTrigger: () => null,
     findByPage: () => null,
+    reopenLatest: () => false,
+    findLatestReply: () => null,
     listPages: () => [],
     appendGenerations: () => 0,
     listGenerations: () => [],

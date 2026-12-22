@@ -22,6 +22,8 @@ export interface IReplyRecordService {
     status: Exclude<ReplyRecordStatus, "pending">,
     pageCount: number,
   ): Promise<boolean>;
+  reopenLatest(triggerMsgId: string): Promise<boolean>;
+  findLatestReply(channelId: string): ReplyRecord | null;
   findByTrigger(triggerMsgId: string): ReplyRecord | null;
   findByPage(pageMsgId: string): ReplyRecord | null;
   listPages(triggerMsgId: string): ReplyPage[];
@@ -39,7 +41,8 @@ function operationError(error: unknown): string {
 }
 
 /**
- * Only `finalize` sets `finalizedAt`; a startup's `markPendingFailed` leaves it null.
+ * Only `finalize` sets `finalizedAt`; a startup's `markPendingFailed` leaves it as it was, which is
+ * null unless the reply was being regenerated.
  * A record failed that way may belong to another process still streaming into the
  * same database, so its late pages are left in Discord instead of being deleted.
  */
@@ -110,6 +113,24 @@ export class ReplyRecordService implements IReplyRecordService {
     } catch (error) {
       console.error("[replyRecord] finalize failed", operationError(error));
       return false;
+    }
+  }
+
+  async reopenLatest(triggerMsgId: string): Promise<boolean> {
+    try {
+      return this.repository.reopenLatest(triggerMsgId);
+    } catch (error) {
+      console.error("[replyRecord] reopenLatest failed", operationError(error));
+      return false;
+    }
+  }
+
+  findLatestReply(channelId: string): ReplyRecord | null {
+    try {
+      return this.repository.findLatestReply(channelId);
+    } catch (error) {
+      console.error("[replyRecord] findLatestReply failed", operationError(error));
+      return null;
     }
   }
 

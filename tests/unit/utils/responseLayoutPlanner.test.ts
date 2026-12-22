@@ -49,7 +49,13 @@ function plan(
     finalPageReserve(input),
     input.reasoning ? reasoningReserve(input.reasoning.text) : undefined,
   );
-  return planFinalMessages({ pages, modelName: "demo", color: 1, ...input });
+  return planFinalMessages({
+    pages,
+    modelName: "demo",
+    color: 1,
+    regenerateMessageId: "1",
+    ...input,
+  });
 }
 
 function componentsOf(message: PlannedMessage | undefined) {
@@ -69,7 +75,8 @@ function namesOf(message: PlannedMessage | undefined): (string | null)[] {
 /** Everything Discord checks on a message, plus that each attachment is shown once. */
 function expectAccepted(message: PlannedMessage): void {
   const components = componentsOf(message);
-  expect(components.length + 1).toBeLessThanOrEqual(MAX_COMPONENTS_PER_MESSAGE);
+  const buttons = components.filter(({ type }) => type === ComponentType.ActionRow).length;
+  expect(components.length + buttons + 1).toBeLessThanOrEqual(MAX_COMPONENTS_PER_MESSAGE);
   expect(message.files.length).toBeLessThanOrEqual(MAX_FILES_PER_MESSAGE);
   const text = measureTextBudget(textsOf(message).join(""));
   expect(text.chars).toBeLessThanOrEqual(MAX_TOTAL_CHARS_PER_MESSAGE);
@@ -114,6 +121,15 @@ describe("groupArtifacts", () => {
 });
 
 describe("planFinalMessages", () => {
+  test("only the last message ends with the regenerate button", () => {
+    const messages = plan("hello", { artifacts: Array.from({ length: 11 }, (_, i) => image(i)) });
+    expect(messages).toHaveLength(2);
+    expect(messages.map((m) => componentsOf(m).at(-1)?.type === ComponentType.ActionRow)).toEqual([
+      false,
+      true,
+    ]);
+  });
+
   test("an answer without artifacts keeps one message per page", () => {
     const messages = plan("hello");
     expect(messages).toHaveLength(1);

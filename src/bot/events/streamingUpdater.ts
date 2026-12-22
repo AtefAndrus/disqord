@@ -49,6 +49,8 @@ export interface IStreamingPageSend {
 export interface IReplyDestination<Page> {
   readonly requestId: string;
   readonly messages: readonly Page[];
+  /** Whether the finished reply gets the button to answer `requestId` again; read when its last page is drawn. */
+  readonly canRegenerate?: boolean;
   edit(page: Page, container: ContainerBuilder, files?: ReplyFiles): Promise<unknown>;
   send(
     container: ContainerBuilder,
@@ -63,13 +65,18 @@ export class ChannelReplyDestination implements IReplyDestination<Message> {
 
   constructor(
     private readonly originalMessage: Message,
-    initialMessage: Message,
+    initialPages: readonly Message[],
     private readonly deleteOwnMessage: DeleteOwnMessage = async (message) => {
       await message.delete();
     },
     private readonly onBotMessageSent: OnBotMessageSent = async () => {},
+    private readonly isLatestReply: () => boolean = () => false,
   ) {
-    this.pages = [initialMessage];
+    this.pages = [...initialPages];
+  }
+
+  get canRegenerate(): boolean {
+    return this.isLatestReply();
   }
 
   get requestId(): string {
@@ -236,20 +243,26 @@ async function updateStreamingMessages<Page>(
       pageState.visibleEnd = prepared.sourcePosition(page.end.offset);
       sectionLostAtIndex = isLast ? null : i;
     };
+    const fixPreviousPage = (): void => {
+      const previous = pages[offset - 1];
+      pageState.fixed.push({
+        end: prepared.sourcePosition(previous.end.offset),
+        fence: previous.end.fence,
+      });
+    };
     try {
       if (i < botMessages.length) {
         await destination.edit(botMessages[i], container);
         if (isFinalized()) return false;
+        // Past the first page of this cycle, an existing message is one a regeneration has not
+        // reached yet, so filling it fixes the page before it as sending a new one does.
+        if (offset > 0) fixPreviousPage();
         rememberVisiblePage();
       } else {
         const added = await destination.send(container, undefined, {
           shouldDiscard: isFinalized,
           onAdded: () => {
-            const previous = pages[offset - 1];
-            pageState.fixed.push({
-              end: prepared.sourcePosition(previous.end.offset),
-              fence: previous.end.fence,
-            });
+            fixPreviousPage();
             rememberVisiblePage();
           },
         });
@@ -527,6 +540,10 @@ async function writePlannedMessage<Page>(
   }
 }
 
+function regenerateMessageIdOf<Page>(destination: IReplyDestination<Page>): string | undefined {
+  return destination.canRegenerate ? destination.requestId : undefined;
+}
+
 export async function updateFinalMessages<Page>(
   destination: IReplyDestination<Page>,
   fullText: string,
@@ -551,6 +568,7 @@ export async function updateFinalMessages<Page>(
       reasoning: { text: reasoningText, model: reasoningModel ?? modelName },
     }),
     ...attached,
+    regenerateMessageId: regenerateMessageIdOf(destination),
   });
 
   for (const [i, message] of messages.entries()) {
@@ -589,6 +607,7 @@ export async function updateStoppedMessages<Page>(
       elapsedSeconds,
       receivedChars,
       reason,
+      regenerateMessageId: regenerateMessageIdOf(destination),
     });
     if (!(await writePage(destination, i, container))) return i;
   }
@@ -617,6 +636,7 @@ export async function cleanupBotMessagesOnFatalError<Page>(
       isFirst: i === 0,
       isLast: i === chunks.length - 1,
       metadata: { showDetails: false },
+      regenerateMessageId: regenerateMessageIdOf(destination),
     });
     try {
       if (!(await writePage(destination, i, container))) return i;

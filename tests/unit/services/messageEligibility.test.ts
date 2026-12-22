@@ -68,6 +68,8 @@ function setup(
     findByPage: mock((id: string) =>
       pages.some((page) => page.pageMsgId === id) ? triggerRecord : null,
     ),
+    reopenLatest: mock(() => false),
+    findLatestReply: mock(() => null),
     listPages: mock(() => pages),
     appendGenerations: mock(() => 0),
     listGenerations: mock(() => []),
@@ -146,6 +148,8 @@ describe("MessageEligibilityService", () => {
       finalize: mock(() => true),
       findByTrigger: mock((id: string) => (id === "trigger" ? replyRecord : null)),
       findByPage: mock((id: string) => (id === "page" ? replyRecord : null)),
+      reopenLatest: mock(() => false),
+      findLatestReply: mock(() => null),
       listPages: mock(() => {
         pageListCalls += 1;
         return pageListCalls === 1 ? [{ pageMsgId: "page", triggerMsgId: "trigger", seq: 0 }] : [];
@@ -236,6 +240,8 @@ describe("MessageEligibilityService", () => {
       finalize: mock(() => true),
       findByTrigger: mock(() => null),
       findByPage: mock(() => null),
+      reopenLatest: mock(() => false),
+      findLatestReply: mock(() => null),
       listPages: mock(() => []),
       appendGenerations: mock(() => 0),
       listGenerations: mock(() => []),
