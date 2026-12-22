@@ -353,9 +353,11 @@ describe("transcription model", () => {
   });
 
   test("the page without a resolved model offers no choice", () => {
-    expect(
-      JSON.stringify(buildConfigPanel("features", createMockGuildSettings()).components[0]),
-    ).not.toContain("stt-open");
+    const page = JSON.stringify(
+      buildConfigPanel("features", createMockGuildSettings()).components[0],
+    );
+    expect(page).toContain("cfg:features:set:transcription:");
+    expect(page).not.toContain("stt-open");
   });
 
   test("lists 25 models a page, and opens on the page of the chosen one", () => {

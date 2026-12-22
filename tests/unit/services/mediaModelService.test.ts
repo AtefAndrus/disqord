@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { IMediaCatalogClient, ImageModel, ImagePrice } from "../../../src/llm/openrouter";
-import { IMAGE_ASPECT_RATIOS } from "../../../src/llm/tools/registry";
 import {
   DEFAULT_TRANSCRIPTION_MODEL,
   MediaModelService,
@@ -8,6 +7,8 @@ import {
 import { logger } from "../../../src/utils/logger";
 
 const HOUR = 60 * 60 * 1000;
+/** Written out, so that a ratio dropped from what the tool offers fails here. */
+const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 
 function image(id: string, overrides: Partial<ImageModel> = {}): ImageModel {
   return {
@@ -15,7 +16,7 @@ function image(id: string, overrides: Partial<ImageModel> = {}): ImageModel {
     name: id,
     created: 0,
     inputModalities: ["text", "image"],
-    aspectRatios: [...IMAGE_ASPECT_RATIOS, "auto"],
+    aspectRatios: [...RATIOS, "auto"],
     outputFormats: [],
     minReferences: 0,
     ...overrides,
@@ -71,9 +72,9 @@ describe("image models", () => {
         image("ok/svg-too", { outputFormats: ["svg", "png"] }),
         image("no/text", { inputModalities: ["image"] }),
         image("no/reference", { minReferences: 1 }),
-        ...IMAGE_ASPECT_RATIOS.map((missing, index) =>
+        ...RATIOS.map((missing, index) =>
           image(`no/ratio-${index}`, {
-            aspectRatios: IMAGE_ASPECT_RATIOS.filter((ratio) => ratio !== missing),
+            aspectRatios: RATIOS.filter((ratio) => ratio !== missing),
           }),
         ),
         image("no/svg", { outputFormats: ["svg"] }),
@@ -145,15 +146,14 @@ describe("image models", () => {
   });
 
   test("a price that cannot be read is left out rather than thrown", async () => {
-    const service = new MediaModelService(
-      clientOf({
-        listImagePrices: async () => {
-          throw new Error("offline");
-        },
-      }),
-      true,
-    );
+    const client = clientOf({
+      listImagePrices: async () => {
+        throw new Error("offline");
+      },
+    });
+    const service = new MediaModelService(client, true);
     expect(await service.describeImagePrice("demo/image")).toBeUndefined();
+    expect(client.listImagePrices).toHaveBeenCalledWith("demo/image");
   });
 });
 

@@ -1058,13 +1058,11 @@ describe("config panel interactions", () => {
 
     test("every step that can wait for the lists answers Discord first", async () => {
       const answered: string[] = [];
-      let press: ReturnType<typeof interaction>;
+      let acknowledged = false;
       const note =
         <T>(name: string, result: T) =>
         async (): Promise<T> => {
-          if (press.deferUpdate.mock.calls.length + press.deferReply.mock.calls.length > 0)
-            answered.push(name);
-          else answered.push(`${name} too early`);
+          answered.push(acknowledged ? name : `${name} too early`);
           return result;
         };
       const { run } = withModels({
@@ -1079,9 +1077,17 @@ describe("config panel interactions", () => {
         [await pick(), ["fresh", "resolve", "list"]],
       ];
       for (const [step, expected] of steps) {
-        press = step;
+        acknowledged = false;
         answered.length = 0;
-        await run(press);
+        for (const defer of [step.deferUpdate, step.deferReply]) {
+          const respond = defer.getMockImplementation() as (payload: unknown) => Promise<void>;
+          defer.mockImplementation(async (payload?: unknown) => {
+            await respond(payload);
+            await Bun.sleep(1);
+            acknowledged = true;
+          });
+        }
+        await run(step);
         expect(answered).toEqual(expected);
       }
     });

@@ -164,7 +164,7 @@ export interface ImagePrice {
 
 export interface ZdrEndpoint {
   modelId: string;
-  /** Whether the provider may keep what its safety classifiers flag, `zdr` notwithstanding. */
+  /** Whether requests may be kept to investigate and prevent abuse, `zdr` notwithstanding. */
   safetyRetention: boolean;
 }
 
