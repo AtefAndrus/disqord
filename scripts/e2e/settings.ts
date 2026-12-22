@@ -38,6 +38,19 @@ export function requiredSettings(
   return required;
 }
 
+/** The bot would run them too, wherever they post, and that cannot be undone. */
+function refuseActiveJobs(db: Database, guildId: string): void {
+  const jobs = db
+    .query<{ id: number; name: string }, [string]>(
+      "SELECT id, name FROM cron_jobs WHERE guild_id=? AND status='active' ORDER BY id",
+    )
+    .all(guildId);
+  if (jobs.length > 0)
+    throw new Error(
+      `turning 定期実行 on would also run the guild's own jobs: ${jobs.map(({ id, name }) => `${id} ${name}`).join(", ")}; pause them in this database first (cron_jobs.status='paused')`,
+    );
+}
+
 /**
  * Switches the guild's settings for the run, before the bot starts. Returns what puts the
  * changed ones back; calling it again does nothing.
@@ -61,6 +74,7 @@ export function applySettings(
         const column = columnOf(key);
         const original = row?.[column];
         if (original === undefined || Boolean(original) === enabled) continue;
+        if (key === "cron" && enabled) refuseActiveJobs(db, guildId);
         db.query(`UPDATE guild_settings SET ${column}=? WHERE guild_id=?`).run(
           Number(enabled),
           guildId,
@@ -101,7 +115,12 @@ export async function settingProblems(
   env: ScenarioEnv,
   required: ScenarioSettings,
 ): Promise<string[]> {
-  const guildId = await guildOf(channelId, request);
+  let guildId: string;
+  try {
+    guildId = await guildOf(channelId, request);
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
   const db = new Database(env.databasePath, { readonly: true });
   let row: Record<string, unknown> | null;
   try {

@@ -144,8 +144,12 @@ function lateCleanup(): void {
   for (const problem of cleanupLateCronProposals(env)) console.log(`     cleanup: ${problem}`);
 }
 
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, () => {
+let interrupted = false;
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  // Not `once`: without a listener, a second signal would end the process before the cleanup does.
+  process.on(signal, () => {
+    if (interrupted) return;
+    interrupted = true;
     interruption.abort();
     void (async (): Promise<void> => {
       console.log(`${signal}: cleaning up before exit`);
@@ -591,7 +595,8 @@ async function main(): Promise<number> {
       }
     }
   } finally {
-    await bot?.stop();
+    // Not `bot?.stop()`: a bot that failed while starting is known only here.
+    await interrupt.stopBot?.();
     lateCleanup();
   }
   for (const line of formatCostSummary(costs, await usageDelta(usageBefore, costs))) {
@@ -625,5 +630,10 @@ async function usageDelta(
   }
 }
 
-// lateCleanup runs inside main only once the bot has started; a failure before that ends here.
-process.exit(await main().finally(() => restoreSettings()));
+process.exit(
+  await main().finally(async () => {
+    // lateCleanup runs inside main only once the bot has started; a failure before that ends here.
+    await interrupt.stopBot?.();
+    restoreSettings();
+  }),
+);
