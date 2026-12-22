@@ -43,6 +43,7 @@ export function createReplyRecordCleanupHandlers(
   },
   reports?: { deleteByPages(pageMsgIds: readonly string[]): number },
   cachedGuildIds: (shardId: number) => Iterable<string> = () => [],
+  waiting?: { delete(messageIds: readonly string[]): void },
 ): ReplyRecordCleanupHandlers {
   const log = (scope: string, id: string, removed: number): void => {
     if (removed > 0)
@@ -115,7 +116,9 @@ export function createReplyRecordCleanupHandlers(
       }
       if (packet.t !== "MESSAGE_DELETE" && packet.t !== "MESSAGE_DELETE_BULK") return;
       const { id, ids } = packet.d as { id?: string; ids?: string[] };
-      reports?.deleteByPages(ids ?? (id ? [id] : []));
+      const deleted = ids ?? (id ? [id] : []);
+      waiting?.delete(deleted);
+      reports?.deleteByPages(deleted);
     },
     reconcileGuilds: async (guildIds) => {
       const ids = [...guildIds];

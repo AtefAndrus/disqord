@@ -49,6 +49,7 @@ import {
   type DiscordRestClient,
   toSearchParams,
 } from "./services/discordMessageReader";
+import { MessageBatcher } from "./services/messageBatcher";
 import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
 import { ModelService } from "./services/modelService";
 import { ReactionGateService } from "./services/reactionGateService";
@@ -205,6 +206,7 @@ async function bootstrap(): Promise<void> {
   );
   replyReportService.deleteExpired();
 
+  const batcher = new MessageBatcher();
   const messageCreateHandler = createMessageCreateHandler(
     chatService,
     settingsService,
@@ -219,6 +221,7 @@ async function bootstrap(): Promise<void> {
       cronService,
       replyGate: new ReplyGateService(llmClient, config.replyGateThreshold),
       reactionGate: new ReactionGateService(),
+      batcher,
     },
   );
   const tracker = createInFlightTracker();
@@ -259,6 +262,7 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     replyReportService,
     (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
+    batcher,
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
@@ -280,6 +284,7 @@ async function bootstrap(): Promise<void> {
       }),
     );
   });
+  client.on(Events.TypingStart, ({ channel, user }) => batcher.typing(channel.id, user.id));
   client.on("interactionCreate", interactionCreateHandler);
 
   metrics.attach({ client });
@@ -337,6 +342,7 @@ async function bootstrap(): Promise<void> {
     clearInterval(reportExpiryTimer);
     httpServer.stop();
     chatService.cancelAll();
+    batcher.close();
     const [unsettled] = await Promise.all([
       tracker.drain(CHAT_SHUTDOWN_TIMEOUT_MS),
       cronService.stop(),
