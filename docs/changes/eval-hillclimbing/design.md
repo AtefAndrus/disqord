@@ -227,7 +227,7 @@ DisQord には、採点を突き合わせる人の判断の材料（どの返答
 - [x] ツール選択の評価のスクリプト（`scripts/tool-choice-eval.ts`）と例（`scripts/tool-choice-cases.ts`）を作る
 - [x] ツール選択の例を 24 件書き、基準を測る
 - [x] AGENTS.md の Commands に、ツール選択の評価と `--split` を足し、手順を `docs/evals.md` に置く
-- [ ] reply-gate-retuning の採否を、この手順で決める
+- [x] reply-gate-retuning の採否を、この手順で決める
 - [ ] `docs/changes/eval-hillclimbing/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks

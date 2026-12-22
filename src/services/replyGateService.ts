@@ -16,7 +16,7 @@ export function buildReplyGateQuestion(botName: string): DecisionsNoulQuestion {
     type: "noul",
     instructions: `Discord のチャンネルに常駐する AI アシスタント「${botName}」が、新しい発言に返答すべきかを判定する。`,
     criteria: {
-      true: `${botName} に向けた発言（名前で呼ぶ、${botName} の直前の回答への続きの質問）、または参加者が答えや作業を求めていて ${botName} が役に立つ発言。`,
+      true: `${botName} に向けた発言（名前で呼ぶ、${botName} の直前の回答への続きの質問）、または参加者が答えや作業を求めていて ${botName} が役に立つ発言。調べれば答えの出る外部の事実（作品、製品、出来事、用語など）について、特定の人ではなく場に向けた疑問文。リンクや画像を共有して感想を添えただけの発言は含まない。`,
       false: `人どうしで続いている会話、相づちや感想、特定の人に向けた発言、${botName} の回答への礼や人どうしの反応。${botName} に黙る、口を挟まないよう求める発言（${botName} に向けていても黙る）。${botName} に答えを求めず、${botName} の仕組みや挙動について人どうしで推測や感想を述べる発言。独り言やメモ。`,
     },
   };
