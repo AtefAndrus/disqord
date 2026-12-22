@@ -934,6 +934,24 @@ describe("conversation-context request construction", () => {
       },
     );
 
+    test("a 403 inside the stream without web search does not say that a search was skipped", async () => {
+      const fixture = shellFixture({ codeExecutionEnabled: true });
+      respond(fixture, async function* () {
+        yield { heartbeat: true, done: false };
+        throw new ModerationError("forbidden");
+      });
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        retryInput(fixture.readEarlier),
+        "1",
+        createUpdater(),
+        PAYER,
+      );
+      expect(toolTypes(fixture.requests)[1]).toEqual(["function", "openrouter:datetime"]);
+      expect(result.status).toBe("final");
+      expect(result).not.toHaveProperty("webSearchSkipped");
+    });
+
     test.each([
       [false, ["function"]],
       [true, ["function", "openrouter:web_search"]],
