@@ -408,7 +408,11 @@ export function buildTranscriptionModelsPanel({
       ? ["選べるモデルがありません。"]
       : [
           "日本語に対応しないモデルがあります。",
-          ...(zdr ? ["録音を保存しない事業者だけが提供するモデルを表示しています。"] : []),
+          ...(zdr
+            ? [
+                "録音を保存しない事業者だけが提供するモデルを表示しています。([ZDR - OpenRouter](https://openrouter.ai/docs/guides/features/zdr))",
+              ]
+            : []),
           ...(lastPage > 0
             ? [
                 `全 ${count} 件のうち、${first + 1 === last ? last : `${first + 1}〜${last}`} 件目を選べます。残りは「前へ」「次へ」で切り替えます。`,

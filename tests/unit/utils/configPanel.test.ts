@@ -381,7 +381,9 @@ describe("transcription model", () => {
   });
 
   test("says that providers keep nothing only while that is required", () => {
-    expect(show()).toContain("録音を保存しない事業者");
+    expect(show()).toContain(
+      "録音を保存しない事業者だけが提供するモデルを表示しています。([ZDR - OpenRouter](https://openrouter.ai/docs/guides/features/zdr))",
+    );
     expect(show({ zdr: false })).not.toContain("録音を保存しない事業者");
   });
 
