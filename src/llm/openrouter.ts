@@ -313,6 +313,7 @@ interface OpenRouterModelResponse {
       instruct_type?: string | null;
     };
     supported_parameters?: string[];
+    default_parameters?: OpenRouterModel["defaultParameters"] | null;
     top_provider?: { max_completion_tokens?: number | null } | null;
   }[];
 }
@@ -1500,6 +1501,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       inputModalities: model.architecture?.input_modalities ?? [],
       outputModalities: model.architecture?.output_modalities ?? [],
       ...(model.supported_parameters && { supportedParameters: model.supported_parameters }),
+      ...(model.default_parameters && { defaultParameters: model.default_parameters }),
       ...(readMaxCompletionTokens(model.top_provider) !== null && {
         maxCompletionTokens: readMaxCompletionTokens(model.top_provider),
       }),

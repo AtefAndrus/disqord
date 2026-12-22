@@ -1,6 +1,17 @@
 import type { IGuildSettingsRepository } from "../db/repositories/guildSettings";
 import { SettingsConflictError, SettingsRuleError } from "../errors";
-import type { GuildSettings } from "../types";
+import { mergeLlmParameterLayer, parseLlmParameters } from "../llm/parameters";
+import type { ApiKeySource, GuildSettings } from "../types";
+import type {
+  ResolvedLlmParameters,
+  ResolvedSettings,
+  ScopedSettings,
+  ScopedSettingsTarget,
+  SettingsResolutionContext,
+  SettingsSource,
+} from "../types/settings";
+import { logger } from "../utils/logger";
+import type { IModelService } from "./modelService";
 import {
   canManageGuildSettings,
   type SettingsActor,
@@ -13,7 +24,30 @@ export interface ModelCheck {
   isFree: boolean;
 }
 
+export type ScopedSettingsChange =
+  | { item: "model"; value: ModelCheck | null }
+  | { item: "llmParams" | "systemPrompt"; value: string | null };
+
+interface ScopeWriter {
+  userId: string;
+  actor?: SettingsActor;
+  keySource?: ApiKeySource;
+}
+
 export interface ISettingsService {
+  getScopedSettings(guildId: string, target: ScopedSettingsTarget): Promise<ScopedSettings>;
+  resolveSettings(
+    guild: GuildSettings,
+    context: SettingsResolutionContext,
+    models: Pick<IModelService, "isFreeModelWithFreshData">,
+  ): Promise<ResolvedSettings>;
+  writeScopedSetting(
+    guildId: string,
+    target: ScopedSettingsTarget,
+    change: ScopedSettingsChange,
+    writer: ScopeWriter,
+    expectedVersion?: number,
+  ): Promise<void>;
   setReleaseAnnounceChannelId(
     guildId: string,
     channelId: string | null,
@@ -72,6 +106,24 @@ export interface ISettingsService {
   setReplyGateEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
 }
 
+function asScopedSettings(guild: GuildSettings): ScopedSettings {
+  return {
+    model: guild.defaultModel,
+    llmParams: guild.llmParams,
+    systemPrompt: guild.systemPrompt,
+    version: guild.settingsVersion,
+  };
+}
+
+function assertFreeModel(guild: GuildSettings, check: ModelCheck, keySource?: ApiKeySource): void {
+  if (guild.freeModelsOnly && !check.isFree && keySource !== "user") {
+    throw new SettingsRuleError(
+      `model ${check.model} is not free while free-only is on`,
+      `このサーバーは無料モデル限定に設定されています。モデル \`${check.model}\` は無料モデルではありません。`,
+    );
+  }
+}
+
 function assertCanEnableFreeOnly(current: GuildSettings, check: ModelCheck | undefined): void {
   if (!check || check.model !== current.defaultModel) {
     throw new SettingsConflictError(
@@ -88,6 +140,155 @@ function assertCanEnableFreeOnly(current: GuildSettings, check: ModelCheck | und
 
 export class SettingsService implements ISettingsService {
   constructor(private readonly repo: IGuildSettingsRepository) {}
+
+  async getScopedSettings(guildId: string, target: ScopedSettingsTarget): Promise<ScopedSettings> {
+    if (target.scope === "guild") return asScopedSettings(await this.getGuildSettings(guildId));
+    return (
+      this.repo.scoped.find(guildId, target) ?? {
+        model: null,
+        llmParams: null,
+        systemPrompt: null,
+        version: 0,
+      }
+    );
+  }
+
+  async resolveSettings(
+    guild: GuildSettings,
+    context: SettingsResolutionContext,
+    models: Pick<IModelService, "isFreeModelWithFreshData">,
+  ): Promise<ResolvedSettings> {
+    const layers: { source: SettingsSource; row: ScopedSettings | null }[] = [
+      { source: "guild", row: asScopedSettings(guild) },
+    ];
+    for (const [source, channelId] of [
+      ["parent_channel", context.parentChannelId],
+      ["channel", context.channelId],
+    ] as const) {
+      if (channelId)
+        layers.push({
+          source,
+          row: this.repo.scoped.find(guild.guildId, { scope: "channel", channelId }),
+        });
+    }
+    if (context.userId)
+      layers.push({
+        source: "user",
+        row: this.repo.scoped.find(guild.guildId, { scope: "user", userId: context.userId }),
+      });
+
+    const llmParams: ResolvedLlmParameters = {};
+    let systemPrompt: ResolvedSettings["systemPrompt"] = null;
+    for (const { source, row } of layers) {
+      if (row?.systemPrompt?.trim()) systemPrompt = { value: row.systemPrompt, source };
+      mergeLlmParameterLayer(llmParams, row?.llmParams, source);
+    }
+
+    const freeOnly = guild.freeModelsOnly && context.keySource !== "user";
+    const prices = new Map<string, boolean | null>();
+    for (const { source, row } of layers.reverse()) {
+      const value = row?.model;
+      if (value == null) continue;
+      if (freeOnly && !prices.has(value)) {
+        let free: boolean | null = null;
+        let lookupError: unknown;
+        try {
+          free = await models.isFreeModelWithFreshData(value);
+        } catch (error) {
+          lookupError = error;
+        }
+        if (free === null)
+          logger.warn("Failed to verify free-only model pricing", {
+            model: value,
+            source,
+            error: lookupError,
+          });
+        prices.set(value, free);
+      }
+      const price = prices.get(value);
+      if (!freeOnly || price === true || (source === "guild" && price === null))
+        return { model: { value, source }, llmParams, systemPrompt };
+    }
+    return {
+      model: { value: guild.defaultModel, source: "guild" },
+      modelError:
+        "現在のサーバーモデルは無料ではありません。管理者は `/model <model>` で無料モデルを選び直してください。",
+      llmParams,
+      systemPrompt,
+    };
+  }
+
+  async writeScopedSetting(
+    guildId: string,
+    target: ScopedSettingsTarget,
+    change: ScopedSettingsChange,
+    writer: ScopeWriter,
+    expectedVersion?: number,
+  ): Promise<void> {
+    const mutate = (current: ScopedSettings, guild: GuildSettings): Partial<ScopedSettings> => {
+      const permitted =
+        target.scope === "user"
+          ? writer.userId === target.userId
+          : writer.actor && canManageGuildSettings(writer.actor, guild);
+      if (!permitted) {
+        throw new SettingsRuleError(
+          "scoped settings write denied",
+          target.scope === "user"
+            ? "自分の設定だけを変更できます。"
+            : settingsPermissionDeniedMessage(guild),
+        );
+      }
+      if (expectedVersion !== undefined && expectedVersion !== current.version) {
+        throw new SettingsConflictError("scoped settings row changed while the modal was open");
+      }
+      if (change.item === "model") {
+        if (change.value)
+          assertFreeModel(
+            guild,
+            change.value,
+            target.scope === "user" ? writer.keySource : undefined,
+          );
+        return { model: change.value?.model ?? null };
+      }
+      if (change.value !== null) {
+        if (change.item === "systemPrompt" && !change.value.trim()) return { systemPrompt: null };
+        if (change.item === "systemPrompt" && change.value.length > 2000) {
+          throw new SettingsRuleError(
+            "system prompt exceeds 2000 characters",
+            "システムプロンプトは 2000 文字以内で入力してください。",
+          );
+        }
+        if (change.item === "llmParams") {
+          const parsed = parseLlmParameters(change.value);
+          if ("error" in parsed)
+            throw new SettingsRuleError("invalid LLM parameters", parsed.error);
+          return { llmParams: JSON.stringify(parsed.value) };
+        }
+      }
+      return { [change.item]: change.value };
+    };
+    if (target.scope !== "guild") {
+      this.repo.scoped.update(guildId, target, mutate);
+      return;
+    }
+    await this.repo.update(
+      guildId,
+      (guild) => {
+        const { model, llmParams, systemPrompt } = mutate(asScopedSettings(guild), guild);
+        if (model === null)
+          throw new SettingsRuleError(
+            "guild model cannot inherit",
+            "サーバーのモデルは `/model` で変更してください。",
+          );
+        return {
+          ...(model !== undefined && { defaultModel: model }),
+          ...(llmParams !== undefined && { llmParams }),
+          ...(systemPrompt !== undefined && { systemPrompt }),
+        };
+      },
+      writer.userId,
+    );
+  }
 
   async setReplyGateEnabled(
     guildId: string,
@@ -140,12 +341,7 @@ export class SettingsService implements ISettingsService {
             settingsPermissionDeniedMessage(current),
           );
         }
-        if (current.freeModelsOnly && !check.isFree) {
-          throw new SettingsRuleError(
-            `model ${check.model} is not free while free-only is on`,
-            `このサーバーは無料モデル限定に設定されています。モデル \`${check.model}\` は無料モデルではありません。`,
-          );
-        }
+        assertFreeModel(current, check);
         return { defaultModel: check.model };
       },
       actorId,

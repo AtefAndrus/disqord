@@ -18,6 +18,8 @@ export interface GuildSettings {
   settingsVersion: number;
   updatedBy: string | null;
   defaultModel: string;
+  llmParams: string | null;
+  systemPrompt: string | null;
   freeModelsOnly: boolean;
   showLlmDetails: boolean;
   autoReplyChannels: ChannelId[];
@@ -46,8 +48,18 @@ export interface OpenRouterModel {
   inputModalities: string[];
   outputModalities: string[];
   supportedParameters?: string[];
+  defaultParameters?: OpenRouterDefaultParameters;
   /** `top_provider.max_completion_tokens`; null or absent when OpenRouter does not state one. */
   maxCompletionTokens?: number | null;
+}
+
+export interface OpenRouterDefaultParameters {
+  temperature?: number | null;
+  top_p?: number | null;
+  top_k?: number | null;
+  frequency_penalty?: number | null;
+  presence_penalty?: number | null;
+  repetition_penalty?: number | null;
 }
 
 export interface TextContentPart {
@@ -151,6 +163,12 @@ export interface ChatCompletionRequest {
   session_id?: string;
   safety_identifier?: string;
   max_output_tokens?: number;
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  presence_penalty?: number;
+  frequency_penalty?: number;
+  text?: { verbosity: "low" | "medium" | "high" | "xhigh" | "max" };
 }
 
 export interface ChatCompletionResponse {
@@ -230,7 +248,9 @@ export interface ResponsesReasoningItem {
 }
 
 export interface ResponsesReasoningConfig {
-  summary: "auto";
+  summary?: "auto";
+  effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  max_tokens?: number;
 }
 
 /** Provider-authored reasoning text extracted for the final attachment. */

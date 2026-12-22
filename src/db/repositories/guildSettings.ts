@@ -1,11 +1,14 @@
 import type { Database } from "bun:sqlite";
 import type { GuildId, GuildSettings } from "../../types";
+import { ScopedSettingsRepository } from "./scopedSettings";
 
 /** The columns a settings change may set; ids and timestamps are the repository's. */
 export type GuildSettingsChanges = Partial<
   Pick<
     GuildSettings,
     | "defaultModel"
+    | "llmParams"
+    | "systemPrompt"
     | "freeModelsOnly"
     | "showLlmDetails"
     | "autoReplyChannels"
@@ -23,6 +26,7 @@ export type GuildSettingsChanges = Partial<
 >;
 
 export interface IGuildSettingsRepository {
+  readonly scoped: Pick<ScopedSettingsRepository, "find" | "update">;
   findByGuildId(guildId: GuildId): Promise<GuildSettings | null>;
   /**
    * Creates the guild's row with defaults if it is missing, passes the stored
@@ -47,6 +51,8 @@ interface RawGuildSettings {
   settingsVersion: number;
   updatedBy: string | null;
   defaultModel: string;
+  llmParams: string | null;
+  systemPrompt: string | null;
   freeModelsOnly: number;
   showLlmDetails: number;
   autoReplyChannels: string | null;
@@ -81,6 +87,8 @@ function rawToGuildSettings(raw: RawGuildSettings): GuildSettings {
     settingsVersion: raw.settingsVersion,
     updatedBy: raw.updatedBy,
     defaultModel: raw.defaultModel,
+    llmParams: raw.llmParams,
+    systemPrompt: raw.systemPrompt,
     freeModelsOnly: Boolean(raw.freeModelsOnly),
     showLlmDetails: Boolean(raw.showLlmDetails ?? 1),
     autoReplyChannels: parseAutoReplyChannels(raw.autoReplyChannels),
@@ -103,10 +111,13 @@ const SELECT_ROW = `SELECT guild_id as guildId, admin_role_id as adminRoleId, de
   history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, allowed_channels as allowedChannels,
   settings_version as settingsVersion, updated_by as updatedBy,
   release_announce_channel_id as releaseAnnounceChannelId,
+  llm_params as llmParams, system_prompt as systemPrompt,
   created_at as createdAt, updated_at as updatedAt
   FROM guild_settings WHERE guild_id = ?`;
 
 export class GuildSettingsRepository implements IGuildSettingsRepository {
+  readonly scoped: ScopedSettingsRepository;
+
   /**
    * Read, change, and write run in one synchronous transaction: bun:sqlite
    * does not yield inside it, so no other settings write in this process can
@@ -128,17 +139,16 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
     private readonly db: Database,
     private readonly defaultModel: string,
   ) {
+    this.scoped = new ScopedSettingsRepository(db, (guildId, mutate) =>
+      this.withGuild(guildId, mutate),
+    );
     this.updateInTransaction = this.db.transaction(
       (
         guildId: GuildId,
         mutate: (current: GuildSettings) => GuildSettingsChanges,
         updatedBy?: string,
       ): GuildSettings => {
-        this.insertDefaultRow(guildId);
-        const current = this.readRow(guildId);
-        if (!current) {
-          throw new Error(`guild_settings row for ${guildId} is missing after insert`);
-        }
+        const current = this.ensureRow(guildId);
         const changes = mutate(current);
         if (Object.keys(changes).length === 0) return current;
         const next: GuildSettings = {
@@ -154,6 +164,10 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
     );
   }
 
+  private withGuild<T>(guildId: GuildId, mutate: (current: GuildSettings) => T): T {
+    return this.db.transaction(() => mutate(this.ensureRow(guildId))).immediate();
+  }
+
   async findByGuildId(guildId: GuildId): Promise<GuildSettings | null> {
     return this.readRow(guildId);
   }
@@ -167,8 +181,14 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
   }
 
   async delete(guildId: GuildId): Promise<boolean> {
-    const result = this.db.query("DELETE FROM guild_settings WHERE guild_id = ?").run(guildId);
-    return result.changes > 0;
+    return this.db
+      .transaction(() => {
+        this.scoped.deleteForGuild(guildId);
+        return (
+          this.db.query("DELETE FROM guild_settings WHERE guild_id = ?").run(guildId).changes > 0
+        );
+      })
+      .immediate();
   }
 
   async setHistoryEnabled(
@@ -185,7 +205,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
   }
 
   /** Leaves an existing row untouched, whoever created it. */
-  private insertDefaultRow(guildId: GuildId): void {
+  private ensureRow(guildId: GuildId): GuildSettings {
     const now = new Date().toISOString();
     this.db
       .query(
@@ -194,6 +214,9 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
          ON CONFLICT(guild_id) DO NOTHING`,
       )
       .run(guildId, this.defaultModel, now, now);
+    const current = this.readRow(guildId);
+    if (!current) throw new Error(`guild_settings row for ${guildId} is missing after insert`);
+    return current;
   }
 
   private writeRow(settings: GuildSettings): void {
@@ -206,7 +229,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
              auto_reply_channels = ?, web_search_enabled = ?, reasoning_display_enabled = ?,
              twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, updated_at = ?,
              allowed_channels = ?, admin_role_id = ?, settings_version = ?, updated_by = ?,
-             release_announce_channel_id = ?
+             release_announce_channel_id = ?, llm_params = ?, system_prompt = ?
          WHERE guild_id = ?`,
       )
       .run(
@@ -227,6 +250,8 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.settingsVersion,
         settings.updatedBy,
         settings.releaseAnnounceChannelId,
+        settings.llmParams,
+        settings.systemPrompt,
         settings.guildId,
       );
   }

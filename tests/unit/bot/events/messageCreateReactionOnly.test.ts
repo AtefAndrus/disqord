@@ -6,9 +6,12 @@ import type { ConversationWindowService } from "../../../../src/services/convers
 import type { IModelService } from "../../../../src/services/modelService";
 import type { IReactionGateService } from "../../../../src/services/reactionGateService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
-import type { ISettingsService } from "../../../../src/services/settingsService";
 import { normalizeHumanMessage } from "../../../../src/utils/discordMessageNormalizer";
-import { createMockApiKeyService, createMockGuildSettings } from "../../../helpers/mockFactories";
+import {
+  createMockApiKeyService,
+  createMockGuildSettings,
+  createMockSettingsService,
+} from "../../../helpers/mockFactories";
 
 function records(): IReplyRecordService {
   return {
@@ -115,6 +118,7 @@ function setup(
   const handler = createMessageCreateHandler(
     chatService,
     {
+      ...createMockSettingsService(),
       getGuildSettings: mock(async () =>
         createMockGuildSettings({
           historyEnabled: true,
@@ -122,7 +126,7 @@ function setup(
           ...options.settings,
         }),
       ),
-    } as unknown as ISettingsService,
+    },
     {
       getModelName: mock(async () => "model"),
       isMultimodalCapable: mock(async () => options.imageCapable ?? true),
