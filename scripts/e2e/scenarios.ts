@@ -289,6 +289,8 @@ export function snapshotKey(reply: Reply): string {
 }
 
 const USAGE_FOOTER = /Tokens: \d+\+\d+=\d+/;
+/** The bot leaves `Tokens:` out when only generated images reported a usage. */
+const DETAILS_FOOTER = /(?:^|\| )(?:Tokens: \d+\+\d+=\d+|Cost: \$\d+\.\d+)(?= \||$)/u;
 const STOPPED_FOOTER = /^🛑 Stopped \| \d+(\.\d+)?s/u;
 const RESTART_STOPPED_FOOTER = /^🛑 Stopped by restart \| \d+(\.\d+)?s/u;
 
@@ -313,7 +315,7 @@ export function isFinished(reply: Reply): boolean {
   const footer = lastPageFooter(reply);
   return (
     footer !== undefined &&
-    (USAGE_FOOTER.test(footer) ||
+    (DETAILS_FOOTER.test(footer) ||
       STOPPED_FOOTER.test(footer) ||
       RESTART_STOPPED_FOOTER.test(footer))
   );
@@ -355,6 +357,24 @@ function checkNumbers(reply: Reply): string[] {
   return [];
 }
 
+interface GalleryItem {
+  media?: { url?: string; width?: number };
+  description?: string;
+}
+
+function galleryItems(reply: Reply): GalleryItem[] {
+  return reply.messages.flatMap((message) =>
+    childrenOf(containerOf(message)).flatMap((c) =>
+      c.type === MEDIA_GALLERY && Array.isArray(c.items) ? (c.items as GalleryItem[]) : [],
+    ),
+  );
+}
+
+/** Whether `text` holds `number` as a number of its own, with or without thousands separators. */
+function hasNumber(text: string, number: string): boolean {
+  return new RegExp(`(?<!\\d)${number}(?!\\d)`, "u").test(text.replace(/(?<=\d),(?=\d{3})/gu, ""));
+}
+
 function checkPages(reply: Reply): string[] {
   const last = (lastPageFooter(reply) ?? "").match(/ページ (\d+)\/(\d+)/);
   if (!last) return ["the last page has no page footer (ページ n/m)"];
@@ -384,6 +404,9 @@ function randomSixDigits(): string {
 /** Exported so that the unit tests can build a reply that reads the image correctly. */
 export const IMAGE_TOKEN = randomSixDigits();
 const VIEW_IMAGE_TOKEN = randomSixDigits();
+/** What math-set read from its image, for math-recall to ask back and to find in the LLM input. */
+let mathFactors: string[] = [];
+let mathTex: string | undefined;
 const DISCORD_INFO_TOKEN = `PIN-${crypto.randomUUID()}`;
 const DISCORD_INFO_SECRET = crypto.randomUUID();
 /** The last page of this run's `chat` reply, whose regenerate button the next reply removes. */
@@ -1347,12 +1370,8 @@ export const SCENARIOS: Scenario[] = [
     before: (channelId, request, env) =>
       inputPreconditions(channelId, request, env, { images: true }),
     check: (reply) => {
-      const images = reply.messages.flatMap((message) =>
-        childrenOf(containerOf(message)).flatMap((c) =>
-          c.type === MEDIA_GALLERY && Array.isArray(c.items) ? c.items : [],
-        ),
-      );
-      const [image] = images as { media?: { url?: string; width?: number } }[];
+      const images = galleryItems(reply);
+      const [image] = images;
       return [
         ...(images.length === 1 ? [] : [`the reply shows ${images.length} images, not 1`]),
         // Discord reports a width only for a file it could read as an image.
@@ -1362,7 +1381,9 @@ export const SCENARIOS: Scenario[] = [
         ...(reply.footers.at(-1)?.includes("Images: 1")
           ? []
           : ["the footer does not say Images: 1"]),
-        ...hasUsageFooter(reply),
+        ...(DETAILS_FOOTER.test(lastPageFooter(reply) ?? "")
+          ? []
+          : ["the last page has no usage footer with Tokens or Cost"]),
       ];
     },
   },
@@ -1516,6 +1537,67 @@ export const SCENARIOS: Scenario[] = [
           ]),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    // Paired with math-recall, which must run right after it. The model picks
+    // the integers and writes them only in the formula, which reaches Discord
+    // as an image, so math-recall can learn them only from the description
+    // read back into the conversation window. Needs `/config → 機能 → 会話履歴`
+    // enabled in the guild under test.
+    name: "math-set",
+    manual: true,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true }),
+    prompt:
+      "[e2e] 3 桁の整数を 2 つ自分で選び、その積を `a \\times b = c` の形の別行立ての式だけで書いて。式の外に数字を書かないで。",
+    check: (reply) => {
+      mathFactors = [];
+      mathTex = undefined;
+      const image = galleryItems(reply).find(({ media }) =>
+        /\/math_[^/?]+(?:\?|$)/u.test(media?.url ?? ""),
+      );
+      if (!image) {
+        return ["the reply shows no math image (did the model write a display formula?)"];
+      }
+      const factors = /(?<!\d)(\d{3})\s*\\times\s*(\d{3})(?!\d)/u
+        .exec(image.description ?? "")
+        ?.slice(1);
+      if (!factors) {
+        return [`the image description ${image.description} is not a product of two integers`];
+      }
+      const product = String(Number(factors[0]) * Number(factors[1]));
+      const leaked = [...factors, product].filter((number) => hasNumber(reply.body, number));
+      if (leaked.length > 0) {
+        return [`the text holds ${leaked.join(", ")}, so math-recall would prove nothing`];
+      }
+      mathFactors = factors;
+      mathTex = image.description;
+      return [
+        ...(image.media?.width ? [] : ["Discord could not read the math image"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
+  },
+  {
+    name: "math-recall",
+    manual: true,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true }),
+    prompt: "[e2e] さっきの式の左辺の 2 つの整数を答えて。",
+    // The answer alone would pass on numbers an earlier run left in the window.
+    input: { previousReply: () => mathTex && `$$\n${mathTex}\n$$` },
+    check: (reply) => {
+      if (mathFactors.length === 0) return ["no integers to check (math-set must pass first)"];
+      // The model may answer with another display formula, whose text is in the description.
+      const answer = [reply.body, ...galleryItems(reply).map((item) => item.description)].join(
+        "\n",
+      );
+      const missing = mathFactors.filter((number) => !hasNumber(answer, number));
+      return [
+        ...(missing.length === 0 ? [] : [`the reply lacks the integers ${missing.join(", ")}`]),
+        ...hasUsageFooter(reply),
+      ];
+    },
   },
   {
     name: "history-window",
