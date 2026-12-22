@@ -79,6 +79,21 @@ export interface DiscordInfoContext {
   ): Promise<string>;
 }
 
+export interface MessageSearchArgs {
+  content?: string;
+  author?: string;
+  channel?: string;
+  has?: string[];
+  from?: string;
+  until?: string;
+  before?: string;
+  count: number;
+}
+
+export interface MessageSearchContext {
+  search(args: MessageSearchArgs, signal: AbortSignal, budgetTokens?: number): Promise<string>;
+}
+
 export interface CronProposalArgs {
   name: string;
   schedule: string;
@@ -124,6 +139,7 @@ export interface IToolContext {
   tweets?: TweetToolContext;
   discord?: DiscordToolContext;
   discordInfo?: DiscordInfoContext;
+  messageSearch?: MessageSearchContext;
   cron?: CronToolContext;
   images?: ImageToolContext;
   /**

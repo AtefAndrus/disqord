@@ -193,6 +193,7 @@ export function applyMigrations(db: Database): void {
     ["release_announce_channel_id", "TEXT"],
     ["llm_params", "TEXT"],
     ["system_prompt", "TEXT"],
+    ["message_search_enabled", "INTEGER NOT NULL DEFAULT 0"],
   ]) {
     if (!columnsAfterHistory.some((column) => column.name === name)) {
       db.run(`ALTER TABLE guild_settings ADD COLUMN ${name} ${definition}`);

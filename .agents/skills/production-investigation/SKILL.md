@@ -67,6 +67,7 @@ Every command first prints `admin API: <host>` on stderr, taken from `ADMIN_API_
   Lines written by v1.19.0 and earlier lack the channel, `messageId`, and `model`, so they lack the information needed to build the link.
 - When the logs cannot answer the question, end the report with what to get next, in this order: the sentence shown above the エラーID (it maps to an error class in `src/errors/index.ts`), a link to the reply or its approximate time, then the stdout log.
 - `Web search` lines list the queries and sources the model used. A query naming something the model could not read (for example an account name taken from a URL) shows what it was guessing at.
+- `Web fetch` lines list the pages the model tried to read, as host, `status` (`completed` or a failure), and `httpStatus` when there was one. The full URL is left out on purpose, because a pasted URL can hold a token.
 - Metrics counters accumulate since the process started (`uptime` seconds) and are not tied to any one request or エラーID, so use them only as circumstantial evidence. An event before that start (now minus `uptime`) is in neither the counters nor, possibly, the current container's stdout; say so when the event's time is earlier or unknown.
 
 ### 3. Trace the behavior to code

@@ -1,6 +1,7 @@
 import { type Message, MessageType, type Poll } from "discord.js";
 import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
+import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
@@ -14,11 +15,13 @@ import type { ICronService } from "../../services/cronService";
 import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
+import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
+import { MessageSearchService } from "../../services/messageSearchService";
 import type { IModelService } from "../../services/modelService";
 import {
   type IReactionGateService,
@@ -257,6 +260,7 @@ export function createMessageCreateHandler(
     e2eTesterBotId?: string;
     webSearchEngine?: WebSearchEngine;
     conversationWindow?: ConversationWindowService;
+    messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
     cronService?: ICronService;
     replyGate?: IReplyGateService;
@@ -740,10 +744,22 @@ export function createMessageCreateHandler(
               toRawDiscordMessage,
             ),
           }),
+          ...(conversation &&
+            settings.messageSearchEnabled &&
+            options.messageSearcher && {
+              messageSearch: new MessageSearchService(
+                message as Message<true>,
+                conversation,
+                options.messageSearcher,
+                () => settingsService.getGuildSettings(guildId),
+              ),
+            }),
           ...(settings.discordToolsEnabled && {
-            discord: new DiscordActionService(message as Message<true>, (ref) =>
-              conversation?.toolContext.resolveMessageRef(ref),
-            ),
+            discord: new DiscordActionService(message as Message<true>, (ref) => {
+              // The actions work on this channel only, and a search result can be from another.
+              const target = conversation?.toolContext.describeMessageRef(ref);
+              return target?.channelId === message.channelId ? target.messageId : undefined;
+            }),
           }),
           ...(settings.cronEnabled &&
             options.cronService && {
@@ -825,6 +841,7 @@ export function createMessageCreateHandler(
         latency,
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
+        fetchCount: countFetchedPages(result.webFetches),
         imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
         note:
           [
