@@ -18,6 +18,7 @@ import {
   type ScenarioPost,
   snapshotKey,
   toReply,
+  waitForSearchIndex,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
 import { applyMigrations } from "../../../src/db/schema";
@@ -628,6 +629,103 @@ describe("costOf", () => {
   });
 });
 
+test("the index wait keeps asking until the message appears", async () => {
+  const answers = [
+    Response.json({ code: 110000, documents_indexed: 4, retry_after: 2 }, { status: 202 }),
+    Response.json({ messages: [], total_results: 0 }),
+    Response.json({ messages: [[{ id: "other" }], [{ id: "fixture" }]], total_results: 2 }),
+  ];
+  const search = mock(async (): Promise<Response> => answers.shift() ?? Response.error());
+  const sleep = mock(async (_ms: number) => {});
+  expect(await waitForSearchIndex(search, "fixture", sleep)).toEqual([]);
+  expect(search).toHaveBeenCalledTimes(3);
+  expect(sleep).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  [202, { documents_indexed: 4 }, "HTTP 202, documents_indexed 4"],
+  [200, { messages: [], total_results: 0 }, "HTTP 200, total_results 0"],
+])(
+  "the index wait gives up after three minutes and names the last answer (%p)",
+  async (status, body, last) => {
+    let waited = 0;
+    const problems = await waitForSearchIndex(
+      async () => Response.json(body, { status }),
+      "fixture",
+      async (ms) => {
+        waited += ms;
+      },
+    );
+    expect(problems).toEqual([expect.stringContaining(last)]);
+    expect(waited).toBeGreaterThan(170_000);
+    expect(waited).toBeLessThanOrEqual(180_000);
+  },
+);
+
+test("message-search is named-only, checks both settings, waits for the index and cleans up", async () => {
+  const scenario = SCENARIOS.find((item) => item.name === "message-search");
+  if (!scenario?.before || !scenario.cleanup) throw new Error("missing message-search scenario");
+  expect(scenario.manual).toBe(true);
+  expect(scenario.toolName).toBe("search_messages");
+  expect(scenario.setup?.fillerCount).toBeGreaterThanOrEqual(WINDOW_RAW_MESSAGE_LIMIT);
+  const directory = mkdtempSync(join(tmpdir(), "disqord-search-"));
+  const databasePath = join(directory, "settings.db");
+  const db = new Database(databasePath);
+  db.run(
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, message_search_enabled INTEGER)",
+  );
+  db.run("INSERT INTO guild_settings VALUES ('guild', 1, 0, 1, 0)");
+  const requests: Array<{ path: string; method?: string }> = [];
+  let fixtureContent = "";
+  let searchStatus = 200;
+  const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
+    requests.push({ path, method: init?.method });
+    if (init?.method === "POST") {
+      fixtureContent = (JSON.parse(init.body as string) as { content: string }).content;
+      return Response.json({ id: "fixture" });
+    }
+    if (init?.method === "DELETE") return new Response(null, { status: 204 });
+    if (path.startsWith("/guilds/guild/messages/search?"))
+      return Response.json({ messages: [[{ id: "fixture" }]] }, { status: searchStatus });
+    return Response.json({ guild_id: "guild" });
+  });
+  const searchEnv = { databasePath, testerBotId: "tester" };
+  try {
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([
+      expect.stringContaining("メッセージ検索 is off"),
+    ]);
+    db.run("UPDATE guild_settings SET history_enabled=0, message_search_enabled=1");
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([
+      expect.stringContaining("会話履歴 is off"),
+    ]);
+    expect(requests.some((call) => call.method === "POST")).toBe(false);
+    db.run("UPDATE guild_settings SET history_enabled=1");
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([]);
+    const secret = fixtureContent.split("合言葉: ")[1] ?? "";
+    expect(secret).not.toBe("");
+    expect(scenario.prompt).not.toContain(secret);
+    expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toEqual([]);
+    expect(scenario.check(toReply([page("reply", [scenario.prompt], USAGE)]))).toContain(
+      "the reply does not contain the secret of the searched message",
+    );
+    expect(await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now())).toEqual(
+      [],
+    );
+    expect(requests.at(-1)).toEqual({
+      path: "/channels/channel/messages/fixture",
+      method: "DELETE",
+    });
+    searchStatus = 403;
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([
+      "cannot search messages: HTTP 403",
+    ]);
+    await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now());
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("discord-info is named-only, checks history, pins its fixture and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-info");
   if (!scenario?.before || !scenario.cleanup) throw new Error("missing discord-info scenario");
@@ -637,9 +735,9 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   const databasePath = join(directory, "settings.db");
   const db = new Database(databasePath);
   db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER)",
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER, message_search_enabled INTEGER)",
   );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0)");
+  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {

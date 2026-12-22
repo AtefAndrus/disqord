@@ -28,6 +28,7 @@ import type {
   DiscordInfoContext,
   DiscordToolContext,
   ImageToolContext,
+  MessageSearchContext,
   ToolRegistry,
   TweetToolContext,
 } from "../llm/tools/registry";
@@ -111,6 +112,7 @@ export interface ChatUserInput {
   conversation?: ConversationWindowContext;
   discord?: DiscordToolContext;
   discordInfo?: DiscordInfoContext;
+  messageSearch?: MessageSearchContext;
   cron?: CronToolContext;
   /** The caller renders `artifacts`; image generation is offered only then. */
   rendersArtifacts?: boolean;
@@ -861,6 +863,16 @@ export class ChatService implements IChatService {
               },
             }
           : undefined;
+        const messageSearch =
+          conversation && settings.messageSearchEnabled ? input.messageSearch : undefined;
+        const messageSearchContext: MessageSearchContext | undefined = messageSearch
+          ? {
+              search: (...args) => {
+                clientToolInvoked = true;
+                return messageSearch.search(...args);
+              },
+            }
+          : undefined;
         const discordContext: DiscordToolContext | undefined = discord
           ? {
               channelType: discord.channelType,
@@ -930,6 +942,7 @@ export class ChatService implements IChatService {
           toolContext,
           discordContext,
           discordInfoContext,
+          messageSearchContext,
           cronContext,
           tweetContext,
           imageContext,
@@ -1094,6 +1107,7 @@ export class ChatService implements IChatService {
     conversation: ConversationWindowContext["toolContext"] | undefined,
     discord: DiscordToolContext | undefined,
     discordInfo: DiscordInfoContext | undefined,
+    messageSearch: MessageSearchContext | undefined,
     cron: CronToolContext | undefined,
     tweets: TweetToolContext | undefined,
     images: ImageToolContext | undefined,
@@ -1128,6 +1142,7 @@ export class ChatService implements IChatService {
         ...(conversation && { conversation }),
         ...(discord && { discord }),
         ...(discordInfo && { discordInfo }),
+        ...(messageSearch && { messageSearch }),
         ...(cron && { cron }),
         ...(tweets && { tweets }),
         ...(images && { images }),

@@ -146,6 +146,13 @@ export const CONFIG_SWITCHES = {
     label: "会話履歴",
     description: "チャンネルの会話履歴をモデルに渡します。",
   },
+  message_search: {
+    page: "features",
+    field: "messageSearchEnabled",
+    label: "メッセージ検索",
+    description:
+      "全員が読めるチャンネルと呼び出されたチャンネルの過去の発言を検索します。会話履歴が有効なときだけ使えます。",
+  },
   discord_tools: {
     page: "features",
     field: "discordToolsEnabled",

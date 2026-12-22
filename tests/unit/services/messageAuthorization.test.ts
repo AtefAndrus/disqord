@@ -22,6 +22,20 @@ function message(channel: AuthorizationMessageLike["channel"]): AuthorizationMes
 const read = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory];
 
 describe("canReadConversation", () => {
+  test.each([ChannelType.GuildVoice, ChannelType.GuildStageVoice])(
+    "voice channel type %p needs Connect too",
+    async (type) => {
+      const allowed = async (bits: bigint[]): Promise<boolean> =>
+        canReadConversation(
+          message({ type, permissionsFor: () => permission(bits) }),
+          {},
+          new DiscordRestBudget(),
+        );
+      expect(await allowed(read)).toBe(false);
+      expect(await allowed([...read, PermissionFlagsBits.Connect])).toBe(true);
+    },
+  );
+
   test("requires a private-thread participant", async () => {
     const channel = {
       type: ChannelType.PrivateThread,
