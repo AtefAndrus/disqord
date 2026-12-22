@@ -637,6 +637,22 @@ describe("chatContainerBuilder", () => {
   });
 
   describe("buildStreamingContainer", () => {
+    test("does not say that there is no answer while a tool runs before any text", () => {
+      const json = toJSON(
+        buildStreamingContainer({
+          text: "",
+          modelName: "gpt-5-mini",
+          color: 0x123456,
+          isFirst: true,
+          isLast: true,
+          triggerMessageId: "msg-1",
+          label: "生成中...\n-# コード実行 1: 完了（1 コマンド）",
+        }),
+      );
+      expect(JSON.stringify(json)).not.toContain("（応答なし）");
+      expect(JSON.stringify(json)).toContain("コード実行 1");
+    });
+
     test("isFirst=trueのときModel badgeを含む", () => {
       const json = toJSON(
         buildStreamingContainer({

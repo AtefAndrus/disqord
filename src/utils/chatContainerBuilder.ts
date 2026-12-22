@@ -821,7 +821,8 @@ export interface StreamingContainerParams extends ChatContainerBaseParams {
  */
 export function buildStreamingContainer(params: StreamingContainerParams): ContainerBuilder {
   const container = new ContainerBuilder().setAccentColor(params.color);
-  addBadgeAndBody(container, params);
+  // A tool can run before any text, and the label already says that the reply is being made.
+  addBadgeAndBody(container, params, { omitEmptyBody: params.isLast });
 
   if (params.isLast) {
     container.addSeparatorComponents((sep) =>
