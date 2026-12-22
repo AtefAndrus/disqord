@@ -21,7 +21,7 @@ function withRecords<T>(env: ScenarioEnv, use: (records: ReplyRecordRepository) 
 }
 
 /**
- * Records the tester's earlier mentions as handled, so that the bot answers only the scenario's own.
+ * Records the tester's earlier mentions as handled, so that the bot answers only the run's own.
  * Without this it would answer those that a bot on another database answered, or that no run did.
  * They are recorded rather than deleted: a run from another worktree may still be reading them.
  */
