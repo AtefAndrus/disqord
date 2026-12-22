@@ -345,6 +345,7 @@ describe("createMessageCreateHandler", () => {
       cancelRequest: mock(() => false),
       cancelAll: mock(() => {}),
       isClosing: false,
+      closingSignal: new AbortController().signal,
     };
 
     const mockGuildSettings = {
@@ -369,6 +370,7 @@ describe("createMessageCreateHandler", () => {
       cronEnabled: false,
       replyGateEnabled: false,
       imageGenerationEnabled: false,
+      transcriptionEnabled: false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -1318,6 +1320,7 @@ describe("createMessageCreateHandler", () => {
             cronEnabled: false,
             replyGateEnabled: false,
             imageGenerationEnabled: false,
+            transcriptionEnabled: false,
             createdAt: "",
             updatedAt: "",
           }),

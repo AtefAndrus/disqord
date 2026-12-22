@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { type Attachment, Collection } from "discord.js";
 import {
+  type AttachmentRejectReason,
+  type AudioAvailability,
+  describeRejectedAttachments,
+  MAX_AUDIO_BYTES,
+  MAX_AUDIO_SECONDS,
   MAX_PDF_BYTES,
   MAX_TOTAL_PDF_BYTES,
   parseAttachments,
+  transcribableAudio,
 } from "../../../src/services/attachmentParser";
 
 type AttachmentFixture = {
@@ -44,6 +50,7 @@ describe("parseAttachments", () => {
 
   test("bounds the body of a component PDF without declared size", async () => {
     const small = {
+      id: "1",
       name: "small.pdf",
       url: "https://cdn.example/small.pdf",
       contentType: "application/pdf",
@@ -84,6 +91,7 @@ describe("parseAttachments", () => {
       parts: [{ type: "image_url", image_url: { url: "https://cdn.discord.test/photo.png" } }],
       hasImage: true,
       hasPdf: false,
+      audio: [],
       rejected: [],
     });
     expect(mockFetch).not.toHaveBeenCalled();
@@ -121,6 +129,7 @@ describe("parseAttachments", () => {
       ],
       hasImage: false,
       hasPdf: true,
+      audio: [],
       rejected: [],
     });
   });
@@ -343,7 +352,61 @@ describe("parseAttachments", () => {
     expect(result.parts).toEqual([
       { type: "image_url", image_url: { url: "https://cdn.discord.test/photo.webp" } },
     ]);
-    expect(result.rejected).toEqual([{ filename: "audio.mp3", reason: "UNSUPPORTED_MIME" }]);
+    expect(result.rejected).toEqual([{ filename: "audio.mp3", reason: "TRANSCRIPTION_DISABLED" }]);
+  });
+
+  const voice = {
+    id: "1",
+    name: "voice-message.ogg",
+    url: "https://cdn.discordapp.com/attachments/1/voice-message.ogg",
+    contentType: "audio/ogg",
+    size: 1024,
+    duration: 12,
+  };
+
+  test("audio is set aside for transcription without being downloaded", async () => {
+    const result = await parseAttachments([voice], "on");
+    expect(result).toEqual({
+      parts: [],
+      hasImage: false,
+      hasPdf: false,
+      audio: [voice],
+      rejected: [],
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test.each<[string, Partial<typeof voice>, AudioAvailability, AttachmentRejectReason]>([
+    ["the setting is off", {}, "disabled", "TRANSCRIPTION_DISABLED"],
+    ["the guild is free-only", {}, "free-only", "TRANSCRIPTION_FREE_ONLY"],
+    ["it is too long", { duration: MAX_AUDIO_SECONDS + 0.1 }, "on", "AUDIO_TOO_LONG"],
+    ["it is too large", { size: MAX_AUDIO_BYTES + 1 }, "on", "AUDIO_TOO_LARGE"],
+    ["the API has no such format", { contentType: "audio/midi" }, "on", "UNSUPPORTED_MIME"],
+  ])("audio is rejected when %s, and nothing of its message is transcribed", async (...args) => {
+    const [, overrides, availability, reason] = args;
+    const attachment = { ...voice, ...overrides };
+    expect((await parseAttachments([attachment], availability)).rejected).toEqual([
+      { filename: voice.name, reason },
+    ]);
+    expect(transcribableAudio([voice, attachment], availability)).toEqual([]);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test("audio is transcribable only when no other attachment is ruled out", () => {
+    const image = { ...voice, id: "2", contentType: "image/png" };
+    expect(transcribableAudio([voice, image], "on")).toEqual([voice]);
+    expect(transcribableAudio([voice, { ...image, contentType: "text/plain" }], "on")).toEqual([]);
+    const pdf = { ...voice, id: "3", contentType: "application/pdf", size: MAX_PDF_BYTES };
+    expect(transcribableAudio([voice, pdf, pdf], "on")).toEqual([voice]);
+    expect(transcribableAudio([voice, pdf, pdf, { ...pdf, size: 1 }], "on")).toEqual([]);
+  });
+
+  test("the rejection tells who can turn transcription on, and lists audio only where it is on", () => {
+    const rejected = [{ filename: "a.ogg", reason: "TRANSCRIPTION_DISABLED" as const }];
+    const off = describeRejectedAttachments(rejected, "disabled");
+    expect(off).toContain("管理者が `/config` の「機能」で「音声の文字起こし」を有効にすると");
+    expect(off).not.toContain("OGG");
+    expect(describeRejectedAttachments(rejected, "on")).toContain("OGG");
   });
 
   test("空 collection の場合は空の結果を返す", async () => {
@@ -352,6 +415,7 @@ describe("parseAttachments", () => {
       parts: [],
       hasImage: false,
       hasPdf: false,
+      audio: [],
       rejected: [],
     });
     expect(mockFetch).not.toHaveBeenCalled();

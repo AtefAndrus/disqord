@@ -60,7 +60,7 @@ function formatMessage(message: ReplyGateMessage, botName: string, botUserId: st
       : message.author;
   const body = [message.text, message.poll].filter(Boolean).join("\n");
   const text = Array.from(nameMentions(body, botName, botUserId));
-  const labels = { image: "画像", pdf: "PDF", other: "ファイル" };
+  const labels = { image: "画像", pdf: "PDF", audio: "ファイル", other: "ファイル" };
   const attachments = message.attachments.map((attachment) =>
     "expression" in attachment && attachment.expression
       ? formatExpression(attachment)

@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { IReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
+import type { ITranscriptionClient } from "../../../src/llm/openrouter";
+import { createViewAttachmentTool } from "../../../src/llm/tools/viewAttachment";
 import { ConversationWindowService } from "../../../src/services/conversationWindow";
 import type {
   DiscordMessageFetchResult,
@@ -7,6 +9,7 @@ import type {
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
 import type { ConversationAccess } from "../../../src/services/messageAuthorization";
+import { TranscriptionSession } from "../../../src/services/transcriptionSession";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
 const originalFetch = globalThis.fetch;
@@ -169,6 +172,63 @@ describe("view_attachment", () => {
     },
   );
 
+  test.each(["capability check", "message fetch"])(
+    "an image is given up on after 30 seconds while the %s ignores the signal",
+    async (hanging) => {
+      const original = humanWithAttachments();
+      const deadline = new AbortController();
+      const waiting = Promise.withResolvers<void>();
+      const hang = (): Promise<never> => {
+        waiting.resolve();
+        return new Promise(() => {});
+      };
+      const service = new ConversationWindowService(
+        {
+          list: async () => ({ status: "ok", messages: [original] }),
+          fetch: async () =>
+            hanging === "message fetch" ? hang() : { status: "found", message: original },
+        },
+        records(),
+        () => now,
+        async () => (hanging === "capability check" ? hang() : true),
+      );
+      const context = await service.build({
+        current: {
+          ...original,
+          id: "101",
+          attachments: [],
+          timestamp: new Date(now + 1_000).toISOString(),
+        },
+        guildId: "guild",
+        userId: "user",
+        botUserId: "bot",
+        botUser: {},
+        channel: {},
+        historyEnabled: true,
+        authorize: async () => true,
+      });
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const spy = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+        ms === 30_000 ? deadline.signal : timeout(ms),
+      );
+      try {
+        const pending = context?.toolContext.viewAttachment(
+          "m1",
+          1,
+          "model",
+          new AbortController().signal,
+        );
+        await waiting.promise;
+        deadline.abort();
+        expect(await Promise.race([pending, Bun.sleep(200)])).toBe(
+          '{"error":"attachment_unavailable"}',
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   test("pins the attachment ID when a fresh message reorders attachments", async () => {
     const original = humanWithAttachments();
     const reordered = {
@@ -234,6 +294,142 @@ describe("view_attachment", () => {
     );
     expect(repeated).toBe('{"status":"already_loaded"}');
     expect(reader.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  describe("audio", () => {
+    async function open(
+      options: {
+        enabled?: boolean;
+        budget?: number;
+        fresh?: Partial<NonNullable<RawDiscordMessage["attachments"]>[number]>;
+        attachments?: RawDiscordMessage["attachments"];
+        transcribe?: ITranscriptionClient["transcribe"];
+      } = {},
+    ) {
+      const voice = {
+        id: "voice",
+        filename: "voice-message.ogg",
+        url: "https://cdn.discordapp.com/attachments/1/voice-message.ogg",
+        content_type: "audio/ogg",
+        size: 3,
+        duration_secs: 12,
+        waveform: "AAAA",
+      };
+      const original = {
+        ...humanWithAttachments(),
+        attachments: [voice, ...(options.attachments ?? [])],
+      };
+      const service = new ConversationWindowService(
+        {
+          list: async () => ({ status: "ok", messages: [original] }),
+          fetch: async () => ({
+            status: "found",
+            message: { ...original, attachments: [{ ...voice, ...options.fresh }] },
+          }),
+        },
+        records(),
+        () => now,
+        async () => true,
+      );
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } }),
+      ) as unknown as typeof fetch;
+      const transcribe = mock(
+        options.transcribe ?? (async () => ({ text: "heard", seconds: 12, cost: 0.001 })),
+      );
+      const context = await service.build({
+        current: {
+          ...original,
+          id: "101",
+          attachments: [],
+          timestamp: new Date(now + 1_000).toISOString(),
+        },
+        guildId: "guild",
+        userId: "user",
+        botUserId: "bot",
+        botUser: {},
+        channel: {},
+        historyEnabled: true,
+        authorize: async () => true,
+        ...(options.enabled !== false && {
+          transcription: new TranscriptionSession({ transcribe }, "101"),
+        }),
+      });
+      if (!context) throw new Error("missing context");
+      const view = (index = 1) =>
+        context.toolContext.viewAttachment(
+          "m1",
+          index,
+          "model",
+          new AbortController().signal,
+          options.budget,
+        );
+      return { first: await view(), second: await view(), transcribe, view };
+    }
+
+    test("is offered only on the condition that transcription is on", () => {
+      const { description } = createViewAttachmentTool();
+      expect(description).toContain("Only where audio transcription is enabled");
+      expect(description.split("Only where")[0]).not.toContain("audio");
+    });
+
+    test("comes back as a transcript, once", async () => {
+      const { first, second, transcribe } = await open();
+      expect(first).toEqual([
+        { type: "input_text", text: "[音声メッセージ 12 秒の文字起こし]\nheard" },
+      ]);
+      expect(second).toBe('{"status":"already_loaded"}');
+      expect(transcribe).toHaveBeenCalledTimes(1);
+    });
+
+    test.each<[string, Parameters<typeof open>[0], string]>([
+      ["transcription is off", { enabled: false }, "transcription_disabled"],
+      ["its length would not fit", { budget: 119 }, "result_budget_exhausted"],
+      ["it is too long", { fresh: { duration_secs: 301 } }, "audio_too_long"],
+      ["it is too large", { fresh: { size: 8 * 1024 * 1024 + 1 } }, "attachment_too_large"],
+    ])("is not transcribed when %s", async (_name, options, error) => {
+      const { first, transcribe } = await open(options);
+      expect(first).toBe(`{"error":"${error}"}`);
+      expect(transcribe).not.toHaveBeenCalled();
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    test.each([false, true])(
+      "audio in another format takes no attachment slot (transcription %p)",
+      async (enabled) => {
+        const midi = ["a", "b"].map((id) => ({
+          id,
+          filename: `${id}.mid`,
+          url: `https://cdn.discordapp.com/attachments/1/${id}.mid`,
+          content_type: "audio/midi",
+          size: 3,
+        }));
+        const zip = { ...midi[0], id: "zip", filename: "a.zip", content_type: "application/zip" };
+        const { view } = await open({ enabled, attachments: [...midi, zip as never] });
+        for (const index of [2, 3, 4])
+          expect(await view(index)).toBe('{"error":"attachment_unavailable"}');
+      },
+    );
+
+    test("reports a failure and a transcript over the budget without billing twice", async () => {
+      const long = await open({
+        budget: 200,
+        transcribe: async () => ({ text: "話".repeat(500) }),
+      });
+      expect([long.first, long.second]).toEqual(
+        Array(2).fill('{"error":"result_budget_exhausted"}'),
+      );
+      const failed = await open({
+        transcribe: async () => {
+          throw new Error("lost");
+        },
+      });
+      expect([failed.first, failed.second]).toEqual(
+        Array(2).fill('{"error":"transcription_failed"}'),
+      );
+      expect(long.transcribe).toHaveBeenCalledTimes(1);
+      expect(failed.transcribe).toHaveBeenCalledTimes(1);
+    });
   });
 
   test("rejects oversized metadata before fetching the CDN body", async () => {

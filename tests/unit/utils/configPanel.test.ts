@@ -110,6 +110,7 @@ describe("config pages", () => {
       { id: "discord_tools:on", label: "有効にする", style: 2 },
       { id: "cron:on", label: "有効にする", style: 2 },
       { id: "image_generation:on", label: "有効にする", style: 2 },
+      { id: "transcription:on", label: "有効にする", style: 2 },
     ]);
   });
 

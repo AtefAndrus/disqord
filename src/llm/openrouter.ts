@@ -120,6 +120,26 @@ export interface IImageClient {
 export const MAX_IMAGE_RESPONSE_BYTES = 32 * 1024 * 1024;
 export const MAX_IMAGE_ERROR_BYTES = 1024 * 1024;
 
+export interface TranscriptionRequest {
+  model: string;
+  /** Base64 without the data URL prefix. */
+  audio: string;
+  format: string;
+}
+
+export interface TranscriptionResponse {
+  /** Empty when the recording holds no speech. */
+  text: string;
+  seconds?: number;
+  cost?: number;
+}
+
+export interface ITranscriptionClient {
+  transcribe(request: TranscriptionRequest, signal?: AbortSignal): Promise<TranscriptionResponse>;
+}
+
+const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
+
 /** Reads a body without ever holding more than `maxBytes` of it, whatever `Content-Length` says. */
 async function readBodyText(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) return "";
@@ -756,7 +776,12 @@ function readMaxCompletionTokens(
 }
 
 export class OpenRouterClient
-  implements ILLMClient, IDecisionsClient, IDecisionsAnswersClient, IImageClient
+  implements
+    ILLMClient,
+    IDecisionsClient,
+    IDecisionsAnswersClient,
+    IImageClient,
+    ITranscriptionClient
 {
   private rateLimitResetAt: number | null = null;
 
@@ -951,6 +976,56 @@ export class OpenRouterClient
         ...(isPlainObject(image) &&
           typeof image.b64_json === "string" && { base64: image.b64_json }),
         ...(typeof cost === "number" && Number.isFinite(cost) && cost >= 0 && { cost }),
+      };
+    } catch (error) {
+      metrics.increment("openrouter.errors");
+      throw error;
+    }
+  }
+
+  /**
+   * Turns speech into text. Neither the recording nor the transcript reaches the log.
+   * `zdr` keeps the recording off providers that retain it, at the cost of the cheaper models.
+   */
+  async transcribe(
+    { model, audio, format }: TranscriptionRequest,
+    signal?: AbortSignal,
+  ): Promise<TranscriptionResponse> {
+    if (signal?.aborted) throw signal.reason;
+    metrics.increment("openrouter.requests");
+    try {
+      const response = await fetch(`${OPENROUTER_BASE_URL}/audio/transcriptions`, {
+        method: "POST",
+        headers: this.postHeaders(),
+        body: JSON.stringify({
+          model,
+          input_audio: { data: audio, format },
+          provider: { zdr: true },
+        }),
+        signal,
+      });
+      if (!response.ok)
+        await this.handleErrorResponse(
+          response,
+          false,
+          undefined,
+          // The conversation, and every other one on this key, still has its answers to write.
+          false,
+        );
+      const data: unknown = JSON.parse(
+        await readBodyText(response, MAX_TRANSCRIPTION_RESPONSE_BYTES),
+      );
+      if (!isPlainObject(data) || typeof data.text !== "string")
+        throw new Error("Transcription response has no text");
+      const usage = isPlainObject(data.usage) ? data.usage : {};
+      const amount = (value: unknown): number | undefined =>
+        typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+      const seconds = amount(usage.seconds);
+      const cost = amount(usage.cost);
+      return {
+        text: data.text.trim(),
+        ...(seconds !== undefined && { seconds }),
+        ...(cost !== undefined && { cost }),
       };
     } catch (error) {
       metrics.increment("openrouter.errors");
