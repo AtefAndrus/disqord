@@ -897,6 +897,44 @@ describe("conversation-context request construction", () => {
     });
 
     test.each([
+      ["search off", false],
+      ["no room for page fetches", true],
+    ])(
+      "a workspace that blocks the shell with a 403 still gets an answer (%s)",
+      async (_label, webSearchEnabled) => {
+        const fixture = shellFixture({ codeExecutionEnabled: true, webSearchEnabled });
+        const refusal = async function* (): ReturnType<ILLMClient["chatStream"]> {
+          yield* [];
+          throw new ModerationError("forbidden");
+        };
+        respond(fixture, refusal);
+        const answer = async (): Promise<string> =>
+          (
+            await fixture.chatService.generateChatResponse(
+              "guild",
+              retryInput(fixture.readEarlier),
+              "1",
+              createUpdater(),
+              PAYER,
+            )
+          ).status;
+        expect(await answer()).toBe("final");
+        const others = [
+          "function",
+          ...(webSearchEnabled ? ["openrouter:web_search"] : []),
+          "openrouter:datetime",
+        ];
+        expect(toolTypes(fixture.requests)).toEqual([[...others, "openrouter:shell"], others]);
+        expect(fixture.requests.map(instructed)).toEqual([true, false]);
+
+        fixture.requests.length = 0;
+        respond(fixture, refusal, refusal);
+        expect(await answer()).toBe("error");
+        expect(fixture.requests).toHaveLength(2);
+      },
+    );
+
+    test.each([
       [false, ["function"]],
       [true, ["function", "openrouter:web_search"]],
     ])(

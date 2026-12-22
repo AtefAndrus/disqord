@@ -1094,19 +1094,19 @@ export class ChatService implements IChatService {
           }
           // A workspace that does not allow the fetch engine answers every
           // request offering it with 403, which would fail replies that need no
-          // page. Any 403 is retried, because how that one differs from a
-          // moderation refusal is unverified; a refusal is only repeated once.
+          // page, and so does one that blocks the shell. Any 403 is retried,
+          // because how those differ from a moderation refusal is unverified; a
+          // refusal is only repeated once.
+          const offeredFetch = settings.webSearchEnabled && !dropWebSearch && !dropWebFetch;
           if (
             result.error instanceof ModerationError &&
-            settings.webSearchEnabled &&
-            !dropWebSearch &&
-            !dropWebFetch &&
+            (offeredFetch || (shellNetwork && !dropShell)) &&
             countFetchedPages(webFetches) === 0
           ) {
-            console.warn("[chatService] retrying without page fetches after a 403");
+            console.warn("[chatService] retrying without the shell and page fetches after a 403");
             dropShell = true;
             dropWebFetch = true;
-            if (serverToolCallsLeft === 0) dropWebSearch = true;
+            if (serverToolCallsLeft === 0) dropWebSearch = settings.webSearchEnabled;
             continue;
           }
           if (
