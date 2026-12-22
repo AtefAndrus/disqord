@@ -74,6 +74,8 @@ export const TOOL_REST_LIMIT = 40;
  * call count alone cannot bound it.
  */
 export const READ_EARLIER_DEADLINE_MS = 20_000;
+/** The part of that deadline a search may spend on reading pages. */
+const SEARCH_PAGES_TIME_SHARE = 0.75;
 /** Below this many tokens beyond the empty result, not even one truncated message fits. */
 const READ_EARLIER_MIN_MESSAGE_TOKENS = 64;
 
@@ -152,7 +154,7 @@ export interface ConversationWindowContext {
     budgetTokens?: number,
   ) => Promise<string>;
   readSearchHits?: (
-    nextPage: (signal: AbortSignal) => Promise<ISearchHitsPage>,
+    source: ISearchHitsSource,
     count: number,
     signal: AbortSignal,
     budgetTokens?: number,
@@ -161,10 +163,18 @@ export interface ConversationWindowContext {
   resolveAuthorId?: (author: string) => string | undefined;
 }
 
-/** Hits newest first, already limited to channels whose content may reach the model. */
-export type ISearchHitsPage =
-  | { messages: RawDiscordMessage[]; channelName: (channelId: string) => string; last: boolean }
-  | { error: string };
+export interface ISearchHitsSource {
+  /** Reads what may be searched now and answers the name of a channel in it, undefined outside it. */
+  confirmScope(
+    signal: AbortSignal,
+  ): Promise<{ channelName: (channelId: string) => string | undefined } | { error: string }>;
+  /** Hits newest first, limited to the scope confirmed last. */
+  nextPage(
+    signal: AbortSignal,
+  ): Promise<{ messages: RawDiscordMessage[]; last: boolean } | { error: string }>;
+  /** `hitId` is the message the search matched, which can be a later page of the shown reply. */
+  onShown(ref: string, hitId: string): void;
+}
 
 export interface IPinsPage {
   items: { message: RawDiscordMessage; pinnedAt: string }[];
@@ -591,10 +601,10 @@ export class ConversationWindowService {
         toolRestBudget: toolBudget,
         readPins: (fetch, signal, budgetTokens) =>
           this.readPins(responseState, fetch, signal, budgetTokens ?? Number.POSITIVE_INFINITY),
-        readSearchHits: (nextPage, count, signal, budgetTokens) =>
+        readSearchHits: (source, count, signal, budgetTokens) =>
           this.readSearchHits(
             responseState,
-            nextPage,
+            source,
             count,
             signal,
             budgetTokens ?? Number.POSITIVE_INFINITY,
@@ -858,9 +868,12 @@ export class ConversationWindowService {
     signal?: AbortSignal,
     fetchedMessages: MessageEligibilityFetchedMessages = new Map(),
     minTimestampMs?: number,
+    fromSearchIndex = false,
   ): Promise<NormalizedMessage[]> {
     const sorted = sortedMessages(rawMessages);
-    const known = new Map(sorted.map((message) => [message.id, message]));
+    const known = new Map(
+      fromSearchIndex ? [] : sorted.map((message) => [message.id, message] as const),
+    );
     const entries: NormalizedMessage[] = [];
     const seenReplies = new Set<string>();
     for (const message of sorted) {
@@ -874,6 +887,7 @@ export class ConversationWindowService {
           e2eTesterBotId: input.e2eTesterBotId,
           nodeEnv: input.nodeEnv,
           channelId: message.channel_id,
+          fromSearchIndex,
         },
         budget,
         known,
@@ -1186,74 +1200,122 @@ export class ConversationWindowService {
   }
 
   /**
-   * Shows the newest `count` eligible hits. `has_more` means a further eligible
-   * hit was seen, never that Discord counted more: that count can include
-   * messages the model must not learn about.
+   * Shows the newest `count` eligible hits. `has_more` is true only when a
+   * further eligible hit was seen and "unknown" otherwise, however the paging
+   * ended: telling the ends apart would let messages the model must not learn
+   * about change the result.
    */
   private async readSearchHits(
     state: ResponseState,
-    nextPage: (signal: AbortSignal) => Promise<ISearchHitsPage>,
+    source: ISearchHitsSource,
     count: number,
     signal: AbortSignal,
     budgetTokens: number,
   ): Promise<string> {
     const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(), this.readEarlierDeadlineMs);
-    const fetchSignal = AbortSignal.any([signal, deadline.signal]);
-    const hits = new Map<string, { message: NormalizedMessage; channel: string }>();
-    let stopReason: ConversationStopReason = null;
+    const pagesDeadline = new AbortController();
+    const timers = [
+      setTimeout(() => deadline.abort(), this.readEarlierDeadlineMs),
+      // Leaves time to confirm the scope once more, without which nothing found can be returned.
+      setTimeout(() => pagesDeadline.abort(), this.readEarlierDeadlineMs * SEARCH_PAGES_TIME_SHARE),
+    ];
+    const confirmSignal = AbortSignal.any([signal, deadline.signal]);
+    const pagesSignal = AbortSignal.any([confirmSignal, pagesDeadline.signal]);
+    const stopped = (reason: ConversationStopReason): string =>
+      JSON.stringify({ messages: [], has_more: true, stop_reason: reason });
+    const interrupted = (): string => stopped(signal.aborted ? "fetch_failed" : "fetch_deadline");
+    const hits = new Map<string, { message: NormalizedMessage; hitId: string }>();
     try {
-      for (let last = false; !last && hits.size <= count; ) {
-        const page = await untilAborted(nextPage(fetchSignal), fetchSignal);
-        if (page && "error" in page) {
-          if (hits.size === 0) return JSON.stringify({ error: page.error });
-          stopReason = state.toolBudget.refused ? "rest_budget_exhausted" : "fetch_failed";
-          break;
-        }
-        const entries = page
-          ? await this.eligibleEntries(
-              page.messages,
-              {
-                current: state.current,
-                guildId: state.current.guild_id ?? "",
-                userId: state.userId,
-                botUserId: state.botUserId,
-                botUser: undefined,
-                channel: state.channel,
-                historyEnabled: true,
-                e2eTesterBotId: state.e2eTesterBotId,
-                nodeEnv: state.nodeEnv,
-              },
-              messageTime(state.current),
-              state.toolBudget,
-              false,
-              state.verificationCache,
-              state.externalDeletions,
-              fetchSignal,
-              state.fetchedMessages,
-            )
-          : [];
+      let scope = await untilAborted(source.confirmScope(confirmSignal), confirmSignal);
+      if (!scope) return interrupted();
+      if ("error" in scope) return JSON.stringify({ error: scope.error });
+      let { channelName } = scope;
+      for (let reading = true, first = true; reading && !pagesSignal.aborted; first = false) {
+        const page = await untilAborted(source.nextPage(pagesSignal), pagesSignal);
+        const entries =
+          page && !("error" in page)
+            ? await untilAborted(this.eligibleHits(state, page.messages, pagesSignal), pagesSignal)
+            : undefined;
         // As in readEarlierPages, a check cut short is no verdict, so its page is dropped.
-        if (!page || fetchSignal.aborted) {
-          stopReason = deadline.signal.aborted ? "fetch_deadline" : "fetch_failed";
-          break;
+        if (
+          !page ||
+          "error" in page ||
+          !entries ||
+          pagesSignal.aborted ||
+          state.toolBudget.refused
+        ) {
+          if (first) {
+            if (page && "error" in page) return JSON.stringify({ error: page.error });
+            return state.toolBudget.refused ? stopped("rest_budget_exhausted") : interrupted();
+          }
+          reading = false;
+        } else {
+          for (const message of entries) {
+            const hit = page.messages.find(
+              ({ id }) => id === message.id || message.pageIds?.includes(id),
+            );
+            if (hit && !hits.has(message.id)) hits.set(message.id, { message, hitId: hit.id });
+          }
+          reading = !page.last && hits.size <= count;
         }
-        if (state.toolBudget.refused) {
-          stopReason = "rest_budget_exhausted";
-          break;
+        scope = await untilAborted(source.confirmScope(confirmSignal), confirmSignal);
+        if (!scope || confirmSignal.aborted) return interrupted();
+        if ("error" in scope) return JSON.stringify({ error: scope.error });
+        ({ channelName } = scope);
+        for (const [id, { message }] of hits) {
+          if (channelName(message.channelId) === undefined) hits.delete(id);
         }
-        for (const message of entries) {
-          hits.set(message.id, { message, channel: page.channelName(message.channelId) });
-        }
-        last = page.last;
       }
+      // Nothing may be awaited from here on: the scope just confirmed is what the result relies on.
+      return this.showHits(state, [...hits.values()], channelName, source, count, budgetTokens);
     } finally {
-      clearTimeout(timer);
+      for (const timer of timers) clearTimeout(timer);
     }
+  }
 
-    const found = [...hits.values()]
+  private eligibleHits(
+    state: ResponseState,
+    messages: readonly RawDiscordMessage[],
+    signal: AbortSignal,
+  ): Promise<NormalizedMessage[]> {
+    return this.eligibleEntries(
+      messages,
+      {
+        current: state.current,
+        guildId: state.current.guild_id ?? "",
+        userId: state.userId,
+        botUserId: state.botUserId,
+        botUser: undefined,
+        channel: state.channel,
+        historyEnabled: true,
+        e2eTesterBotId: state.e2eTesterBotId,
+        nodeEnv: state.nodeEnv,
+      },
+      messageTime(state.current),
+      state.toolBudget,
+      false,
+      state.verificationCache,
+      state.externalDeletions,
+      signal,
+      state.fetchedMessages,
+      undefined,
+      true,
+    );
+  }
+
+  private showHits(
+    state: ResponseState,
+    hits: { message: NormalizedMessage; hitId: string }[],
+    channelName: (channelId: string) => string | undefined,
+    source: ISearchHitsSource,
+    count: number,
+    budgetTokens: number,
+  ): string {
+    // By the matched message, as Discord pages: a reply sorted by its first page could be left
+    // out here and then lie before the point the next search continues from.
+    const found = hits
       .filter(({ message }) => !state.externalDeletions.has(message.exchangeId))
-      .sort((left, right) => byChronology(right.message, left.message));
+      .sort((left, right) => compareMessageIds(right.hitId, left.hitId));
     const messages: Array<
       (ReturnType<typeof formatMessageForTool> | { ref: string }) & { channel: string }
     > = [];
@@ -1261,19 +1323,22 @@ export class ConversationWindowService {
       estimateToolResultTokens(
         JSON.stringify({
           messages: [...messages, entry],
-          has_more: true,
+          has_more: "unknown",
           stop_reason: LONGEST_STOP_REASON,
         }),
       );
-    for (const { message, channel } of found.slice(0, count)) {
+    let outOfSpace = false;
+    for (const { message, hitId } of found.slice(0, count)) {
+      const channel = channelName(message.channelId) ?? "";
       const shown = state.shown.get(message.id);
       if (shown?.ref) {
         const entry = { ref: shown.ref, channel };
         if (size(entry) > budgetTokens) {
-          stopReason = "result_budget_exhausted";
+          outOfSpace = true;
           break;
         }
         messages.push(entry);
+        source.onShown(shown.ref, hitId);
         continue;
       }
       const ref = state.pinShown.get(message.id)?.ref ?? `m${state.refCounter + 1}`;
@@ -1290,16 +1355,17 @@ export class ConversationWindowService {
       if (fitted) {
         messages.push(entryOf(fitted));
         this.addShown(state, fitted);
+        source.onShown(ref, hitId);
       }
       if (!whole) {
-        stopReason = "result_budget_exhausted";
+        outOfSpace = true;
         break;
       }
     }
     return JSON.stringify({
       messages,
-      has_more: found.length > messages.length || stopReason !== null,
-      stop_reason: stopReason,
+      has_more: outOfSpace || found.length > messages.length ? true : "unknown",
+      stop_reason: outOfSpace ? "result_budget_exhausted" : null,
     });
   }
 

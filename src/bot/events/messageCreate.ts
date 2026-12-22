@@ -750,13 +750,15 @@ export function createMessageCreateHandler(
                 message as Message<true>,
                 conversation,
                 options.messageSearcher,
-                settings,
+                () => settingsService.getGuildSettings(guildId),
               ),
             }),
           ...(settings.discordToolsEnabled && {
-            discord: new DiscordActionService(message as Message<true>, (ref) =>
-              conversation?.toolContext.resolveMessageRef(ref),
-            ),
+            discord: new DiscordActionService(message as Message<true>, (ref) => {
+              // The actions work on this channel only, and a search result can be from another.
+              const target = conversation?.toolContext.describeMessageRef(ref);
+              return target?.channelId === message.channelId ? target.messageId : undefined;
+            }),
           }),
           ...(settings.cronEnabled &&
             options.cronService && {

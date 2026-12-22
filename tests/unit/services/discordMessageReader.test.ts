@@ -33,7 +33,7 @@ test("an array in a query is sent as repeated keys", () => {
   ).toBe("channel_id=1&channel_id=2&limit=25&include_nsfw=false");
 });
 
-test("search flattens Discord's nested messages and keeps the threads and the total", async () => {
+test("search flattens Discord's nested messages and keeps the threads", async () => {
   const message = {
     id: "1",
     channel_id: "t",
@@ -54,7 +54,6 @@ test("search flattens Discord's nested messages and keeps the threads and the to
     status: "ok",
     messages: [message] as never,
     threads: [{ id: "t", type: 11, name: "topic", parent_id: "c" }],
-    total: 7,
   });
   expect(get).toHaveBeenCalledWith("/guilds/guild/messages/search", { query, signal });
   expect(budget.used).toBe(1);
@@ -62,7 +61,7 @@ test("search flattens Discord's nested messages and keeps the threads and the to
 
 test.each([
   [{ code: 110000, message: "Index not yet available", retry_after: 3 }, "not-ready"],
-  [{ messages: [] }, "failed"],
+  [{ total_results: 0 }, "failed"],
   [null, "failed"],
 ])("search answers %j with %s", async (body, status) => {
   const reader = new DiscordMessageReader({ get: async () => body });

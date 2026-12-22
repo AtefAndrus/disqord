@@ -18,6 +18,7 @@ import {
   type ScenarioPost,
   snapshotKey,
   toReply,
+  waitForSearchIndex,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
 import { applyMigrations } from "../../../src/db/schema";
@@ -627,6 +628,39 @@ describe("costOf", () => {
     expect(costOf(toReply([page("1", ["答え"], "Tokens: 1+2=3 | Provider: P")]))).toBeUndefined();
   });
 });
+
+test("the index wait keeps asking until the message appears", async () => {
+  const answers = [
+    Response.json({ code: 110000, documents_indexed: 4, retry_after: 2 }, { status: 202 }),
+    Response.json({ messages: [], total_results: 0 }),
+    Response.json({ messages: [[{ id: "other" }], [{ id: "fixture" }]], total_results: 2 }),
+  ];
+  const search = mock(async (): Promise<Response> => answers.shift() ?? Response.error());
+  const sleep = mock(async (_ms: number) => {});
+  expect(await waitForSearchIndex(search, "fixture", sleep)).toEqual([]);
+  expect(search).toHaveBeenCalledTimes(3);
+  expect(sleep).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  [202, { documents_indexed: 4 }, "HTTP 202, documents_indexed 4"],
+  [200, { messages: [], total_results: 0 }, "HTTP 200, total_results 0"],
+])(
+  "the index wait gives up after three minutes and names the last answer (%p)",
+  async (status, body, last) => {
+    let waited = 0;
+    const problems = await waitForSearchIndex(
+      async () => Response.json(body, { status }),
+      "fixture",
+      async (ms) => {
+        waited += ms;
+      },
+    );
+    expect(problems).toEqual([expect.stringContaining(last)]);
+    expect(waited).toBeGreaterThan(170_000);
+    expect(waited).toBeLessThanOrEqual(180_000);
+  },
+);
 
 test("message-search is named-only, checks both settings, waits for the index and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "message-search");

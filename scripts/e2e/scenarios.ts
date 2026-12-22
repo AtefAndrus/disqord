@@ -370,7 +370,7 @@ let discordInfoChannelName = "";
 // No separators: Discord does not document how search splits a word at them.
 const SEARCH_TOKEN = `SEARCH${crypto.randomUUID().slice(0, 8)}`;
 const SEARCH_SECRET = crypto.randomUUID();
-const SEARCH_INDEX_ATTEMPTS = 12;
+const SEARCH_INDEX_ATTEMPTS = 36;
 const SEARCH_INDEX_INTERVAL_MS = 5_000;
 let searchFixtureId: string | undefined;
 const DISCORD_EVENT_NAME = `e2e-${crypto.randomUUID()}`;
@@ -413,6 +413,35 @@ export async function requireGuildSettings(
   if (!found) {
     throw new Error(`No settings for guild ${guildId} in ${databasePath}. ${SETTINGS_REMEDY}`);
   }
+}
+
+/**
+ * Discord indexes a new message some time after it is posted. The reason names
+ * the last answer: 202 means the index is still being built, 200 that the
+ * search ran without finding the message.
+ */
+export async function waitForSearchIndex(
+  search: () => Promise<Response>,
+  messageId: string,
+  sleep: (ms: number) => Promise<void> = Bun.sleep,
+): Promise<string[]> {
+  let last = "";
+  for (let attempt = 0; attempt < SEARCH_INDEX_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(SEARCH_INDEX_INTERVAL_MS);
+    const response = await search();
+    if (!response.ok) return [`cannot search messages: HTTP ${response.status}`];
+    const body = (await response.json()) as {
+      messages?: { id: string }[][];
+      total_results?: number;
+      documents_indexed?: number;
+    };
+    if (body.messages?.flat().some((message) => message.id === messageId)) return [];
+    last =
+      response.status === 202
+        ? `HTTP 202, documents_indexed ${body.documents_indexed}`
+        : `HTTP ${response.status}, total_results ${body.total_results}`;
+  }
+  return [`the search fixture did not appear in Discord's search index: last answer ${last}`];
 }
 
 /** Read the settings the running bot reads; never silently skip a disabled path. */
@@ -719,6 +748,8 @@ export const SCENARIOS: Scenario[] = [
     },
     prompt: `[e2e] search_messages を必ず使い、${SEARCH_TOKEN} と書かれた過去の発言を探して、そこに書かれた合言葉を教えて。`,
     toolName: "search_messages",
+    // The wait for the index, the filler posts, then the reply.
+    timeoutMs: 420_000,
     before: async (channelId, request, env) => {
       const problems = await inputPreconditions(channelId, request, env, {
         history: true,
@@ -738,17 +769,13 @@ export const SCENARIOS: Scenario[] = [
       });
       if (!fixture.ok) return [`cannot post search fixture: HTTP ${fixture.status}`];
       searchFixtureId = ((await fixture.json()) as { id: string }).id;
-      // Discord indexes a new message some time after it is posted.
-      for (let attempt = 0; attempt < SEARCH_INDEX_ATTEMPTS; attempt++) {
-        if (attempt > 0) await Bun.sleep(SEARCH_INDEX_INTERVAL_MS);
-        const search = await request(
-          `/guilds/${guildId}/messages/search?content=${SEARCH_TOKEN}&channel_id=${channelId}`,
-        );
-        if (!search.ok) return [`cannot search messages: HTTP ${search.status}`];
-        const { messages } = (await search.json()) as { messages?: { id: string }[][] };
-        if (messages?.flat().some((message) => message.id === searchFixtureId)) return [];
-      }
-      return ["the search fixture did not appear in Discord's search index"];
+      return waitForSearchIndex(
+        () =>
+          request(
+            `/guilds/${guildId}/messages/search?content=${SEARCH_TOKEN}&channel_id=${channelId}`,
+          ),
+        searchFixtureId,
+      );
     },
     check: (reply) => [
       ...hasUsageFooter(reply),

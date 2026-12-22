@@ -4,22 +4,30 @@ import {
   type GuildMember,
   type Message,
   type NonThreadGuildBasedChannel,
-  PermissionFlagsBits,
   RESTJSONErrorCodes,
   SnowflakeUtil,
 } from "discord.js";
 import type { MessageSearchArgs, MessageSearchContext } from "../llm/tools/registry";
 import type { GuildSettings } from "../types";
 import { getChannelResponseMode } from "../utils/autoReplyChannel";
-import type { ConversationWindowContext, ISearchHitsPage } from "./conversationWindow";
-import { untilAborted } from "./conversationWindow";
-import type {
+import type { RawDiscordMessage } from "../utils/discordMessageNormalizer";
+import {
+  type ConversationWindowContext,
+  type ISearchHitsSource,
+  untilAborted,
+} from "./conversationWindow";
+import {
   DiscordRestBudget,
-  DiscordRestQuery,
-  IGuildMessageSearcher,
-  SearchedThread,
+  type DiscordRestQuery,
+  type IGuildMessageSearcher,
+  type SearchedThread,
 } from "./discordMessageReader";
-import { type AuthorizationChannelLike, checkConversationAccess } from "./messageAuthorization";
+import {
+  type AuthorizationChannelLike,
+  checkConversationAccess,
+  hasReadPermissions,
+  readPermissions,
+} from "./messageAuthorization";
 
 export const MAX_SEARCHES_PER_RESPONSE = 4;
 const API_PAGE_SIZE = 25;
@@ -50,8 +58,8 @@ interface ISearchableChannel {
 interface ISearchScope {
   channels: ISearchableChannel[];
   includeNsfw: boolean;
-  /** The searchable channel or thread with this ID, or undefined when its content must stay hidden. */
-  find(channelId: string, threads: readonly SearchedThread[]): ISearchableChannel | undefined;
+  /** The name of a searchable channel or thread, or undefined when its content must stay hidden. */
+  nameOf(channelId: string): string | undefined;
 }
 
 function errorResult(error: string): string {
@@ -88,12 +96,16 @@ function selectChannels(scope: ISearchScope, currentId: string, wanted?: string)
  */
 export class MessageSearchService implements MessageSearchContext {
   private searches = 0;
+  /** Where each shown result was matched, per filters, because `before` continues from there. */
+  private readonly hitIds = new Map<string, string>();
 
   constructor(
     private readonly trigger: Message<true>,
     private readonly conversation: ConversationWindowContext,
     private readonly searcher: IGuildMessageSearcher,
-    private readonly settings: Pick<GuildSettings, "allowedChannels" | "autoReplyChannels">,
+    private readonly loadSettings: () => Promise<
+      Pick<GuildSettings, "allowedChannels" | "autoReplyChannels">
+    >,
   ) {}
 
   async search(
@@ -107,17 +119,22 @@ export class MessageSearchService implements MessageSearchContext {
     if (!readSearchHits || !resolveAuthorId || !toolRestBudget) {
       return errorResult("history_unavailable");
     }
+    const { before, count, ...filters } = args;
     const authorId = args.author === undefined ? undefined : resolveAuthorId(args.author);
     if (args.author !== undefined && !authorId) return errorResult("author_not_shown");
+    const hitKey = (ref: string): string => JSON.stringify([ref, Object.entries(filters).sort()]);
     const beforeId =
-      args.before === undefined ? this.trigger.id : toolContext.resolveMessageRef(args.before);
+      before === undefined
+        ? this.trigger.id
+        : (this.hitIds.get(hitKey(before)) ?? toolContext.resolveMessageRef(before));
     if (!beforeId) return errorResult("message_ref_not_shown");
-    const beforeSnowflake = BigInt(beforeId);
-    const untilSnowflake = args.until === undefined ? beforeSnowflake : snowflakeAt(args.until);
+    // A ref can name a message newer than the question, for example one read from the pins.
+    const ends = [BigInt(this.trigger.id), BigInt(beforeId)];
+    if (args.until !== undefined) ends.push(snowflakeAt(args.until));
     const from = args.from === undefined ? 0n : snowflakeAt(args.from);
     const query: DiscordRestQuery = {
       limit: API_PAGE_SIZE,
-      max_id: String(untilSnowflake < beforeSnowflake ? untilSnowflake : beforeSnowflake),
+      max_id: String(ends.sort((left, right) => (left < right ? -1 : 1))[0]),
       // `min_id` is exclusive, while `from` includes its own millisecond.
       ...(from > 0n && { min_id: String(from - 1n) }),
       ...(args.content !== undefined && { content: args.content }),
@@ -125,95 +142,118 @@ export class MessageSearchService implements MessageSearchContext {
       ...(args.has && { has: args.has }),
     };
 
+    const threads = new Map<string, SearchedThread>();
     let scope: ISearchScope | undefined;
-    let channelIds: string[] = [];
+    let channelFilter: DiscordRestQuery | undefined;
     let pages = 0;
-    let retried = false;
-    const nextPage = async (fetchSignal: AbortSignal): Promise<ISearchHitsPage> => {
-      if (!scope) {
-        const loaded = await this.loadScope(toolRestBudget, fetchSignal);
+    const source: ISearchHitsSource = {
+      confirmScope: async (scopeSignal) => {
+        const loaded = await this.loadScope(threads, scopeSignal);
         if (typeof loaded === "string") return { error: loaded };
         scope = loaded;
-        channelIds = selectChannels(scope, this.trigger.channelId, args.channel).slice(
-          0,
-          MAX_CHANNEL_FILTER,
-        );
-        // Also the answer for a channel that exists but is hidden: naming it must not confirm it.
-        if (channelIds.length === 0) return { error: "channel_not_found" };
-      }
-      const offset = pages * API_PAGE_SIZE;
-      const run = (): ReturnType<IGuildMessageSearcher["search"]> =>
-        this.searcher.search(
-          this.trigger.guild.id,
-          { ...query, channel_id: channelIds, offset, include_nsfw: scope?.includeNsfw === true },
-          toolRestBudget,
-          fetchSignal,
-        );
-      let page = await run();
-      if (page.status === "not-ready" && !retried) {
-        const waitMs = page.retryAfterSeconds * 1000 || DEFAULT_INDEX_WAIT_MS;
-        if (waitMs <= MAX_INDEX_WAIT_MS) {
-          retried = true;
-          await untilAborted(Bun.sleep(waitMs), fetchSignal);
-          page = await run();
+        return { channelName: loaded.nameOf };
+      },
+      nextPage: async (pageSignal) => {
+        if (!scope) return { error: "search_failed" };
+        if (!channelFilter) {
+          const ids = selectChannels(scope, this.trigger.channelId, args.channel);
+          // Also the answer for a channel that exists but is hidden: naming it must not confirm it.
+          if (ids.length === 0) return { error: "channel_not_found" };
+          channelFilter = {
+            channel_id: ids.slice(0, MAX_CHANNEL_FILTER),
+            include_nsfw: scope.includeNsfw,
+          };
         }
-      }
-      if (page.status === "not-ready") return { error: "index_not_ready" };
-      if (page.status !== "ok") {
-        if (page.status === "forbidden") return { error: "no_permission" };
-        return { error: toolRestBudget.refused ? "rest_budget_exhausted" : "search_failed" };
-      }
-      pages += 1;
-      const { messages, threads, total } = page;
-      const readable = scope;
-      return {
-        // Discord does not document whether a parent's ID in `channel_id` also matches its
-        // private threads, so the filter alone does not decide what is shown.
-        messages: messages.filter((message) => readable.find(message.channel_id, threads)),
-        channelName: (channelId) => readable.find(channelId, threads)?.name ?? "",
-        last: pages >= MAX_API_PAGES || pages * API_PAGE_SIZE >= total,
-      };
+        const page = await this.searchPage(
+          { ...query, ...channelFilter, offset: pages * API_PAGE_SIZE },
+          toolRestBudget,
+          pageSignal,
+        );
+        if ("error" in page) return page;
+        pages += 1;
+        for (const thread of page.threads) threads.set(thread.id, thread);
+        const { nameOf } = scope;
+        return {
+          // Discord does not document whether a parent's ID in `channel_id` also matches its
+          // private threads, so the filter alone does not decide what is shown.
+          messages: page.messages.filter((message) => nameOf(message.channel_id) !== undefined),
+          // Neither `total_results` nor a short page ends the paging: Discord calls both unreliable.
+          last: pages >= MAX_API_PAGES || page.messages.length === 0,
+        };
+      },
+      onShown: (ref, hitId) => this.hitIds.set(hitKey(ref), hitId),
     };
-    return readSearchHits(nextPage, args.count, signal, budgetTokens);
+    return readSearchHits(source, count, signal, budgetTokens);
   }
 
-  private async loadScope(
+  private async searchPage(
+    query: DiscordRestQuery,
     budget: DiscordRestBudget,
+    signal: AbortSignal,
+  ): Promise<{ messages: RawDiscordMessage[]; threads: SearchedThread[] } | { error: string }> {
+    const run = (): ReturnType<IGuildMessageSearcher["search"]> =>
+      this.searcher.search(this.trigger.guild.id, query, budget, signal);
+    let page = await run();
+    if (page.status === "not-ready" && query.offset === 0) {
+      const waitMs = page.retryAfterSeconds * 1000 || DEFAULT_INDEX_WAIT_MS;
+      if (waitMs <= MAX_INDEX_WAIT_MS) {
+        await untilAborted(Bun.sleep(waitMs), signal);
+        if (signal.aborted) return { error: "index_not_ready" };
+        page = await run();
+      }
+    }
+    if (page.status === "ok") return page;
+    if (page.status === "not-ready") return { error: "index_not_ready" };
+    if (page.status === "forbidden") return { error: "no_permission" };
+    return { error: budget.refused ? "rest_budget_exhausted" : "search_failed" };
+  }
+
+  /**
+   * Reads everything the scope depends on again. Its requests are not charged
+   * to the response's tool budget: the search and page limits already bound
+   * them, and a spent budget must not leave found messages unconfirmed.
+   */
+  private async loadScope(
+    threads: ReadonlyMap<string, SearchedThread>,
     signal: AbortSignal,
   ): Promise<ISearchScope | string> {
     const { guild, channelId, author, client } = this.trigger;
+    if (signal.aborted) return "search_failed";
     try {
-      if (!budget.consume()) return "rest_budget_exhausted";
-      const user = await guild.members.fetch({ user: author.id, force: true, cache: false });
-      if (!budget.consume()) return "rest_budget_exhausted";
-      const bot = await guild.members.fetch({ user: client.user.id, force: true });
-      if (!budget.consume()) return "rest_budget_exhausted";
-      const channels = await guild.channels.fetch();
-      let current: GuildBasedChannel | null | undefined = channels.get(channelId);
-      if (!current) {
+      const loaded = await untilAborted(
+        Promise.all([
+          this.loadSettings(),
+          guild.members.fetch({ user: author.id, force: true, cache: false }),
+          guild.members.fetch({ user: client.user.id, force: true }),
+          guild.channels.fetch(),
+        ]),
+        signal,
+      );
+      if (!loaded) return "search_failed";
+      const [settings, user, bot, channels] = loaded;
+      const isAllowed = (id: string, parentId?: string): boolean =>
+        getChannelResponseMode(settings, id, parentId) !== "blocked";
+      const called: GuildBasedChannel | null | undefined =
+        channels.get(channelId) ??
         // The channel list holds no threads.
-        if (!budget.consume()) return "rest_budget_exhausted";
-        current = await guild.channels.fetch(channelId, { force: true });
-      }
-      if (!current) return "search_failed";
+        (await untilAborted(guild.channels.fetch(channelId, { force: true }), signal));
+      if (!called || signal.aborted) return "search_failed";
+      const parentId = called.isThread() ? (called.parentId ?? undefined) : undefined;
+      if (!isAllowed(channelId, parentId)) return "no_permission";
       const access = await checkConversationAccess(
         {
-          channel: current as unknown as AuthorizationChannelLike,
+          channel: called as unknown as AuthorizationChannelLike,
           author,
           member: user,
           client,
         },
         bot,
-        budget,
+        new DiscordRestBudget(1),
         signal,
       );
-      if (access === "denied") return "no_permission";
-      if (access !== "allowed") {
-        return access === "rest_budget_exhausted" ? access : "search_failed";
-      }
+      if (access !== "allowed") return access === "denied" ? "no_permission" : "search_failed";
 
-      const parentId = current.isThread() ? current.parentId : null;
-      const ageRestricted = parentId ? channels.get(parentId) : current;
+      const ageRestricted = parentId ? channels.get(parentId) : called;
       const includeNsfw = !!ageRestricted && "nsfw" in ageRestricted && ageRestricted.nsfw;
       const open = new Map<string, string>();
       for (const channel of channels.values()) {
@@ -221,41 +261,35 @@ export class MessageSearchService implements MessageSearchContext {
           open.set(channel.id, channel.name);
         }
       }
-      const channelIn = (id: string): ISearchableChannel | undefined => {
-        const name = open.get(id);
-        return name !== undefined && this.isAllowed(id) ? { id, name } : undefined;
-      };
-      const threadIn = (
-        thread: Pick<SearchedThread, "id" | "type" | "name">,
-        parent: string | null | undefined,
-      ): ISearchableChannel | undefined =>
-        parent &&
+      const isSearchableThread = ({ id, type }: SearchedThread, parent?: string | null): boolean =>
+        !!parent &&
         open.has(parent) &&
-        (thread.type === ChannelType.PublicThread ||
-          thread.type === ChannelType.AnnouncementThread) &&
-        this.isAllowed(thread.id, parent)
-          ? { id: thread.id, name: thread.name, parentId: parent }
-          : undefined;
-      const called: ISearchableChannel = {
-        id: channelId,
-        name: current.name,
-        ...(parentId && { parentId }),
-      };
+        (type === ChannelType.PublicThread || type === ChannelType.AnnouncementThread) &&
+        isAllowed(id, parent);
       return {
         includeNsfw,
         channels: [
-          called,
-          ...[...open.keys()].flatMap((id) => (id === channelId ? [] : (channelIn(id) ?? []))),
+          { id: channelId, name: called.name, ...(parentId && { parentId }) },
+          ...[...open].flatMap(([id, name]) =>
+            id !== channelId && isAllowed(id) ? [{ id, name }] : [],
+          ),
           ...[...guild.channels.cache.values()].flatMap((channel) =>
-            channel.isThread() && channel.id !== channelId
-              ? (threadIn(channel, channel.parentId) ?? [])
+            channel.isThread() &&
+            channel.id !== channelId &&
+            channel.parentId &&
+            // The cache drops archived threads at a restart; leaving them out keeps the scope the same.
+            !channel.archived &&
+            isSearchableThread(channel, channel.parentId)
+              ? [{ id: channel.id, name: channel.name, parentId: channel.parentId }]
               : [],
           ),
         ],
-        find: (id, threads) => {
-          if (id === channelId) return called;
-          const thread = threads.find((candidate) => candidate.id === id);
-          return channelIn(id) ?? (thread && threadIn(thread, thread.parent_id));
+        nameOf: (id) => {
+          if (id === channelId) return called.name;
+          const name = open.get(id);
+          if (name !== undefined) return isAllowed(id) ? name : undefined;
+          const thread = threads.get(id);
+          return thread && isSearchableThread(thread, thread.parent_id) ? thread.name : undefined;
         },
       };
     } catch (error) {
@@ -263,10 +297,6 @@ export class MessageSearchService implements MessageSearchContext {
         ? "no_permission"
         : "search_failed";
     }
-  }
-
-  private isAllowed(id: string, parentId?: string): boolean {
-    return getChannelResponseMode(this.settings, id, parentId) !== "blocked";
   }
 
   /** Whether the channel's own messages and public threads can be read by everyone who sees the reply. */
@@ -278,19 +308,17 @@ export class MessageSearchService implements MessageSearchContext {
   ): boolean {
     if (!SEARCHABLE_CHANNEL_TYPES.includes(channel.type)) return false;
     if (!includeNsfw && "nsfw" in channel && channel.nsfw) return false;
-    const needed = [
-      PermissionFlagsBits.ViewChannel,
-      PermissionFlagsBits.ReadMessageHistory,
-      ...(channel.isVoiceBased() ? [PermissionFlagsBits.Connect] : []),
-    ];
-    const readers = [
-      user,
-      bot,
-      ...(channel.id === this.trigger.channelId ? [] : [channel.guild.id]),
-    ];
-    return readers.every((reader) => {
-      const permissions = channel.permissionsFor(reader);
-      return needed.every((permission) => permissions?.has(permission) === true);
-    });
+    const readable = (subject: unknown): boolean =>
+      hasReadPermissions(channel as unknown as AuthorizationChannelLike, subject);
+    if (!readable(user) || !readable(bot)) return false;
+    if (channel.id === this.trigger.channelId) return true;
+    // An overwrite can shut out a role or a member although @everyone can read, and who sees the
+    // reply is not known, so a single denial closes the channel.
+    return (
+      readable(channel.guild.id) &&
+      channel.permissionOverwrites.cache.every((overwrite) =>
+        readPermissions(channel.type).every((permission) => !overwrite.deny.has(permission)),
+      )
+    );
   }
 }

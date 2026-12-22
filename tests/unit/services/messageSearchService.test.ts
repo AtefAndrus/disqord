@@ -49,6 +49,9 @@ interface ChannelFixture {
   connect?: Reader[];
   /** Bits missing for everyone although the reader is listed. */
   missing?: bigint;
+  /** Denials of a role or member overwrite, which no reader above holds. */
+  denied?: bigint;
+  archived?: boolean;
   nsfw?: boolean;
   parentId?: string;
 }
@@ -69,6 +72,8 @@ interface ServerFixture {
   history?: RawDiscordMessage[];
   records?: Partial<IReplyRecordRepository>;
   deadlineMs?: number;
+  /** Runs while a search request is under way, to change the server mid-search. */
+  onSearch?: (request: number) => void | Promise<void>;
 }
 
 function buildServer(server: ServerFixture) {
@@ -85,6 +90,12 @@ function buildServer(server: ServerFixture) {
       ...(fixture.nsfw !== undefined && { nsfw: fixture.nsfw }),
       parentId: fixture.parentId ?? null,
       guild: { id: "guild" },
+      archived: fixture.archived ?? false,
+      permissionOverwrites: {
+        cache: new Collection([
+          ["role", { deny: { has: (bit: bigint) => ((fixture.denied ?? 0n) & bit) !== 0n } }],
+        ]),
+      },
       isThread: () => THREAD_TYPES.includes(type),
       isVoiceBased: () => [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(type),
       permissionsFor: (subject: unknown) => ({
@@ -169,29 +180,36 @@ function buildServer(server: ServerFixture) {
 
 type SearchReply =
   | DiscordMessageSearchResult
-  | { messages: RawDiscordMessage[]; threads?: SearchedThread[]; total?: number };
+  /** Everything that matches; the fixture serves it by `offset` and `max_id` as Discord does. */
+  | { messages: RawDiscordMessage[]; threads?: SearchedThread[] };
 
 async function setup(server: ServerFixture, replies: SearchReply[] = [{ messages: [] }]) {
   const built = buildServer(server);
   const queue = [...replies];
+  let matches: SearchReply | undefined;
   const searcher = {
     search: mock(
       async (
         _guildId: string,
-        _query: DiscordRestQuery,
+        query: DiscordRestQuery,
         budget: DiscordRestBudget,
       ): Promise<DiscordMessageSearchResult> => {
         if (!budget.consume()) return { status: "failed" };
-        const reply = queue.length > 1 ? queue.shift() : queue[0];
-        if (!reply) throw new Error("no reply prepared");
-        return "status" in reply
-          ? reply
-          : {
-              status: "ok",
-              messages: reply.messages,
-              threads: reply.threads ?? [],
-              total: reply.total ?? reply.messages.length,
-            };
+        await server.onSearch?.(searcher.search.mock.calls.length);
+        const offset = Number(query.offset);
+        if (offset === 0 || !matches || "status" in matches) {
+          matches = queue.length > 1 ? queue.shift() : queue[0];
+        }
+        if (!matches) throw new Error("no reply prepared");
+        if ("status" in matches) return matches;
+        return {
+          status: "ok",
+          messages: matches.messages
+            .filter(({ id }) => BigInt(id) < BigInt(String(query.max_id)))
+            .sort((left, right) => (BigInt(left.id) < BigInt(right.id) ? 1 : -1))
+            .slice(offset, offset + 25),
+          threads: matches.threads ?? [],
+        };
       },
     ),
   } satisfies IGuildMessageSearcher;
@@ -219,10 +237,10 @@ async function setup(server: ServerFixture, replies: SearchReply[] = [{ messages
     reauthorize: async () => "allowed",
   });
   if (!context) throw new Error("no context");
-  const service = new MessageSearchService(built.trigger, context, searcher, {
+  const service = new MessageSearchService(built.trigger, context, searcher, async () => ({
     allowedChannels: server.allowedChannels ?? null,
     autoReplyChannels: [],
-  });
+  }));
   return {
     ...built,
     context,
@@ -233,18 +251,22 @@ async function setup(server: ServerFixture, replies: SearchReply[] = [{ messages
       return JSON.parse(await this.raw(args, budgetTokens)) as {
         error?: string;
         messages: { ref: string; channel: string; text?: string; author?: string }[];
-        has_more: boolean;
+        has_more: boolean | "unknown";
         stop_reason: string | null;
       };
     },
-    query: (call = 0): DiscordRestQuery => {
-      const query = searcher.search.mock.calls[call]?.[1];
-      if (!query) throw new Error(`no search ${call}`);
+    /** The first request of the given search. */
+    query: (search = 0): DiscordRestQuery => {
+      const query = searcher.search.mock.calls
+        .map((call) => call[1])
+        .filter(({ offset }) => offset === 0)[search];
+      if (!query) throw new Error(`no search ${search}`);
       return query;
     },
   };
 }
 
+type Fixture = Awaited<ReturnType<typeof setup>>;
 const here: ChannelFixture = { id: "here", name: "here" };
 const publicThread = (overrides: Partial<SearchedThread> = {}): SearchedThread => ({
   id: "thread",
@@ -269,6 +291,18 @@ describe("which channels a search covers", () => {
       { id: "x", name: "x", type: ChannelType.GuildVoice, connect: ["user", "bot"] },
     ],
     ["age-restricted", { id: "x", name: "x", nsfw: true }],
+    [
+      "that an overwrite hides from some",
+      { id: "x", name: "x", denied: PermissionFlagsBits.ViewChannel },
+    ],
+    [
+      "whose history an overwrite hides from some",
+      { id: "x", name: "x", denied: PermissionFlagsBits.ReadMessageHistory },
+    ],
+    [
+      "a voice channel an overwrite keeps some from joining",
+      { id: "x", name: "x", type: ChannelType.GuildVoice, denied: PermissionFlagsBits.Connect },
+    ],
     ["a category", { id: "x", name: "x", type: ChannelType.GuildCategory }],
   ];
 
@@ -301,7 +335,7 @@ describe("which channels a search covers", () => {
       "here",
       "lounge",
     ]);
-    expect(result).toMatchObject({ has_more: false, stop_reason: null });
+    expect(result).toMatchObject({ has_more: "unknown", stop_reason: null });
   });
 
   test("allowed_channels limits the search, through a parent for threads", async () => {
@@ -348,6 +382,24 @@ describe("which channels a search covers", () => {
     expect(result.messages).toHaveLength(1);
   });
 
+  test("an archived thread still in the cache is not selectable by name", async () => {
+    const f = await setup({
+      channels: [here, { id: "general", name: "general" }],
+      cachedThreads: [
+        {
+          id: "t",
+          name: "old",
+          type: ChannelType.PublicThread,
+          parentId: "general",
+          archived: true,
+        },
+      ],
+    });
+    expect(await f.search({ channel: "old" })).toEqual({ error: "channel_not_found" } as never);
+    await f.search();
+    expect(f.query().channel_id).toEqual(["here", "general"]);
+  });
+
   test("active public threads are asked for by ID after the channels", async () => {
     const f = await setup({
       channels: [
@@ -381,7 +433,7 @@ describe("which channels a search covers", () => {
       },
       [{ messages: [hit("thread", 5)], threads }],
     );
-    expect(await f.raw()).toBe('{"messages":[],"has_more":false,"stop_reason":null}');
+    expect(await f.raw()).toBe('{"messages":[],"has_more":"unknown","stop_reason":null}');
   });
 
   test("called in a hidden channel, its public threads are covered as the channel is", async () => {
@@ -437,74 +489,234 @@ describe("which channels a search covers", () => {
   test("permissions are read again for each search", async () => {
     const f = await setup({ channels: [here] });
     await f.search();
+    const requests = f.searcher.search.mock.calls.length;
     f.guild.members.fetch.mockRejectedValue(Object.assign(new Error("gone"), { code: 10007 }));
     expect(await f.search()).toEqual({ error: "no_permission" } as never);
-    expect(f.searcher.search).toHaveBeenCalledTimes(1);
+    expect(f.searcher.search).toHaveBeenCalledTimes(requests);
   });
 });
 
-test("hits outside the scope leave no trace in the result", async () => {
+describe("hits outside the scope leave no trace in the result", () => {
   const server: ServerFixture = {
     channels: [here, { id: "secret", name: "secret", readers: ["user", "bot"] }],
   };
-  const visible = [hit("here", 6), hit("here", 7)];
-  const without = await setup(server, [{ messages: visible, total: 2 }]);
-  const mixed = [...Array.from({ length: 23 }, (_, i) => hit("secret", 10 + i)), ...visible];
-  const onlyHidden = Array.from({ length: 25 }, (_, i) => hit("secret", 40 + i));
-  const pages = [mixed, onlyHidden, onlyHidden].map((messages) => ({ messages, total: 80 }));
-  const hidden = await setup(server, [...pages, ...pages]);
-  for (let search = 0; search < 2; search++) {
-    expect(await hidden.raw({ count: 2 })).toBe(await without.raw({ count: 2 }));
-  }
+  const secret = (from: number, count: number): RawDiscordMessage[] =>
+    Array.from({ length: count }, (_, i) => hit("secret", from + i));
+
+  test.each([
+    ["newer", [...secret(1, 30), hit("here", 40), hit("here", 41)]],
+    ["between", [hit("here", 1), ...secret(2, 55), hit("here", 60)]],
+    ["older", [hit("here", 1), hit("here", 2), ...secret(3, 70)]],
+    ["past the page cap", [hit("here", 1), ...secret(2, 100)]],
+    ["the only ones", secret(1, 10)],
+  ])("%s", async (_label, messages) => {
+    const visible = messages.filter((message) => message.channel_id === "here");
+    const [mixed, clean] = [
+      await setup(server, [{ messages }]),
+      await setup(server, [{ messages: visible }]),
+    ];
+    // The second round adds the refs, which must not count hidden hits either.
+    for (const count of [1, 2, 10]) {
+      expect(await mixed.raw({ count })).toBe(await clean.raw({ count }));
+    }
+  });
+
+  test.each([1, 2, 3])("with %p requests left in the response's budget", async (left) => {
+    const visible = [hit("here", 1), hit("here", 2)];
+    const results = [];
+    for (const messages of [visible, [...visible, ...secret(3, 70)]]) {
+      const f = await setup(server, [{ messages }]);
+      const budget = f.context.toolRestBudget;
+      while (budget && budget.used < budget.limit - left) budget.consume();
+      results.push(await f.raw());
+    }
+    expect(results[1]).toBe(results[0] ?? "");
+    expect(JSON.parse(results[0] ?? "").messages).toHaveLength(2);
+  });
 });
 
-test("the bot's own reply is confirmed in its channel and shown without reasoning or footer", async () => {
-  const [triggerId, pageId] = [idAt(9), idAt(8)];
+describe("access lost while a search runs", () => {
+  const threadServer = (): ServerFixture => ({
+    channels: [{ id: "general", name: "general" }],
+    cachedThreads: [
+      { id: "t", name: "talk", type: ChannelType.PrivateThread, parentId: "general" },
+    ],
+    calledIn: "t",
+  });
+
+  test("a requester removed from the called thread during the index wait gets nothing", async () => {
+    const server = threadServer();
+    server.onSearch = () => {
+      server.threadMember = false;
+    };
+    const f = await setup(server, [
+      { status: "not-ready", retryAfterSeconds: 0.01 },
+      { messages: [hit("t", 5)] },
+    ]);
+    expect(await f.search()).toEqual({ error: "no_permission" } as never);
+  });
+
+  test.each([1, 2])("a channel hidden during request %p loses its hits", async (request) => {
+    const general: ChannelFixture = { id: "general", name: "general" };
+    const f = await setup(
+      {
+        channels: [here, general],
+        onSearch: (count) => {
+          if (count === request) general.readers = ["user", "bot"];
+        },
+      },
+      [{ messages: [hit("general", 5), hit("here", 6)] }],
+    );
+    expect((await f.search()).messages.map((message) => message.channel)).toEqual(["here"]);
+  });
+
+  test("a channel hidden while a reply is checked loses its hits", async () => {
+    const { server, replyPage, remote } = botReplyServer();
+    const f = await setup(server, [{ messages: [replyPage] }]);
+    f.reader.fetch.mockImplementation(async (_channel, id) => {
+      const general = server.channels[1];
+      if (general) general.readers = ["user", "bot"];
+      const message = remote.get(id);
+      return message ? { status: "found", message } : { status: "not-found" };
+    });
+    expect((await f.search()).messages).toEqual([]);
+    expect(f.reader.fetch).toHaveBeenCalled();
+  });
+
+  test("allowed_channels is read again, within a search and between searches", async () => {
+    const server: ServerFixture = {
+      channels: [here, { id: "general", name: "general" }],
+      onSearch: () => {
+        server.allowedChannels = ["here"];
+      },
+    };
+    const f = await setup(server, [{ messages: [hit("general", 5)] }]);
+    expect((await f.search()).messages).toEqual([]);
+    await f.search();
+    expect(f.query(0).channel_id).toEqual(["here", "general"]);
+    expect(f.query(1).channel_id).toEqual(["here"]);
+    server.allowedChannels = ["general"];
+    expect(await f.search()).toEqual({ error: "no_permission" } as never);
+  });
+
+  test.each(["user", "bot"] as const)(
+    "a called voice channel needs Connect for the %s",
+    async (lost) => {
+      const f = await setup({
+        channels: [
+          {
+            ...here,
+            type: ChannelType.GuildVoice,
+            connect: ALL.filter((reader) => reader !== lost),
+          },
+        ],
+      });
+      expect(await f.search()).toEqual({ error: "no_permission" } as never);
+      expect(f.searcher.search).not.toHaveBeenCalled();
+    },
+  );
+});
+
+function botReplyServer(pagesAt: number[] = [8]) {
+  const triggerId = idAt(9);
+  const pageIds = pagesAt.map((minutesAgo) => idAt(minutesAgo));
   const record = {
     triggerMsgId: triggerId,
     channelId: "general",
     guildId: "guild",
     status: "completed" as const,
-    pageCount: 1,
-    finalizedAt: NOW - 60_000,
-    createdAt: NOW - 60_000,
+    pageCount: pageIds.length,
+    finalizedAt: NOW - 30_000,
+    createdAt: NOW - 30_000,
   };
-  const replyPage = hit("general", 8, {
-    author: { id: "bot", username: "bot", bot: true },
-    content: "",
-    components: [
-      {
-        type: 17,
-        components: [
-          { type: 10, id: REASONING_COMPONENT_ID, content: "private reasoning" },
-          { type: 10, content: "the answer" },
-          { type: 14, divider: false },
-          { type: 10, content: "usage footer" },
-        ],
-      },
-    ],
-  });
+  const pages = pagesAt.map((minutesAgo, seq) =>
+    hit("general", minutesAgo, {
+      author: { id: "bot", username: "bot", bot: true },
+      content: "",
+      components: [
+        {
+          type: 17,
+          components: [
+            ...(seq === 0
+              ? [{ type: 10, id: REASONING_COMPONENT_ID, content: "private reasoning" }]
+              : []),
+            { type: 10, content: `the answer ${seq}` },
+            { type: 14, divider: false },
+            { type: 10, content: "usage footer" },
+          ],
+        },
+      ],
+    }),
+  );
+  const [replyPage] = pages;
+  if (!replyPage) throw new Error("no page");
   const server: ServerFixture = {
     channels: [here, { id: "general", name: "general" }],
     records: {
-      findByPage: (id) => (id === pageId ? record : null),
+      findByPage: (id) => (pageIds.includes(id) ? record : null),
       findByTrigger: (id) => (id === triggerId ? record : null),
-      listPages: () => [{ pageMsgId: pageId, triggerMsgId: triggerId, seq: 0 }],
+      listPages: () =>
+        pageIds.map((pageMsgId, seq) => ({ pageMsgId, triggerMsgId: triggerId, seq })),
     },
   };
-  const f = await setup(server, [{ messages: [replyPage] }]);
-  f.remote.set(triggerId, hit("general", 9));
-  f.remote.set(pageId, replyPage);
-  const text = await f.raw();
-  expect(text).toContain("the answer");
-  expect(text).not.toContain("private reasoning");
-  expect(text).not.toContain("usage footer");
-  expect(f.reader.fetch.mock.calls.every(([channel]) => channel === "general")).toBe(true);
+  const trigger = hit("general", 9);
+  const remote = new Map([trigger, ...pages].map((message) => [message.id, message]));
+  return { server, trigger, triggerId, pages, replyPage, remote };
+}
 
-  // Deleting the question hides its answer, as in the conversation window.
-  const deleted = await setup(server, [{ messages: [replyPage] }]);
-  deleted.remote.set(pageId, replyPage);
-  expect((await deleted.search()).messages).toEqual([]);
+describe("the bot's own replies", () => {
+  const withRemote = async (
+    fixture: ReturnType<typeof botReplyServer>,
+    hits: RawDiscordMessage[],
+  ) => {
+    const f = await setup(fixture.server, [{ messages: hits }]);
+    for (const [id, message] of fixture.remote) f.remote.set(id, message);
+    return f;
+  };
+
+  test("are confirmed in their channel and shown without reasoning or footer", async () => {
+    const reply = botReplyServer();
+    const f = await withRemote(reply, [reply.replyPage]);
+    const text = await f.raw();
+    expect(text).toContain("the answer");
+    expect(text).not.toContain("private reasoning");
+    expect(text).not.toContain("usage footer");
+    // The indexed page itself is fetched, not only the question it answered.
+    expect(f.reader.fetch.mock.calls.map(([channel, id]) => [channel, id])).toEqual([
+      ["general", reply.triggerId],
+      ["general", reply.replyPage.id],
+    ]);
+  });
+
+  test.each(["question", "page"])(
+    "are hidden once the %s is deleted, also while both stay indexed",
+    async (deleted) => {
+      const reply = botReplyServer();
+      reply.remote.delete(deleted === "question" ? reply.triggerId : reply.replyPage.id);
+      const f = await withRemote(reply, [reply.replyPage, reply.trigger]);
+      expect(await f.raw()).not.toContain("the answer");
+    },
+  );
+
+  test("a match on a later page keeps its place, so paging skips nothing", async () => {
+    const reply = botReplyServer([8, 4]);
+    const [first, second] = reply.pages;
+    if (!first || !second) throw new Error("missing pages");
+    const human = hit("here", 6);
+    const f = await withRemote(reply, [second, human, first]);
+    const texts: (string | undefined)[] = [];
+    let before: string | undefined;
+    for (let search = 0; search < 3; search++) {
+      const { messages } = await f.search({ count: 1, ...(before && { before }) });
+      texts.push(messages[0]?.text);
+      before = messages[0]?.ref;
+    }
+    expect(texts[0]).toContain("the answer 1");
+    expect(texts[1]).toBe("text in here at 6");
+    // The first page matches as well, and the reply it belongs to was already shown.
+    expect(texts[2]).toBeUndefined();
+    expect([1, 2].map((search) => f.query(search).max_id)).toEqual([second.id, human.id]);
+  });
 });
 
 test("a hidden channel's name gets the answer of a name that does not exist", async () => {
@@ -585,6 +797,22 @@ describe("filters", () => {
     expect(f.query(3).author_id).toEqual(["bot"]);
   });
 
+  test("a ref to a message newer than the question does not reach past the question", async () => {
+    const f = await setup({ channels: [here] });
+    const newer = hit("here", -5);
+    const pins = await f.context.readPins?.(
+      async () => ({
+        items: [{ message: newer, pinnedAt: new Date(NOW).toISOString() }],
+        hasMore: false,
+      }),
+      signal,
+    );
+    const ref = JSON.parse(pins ?? "").pins[0].ref;
+    expect(f.context.toolContext.resolveMessageRef(ref)).toBe(newer.id);
+    await f.search({ before: ref });
+    expect(f.query().max_id).toBe(CURRENT_ID);
+  });
+
   test("an unknown author or ref is refused without a request", async () => {
     const f = await setup({ channels: [here] });
     expect(await f.search({ author: "bob" })).toEqual({ error: "author_not_shown" } as never);
@@ -606,7 +834,7 @@ describe("limits", () => {
       undefined,
       "limit_reached",
     ]);
-    expect(f.searcher.search).toHaveBeenCalledTimes(4);
+    expect(f.searcher.search).toHaveBeenCalledTimes(4); // An empty first page ends each search.
   });
 
   test("an index that becomes ready is searched after one wait", async () => {
@@ -615,7 +843,7 @@ describe("limits", () => {
       { messages: [hit("here", 5)] },
     ]);
     expect((await f.search()).messages).toHaveLength(1);
-    expect(f.searcher.search).toHaveBeenCalledTimes(2);
+    expect(f.searcher.search.mock.calls.map(([, query]) => query.offset)).toEqual([0, 0, 25]);
   });
 
   test.each([
@@ -627,25 +855,97 @@ describe("limits", () => {
     expect(f.searcher.search).toHaveBeenCalledTimes(requests);
   });
 
-  test("a wait past the deadline stops there", async () => {
+  test("a wait past the deadline stops there and asks nothing more", async () => {
     const f = await setup({ channels: [here], deadlineMs: 30 }, [
-      { status: "not-ready", retryAfterSeconds: 5 },
+      { status: "not-ready", retryAfterSeconds: 0.06 },
     ]);
     expect(await f.search()).toEqual({
       messages: [],
       has_more: true,
       stop_reason: "fetch_deadline",
-    } as never);
+    });
+    await Bun.sleep(80);
+    expect(f.searcher.search).toHaveBeenCalledTimes(1);
+  });
+
+  const never = new Promise<never>(() => {});
+  test.each([
+    ["the members", (f: Fixture) => f.guild.members.fetch.mockReturnValue(never)],
+    ["the channels", (f: Fixture) => f.guild.channels.fetch.mockReturnValue(never)],
+    ["the search", (f: Fixture) => f.searcher.search.mockReturnValue(never)],
+  ])("a pending read of %s is not waited for past the deadline", async (_label, stall) => {
+    const f = await setup({ channels: [here], deadlineMs: 30 }, [{ messages: [hit("here", 5)] }]);
+    stall(f);
+    const started = performance.now();
+    expect(await f.search()).toEqual({
+      messages: [],
+      has_more: true,
+      stop_reason: "fetch_deadline",
+    });
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
+  test("a pending reply check is not waited for, and starts no further request afterwards", async () => {
+    const { server, replyPage } = botReplyServer();
+    const f = await setup({ ...server, deadlineMs: 30 }, [{ messages: [replyPage] }]);
+    let settle: (result: DiscordMessageFetchResult) => void = () => {};
+    f.reader.fetch.mockReturnValue(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    expect((await f.search()).stop_reason).toBe("fetch_deadline");
+    settle({ status: "found", message: hit("general", 9) });
+    await Bun.sleep(5);
+    expect(f.reader.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test("scope loading that settles after the deadline starts no further request", async () => {
+    const f = await setup({
+      channels: [{ id: "general", name: "general" }],
+      cachedThreads: [
+        { id: "t", name: "talk", type: ChannelType.PublicThread, parentId: "general" },
+      ],
+      calledIn: "t",
+      deadlineMs: 30,
+    });
+    let settle: () => void = () => {};
+    f.guild.members.fetch.mockReturnValue(
+      new Promise((resolve) => {
+        settle = () => resolve({ id: "user" });
+      }),
+    );
+    await f.search();
+    settle();
+    await Bun.sleep(5);
+    expect(f.guild.channels.fetch.mock.calls).toEqual([[]]);
+    expect(f.searcher.search).not.toHaveBeenCalled();
+  });
+
+  test("hits already found are returned when a later page takes too long", async () => {
+    const f = await setup(
+      {
+        channels: [here],
+        deadlineMs: 80,
+        onSearch: (request) => (request > 1 ? Bun.sleep(200) : undefined),
+      },
+      [{ messages: [hit("here", 5)] }],
+    );
+    const result = await f.search();
+    expect(result.messages).toHaveLength(1);
+    expect(result).toMatchObject({ has_more: "unknown", stop_reason: null });
   });
 
   test("pages without a usable hit are read past, up to three", async () => {
     const webhook = (minutesAgo: number): RawDiscordMessage =>
       hit("here", minutesAgo, { webhook_id: "hook" });
     const f = await setup({ channels: [here] }, [
-      { messages: Array.from({ length: 25 }, (_, i) => webhook(i + 1)), total: 500 },
+      { messages: [...Array.from({ length: 80 }, (_, i) => webhook(i + 1)), hit("here", 90)] },
     ]);
-    await f.search();
+    const result = await f.search();
     expect(f.searcher.search.mock.calls.map(([, query]) => query.offset)).toEqual([0, 25, 50]);
+    // The hit past the third page exists, so the result must not read as the end.
+    expect(result).toEqual({ messages: [], has_more: "unknown", stop_reason: null });
   });
 
   test("more eligible hits than asked for are reported, and before continues from the last", async () => {

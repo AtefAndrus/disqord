@@ -723,7 +723,7 @@ test.each([
       fixture.requests.push(request);
       return finalTurn("answer");
     });
-    await fixture.chatService.generateChatResponse(
+    const result = await fixture.chatService.generateChatResponse(
       "guild",
       {
         ...retryInput(fixture.readEarlier),
@@ -733,6 +733,8 @@ test.each([
       createUpdater(),
       { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
     );
+    expect(result.status).toBe("final");
+    expect(fixture.requests).toHaveLength(1);
     expect(JSON.stringify(fixture.requests[0]?.tools ?? []).includes('"search_messages"')).toBe(
       offered,
     );

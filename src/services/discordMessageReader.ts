@@ -44,7 +44,7 @@ export interface SearchedThread {
 }
 
 export type DiscordMessageSearchResult =
-  | { status: "ok"; messages: RawDiscordMessage[]; threads: SearchedThread[]; total: number }
+  | { status: "ok"; messages: RawDiscordMessage[]; threads: SearchedThread[] }
   | { status: "not-ready"; retryAfterSeconds: number }
   | { status: "forbidden" | "failed" };
 
@@ -180,14 +180,11 @@ export class DiscordMessageReader implements IDiscordMessageReader, IGuildMessag
       if (response?.code === INDEX_NOT_READY_CODE) {
         return { status: "not-ready", retryAfterSeconds: Number(response.retry_after) || 0 };
       }
-      if (!Array.isArray(response?.messages) || typeof response.total_results !== "number") {
-        return { status: "failed" };
-      }
+      if (!Array.isArray(response?.messages)) return { status: "failed" };
       return {
         status: "ok",
         messages: response.messages.flat().flatMap((value) => asRawMessage(value) ?? []),
         threads: (response.threads ?? []) as SearchedThread[],
-        total: response.total_results,
       };
     } catch (error) {
       return { status: statusOf(error) === 403 ? "forbidden" : "failed" };

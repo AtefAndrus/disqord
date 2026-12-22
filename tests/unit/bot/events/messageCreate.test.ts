@@ -1151,6 +1151,43 @@ describe("createMessageCreateHandler", () => {
     });
   });
 
+  test("a ref to a message of another channel is no target for Discord operations", async () => {
+    const settings = await mockSettingsService.getGuildSettings("guild-123");
+    (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
+      ...settings,
+      discordToolsEnabled: true,
+    });
+    const describeMessageRef = (ref: string) => ({
+      messageId: `id-${ref}`,
+      channelId: ref === "m1" ? "elsewhere" : mockMessage.channelId,
+      author: "a",
+      kind: "user",
+    });
+    const build = mock(async () => ({
+      messages: [],
+      toolContext: {
+        describeMessageRef,
+        resolveMessageRef: (ref: string) => describeMessageRef(ref).messageId,
+      },
+    }));
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      { conversationWindow: { build } as unknown as ConversationWindowService },
+    );
+    await handler(mockMessage as never);
+    const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+      .calls[0]?.[1] as ChatUserInput;
+    const reasonFor = async (ref: string): Promise<unknown> =>
+      JSON.parse((await input.discord?.pinMessage(ref, new AbortController().signal)) ?? "{}")
+        .reason;
+    expect(await reasonFor("m1")).toBe("not_found");
+    // The same call for this channel gets as far as asking Discord, for the requester, whom this mock lacks.
+    expect(await reasonFor("m2")).toBe("requester_unavailable");
+  });
+
   test("history off omits discordInfo and does not build a conversation", async () => {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
