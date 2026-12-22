@@ -215,6 +215,11 @@ export function createRegenerateHandler(
     if (access !== "allowed")
       return refuse("質問した人がこのチャンネルに投稿できるかを確認できませんでした。");
 
+    // Editing its own pages needs no permission to post, so nothing would stop the paid generation.
+    const me = guild.members.me ?? (await guild.members.fetchMe());
+    if ((await checkPostAccess(channel, me)) !== "allowed")
+      return refuse("Bot が今このチャンネルに投稿できないため、作り直せません。");
+
     await respond(message, {
       pages,
       notify,

@@ -80,6 +80,7 @@ describe("regenerate button", () => {
   let messages: Map<string, Message>;
   let nextId: number;
   let askerPermissions: bigint;
+  let botPermissions: bigint;
   let settings: GuildSettings;
   let generate: Generate;
   let members: Set<string>;
@@ -98,7 +99,9 @@ describe("regenerate button", () => {
     isTextBased: () => true,
     isDMBased: () => false,
     permissionsFor: ({ id }: { id: string }) =>
-      new PermissionsBitField(id === ASKER ? askerPermissions : PermissionsBitField.All),
+      new PermissionsBitField(
+        id === ASKER ? askerPermissions : id === BOT ? botPermissions : PermissionsBitField.All,
+      ),
     messages: {
       fetch: mock(async ({ message }: { message: string }) => {
         const found = messages.get(message);
@@ -114,6 +117,7 @@ describe("regenerate button", () => {
     id: "1",
     members: {
       me: null,
+      fetchMe: async () => ({ id: BOT, isCommunicationDisabled: () => false }),
       fetch: mock(async ({ user }: { user: string }) => {
         if (!members.has(user)) throw unknown(RESTJSONErrorCodes.UnknownMember);
         return { id: user, isCommunicationDisabled: () => false };
@@ -217,6 +221,7 @@ describe("regenerate button", () => {
     messages = new Map();
     nextId = 1000;
     askerPermissions = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages;
+    botPermissions = PermissionsBitField.All;
     members = new Set([ASKER, OTHER]);
     settings = createMockGuildSettings({ showLlmDetails: false });
     send = mock(async (payload: Parameters<typeof addPage>[0]) => addPage(payload));
@@ -406,6 +411,17 @@ describe("regenerate button", () => {
     });
     await onPress(interaction);
     expect(notices.join()).toContain("今このチャンネルに投稿できない");
+    expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+    expect(shown()[0]).toContain("最初の回答");
+  });
+
+  test("nothing is generated where the bot can no longer post, though it can edit its pages", async () => {
+    const trigger = await reply();
+    (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+    botPermissions = PermissionFlagsBits.ViewChannel;
+    const { interaction, notices } = press(trigger.id);
+    await onPress(interaction);
+    expect(notices.join()).toContain("Bot が今このチャンネルに投稿できない");
     expect(chatService.generateChatResponse).not.toHaveBeenCalled();
     expect(shown()[0]).toContain("最初の回答");
   });
