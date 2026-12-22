@@ -430,6 +430,9 @@ describe("config panel interactions", () => {
     expect(JSON.stringify(press.followUp.mock.calls[0][0])).toContain(
       describeSearchBilling("native"),
     );
+    expect(JSON.stringify(press.followUp.mock.calls[0][0])).toContain(
+      "読む URL は OpenRouter を通して取得サービスの Exa に送られる",
+    );
     const off = interaction("cfg:features:set:web_search:off");
     await handler(off as unknown as Interaction);
     expect(off.followUp).not.toHaveBeenCalled();
