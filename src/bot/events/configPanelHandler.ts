@@ -118,6 +118,8 @@ interface SettingsDraft {
   target: ScopedSettingsTarget;
   value: string | null;
   parameterValues?: ParameterFormValues;
+  /** The settings the member last saw. A later change by another member is then still a conflict. */
+  version: number;
   expiresAt: number;
   /** The submission made from the panel itself. Its token can still edit that panel. */
   panel?: ModalSubmitInteraction;
@@ -322,7 +324,7 @@ export function createConfigPanelHandler(
           buildSettingsModal(
             form,
             target,
-            stored.version,
+            draft ? draft.version : stored.version,
             draft ? draft.value : stored[settingItemForForm(form)],
             draft?.parameterValues,
           ),
@@ -415,7 +417,10 @@ export function createConfigPanelHandler(
           );
         }
       } catch (error) {
-        if (!submitting || submittedForm === null || !isSettingsRejection(error)) throw error;
+        if (action.action !== "submit" || submittedForm === null || !isSettingsRejection(error))
+          throw error;
+        const conflict = error instanceof SettingsConflictError;
+        const latest = conflict ? await settingsService.getScopedSettings(serverId, target) : null;
         const id = randomBytes(9).toString("base64url");
         drafts.set(id, {
           guildId: serverId,
@@ -424,24 +429,23 @@ export function createConfigPanelHandler(
           target,
           value: systemPromptValue,
           parameterValues: parameterValues ?? undefined,
+          version: latest?.version ?? action.version,
           expiresAt: now() + DRAFT_TTL_MS,
           panel: panel || undefined,
         });
         setTimeout(() => drafts.delete(id), DRAFT_TTL_MS).unref();
-        const conflict = error instanceof SettingsConflictError;
         const notice = buildErrorContainer(
           conflict ? "編集中に設定が変わったため、保存しませんでした。" : error.userMessage,
           "設定エラー",
         );
         let currentText = "";
         let draftText = "";
-        if (conflict) {
-          const stored = await settingsService.getScopedSettings(serverId, target);
+        if (latest) {
           if (submittedForm === "systemPrompt") {
-            currentText = `**現在の保存値**\n${stored.systemPrompt === null ? "未設定" : literalSetting(stored.systemPrompt)}`;
+            currentText = `**現在の保存値**\n${latest.systemPrompt === null ? "未設定" : literalSetting(latest.systemPrompt)}`;
             draftText = `**送信した下書き**\n${literalSetting(systemPromptValue ?? "")}`;
           } else {
-            currentText = `**現在の保存値**\n${storedFormValue(stored.llmParams, submittedForm)}`;
+            currentText = `**現在の保存値**\n${storedFormValue(latest.llmParams, submittedForm)}`;
             draftText = `**送信した下書き**\n${formatFormValue(submittedParameters ?? {}, submittedForm)}`;
           }
         }

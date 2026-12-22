@@ -699,6 +699,32 @@ describe("config panel interactions", () => {
       ).toEqual({ temperature: 0.7, max_output_tokens: 120 });
     });
 
+    test.each(["before", "after"])(
+      "a change made %s a refused value is still a conflict for the corrected draft",
+      async (when) => {
+        const change = () => writeParams('{"temperature":0.2,"top_p":0.5}');
+        if (when === "before") await change();
+        const refused = interaction("cfg:modal:sampling:guild:0", "modal", { temperature: "99" });
+        await handler(refused as unknown as Interaction);
+        const draftOf = (submit: typeof refused) =>
+          JSON.stringify(submit.editReply.mock.calls[0][0]).match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
+        if (when === "after") await change();
+        const correct = async (draftId: string) => {
+          const press = interaction(draftId);
+          await handler(press as unknown as Interaction);
+          const { custom_id } = press.showModal.mock.calls[0][0].toJSON();
+          const submit = interaction(custom_id, "modal", { temperature: "0.7" });
+          await handler(submit as unknown as Interaction);
+          return submit;
+        };
+        const conflict = await correct(draftOf(refused));
+        expect(JSON.stringify(conflict.editReply.mock.calls[0][0])).toContain("`top_p` 0.5");
+        expect(await savedParams()).toEqual({ temperature: 0.2, top_p: 0.5 });
+        await correct(draftOf(conflict));
+        expect(await savedParams()).toEqual({ temperature: 0.7 });
+      },
+    );
+
     test("a conflict notice says 未設定 when only the other form has saved values", async () => {
       await writeParams('{"max_output_tokens":120}');
       const submit = interaction("cfg:modal:sampling:guild:1", "modal", { temperature: "0.7" });
