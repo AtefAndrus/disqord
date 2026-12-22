@@ -18,12 +18,11 @@ import { buildParameterRequestFields, mergeLlmParameterLayer } from "../llm/para
 import { buildShellSystemMessage, buildShellTool } from "../llm/serverTools/shell";
 import type {
   IToolLoopUpdater,
-  ShellRunRecord,
   ToolLoopOutcome,
   ToolLoopRequestFields,
   ToolLoopResult,
 } from "../llm/toolLoop";
-import { addUsage, runToolLoop } from "../llm/toolLoop";
+import { addUsage, runToolLoop, SERVER_TOOL_CALL_BUDGET } from "../llm/toolLoop";
 import type {
   CronToolContext,
   DiscordInfoContext,
@@ -749,7 +748,8 @@ export class ChatService implements IChatService {
 
       let dropTweetImages = false;
       let dropWebSearch = false;
-      let shellRuns: ShellRunRecord | undefined;
+      // One budget for the whole reply, so a retry gets what the failed attempt left.
+      let serverToolCallsLeft = shellNetwork && SERVER_TOOL_CALL_BUDGET;
       while (true) {
         let clientToolInvoked = false;
         const toolContext: ConversationWindowContext["toolContext"] | undefined = conversation
@@ -837,6 +837,7 @@ export class ChatService implements IChatService {
         const {
           turnCount: attemptTurns,
           costReportedTurnCount: attemptCostReportedTurns,
+          serverToolCallsLeft: attemptCallsLeft,
           ...result
         } = await this.runChatLoop(
           requestWithout(dropTweetImages, dropWebSearch),
@@ -856,18 +857,16 @@ export class ChatService implements IChatService {
           contextLength,
           requestFields,
           dropTweetImages || dropWebSearch ? undefined : shellNetwork,
+          serverToolCallsLeft,
           llmClient,
         );
-        shellRuns = result.shellRuns ?? shellRuns;
+        serverToolCallsLeft = attemptCallsLeft;
         usage = addUsage(usage, result.usage);
         model = result.model ?? model;
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
-        const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
+        const untouched = !tracked.shown && !clientToolInvoked;
         if (result.status === "error" && untouched) {
-          // The answer of a retry says nothing about whether the failed
-          // request's commands have finished.
-          if (shellRuns) shellRuns = { ...shellRuns, aborted: true };
           if (
             result.error instanceof BadRequestError &&
             !dropTweetImages &&
@@ -875,6 +874,9 @@ export class ChatService implements IChatService {
           ) {
             console.warn("[chatService] retrying after removing tweet images");
             dropTweetImages = true;
+            // Without a call left the retry has no search, so it must not be
+            // told to search, and its answer has to say that it did not.
+            if (serverToolCallsLeft === 0) dropWebSearch = settings.webSearchEnabled;
             continue;
           }
           if (
@@ -887,11 +889,10 @@ export class ChatService implements IChatService {
             continue;
           }
         }
-        const outcome = { ...result, ...(shellRuns && { shellRuns }) };
         return finish(
-          outcome.status === "final" && dropWebSearch
-            ? { ...outcome, webSearchSkipped: true }
-            : outcome,
+          result.status === "final" && dropWebSearch
+            ? { ...result, webSearchSkipped: true }
+            : result,
         );
       }
     } catch (error) {
@@ -995,6 +996,7 @@ export class ChatService implements IChatService {
     contextLength: number | null,
     requestFields: ToolLoopRequestFields,
     shellNetwork: { enabled: boolean; allowedDomains: readonly string[] } | undefined,
+    serverToolCallBudget: number | undefined,
     llmClient: ILLMClient = this.llmClient,
   ): Promise<ToolLoopResult> {
     const serverTools: ServerTool[] = [];
@@ -1024,6 +1026,7 @@ export class ChatService implements IChatService {
       registry: this.toolRegistry,
       ...(serverTools.length > 0 && { serverTools }),
       ...(shellContainerId && { shellContainerId }),
+      serverToolCallBudget,
       ctx: {
         guildId,
         channelId: ctx.channelId,
@@ -1160,24 +1163,28 @@ function buildConversationSafetyMessage(): ChatMessage {
 
 function createTrackingUpdater(updater: IToolLoopUpdater): {
   updater: IToolLoopUpdater;
-  stagedNonEmpty: boolean;
+  /** Text or the progress of a shell run has reached the updater. */
+  shown: boolean;
 } {
-  const state = { stagedNonEmpty: false };
+  const state = { shown: false };
   return {
-    get stagedNonEmpty(): boolean {
-      return state.stagedNonEmpty;
+    get shown(): boolean {
+      return state.shown;
     },
     updater: {
       beginTurn: () => updater.beginTurn(),
       stageContent: (text: string) => {
-        if (text.length > 0) state.stagedNonEmpty = true;
+        if (text.length > 0) state.shown = true;
         return updater.stageContent(text);
       },
       commitTurn: (kind) => updater.commitTurn(kind),
       abortTurn: (reason) => updater.abortTurn(reason),
       beginToolBlock: (name) => updater.beginToolBlock(name),
       endToolBlock: (name, render) => updater.endToolBlock(name, render),
-      beginServerToolBlock: (key, type) => updater.beginServerToolBlock(key, type),
+      beginServerToolBlock: (key, type) => {
+        state.shown = true;
+        return updater.beginServerToolBlock(key, type);
+      },
       endServerToolBlock: (key, type, outcome) => updater.endServerToolBlock(key, type, outcome),
     },
   };

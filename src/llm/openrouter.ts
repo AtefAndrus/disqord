@@ -105,10 +105,8 @@ export interface IDecisionsAnswersClient {
  */
 export const MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB
 
-/** Longest `type` of a server tool item the client keeps while the item is open. */
-export const MAX_SERVER_TOOL_TYPE_LENGTH = 64;
-/** Server tool items one response may open. */
-export const MAX_SERVER_TOOL_ITEMS = 32;
+/** `openrouter:shell` items one response may open. */
+export const MAX_STREAMED_SHELL_ITEMS = 32;
 
 /**
  * Fixed per-fragment structural overhead charged to `carryBytes` for every
@@ -183,10 +181,10 @@ interface SseStreamState {
   // whatever it accumulated, so every way of reaching a terminal "tool_calls"
   // with a call that skipped part of that lifecycle has to fail here.
   functionCalls: Map<number, FunctionCallProgress>;
-  // Every `openrouter:*` item, keyed by `output_index`. An item left open at
-  // the terminal event is not an error here: `toolLoop.ts` reports it as
-  // aborted and the answer is kept.
-  serverTools: Map<number, { type: string; done: boolean }>;
+  // Whether each `openrouter:shell` item has finished, keyed by
+  // `output_index`. An item left open at the terminal event is not an error
+  // here: `toolLoop.ts` reports it as aborted and the answer is kept.
+  shellItems: Map<number, boolean>;
   webSearch: WebSearchTrace;
   // `output_index` of the item the last text delta belonged to. A server
   // tool run between two `message` items leaves their texts adjacent with no
@@ -703,38 +701,27 @@ function openFunctionCall(state: SseStreamState, index: number): FunctionCallPro
 }
 
 /**
- * Moves the server tool item at `index` through its one `added` and one
- * `done`. The bounds apply at `added`: an item that never finishes is held
- * until the response ends, so nothing later can limit it.
+ * Moves the shell item at `index` through its one `added` and one `done`. The
+ * bound applies at `added`: an item that never finishes is held until the
+ * response ends, so nothing later can limit it.
  */
-function trackServerTool(
-  state: SseStreamState,
-  index: number,
-  type: string,
-  finished: boolean,
-): void {
-  const tracked = state.serverTools.get(index);
-  if (!finished) {
-    if (tracked) {
-      throw new StreamProtocolError(`server tool item at output_index ${index} was added twice`);
-    }
-    if (type.length > MAX_SERVER_TOOL_TYPE_LENGTH) {
-      throw new StreamProtocolError(`server tool item type is ${type.length} characters long`);
-    }
-    if (state.serverTools.size >= MAX_SERVER_TOOL_ITEMS) {
-      throw new StreamProtocolError("too many server tool items in one response");
-    }
-    state.serverTools.set(index, { type, done: false });
-    return;
-  }
-  if (!tracked || tracked.done || tracked.type !== type) {
+function trackShellItem(state: SseStreamState, index: number, finished: boolean): void {
+  const alreadyFinished = state.shellItems.get(index);
+  if (finished ? alreadyFinished !== false : alreadyFinished !== undefined) {
     throw new StreamProtocolError(
-      `server tool item at output_index ${index} finished ${
-        !tracked ? "without being added" : tracked.done ? "twice" : "with another type"
+      `shell item at output_index ${index} was ${
+        !finished
+          ? "added twice"
+          : alreadyFinished
+            ? "finished twice"
+            : "finished without being added"
       }`,
     );
   }
-  tracked.done = true;
+  if (!finished && state.shellItems.size >= MAX_STREAMED_SHELL_ITEMS) {
+    throw new StreamProtocolError("too many shell items in one response");
+  }
+  state.shellItems.set(index, finished);
 }
 
 /**
@@ -1054,7 +1041,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
         lastUsage: undefined,
         finishReasonSeen: undefined,
         functionCalls: new Map(),
-        serverTools: new Map(),
+        shellItems: new Map(),
         webSearch: { calls: [], results: [] },
         lastTextOutputIndex: undefined,
       };
@@ -1392,15 +1379,11 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
         if (!isPlainObject(item) || typeof item.type !== "string") {
           throw new StreamProtocolError(`${event.type} carries a malformed item`);
         }
-        if (item.type.startsWith("openrouter:")) {
+        if (item.type === "openrouter:shell") {
           const index = readOutputIndex(event.output_index);
           const { type } = item;
           const finished = event.type === "response.output_item.done";
-          trackServerTool(state, index, type, finished);
-          if (finished && type === "openrouter:web_search") {
-            const call = readWebSearchCall(item);
-            if (call) state.webSearch.calls.push(call);
-          }
+          trackShellItem(state, index, finished);
           yield {
             serverTool: finished
               ? { phase: "finished", index, type, item }
@@ -1409,13 +1392,33 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
           };
           return false;
         }
-        if (item.type === "reasoning" && event.type === "response.output_item.done") {
-          yield { reasoningItem: readReasoningItem(item), done: false };
+        if (state.shellItems.get(event.output_index as number) === false) {
+          throw new StreamProtocolError(
+            `shell item at output_index ${event.output_index} changed its type`,
+          );
+        }
+        // The other server tools are not held to the lifecycle above: whether
+        // `openrouter:datetime` always sends `added` is unverified, and nothing
+        // is lost by reading a search from its `done` alone.
+        if (item.type === "openrouter:web_search" && event.type === "response.output_item.done") {
+          const call = readWebSearchCall(item);
+          if (call) state.webSearch.calls.push(call);
+        }
+        if (item.type === "reasoning") {
+          if (event.type === "response.output_item.done") {
+            yield { reasoningItem: readReasoningItem(item), done: false };
+          } else {
+            yield { heartbeat: true, done: false, reasoning: true };
+          }
           return false;
         }
-        // Every other item type (`message`, a `reasoning` item just added,
-        // ...) has nothing for the caller.
-        if (item.type !== "function_call") break;
+        if (item.type === "message") break;
+        // Not limited to the `openrouter:` prefix: a provider's own search
+        // arrives as `web_search_call` (openapi.json, `OutputItems`).
+        if (item.type !== "function_call") {
+          yield { serverTool: { phase: "seen", type: item.type }, done: false };
+          return false;
+        }
 
         const index = readOutputIndex(event.output_index);
         // A non-string id/name/arguments must fail here rather than reach
@@ -1526,7 +1529,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
 
     // An accepted event with nothing for the caller: lifecycle events
     // (`response.created`, `content_part.added`, `output_text.done`, ...),
-    // reasoning deltas (their text is dropped), and any
+    // reasoning deltas (their text is dropped), server tool progress, and any
     // event type this client does not know. Yielding a heartbeat keeps
     // `toolLoop.ts`'s idle timer measuring what it is meant to measure — a
     // gap in *receiving* — so a reasoning model that streams only reasoning
@@ -1535,7 +1538,11 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     // OpenAPI definition lists a closed set): a new event type should not
     // fail every turn until this file learns about it. A stream that sends
     // such events forever is still bounded by the wall-clock timeout.
-    yield { heartbeat: true, done: false };
+    yield {
+      heartbeat: true,
+      done: false,
+      ...(event.type.startsWith("response.reasoning") && { reasoning: true }),
+    };
     return false;
   }
 

@@ -115,6 +115,7 @@ describe("normalizeShellItem", () => {
     ["another container", { container_id: "run_1399999999999999999_00000000" }],
     ["no error", { error: undefined }],
     ["another status", { status: "completed" }],
+    ["an unknown status", { status: "stopped" }],
   ])("rejects a failure with %s", (_label, overrides) => {
     expect(normalizeShellItem(failedShellItem(overrides), SHELL_CONTAINER_ID)).toBeUndefined();
   });

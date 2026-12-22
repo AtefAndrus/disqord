@@ -40,6 +40,11 @@ export function normalizeFxtwitterApiBase(value: string): string {
 const HOST_NAME =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
 
+/** OpenRouter's limit on `allowed_domains` (`ContainerNetworkPolicy` in openapi.json). */
+const MAX_ALLOWED_HOSTS = 50;
+/** The confirmation in the config panel lists every host in a message of at most 4,000 characters. */
+const MAX_ALLOWED_HOSTS_CHARS = 3_000;
+
 /**
  * Load .env file manually.
  * Bun's automatic .env loading doesn't work reliably with `bun run` commands.
@@ -127,6 +132,11 @@ const configSchema = z.object({
     .refine(
       (hosts) => hosts.every((host) => HOST_NAME.test(host)),
       "CODE_EXECUTION_ALLOWED_DOMAINS must be a comma-separated list of exact host names, without wildcard, scheme, path, or port",
+    )
+    .refine(
+      (hosts) =>
+        hosts.length <= MAX_ALLOWED_HOSTS && hosts.join(",").length <= MAX_ALLOWED_HOSTS_CHARS,
+      `CODE_EXECUTION_ALLOWED_DOMAINS must hold at most ${MAX_ALLOWED_HOSTS} hosts and ${MAX_ALLOWED_HOSTS_CHARS} characters`,
     ),
   fxtwitterApiBase: z.string().transform((value, ctx) => {
     try {

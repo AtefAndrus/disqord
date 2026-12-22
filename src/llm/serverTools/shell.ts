@@ -9,6 +9,9 @@ const MAX_SANDBOX_ERROR_CHARS = 1_000;
 /** What a shortened stdout or stderr keeps of its start, and again of its end. */
 const SHORTENED_OUTPUT_EDGE_CHARS = 500;
 const FILE_ID = /^[A-Za-z0-9_-]{1,200}$/;
+/** `FailableToolCallStatus` in openapi.json, less `in_progress`, which a finished item cannot have. */
+const FINISHED_STATUSES = ["completed", "incomplete", "failed"] as const;
+type FinishedStatus = (typeof FINISHED_STATUSES)[number];
 
 export type ShellCommandOutput = {
   stdout: string;
@@ -29,7 +32,7 @@ type ShellItemBase = {
   type: typeof SHELL_TOOL_TYPE;
   /** The `openrouter-server-tool.` reasoning items of the same turn refer to it. */
   id?: string;
-  status: string;
+  status: FinishedStatus;
   call_id?: string;
   container_id?: string;
 };
@@ -87,6 +90,10 @@ export function buildShellSystemMessage(
   };
 }
 
+export function readFinishedStatus(status: unknown): FinishedStatus | undefined {
+  return FINISHED_STATUSES.find((known) => known === status);
+}
+
 function readCommands(action: unknown): string[] | undefined {
   if (!isPlainObject(action) || !Array.isArray(action.commands)) return undefined;
   const { commands } = action;
@@ -136,17 +143,18 @@ export function normalizeShellItem(
   item: Record<string, unknown>,
   containerId: string,
 ): ShellItem | undefined {
-  if (item.type !== SHELL_TOOL_TYPE || typeof item.status !== "string") return undefined;
+  const status = readFinishedStatus(item.status);
+  if (item.type !== SHELL_TOOL_TYPE || !status) return undefined;
   const base = {
     type: SHELL_TOOL_TYPE,
     ...(typeof item.id === "string" && { id: item.id }),
-    status: item.status,
+    status,
     ...(typeof item.call_id === "string" && { call_id: item.call_id }),
   } as const;
   const commands = readCommands(item.action);
 
   if (item.output === undefined || item.output === null) {
-    if (item.status !== "failed" || typeof item.error !== "string") return undefined;
+    if (status !== "failed" || typeof item.error !== "string") return undefined;
     const reportsContainer = item.container_id !== undefined && item.container_id !== null;
     if (reportsContainer && item.container_id !== containerId) return undefined;
     return {

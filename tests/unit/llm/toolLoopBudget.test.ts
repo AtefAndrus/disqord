@@ -243,6 +243,42 @@ describe("runToolLoop context budget", () => {
     expect(short - long).toBeGreaterThan(4_000);
   });
 
+  test("shell output that the next request shortens is not charged", async () => {
+    const budgets: number[] = [];
+    const probe = tool("probe", async (_args, toolCtx) => {
+      budgets.push(toolCtx.resultBudgetTokens ?? Number.NaN);
+      return { llmResult: "ok" };
+    });
+    const type = "openrouter:shell";
+    const item = shellItemWithOutput("x".repeat(59_000));
+    const turn = (id: string): TurnScript =>
+      scripted(
+        { serverTool: { phase: "started", index: 1, type }, done: false },
+        { serverTool: { phase: "finished", index: 1, type, item }, done: false },
+        { toolCall: { index: 2, id, name: "probe", argumentsDelta: "{}" }, done: false },
+        { done: true, fullText: "", finishReason: "tool_calls" },
+      );
+    const { client, requests } = makeClient([turn("call-1"), turn("call-2"), answer("done")]);
+    await runToolLoop(
+      params(client, [probe], {
+        contextLength: 80_000,
+        requestFields: { max_output_tokens: 1_000 },
+        serverTools: [{ type }],
+        shellContainerId: SHELL_CONTAINER_ID,
+      }),
+    );
+    const sent = requests[2]?.messages.filter(({ role }) => role === "server_tool_item");
+    expect(sent).toHaveLength(2);
+    expect(JSON.stringify(sent).length).toBeLessThan(64 * 1024);
+    const [first, second] = budgets as [number, number];
+    expect(second).toBeGreaterThan(0);
+    expect(first - second).toBeLessThan(2_000);
+    expect(toolMessages(requests[2]?.messages ?? []).map(({ content }) => content)).toEqual([
+      "ok",
+      "ok",
+    ]);
+  });
+
   test("result_too_large stops the other calls of the turn and the next turn has no tools", async () => {
     const later = mock(async () => ({ llmResult: "later" }));
     const big = tool("big", async (_args, toolCtx) => ({

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { loadConfig } from "../../../src/config";
+import { buildSwitchConfirmation } from "../../../src/utils/configPanel";
 
 const KEYS = [
   "DISCORD_TOKEN",
@@ -196,12 +197,34 @@ describe("loadConfig: code execution", () => {
     process.env.CODE_EXECUTION_ENABLED = "true";
     expect(loadConfig().codeExecutionEnabled).toBe(true);
     process.env.CODE_EXECUTION_ENABLED = "1";
-    expect(() => loadConfig()).toThrow();
+    expect(() => loadConfig()).toThrow("codeExecutionEnabled");
   });
 
   test("reads exact host names", () => {
     process.env.CODE_EXECUTION_ALLOWED_DOMAINS = "PyPI.org, sub-1.example.test";
     expect(loadConfig().codeExecutionAllowedDomains).toEqual(["pypi.org", "sub-1.example.test"]);
+  });
+
+  const hosts = (count: number, length: number): string[] =>
+    Array.from({ length: count }, (_, index) => `${`h${index}`.padEnd(length - 5, "x")}.test`);
+
+  test.each([
+    ["more hosts than OpenRouter takes", hosts(51, 10)],
+    ["more characters than the confirmation holds", hosts(25, 120).map((host) => `a.${host}`)],
+  ])("rejects %s", (_label, value) => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = value.join(",");
+    expect(() => loadConfig()).toThrow("must hold at most 50 hosts and 3000 characters");
+  });
+
+  test("the confirmation can list the longest allowlist accepted", () => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = hosts(50, 59).join(",");
+    const { codeExecutionAllowedDomains } = loadConfig();
+    expect(codeExecutionAllowedDomains.join(",")).toHaveLength(2_999);
+    const confirmation = buildSwitchConfirmation(
+      "code_execution_network",
+      codeExecutionAllowedDomains,
+    ).toJSON();
+    expect(JSON.stringify(confirmation)).toContain(codeExecutionAllowedDomains.at(-1) as string);
   });
 
   test.each([

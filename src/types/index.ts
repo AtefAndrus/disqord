@@ -334,11 +334,15 @@ export interface StreamReasoningItemChunk {
 }
 
 /**
- * An `openrouter:*` output item. `index` is its `output_index`. The client
+ * `started` and `finished` are an `openrouter:shell` output item, the one
+ * server tool whose runs are shown. `index` is its `output_index`. The client
  * checks only the item's envelope; `item` is unvalidated beyond its `type`.
+ * `seen` is any event of another server tool's item: it says that the model
+ * has called the tool, and nothing about how many times.
  */
 export type StreamServerToolChunk = {
   serverTool:
+    | { phase: "seen"; type: string }
     | { phase: "started"; index: number; type: string }
     | { phase: "finished"; index: number; type: string; item: Record<string, unknown> };
   done: false;
@@ -358,11 +362,13 @@ export type StreamServerToolChunk = {
  * `StreamFinalResult` — unreachable if the caller cancels or the stream
  * errors between this heartbeat and the terminal chunk — so surfacing it
  * here lets a caller keep the last-known usage even when the turn never
- * reaches completion.
+ * reaches completion. `reasoning` marks an event of the model's reasoning,
+ * whose text reaches the caller only with the finished item.
  */
 export interface StreamHeartbeatChunk {
   heartbeat: true;
   done: false;
+  reasoning?: true;
   usage?: ChatCompletionResponse["usage"];
 }
 

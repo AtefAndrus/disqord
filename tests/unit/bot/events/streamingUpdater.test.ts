@@ -160,6 +160,31 @@ describe("DiscordStreamingUpdater — server tool progress", () => {
     expect(label()).toContain("中断されました");
   });
 
+  test.each([
+    ["fills its page", 0],
+    ["has fewer than 200 characters for the next page", 150],
+    ["has a page of text that is not drawn yet", 1_000],
+  ])("a run never adds a page when the answer %s", async (_label, overflow) => {
+    const page = MAX_TOTAL_CHARS_PER_MESSAGE - badgeText("Model").length - STREAMING_LABEL.length;
+    const edit = mock(async (_payload: MessageEditOptions) => {});
+    const send = mock(async (_payload: MessageCreateOptions) => ({ id: "bot-2" }) as Message);
+    const { updater } = channelUpdater(
+      { id: "trigger", channel: { send } } as unknown as Message,
+      { id: "bot-1", edit } as unknown as Message,
+      "Model",
+      0,
+    );
+    await updater.stageContent("a".repeat(page + overflow));
+    await updater.beginServerToolBlock("1:0", "openrouter:shell");
+    await updater.endServerToolBlock("1:0", "openrouter:shell", { kind: "aborted" });
+    expect(send).not.toHaveBeenCalled();
+    const drawn = componentsOf(edit.mock.calls.at(-1)?.[0] as MessageEditOptions);
+    expect(drawn[1]).toMatchObject({ content: "a".repeat(page) });
+    const section = drawn.at(-1);
+    if (section?.type !== ComponentType.Section) throw new Error("no stop button section");
+    expect(section.components[0].content).toBe(STREAMING_LABEL);
+  });
+
   test("writes nothing once the final message is being drawn", async () => {
     const { updater, edit } = fixture();
     updater.markFinalized();

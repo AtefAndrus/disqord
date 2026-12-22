@@ -36,12 +36,13 @@ import {
   FIXED_RESULT_TOKENS,
 } from "./contextBudget";
 import type { ILLMClient } from "./openrouter";
-import { MAX_TOOL_CALL_INDEX } from "./openrouter";
+import { isPlainObject, MAX_TOOL_CALL_INDEX } from "./openrouter";
 import {
   countFailedCommands,
   dropShellOutput,
   fitShellItems,
   normalizeShellItem,
+  readFinishedStatus,
   SHELL_TOOL_TYPE,
   type ShellItem,
   shellItemBytes,
@@ -164,6 +165,8 @@ interface ToolLoopAccounting {
   costReportedTurnCount: number;
   model?: string;
   shellRuns?: ShellRunRecord;
+  /** What is left of `IToolLoopParams.serverToolCallBudget`. */
+  serverToolCallsLeft?: number;
 }
 
 export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
@@ -181,6 +184,13 @@ export interface IToolLoopParams {
   serverTools?: ServerTool[];
   /** The container the shell tool in `serverTools` runs in; its items are checked against it. */
   shellContainerId?: string;
+  /**
+   * Server tool runs the loop may request, all server tools together, set for
+   * a reply that is offered the shell. Once it is spent, only
+   * `openrouter:datetime` stays, without a limit. Undefined sends no limit and
+   * keeps every server tool on every turn, also after a failed one.
+   */
+  serverToolCallBudget?: number;
   ctx: IToolContext;
   updater: IToolLoopUpdater;
   /** Request-level cancellation (stop button). */
@@ -204,7 +214,7 @@ export interface IToolLoopParams {
 export const MAX_TURNS = 5;
 export const MAX_TOOL_CALLS_PER_TURN = 8;
 /**
- * Server tool runs one loop may request, all server tools together. The API's
+ * `serverToolCallBudget` of a reply that is offered the shell. The API's
  * `max_tool_calls` limits a single request, so each turn is sent what is left.
  */
 export const SERVER_TOOL_CALL_BUDGET = 8;
@@ -284,7 +294,23 @@ const ANSWER_NOW_MESSAGE: ChatMessage = {
  * once, when it is appended.
  */
 class ContextBudget {
+  private shellTokens = 0;
+
   constructor(private remaining: number) {}
+
+  /**
+   * Charges the shell items of the next request in place of the last request's.
+   * They are fitted together, so a new run can shorten the earlier ones.
+   */
+  chargeShellItems(items: readonly (ShellItem | undefined)[]): void {
+    const tokens = items.reduce(
+      (total, item) =>
+        total + (item ? estimateChatMessageTokens({ role: "server_tool_item", item }) : 0),
+      0,
+    );
+    this.remaining -= tokens - this.shellTokens;
+    this.shellTokens = tokens;
+  }
 
   charge(message: ChatMessage): void {
     this.remaining -= estimateChatMessageTokens(message);
@@ -592,7 +618,11 @@ function recordShellItem(
   const item = normalizeShellItem(rawItem, containerId);
   if (!item) {
     record.unreadableCount++;
-    logger.warn("[toolLoop] shell item failed validation", { requestId, containerId });
+    logger.warn("[toolLoop] shell item failed validation", {
+      requestId,
+      containerId,
+      status: readFinishedStatus(rawItem.status) ?? "unrecognized",
+    });
     return { outcome: { kind: "unreadable" } };
   }
   const executed = "output" in item;
@@ -624,6 +654,29 @@ function recordShellItem(
   }
   record.items.push(item);
   return { outcome, kept: item };
+}
+
+/**
+ * Server tool runs of a completed turn, or undefined when they are unknown,
+ * which spends all that was allowed.
+ *
+ * OpenRouter leaves `server_tool_use_details` out when no server tool ran (two
+ * models, 2026-12-22), so usage without it counts as none unless a run was seen.
+ */
+function countServerToolCalls(
+  final: StreamFinalResult,
+  seen: ReadonlySet<string>,
+  searchesCountApart: boolean,
+): number | undefined {
+  if (!final.usage) return undefined;
+  const details = final.usage.server_tool_use_details;
+  if (!details) return seen.size > 0 ? undefined : 0;
+  const { tool_calls_requested: requested, web_search_requests: searches } = details;
+  if (!searchesCountApart) return requested;
+  if (requested === undefined && (seen.has(SHELL_TOOL_TYPE) || searches === undefined)) {
+    return undefined;
+  }
+  return (requested ?? 0) + (searches ?? 0);
 }
 
 /** A shell item to resend, with the index in the history of its turn's assistant message. */
@@ -686,7 +739,13 @@ type TurnOutcome =
   | { kind: "cancelled"; usage?: ChatCompletionResponse["usage"] }
   | { kind: "timeout"; usage?: ChatCompletionResponse["usage"] }
   | { kind: "guard-violation"; message: string; usage?: ChatCompletionResponse["usage"] }
-  | { kind: "transport-error"; error: unknown; usage?: ChatCompletionResponse["usage"] };
+  | {
+      kind: "transport-error";
+      error: unknown;
+      /** The model had started to answer, so its server tools can have run. */
+      outputArrived: boolean;
+      usage?: ChatCompletionResponse["usage"];
+    };
 
 interface RunTurnParams {
   llmClient: ILLMClient;
@@ -739,6 +798,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
   // before the terminal `StreamFinalResult` — a cancel/timeout/
   // guard-violation/transport-error landing in that gap must not lose it.
   let lastHeartbeatUsage: ChatCompletionResponse["usage"] | undefined;
+  let outputArrived = false;
 
   let wallTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -824,7 +884,12 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         if (requestSignal?.aborted) {
           return { kind: "cancelled", usage: lastHeartbeatUsage };
         }
-        return { kind: "transport-error", error: settlement.error, usage: lastHeartbeatUsage };
+        return {
+          kind: "transport-error",
+          error: settlement.error,
+          outputArrived,
+          usage: lastHeartbeatUsage,
+        };
       }
       const step = settlement.step;
 
@@ -834,6 +899,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         return {
           kind: "transport-error",
           error: new ToolProtocolError("Stream ended without a final result."),
+          outputArrived,
           usage: lastHeartbeatUsage,
         };
       }
@@ -854,10 +920,14 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         if (chunk.usage !== undefined) {
           lastHeartbeatUsage = chunk.usage;
         }
+        if (chunk.reasoning) outputArrived = true;
         continue;
       }
 
-      onGeneratedOutput();
+      outputArrived = true;
+      // Not generated output: a turn that failed with nothing but such an item
+      // has never been counted as one whose cost is missing from the footer.
+      if (!isServerToolChunk(chunk) || chunk.serverTool.phase !== "seen") onGeneratedOutput();
       if (isServerToolChunk(chunk)) {
         // Not charged to `accumBytes`: the run is over on OpenRouter's side,
         // and failing the turn for its size would lose the answer about it.
@@ -1019,7 +1089,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
     // the loop otherwise always makes exactly once. Classifying it as
     // `transport-error` instead routes it through the same `decideAbort()` +
     // `status:"error"` path as a mid-stream transport rejection.
-    return { kind: "transport-error", error, usage: lastHeartbeatUsage };
+    return { kind: "transport-error", error, outputArrived, usage: lastHeartbeatUsage };
   } finally {
     clearTimeout(wallTimer);
     clearTimeout(idleTimer);
@@ -1253,7 +1323,11 @@ async function dispatchCalls(
  * this implements.
  */
 export async function runToolLoop(params: IToolLoopParams): Promise<ToolLoopResult> {
-  const accounting: ToolLoopAccounting = { turnCount: 0, costReportedTurnCount: 0 };
+  const accounting: ToolLoopAccounting = {
+    turnCount: 0,
+    costReportedTurnCount: 0,
+    serverToolCallsLeft: params.serverToolCallBudget,
+  };
   const outcome = await runTurns(params, accounting);
   if (accounting.shellRuns) {
     logger.info("[toolLoop] shell runs of the response", {
@@ -1349,7 +1423,12 @@ async function runTurns(
   } catch (error) {
     return { status: "error", error, history };
   }
-  const clientOnlyTools = tools.slice(0, clientTools.length);
+  // `openrouter:datetime` outlives the budget: it has no charge of its own, and
+  // Gemini rejects a turn that follows an image when the request holds no
+  // server tool (`DATETIME_SERVER_TOOL` in chatService.ts).
+  const unbudgetedTools = tools.filter(
+    ({ type }) => type === "function" || type === "openrouter:datetime",
+  );
 
   // The type already excludes the loop-owned fields, but an object with extra
   // keys still satisfies it structurally. Spreading alone would not be enough:
@@ -1385,7 +1464,15 @@ async function runTurns(
   // Set once a turn was resent without the earlier turns' reasoning items.
   let reasoningDropped = false;
 
-  let serverToolCallsLeft = SERVER_TOOL_CALL_BUDGET;
+  // A provider's own search is reported in `web_search_requests` alone, while
+  // the other engines' searches are in `tool_calls_requested` as well
+  // (openapi.json). `auto` can be either and is counted as if it were native.
+  const searchesCountApart = serverTools.some(
+    ({ type, parameters }) =>
+      type === "openrouter:web_search" &&
+      isPlainObject(parameters) &&
+      (parameters.engine === "native" || parameters.engine === "auto"),
+  );
   const resentShellItems: ResentShellItem[] = [];
 
   // None of the recovery turn after a context overflow, the resend of a
@@ -1409,8 +1496,9 @@ async function runTurns(
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);
     const toolChoice: ToolChoice = finalTurn && !noneRejected ? "none" : "auto";
-    const offersServerTools = serverTools.length > 0 && serverToolCallsLeft > 0;
-    const offeredTools = offersServerTools ? tools : clientOnlyTools;
+    const callsLeft = accounting.serverToolCallsLeft;
+    const offeredTools = callsLeft === 0 ? unbudgetedTools : tools;
+    const callsAllowed = serverTools.length > 0 && callsLeft ? callsLeft : undefined;
     const messages = withShellItems(history, resentShellItems);
     const request: ChatCompletionRequest = {
       ...passthroughFields,
@@ -1418,7 +1506,7 @@ async function runTurns(
       messages: noneRejected ? [...messages, ANSWER_NOW_MESSAGE] : messages,
       ...(plugins && { plugins }),
       ...(offeredTools.length > 0 && { tools: offeredTools, tool_choice: toolChoice }),
-      ...(offersServerTools && { max_tool_calls: serverToolCallsLeft }),
+      ...(callsAllowed !== undefined && { max_tool_calls: callsAllowed }),
     };
 
     await invokeUpdater(() => updater.beginTurn(), requestSignal, updaterCallMs);
@@ -1438,7 +1526,7 @@ async function runTurns(
 
     let textReceived = false;
     let generatedOutput = false;
-    let serverToolSeen = false;
+    const serverToolsSeen = new Set<string>();
     const openServerTools = new Map<number, string>();
     const turnShellItems: ShellItem[] = [];
     const shellRecord = (type: string): ShellRunRecord | undefined => {
@@ -1476,7 +1564,8 @@ async function runTurns(
         generatedOutput = true;
       },
       onServerTool: async (event) => {
-        serverToolSeen = true;
+        serverToolsSeen.add(event.type);
+        if (event.phase === "seen") return;
         const { index, type } = event;
         const record = shellRecord(type);
         if (event.phase === "started") {
@@ -1501,19 +1590,20 @@ async function runTurns(
     }
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
     aggregatedUsage = addUsage(aggregatedUsage, turnUsage);
-    if (offersServerTools) {
-      // OpenRouter leaves `server_tool_use_details` out when no server tool ran
-      // (two models, 2026-12-22), so a completed turn without it and without an
-      // item used nothing. Whatever else goes unreported counts as all that was
-      // allowed: a failed request can have run its server tools before failing,
-      // and offering them again would run the same shell commands twice.
-      const details = turnUsage?.server_tool_use_details;
-      const ranNone = turnUsage !== undefined && !details && !serverToolSeen;
+    // The model has to answer before it can call a tool, so a request rejected
+    // before any output ran none (inferred, not verified against the API). Any
+    // other failed turn can have run its server tools, and offering them again
+    // would run the same shell commands twice.
+    const rejected =
+      turnResult.kind === "transport-error" &&
+      turnResult.error instanceof BadRequestError &&
+      !turnResult.outputArrived;
+    if (callsAllowed !== undefined && !rejected) {
       const used =
-        turnResult.kind === "completed"
-          ? (details?.tool_calls_requested ?? (ranNone ? 0 : serverToolCallsLeft))
-          : serverToolCallsLeft;
-      serverToolCallsLeft = Math.max(0, serverToolCallsLeft - used);
+        turnResult.kind === "completed" &&
+        countServerToolCalls(turnResult.final, serverToolsSeen, searchesCountApart);
+      accounting.serverToolCallsLeft =
+        typeof used === "number" ? Math.max(0, callsAllowed - used) : 0;
     }
     // A failed server tool can incur charges before returning any usage or generated output.
     if (
@@ -1788,9 +1878,7 @@ async function runTurns(
       for (const item of turnShellItems) {
         resentShellItems.push({ assistantIndex: history.length, item });
       }
-      for (const item of fitShellItems(turnShellItems)) {
-        if (item) budget.charge({ role: "server_tool_item", item });
-      }
+      budget.chargeShellItems(fitShellItems(resentShellItems.map(({ item }) => item)));
       history.push(assistantMessage);
       budget.charge(assistantMessage);
       await decideCommit(updater, "tool_calls", requestSignal, updaterCallMs);

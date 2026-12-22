@@ -88,7 +88,7 @@ export const envVarDefinitions: EnvVarDefinition[] = [
     name: "CODE_EXECUTION_ALLOWED_DOMAINS",
     required: false,
     description:
-      "コード実行に通信を許可したサーバーで、サンドボックスから接続できるホスト名（カンマ区切り。`*`、スキーム、パス、ポートは書けない）",
+      "コード実行に通信を許可したサーバーで、サンドボックスから接続できるホスト名（カンマ区切り。50 件、合計 3,000 文字まで。`*`、スキーム、パス、ポートは書けない）",
     default: "pypi.org,files.pythonhosted.org,registry.npmjs.org",
   },
   {
