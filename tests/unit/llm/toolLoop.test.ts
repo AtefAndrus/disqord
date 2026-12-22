@@ -27,6 +27,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
 } from "../../../src/types";
 import { createLogFileWriter } from "../../../src/utils/logFile";
@@ -36,6 +37,7 @@ type StreamYield =
   | StreamChunk
   | StreamToolCallChunk
   | StreamReasoningItemChunk
+  | StreamServerToolChunk
   | StreamHeartbeatChunk
   | StreamFinalResult;
 type TurnScript = (
@@ -74,6 +76,14 @@ function final(overrides: Partial<StreamFinalResult> = {}): StreamFinalResult {
 
 function heartbeat(): StreamHeartbeatChunk {
   return { heartbeat: true, done: false };
+}
+
+function webFetch(url: string, status = "completed"): StreamServerToolChunk {
+  const type = "openrouter:web_fetch";
+  return {
+    serverTool: { phase: "finished", index: 0, type, item: { type, url, status } },
+    done: false,
+  };
 }
 
 function reasoningItem(item: ResponsesReasoningItem): StreamReasoningItemChunk {
@@ -574,11 +584,12 @@ describe("runToolLoop: server tool only", () => {
     expect(requests[0]?.tool_choice).toBe("auto");
   });
 
-  test("web search traces from every turn reach the final result in order; none means no field", async () => {
+  test("web search and fetch traces from every turn reach the final result in order; none means no field", async () => {
     const registry = new ToolRegistry();
     registry.register(makeEchoTool());
     const { client } = makeClient([
       scripted(
+        webFetch("https://a.test/p"),
         toolCall({ index: 0, id: "call_1", name: "echo_tool", argumentsDelta: "{}" }),
         final({
           finishReason: "tool_calls",
@@ -586,6 +597,7 @@ describe("runToolLoop: server tool only", () => {
         }),
       ),
       scripted(
+        webFetch("https://b.test/p", "incomplete"),
         content("done"),
         final({
           fullText: "done",
@@ -613,6 +625,10 @@ describe("runToolLoop: server tool only", () => {
       ],
       results: [{ url: "https://a.test/", title: "A" }],
     });
+    expect(result.webFetches).toEqual([
+      { host: "a.test", status: "completed" },
+      { host: "b.test", status: "incomplete" },
+    ]);
 
     const { client: plain } = makeClient([
       scripted(content("hi"), final({ fullText: "hi", finishReason: "stop" })),
@@ -620,7 +636,29 @@ describe("runToolLoop: server tool only", () => {
     const plainResult = await runToolLoop(baseParams({ llmClient: plain }));
     expectFinal(plainResult);
     expect("webSearch" in plainResult).toBe(false);
+    expect("webFetches" in plainResult).toBe(false);
   });
+
+  test.each(["error", "cancelled"] as const)(
+    "a page read before the turn ended as %s stays in the result, and its cost counts as missing",
+    async (status) => {
+      const controller = new AbortController();
+      const { client } = makeClient([
+        async function* () {
+          yield webFetch("https://a.test/p");
+          if (status === "cancelled") controller.abort();
+          throw new StreamProtocolError("broken");
+        },
+      ]);
+      const result = await runToolLoop(
+        baseParams({ llmClient: client, signal: controller.signal }),
+      );
+      expect(result.status).toBe(status);
+      expect(result.webFetches).toEqual([{ host: "a.test", status: "completed" }]);
+      expect(result.turnCount).toBe(1);
+      expect(result.costReportedTurnCount).toBe(0);
+    },
+  );
 
   test("server-tool-only request: a function call is a hallucination and ends the loop without resending the server tool", async () => {
     const { client, callCount } = makeClient([

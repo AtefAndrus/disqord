@@ -104,6 +104,8 @@ export interface NormalizedMessage {
   author: string;
   /** The name a link to the message shows; absent for the bot's own messages. */
   displayName?: string;
+  /** Absent for the bot's own messages. */
+  authorId?: string;
   time: string;
   timestampMs: number;
   text: string;
@@ -269,9 +271,9 @@ export function authorNames(author: {
 
 function authorFields(
   message: RawDiscordMessage,
-): Pick<NormalizedMessage, "author" | "displayName"> {
+): Pick<NormalizedMessage, "author" | "displayName" | "authorId"> {
   const names = authorNames(message.author);
-  return { author: names.label, displayName: names.displayName };
+  return { author: names.label, displayName: names.displayName, authorId: message.author.id };
 }
 
 function attachmentKind(contentType: string | null | undefined): NormalizedAttachmentKind {

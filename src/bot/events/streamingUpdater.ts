@@ -585,8 +585,9 @@ export async function updateStoppedMessages<Page>(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason,
+  note?: string,
 ): Promise<number> {
-  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason);
+  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason, note);
   const chunks = splitMathAsCode(
     fullText,
     measureTextBudget(badgeText(modelName)),
@@ -603,6 +604,7 @@ export async function updateStoppedMessages<Page>(
       elapsedSeconds,
       receivedChars,
       reason,
+      note,
     });
     if (!(await writePage(destination, i, container))) return i;
   }

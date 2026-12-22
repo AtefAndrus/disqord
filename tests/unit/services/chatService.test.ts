@@ -10,6 +10,8 @@ import {
   ApiKeyUnreadableError,
   AppError,
   BadRequestError,
+  ContextLengthExceededError,
+  ModerationError,
   RateLimitError,
   WebSearchFailedError,
 } from "../../../src/errors";
@@ -30,9 +32,11 @@ import { TWEET_FETCH_DEADLINE_MS, TweetService } from "../../../src/services/twe
 import type {
   ChatCompletionRequest,
   GuildSettings,
+  OpenRouterModel,
   StreamChunk,
   StreamFinalResult,
   StreamHeartbeatChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
 } from "../../../src/types";
 import {
@@ -60,6 +64,7 @@ interface ChatFixture {
   apiKeyService: ReturnType<typeof createMockApiKeyService>;
   chatService: ChatService;
   llmClient: MockedLlmClient;
+  modelService: ModelService;
   settingsService: MockedSettingsService;
   tweetService: MockedTweetService;
   toolRegistry: ToolRegistry;
@@ -87,13 +92,14 @@ function createFixture(overrides: Partial<GuildSettings> = {}): ChatFixture {
   const toolRegistry = new ToolRegistry();
   const apiKeyService = createMockApiKeyService(llmClient);
   const recordUsage = mock((_log: UsageLog): void => {});
+  const modelService = new ModelService(llmClient);
   const chatService = new ChatService(
     llmClient,
     settingsService,
     toolRegistry,
     "perplexity",
     tweetService,
-    new ModelService(llmClient),
+    modelService,
     apiKeyService,
     { insert: recordUsage },
     "fixture-key",
@@ -102,6 +108,7 @@ function createFixture(overrides: Partial<GuildSettings> = {}): ChatFixture {
     apiKeyService,
     chatService,
     llmClient,
+    modelService,
     settingsService,
     tweetService,
     toolRegistry,
@@ -231,12 +238,153 @@ test.each([
     new AbortController().signal,
   );
   const [request] = llmClient.chat.mock.calls[0] as [ChatCompletionRequest];
-  expect(request.tools?.some((tool) => tool.type === "openrouter:web_search") ?? false).toBe(
-    jobSearch && guildSearch,
+  expect(request.tools?.map((tool) => tool.type)).toEqual(
+    jobSearch && guildSearch ? ["openrouter:web_search"] : undefined,
   );
   expect(
     request.messages.some((message) => String(message.content).includes("Web 検索ツールを使える")),
   ).toBe(jobSearch && guildSearch);
+});
+
+function modelWith(contextLength: number): OpenRouterModel {
+  return {
+    id: createMockGuildSettings().defaultModel,
+    name: "Model",
+    created: 1,
+    contextLength,
+    pricing: { prompt: "0", completion: "0" },
+    inputModalities: ["text"],
+    outputModalities: ["text"],
+  };
+}
+
+/** Fills the model cache, as the message handlers' own lookup does before a reply. */
+async function useModel(fixture: ChatFixture, contextLength: number): Promise<void> {
+  fixture.llmClient.listModelsWithPricing = mock(async () => [modelWith(contextLength)]);
+  await fixture.modelService.refreshCache();
+}
+
+function generate(fixture: ChatFixture): ReturnType<ChatService["generateChatResponse"]> {
+  return fixture.chatService.generateChatResponse(
+    "guild",
+    { text: "Hello" },
+    "request",
+    createUpdater(),
+    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+  );
+}
+
+const toolTypes = (request: ChatCompletionRequest | undefined): string[] =>
+  request?.tools?.map(({ type }) => type) ?? [];
+
+const mentionsFetch = (request: ChatCompletionRequest | undefined): boolean =>
+  request?.messages.some(({ content }) =>
+    String(content).includes("Web ページ取得ツールも使える"),
+  ) ?? false;
+
+test.each([
+  [32_768, ["openrouter:web_search"]],
+  [200_000, ["openrouter:web_search", "openrouter:web_fetch"]],
+])("a scheduled search at context length %d offers %p", async (contextLength, expected) => {
+  const fixture = createFixture({ webSearchEnabled: true });
+  const { chatService, llmClient } = fixture;
+  await useModel(fixture, contextLength);
+  await chatService.generateScheduledResponse(scheduledJob(true), new AbortController().signal);
+  const [request] = llmClient.chat.mock.calls[0] as [ChatCompletionRequest];
+  expect(toolTypes(request)).toEqual(expected);
+  expect(mentionsFetch(request)).toBe(expected.length === 2);
+  expect(request).not.toHaveProperty("max_output_tokens");
+});
+
+test("a scheduled search does not wait for the model lookup, and offers page fetches once the cache holds the model", async () => {
+  const { chatService, llmClient } = createFixture({ webSearchEnabled: true });
+  let finishLookup: (models: OpenRouterModel[]) => void = () => {};
+  llmClient.listModelsWithPricing = mock(
+    () =>
+      new Promise<OpenRouterModel[]>((resolve) => {
+        finishLookup = resolve;
+      }),
+  );
+  const run = async (): Promise<string[]> => {
+    await chatService.generateScheduledResponse(scheduledJob(true), AbortSignal.timeout(1_000));
+    return toolTypes(llmClient.chat.mock.calls.at(-1)?.[0] as ChatCompletionRequest);
+  };
+
+  expect(await run()).toEqual(["openrouter:web_search"]);
+  finishLookup([modelWith(200_000)]);
+  await Bun.sleep(0);
+  expect(await run()).toEqual(["openrouter:web_search", "openrouter:web_fetch"]);
+  expect(llmClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+});
+
+test("a scheduled run without search starts no model lookup", async () => {
+  const { chatService, llmClient } = createFixture({ webSearchEnabled: true });
+  await chatService.generateScheduledResponse(scheduledJob(false), new AbortController().signal);
+  expect(llmClient.listModelsWithPricing).not.toHaveBeenCalled();
+});
+
+test("a scheduled fetch is returned and logged by host only", async () => {
+  const fixture = createFixture({ webSearchEnabled: true });
+  const { chatService, llmClient } = fixture;
+  await useModel(fixture, 200_000);
+  const webFetches = [{ host: "a.test", status: "completed", httpStatus: 200 }];
+  llmClient.chat.mockImplementationOnce(
+    respondWith({ choices: [{ message: { role: "assistant", content: "ok" } }], webFetches }),
+  );
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    const result = await chatService.generateScheduledResponse(
+      scheduledJob(true),
+      new AbortController().signal,
+    );
+    expect(result.webFetches).toEqual(webFetches);
+    expect(info.mock.calls.map(([line]) => String(line)).join("\n")).toContain("Web fetch");
+  } finally {
+    info.mockRestore();
+  }
+});
+
+test("a scheduled 403 is retried once without page fetches, then without search if that fails", async () => {
+  const fixture = createFixture({ webSearchEnabled: true });
+  const { chatService, llmClient, recordUsage } = fixture;
+  await useModel(fixture, 200_000);
+  llmClient.chat.mockRejectedValueOnce(new ModerationError("forbidden"));
+  llmClient.chat.mockRejectedValueOnce(new WebSearchFailedError("search failed"));
+  llmClient.chat.mockImplementationOnce(
+    respondWith({
+      choices: [],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.1 },
+    }),
+  );
+  const result = await chatService.generateScheduledResponse(
+    scheduledJob(true),
+    new AbortController().signal,
+  );
+  const requests = llmClient.chat.mock.calls.map(([request]) => request as ChatCompletionRequest);
+  expect(requests.map(toolTypes)).toEqual([
+    ["openrouter:web_search", "openrouter:web_fetch"],
+    ["openrouter:web_search"],
+    [],
+  ]);
+  expect(requests.map(mentionsFetch)).toEqual([true, false, false]);
+  expect(result.webSearchSkipped).toBe(true);
+  expect(recordUsage.mock.calls[0]?.[0]).toMatchObject({ usageComplete: false });
+});
+
+test("a scheduled 403 without the fetch tool, or again after dropping it, is thrown", async () => {
+  for (const [contextLength, calls] of [
+    [32_768, 1],
+    [200_000, 2],
+  ] as const) {
+    const fixture = createFixture({ webSearchEnabled: true });
+    const { chatService, llmClient } = fixture;
+    await useModel(fixture, contextLength);
+    llmClient.chat.mockRejectedValue(new ModerationError("forbidden"));
+    await expect(
+      chatService.generateScheduledResponse(scheduledJob(true), new AbortController().signal),
+    ).rejects.toBeInstanceOf(ModerationError);
+    expect(llmClient.chat).toHaveBeenCalledTimes(calls);
+  }
 });
 
 test("scheduled search failure retries without tool and with no-search date message", async () => {
@@ -246,7 +394,13 @@ test("scheduled search failure retries without tool and with no-search date mess
     respondWith({
       model: "actual-model",
       choices: [],
-      usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.25 },
+      usage: {
+        prompt_tokens: 1,
+        completion_tokens: 2,
+        total_tokens: 3,
+        cost: 0.25,
+        prompt_tokens_details: { cached_tokens: 1, cache_write_tokens: 0 },
+      },
     }),
   );
   const result = await chatService.generateScheduledResponse(
@@ -263,6 +417,9 @@ test("scheduled search failure retries without tool and with no-search date mess
     usageComplete: false,
     usage: { cost: 0.25 },
   });
+  // The failed first request may have written to the cache without reporting it.
+  expect(recordUsage.mock.calls[0]?.[0].usage?.prompt_tokens_details).toEqual({ cached_tokens: 1 });
+  expect(result.usage?.prompt_tokens_details).toEqual({ cached_tokens: 1 });
   const [retry] = llmClient.chat.mock.calls[1] as [ChatCompletionRequest];
   expect(retry.tools).toBeUndefined();
   expect(
@@ -1511,6 +1668,403 @@ describe("ChatService", () => {
     expect(request.messages[7]?.content).toBe("[current] Current: now");
   });
 
+  describe("prompt cache breakpoint", () => {
+    const payer = { key: "test-default", source: "default" as const };
+    const ctx = { channelId: "channel", userId: "user", payer };
+    const model = (id: string, input_cache_write?: string): OpenRouterModel => ({
+      id,
+      name: id,
+      created: 0,
+      contextLength: 128_000,
+      pricing: {
+        prompt: "1",
+        completion: "1",
+        ...(input_cache_write !== undefined && { input_cache_write }),
+      },
+      inputModalities: ["text", "image"],
+      outputModalities: ["text"],
+      supportedParameters: ["tools"],
+    });
+    const cachingFixture = (
+      listed: OpenRouterModel | null,
+      defaultModel: string,
+      settings: Partial<GuildSettings> = {},
+    ): ChatFixture => {
+      const fixture = createFixture({ historyEnabled: true, defaultModel, ...settings });
+      fixture.llmClient.listModelsWithPricing = mock(async () => (listed ? [listed] : []));
+      return fixture;
+    };
+    const requests = (fixture: ChatFixture): ChatCompletionRequest[] =>
+      fixture.llmClient.chatStream.mock.calls.map(([request]) => request as ChatCompletionRequest);
+    /** The first line of every marked message. */
+    const marked = (request: ChatCompletionRequest | undefined): string[] => {
+      if (!request) throw new Error("no request was sent");
+      return request.messages.flatMap((message) =>
+        Array.isArray(message.content)
+          ? message.content.flatMap((part) =>
+              "prompt_cache_breakpoint" in part && "text" in part
+                ? [`${message.role}: ${part.text.split("\n", 1)[0]}`]
+                : [],
+            )
+          : [],
+      );
+    };
+    /** user m1, assistant m2, user m3, assistant m4 */
+    const twoExchanges = (): ConversationWindowContext => {
+      const conversation = conversationContext();
+      conversation.messages.push(
+        ...conversationContext().messages.map((message, i) => ({
+          ...message,
+          id: `${i + 3}`,
+          ref: `m${i + 3}`,
+        })),
+      );
+      return conversation;
+    };
+
+    test.each(["anthropic/claude-haiku-5.5", "openai/gpt-6-luna"])(
+      "%s gets one, on the last user message of the window and not on the bot's reply after it",
+      async (id) => {
+        const fixture = cachingFixture(model(id, "0.00000125"), id);
+        await fixture.chatService.generateChatResponse(
+          "guild",
+          { text: "now", conversation: twoExchanges() },
+          "request",
+          createUpdater(),
+          ctx,
+        );
+        const [request] = requests(fixture);
+        expect(marked(request)).toEqual(["user: [m3] Prior: before"]);
+        expect(request?.messages.map((message) => message.role).slice(-4)).toEqual([
+          "user",
+          "assistant",
+          "system",
+          "user",
+        ]);
+        expect(request?.messages.at(-4)?.content).toEqual([
+          {
+            type: "text",
+            text: expect.stringContaining("添付 m3/1: PDF"),
+            prompt_cache_breakpoint: { mode: "explicit" },
+          },
+        ]);
+        expect(request).not.toHaveProperty("cache_control");
+        expect(request).not.toHaveProperty("prompt_cache_options");
+      },
+    );
+
+    test.each([
+      ["an OpenAI model without a write price", model("openai/gpt-4o"), "openai/gpt-4o"],
+      ["an OpenAI model with free writes", model("openai/gpt-4o", "0"), "openai/gpt-4o"],
+      ["a free Anthropic model", model("anthropic/claude-free", "0.0"), "anthropic/claude-free"],
+      ["Gemini", model("google/gemini-3.5-flash-lite", "1"), "google/gemini-3.5-flash-lite"],
+      ["another provider with a write price", model("qwen/qwen-max", "1"), "qwen/qwen-max"],
+      ["an unknown model", null, "anthropic/claude-haiku-5.5"],
+    ] as const)("%s keeps plain text messages", async (_label, listed, defaultModel) => {
+      const fixture = cachingFixture(listed, defaultModel);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: conversationContext() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      const [request] = requests(fixture);
+      expect(request?.messages.at(-1)?.content).toContain("[current]");
+      expect(request?.messages.every((message) => typeof message.content === "string")).toBe(true);
+    });
+
+    test.each([
+      ["user", "user: [m3] Prior: target"],
+      ["assistant", "user: [m1] Prior: before"],
+    ] as const)("a %s reply target outside the window", async (kind, expected) => {
+      const fixture = cachingFixture(
+        model("anthropic/claude-haiku-5.5", "1"),
+        "anthropic/claude-haiku-5.5",
+      );
+      const conversation = conversationContext();
+      const prior = conversation.messages[0];
+      if (!prior) throw new Error("prior fixture missing");
+      conversation.replyTarget = { ...prior, id: "3", kind, ref: "m3", text: "target" };
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      expect(marked(requests(fixture)[0])).toEqual([expected]);
+    });
+
+    test("is left out when there is no user message before the current one", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      const conversation = conversationContext();
+      conversation.messages = conversation.messages.filter(({ kind }) => kind === "assistant");
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      const [request] = requests(fixture);
+      expect(marked(request)).toEqual([]);
+      expect(request?.messages.map((message) => message.role).slice(-3)).toEqual([
+        "assistant",
+        "system",
+        "user",
+      ]);
+    });
+
+    test("is left out of replies without history and of scheduled replies", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", background: { text: "reference", instruction: "use it" } },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      await fixture.chatService.generateScheduledResponse(
+        scheduledJob(false),
+        new AbortController().signal,
+      );
+      const [reply] = requests(fixture);
+      expect(marked(reply)).toEqual([]);
+      expect(reply?.messages.slice(-2)).toEqual([
+        { role: "user", content: "reference" },
+        { role: "user", content: "now" },
+      ]);
+      const [scheduled] = fixture.llmClient.chat.mock.calls[0] as [ChatCompletionRequest];
+      expect(marked(scheduled)).toEqual([]);
+    });
+
+    test("stays on the same message when a rejected tweet image is dropped", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      const image = {
+        type: "image_url" as const,
+        image_url: { url: "https://pbs.twimg.com/test.jpg" },
+      };
+      fixture.tweetService.extractTweetIds = mock(() => ["20"]);
+      fixture.tweetService.expandTweets = mock(async () => ({
+        status: "expanded" as const,
+        parts: [image],
+        textParts: [],
+        imageParts: [image],
+        loadedPostIds: ["20"],
+      }));
+      let attempt = 0;
+      // biome-ignore lint/correctness/useYield: the first attempt fails before any chunk
+      fixture.llmClient.chatStream = mock(async function* () {
+        attempt += 1;
+        throw new BadRequestError(attempt === 1 ? "image rejected" : "stop here");
+      });
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: conversationContext() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      const sent = requests(fixture);
+      expect(sent.map((request) => JSON.stringify(request).includes("test.jpg"))).toEqual([
+        true,
+        false,
+      ]);
+      expect(sent.map(marked)).toEqual([
+        ["user: [m1] Prior: before"],
+        ["user: [m1] Prior: before"],
+      ]);
+    });
+
+    test("stays on the same message when a failed web search is dropped", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id, { webSearchEnabled: true });
+      let attempt = 0;
+      fixture.llmClient.chatStream = mock(async function* () {
+        attempt += 1;
+        if (attempt === 1) throw new WebSearchFailedError("search failed");
+        yield { content: "done", done: false } satisfies StreamChunk;
+        yield { done: true, fullText: "done", finishReason: "stop" } satisfies StreamFinalResult;
+      });
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: twoExchanges() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      const sent = requests(fixture);
+      expect(sent.map(({ tools }) => (tools ?? []).map(({ type }) => type))).toEqual([
+        ["openrouter:web_search"],
+        [],
+      ]);
+      expect(sent.map(marked)).toEqual([
+        ["user: [m3] Prior: before"],
+        ["user: [m3] Prior: before"],
+      ]);
+    });
+
+    test("stays on the same message across tool turns and a context overflow", async () => {
+      const id = "anthropic/claude-haiku-5.5";
+      const fixture = cachingFixture(model(id, "1"), id);
+      fixture.toolRegistry.register(new ReadEarlierMessagesTool());
+      let turn = 0;
+      fixture.llmClient.chatStream = mock(async function* () {
+        turn += 1;
+        if (turn === 1) {
+          yield {
+            toolCall: {
+              index: 0,
+              id: "call",
+              name: "read_earlier_messages",
+              argumentsDelta: '{"count":1}',
+            },
+            done: false,
+          } satisfies StreamToolCallChunk;
+          yield {
+            done: true,
+            fullText: "",
+            finishReason: "tool_calls",
+          } satisfies StreamFinalResult;
+          return;
+        }
+        if (turn === 2) throw new ContextLengthExceededError("too long");
+        yield { content: "done", done: false } satisfies StreamChunk;
+        yield { done: true, fullText: "done", finishReason: "stop" } satisfies StreamFinalResult;
+      });
+      const result = await fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now", conversation: conversationContext() },
+        "request",
+        createUpdater(),
+        ctx,
+      );
+      expect(result.status).toBe("final");
+      const sent = requests(fixture);
+      expect(sent).toHaveLength(3);
+      for (const request of sent) expect(marked(request)).toEqual(["user: [m1] Prior: before"]);
+    });
+  });
+
+  describe("cache writes of a reply made of several requests", () => {
+    const usage = (cache_write_tokens?: number): StreamFinalResult["usage"] => ({
+      prompt_tokens: 10,
+      completion_tokens: 1,
+      total_tokens: 11,
+      cost: 0.5,
+      prompt_tokens_details: {
+        cached_tokens: 2,
+        ...(cache_write_tokens !== undefined && { cache_write_tokens }),
+      },
+    });
+
+    test.each<[string, (StreamFinalResult["usage"] | Error)[], number | null, number]>([
+      ["both turns report", [usage(3), usage(4)], 7, 4],
+      ["a reported zero counts as a report", [usage(0), usage(5)], 5, 4],
+      ["every turn reports zero", [usage(0), usage(0)], 0, 4],
+      ["the only turn reports zero", [usage(0)], 0, 2],
+      ["the last turn leaves it out", [usage(0), usage()], null, 4],
+      ["the first turn leaves it out", [usage(), usage(5)], null, 4],
+      ["a turn has no usage", [usage(3), undefined], null, 2],
+      [
+        "a refused request is resent",
+        [usage(3), new ContextLengthExceededError("too long"), usage(4)],
+        7,
+        4,
+      ],
+      ["a failed web search is dropped", [new WebSearchFailedError("failed"), usage(5)], null, 2],
+    ])("%s", async (_label, turns, cacheWrites, cached) => {
+      const fixture = createFixture({ discordToolsEnabled: true, webSearchEnabled: true });
+      fixture.toolRegistry.register(createAddReactionTool());
+      fixture.llmClient.listModelsWithPricing = mock(async () => [
+        {
+          id: "test-model:fixture",
+          name: "Fixture",
+          created: 0,
+          contextLength: 128_000,
+          pricing: { prompt: "1", completion: "1" },
+          inputModalities: ["text"],
+          outputModalities: ["text"],
+          supportedParameters: ["tools"],
+        },
+      ]);
+      const db = new Database(":memory:");
+      applyMigrations(db);
+      const repository = new UsageRepository(db);
+      fixture.recordUsage.mockImplementation((log) => repository.insert(log));
+      let turn = 0;
+      fixture.llmClient.chatStream = mock(async function* (
+        _request: ChatCompletionRequest,
+        _signal?: AbortSignal,
+        _onGenerationId?: (id: string) => void,
+        onResponse?: () => void,
+      ) {
+        onResponse?.();
+        const outcome = turns[turn++];
+        if (outcome instanceof Error) throw outcome;
+        const reported = outcome ? { usage: outcome } : {};
+        if (turn < turns.length) {
+          yield {
+            toolCall: {
+              index: 0,
+              id: "call",
+              name: "add_reaction",
+              argumentsDelta: '{"emoji":"👍"}',
+            },
+            done: false,
+          } satisfies StreamToolCallChunk;
+          yield {
+            done: true,
+            fullText: "",
+            finishReason: "tool_calls",
+            ...reported,
+          } satisfies StreamFinalResult;
+          return;
+        }
+        yield { content: "done", done: false } satisfies StreamChunk;
+        yield {
+          done: true,
+          fullText: "done",
+          finishReason: "stop",
+          ...reported,
+        } satisfies StreamFinalResult;
+      });
+      const discord: DiscordToolContext = {
+        channelType: 0,
+        addReaction: async () => '{"ok":true}',
+        createPoll: async () => "{}",
+        createThread: async () => "{}",
+        pinMessage: async () => "{}",
+        createEvent: async () => "{}",
+      };
+      try {
+        const result = await fixture.chatService.generateChatResponse(
+          "guild",
+          { text: "react", discord },
+          "request",
+          createUpdater(),
+          {
+            channelId: "channel",
+            userId: "user",
+            payer: { key: "test-default", source: "default" },
+          },
+        );
+        expect(result.status).toBe("final");
+        expect(fixture.llmClient.chatStream).toHaveBeenCalledTimes(turns.length);
+        expect(db.query("SELECT cached_tokens, cache_write_tokens FROM usage_logs").all()).toEqual([
+          { cached_tokens: cached, cache_write_tokens: cacheWrites },
+        ]);
+        expect(result.usage?.prompt_tokens_details?.cache_write_tokens ?? null).toBe(cacheWrites);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
   test.each([
     ["supported", true, ["reasoning"], { summary: "auto" }],
     ["unsupported", true, ["tools"], undefined],
@@ -1691,6 +2245,149 @@ describe("ChatService", () => {
     expect(request.messages[3]?.content).toContain("2026/09/22(火) 14:00 (JST)");
   });
 
+  test.each([
+    [null, ["openrouter:web_search"]],
+    [8_192, ["openrouter:web_search"]],
+    [131_072, ["openrouter:web_search"]],
+    [200_000, ["openrouter:web_search", "openrouter:web_fetch"]],
+  ])(
+    "Web検索だけのギルドは、context length %p のモデルに %p を渡し、max_output_tokens を送らない",
+    async (contextLength, expected) => {
+      const fixture = createFixture({ webSearchEnabled: true });
+      if (contextLength !== null) await useModel(fixture, contextLength);
+
+      await generate(fixture);
+
+      const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+      expect(toolTypes(request)).toEqual(expected);
+      expect(mentionsFetch(request)).toBe(expected.length === 2);
+      expect(request).not.toHaveProperty("max_output_tokens");
+    },
+  );
+
+  test("Web検索だけのギルドは、handler の調べた結果がキャッシュに無くても、モデルを調べ直さずに検索だけを渡す", async () => {
+    const fixture = createFixture({ webSearchEnabled: true });
+    fixture.llmClient.listModelsWithPricing = mock(async () => []);
+    await fixture.modelService.getModelName(createMockGuildSettings().defaultModel);
+
+    await generate(fixture);
+
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(toolTypes(request)).toEqual(["openrouter:web_search"]);
+    expect(fixture.llmClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+  });
+
+  describe("ページの取得を渡した返答の失敗", () => {
+    const page: StreamServerToolChunk = {
+      serverTool: {
+        phase: "finished",
+        index: 0,
+        type: "openrouter:web_fetch",
+        item: {
+          type: "openrouter:web_fetch",
+          status: "completed",
+          url: "https://a.test/p?t=secret",
+        },
+      },
+      done: false,
+    };
+    const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.1 };
+
+    /** Each attempt yields its chunks and then throws its error, or answers when it has none. */
+    async function run(
+      attempts: { chunks?: (StreamServerToolChunk | StreamChunk)[]; error?: Error }[],
+      contextLength = 200_000,
+    ): Promise<{
+      result: Awaited<ReturnType<ChatService["generateChatResponse"]>>;
+      requests: ChatCompletionRequest[];
+      fixture: ChatFixture;
+      logged: string;
+    }> {
+      const fixture = createFixture({ webSearchEnabled: true });
+      await useModel(fixture, contextLength);
+      const requests: ChatCompletionRequest[] = [];
+      fixture.llmClient.chatStream = mock(async function* (
+        request: ChatCompletionRequest,
+        _signal?: AbortSignal,
+        _onGenerationId?: (id: string) => void,
+        onResponse?: () => void,
+      ) {
+        const attempt = attempts[requests.length];
+        requests.push(request);
+        onResponse?.();
+        yield* attempt?.chunks ?? [];
+        if (attempt?.error) throw attempt.error;
+        yield { content: "答え", done: false } satisfies StreamChunk;
+        yield {
+          done: true,
+          fullText: "答え",
+          finishReason: "stop",
+          usage,
+        } satisfies StreamFinalResult;
+      });
+      const info = spyOn(console, "info").mockImplementation(() => {});
+      try {
+        const result = await generate(fixture);
+        const logged = info.mock.calls.map((call) => call.join(" ")).join("\n");
+        return { result, requests, fixture, logged };
+      } finally {
+        info.mockRestore();
+      }
+    }
+
+    const both = ["openrouter:web_search", "openrouter:web_fetch"];
+
+    test("403 は、取得だけを外して 1 回送り直す", async () => {
+      const { result, requests } = await run([{ error: new ModerationError("forbidden") }, {}]);
+      expect(requests.map(toolTypes)).toEqual([both, ["openrouter:web_search"]]);
+      expect(requests.map(mentionsFetch)).toEqual([true, false]);
+      expect(result).toMatchObject({ status: "final", text: "答え" });
+      expect(result).not.toHaveProperty("webSearchSkipped");
+    });
+
+    test("2 回目も 403 なら、その拒否を返す", async () => {
+      const error = new ModerationError("forbidden");
+      const { result, requests } = await run([{ error }, { error }]);
+      expect(requests).toHaveLength(2);
+      expect(result.status === "error" && result.error).toBe(error);
+    });
+
+    test.each([
+      ["取得を渡していない", [], 131_072],
+      ["本文を表示した", [{ content: "途中", done: false } satisfies StreamChunk], 200_000],
+      ["ページを読み終えた", [page], 200_000],
+    ])("%sときの 403 は送り直さない", async (_name, chunks, contextLength) => {
+      const error = new ModerationError("forbidden");
+      const { result, requests } = await run([{ chunks, error }], contextLength);
+      expect(requests).toHaveLength(1);
+      expect(result.status === "error" && result.error).toBe(error);
+    });
+
+    test("ページを読んだ後に検索が失敗したら、両方を外して答え直し、読んだ記録を残して使用量を不完全とする", async () => {
+      const { result, requests, fixture, logged } = await run([
+        { chunks: [page], error: new WebSearchFailedError("search failed") },
+        {},
+      ]);
+      expect(requests.map(toolTypes)).toEqual([both, []]);
+      expect(result).toMatchObject({
+        status: "final",
+        webSearchSkipped: true,
+        webFetches: [{ host: "a.test", status: "completed" }],
+      });
+      expect(fixture.recordUsage.mock.calls[0]?.[0]).toMatchObject({ usageComplete: false, usage });
+      expect(logged).toContain('"fetches":[{"host":"a.test","status":"completed"}]');
+      expect(logged).not.toContain("secret");
+    });
+
+    test("失敗で終わった返答も、読んだページをログに残す", async () => {
+      const { result, logged } = await run([
+        { chunks: [page], error: new ModerationError("forbidden") },
+      ]);
+      expect(result.webFetches).toEqual([{ host: "a.test", status: "completed" }]);
+      expect(logged).toContain("Web fetch");
+    });
+  });
+
   test("Web検索が失敗して何も表示していなければ、検索を外して1回だけ答え直す", async () => {
     const fixture = createFixture({ webSearchEnabled: true });
     let call = 0;
@@ -1725,9 +2422,7 @@ describe("ChatService", () => {
     const [first] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
     const [second] = fixture.llmClient.chatStream.mock.calls[1] as [ChatCompletionRequest];
     expect(first.tools?.some((tool) => tool.type === "openrouter:web_search")).toBe(true);
-    expect(second.tools?.some((tool) => tool.type === "openrouter:web_search") ?? false).toBe(
-      false,
-    );
+    expect(second.tools).toBeUndefined();
     expect(result).toMatchObject({
       status: "final",
       text: "検索なしの答え",

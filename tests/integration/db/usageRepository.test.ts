@@ -45,7 +45,7 @@ test("preserves missing values as NULL and keeps reported zeroes", () => {
       completion_tokens: 0,
       total_tokens: 10,
       cost: 0,
-      prompt_tokens_details: { cached_tokens: 2 },
+      prompt_tokens_details: { cached_tokens: 2, cache_write_tokens: 0 },
       completion_tokens_details: { reasoning_tokens: 0 },
       cost_details: { server_tool_cost: 0 },
       server_tool_use_details: { web_search_requests: 0 },
@@ -60,6 +60,7 @@ test("preserves missing values as NULL and keeps reported zeroes", () => {
       completion_tokens: null,
       total_tokens: null,
       cached_tokens: null,
+      cache_write_tokens: null,
       reasoning_tokens: null,
       web_search_requests: null,
       cost: null,
@@ -70,11 +71,44 @@ test("preserves missing values as NULL and keeps reported zeroes", () => {
       key_source: "guild",
       usage_complete: 1,
       cached_tokens: 2,
+      cache_write_tokens: 0,
       reasoning_tokens: 0,
       web_search_requests: 0,
       cost: 0,
       server_tool_cost: 0,
     },
+  ]);
+});
+
+test("adds cache_write_tokens to an old table, leaving its rows unknown rather than zero", () => {
+  insert({
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 5 },
+    },
+  });
+  db.run("ALTER TABLE usage_logs DROP COLUMN cache_write_tokens");
+
+  applyMigrations(db);
+  applyMigrations(db);
+  insert({
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 5, cache_write_tokens: 7 },
+    },
+  });
+
+  expect(
+    db
+      .query("SELECT prompt_tokens, cached_tokens, cache_write_tokens FROM usage_logs ORDER BY id")
+      .all(),
+  ).toEqual([
+    { prompt_tokens: 100, cached_tokens: 5, cache_write_tokens: null },
+    { prompt_tokens: 100, cached_tokens: 5, cache_write_tokens: 7 },
   ]);
 });
 

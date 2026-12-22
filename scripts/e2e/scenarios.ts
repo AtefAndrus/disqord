@@ -22,6 +22,7 @@ import {
 } from "./cron";
 import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
 import type { InputExpectation } from "./input";
+import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
 
 export interface DiscordMessage {
   id: string;
@@ -62,6 +63,8 @@ export interface Scenario extends ScenarioPost {
   /** Run only when named on the command line. */
   manual?: boolean;
   stopBotWhileStreaming?: boolean;
+  /** The bot is started only after the prompt is posted, so the scenario runs alone. */
+  postBeforeStart?: boolean;
   /** The reply may post nothing, so the scenario ends at this line of the bot's log (or at a finished page). */
   finishedByLog?: string;
   /** What the person running the script has to do in Discord, printed once the prompt is sent. */
@@ -78,7 +81,8 @@ export interface Scenario extends ScenarioPost {
     | "view_attachment"
     | "propose_cron_job"
     | "list_pins"
-    | "read_x_post";
+    | "read_x_post"
+    | "search_messages";
   timeoutMs?: number;
   /** Bot messages that are not part of the reply, such as a separate card; the reply is read without them. */
   excludeFromReply?: (message: DiscordMessage) => boolean;
@@ -87,6 +91,7 @@ export interface Scenario extends ScenarioPost {
     channelId: string,
     request: (path: string, init?: RequestInit) => Promise<Response>,
     env: ScenarioEnv,
+    botId: string,
   ) => Promise<string[]>;
   /** Returns the reasons the reply is wrong; empty means it passed. */
   check: (reply: Reply) => string[];
@@ -390,6 +395,12 @@ const DISCORD_INFO_SECRET = crypto.randomUUID();
 let discordInfoFixtureId: string | undefined;
 let discordInfoPinNoticeId: string | undefined;
 let discordInfoChannelName = "";
+// No separators: Discord does not document how search splits a word at them.
+const SEARCH_TOKEN = `SEARCH${crypto.randomUUID().slice(0, 8)}`;
+const SEARCH_SECRET = crypto.randomUUID();
+const SEARCH_INDEX_ATTEMPTS = 36;
+const SEARCH_INDEX_INTERVAL_MS = 5_000;
+let searchFixtureId: string | undefined;
 const DISCORD_EVENT_NAME = `e2e-${crypto.randomUUID()}`;
 // Whole minutes: a model rewriting the time in JST tends to drop seconds and milliseconds.
 const DISCORD_EVENT_BASE = Math.ceil((Date.now() + 86_400_000) / 60_000) * 60_000;
@@ -432,12 +443,41 @@ export async function requireGuildSettings(
   }
 }
 
+/**
+ * Discord indexes a new message some time after it is posted. The reason names
+ * the last answer: 202 means the index is still being built, 200 that the
+ * search ran without finding the message.
+ */
+export async function waitForSearchIndex(
+  search: () => Promise<Response>,
+  messageId: string,
+  sleep: (ms: number) => Promise<void> = Bun.sleep,
+): Promise<string[]> {
+  let last = "";
+  for (let attempt = 0; attempt < SEARCH_INDEX_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(SEARCH_INDEX_INTERVAL_MS);
+    const response = await search();
+    if (!response.ok) return [`cannot search messages: HTTP ${response.status}`];
+    const body = (await response.json()) as {
+      messages?: { id: string }[][];
+      total_results?: number;
+      documents_indexed?: number;
+    };
+    if (body.messages?.flat().some((message) => message.id === messageId)) return [];
+    last =
+      response.status === 202
+        ? `HTTP 202, documents_indexed ${body.documents_indexed}`
+        : `HTTP ${response.status}, total_results ${body.total_results}`;
+  }
+  return [`the search fixture did not appear in Discord's search index: last answer ${last}`];
+}
+
 /** Read the settings the running bot reads; never silently skip a disabled path. */
 export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean; images?: boolean },
+  requirements: { history?: boolean; tweet?: boolean; images?: boolean; search?: boolean },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -458,6 +498,11 @@ export async function inputPreconditions(
     ...(requirements.history && !settings?.history_enabled
       ? [
           `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
+        ]
+      : []),
+    ...(requirements.search && !settings?.message_search_enabled
+      ? [
+          `メッセージ検索 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → メッセージ検索`,
         ]
       : []),
     ...(requirements.tweet && settings?.twitter_expand_enabled === 0
@@ -499,6 +544,9 @@ const BOT_DECOYS: ScenarioPost[] = [
   },
 ];
 const BOT_EXCLUDED = [BOT_DECOY_TOKEN, BOT_DECOY_V2_TOKEN];
+const FETCH_URL =
+  "https://raw.githubusercontent.com/AtefAndrus/disqord/50a0d85ae1caea46593cf3d57a526f152b90b2e9/Dockerfile";
+const FETCH_ANSWER = "b780593f3e10";
 const FIRST_TWEET = { id: "20", text: "just setting up my twttr" };
 let byokFixtureInserted = false;
 
@@ -726,6 +774,62 @@ export const SCENARIOS: Scenario[] = [
         }
       }
       return problems;
+    },
+  },
+  {
+    name: "message-search",
+    manual: true,
+    setup: {
+      prompt: "[e2e] メッセージ検索を会話窓の外から確認する。",
+      mention: false,
+      fillerCount: WINDOW_RAW_MESSAGE_LIMIT,
+    },
+    prompt: `[e2e] search_messages を必ず使い、${SEARCH_TOKEN} と書かれた過去の発言を探して、そこに書かれた合言葉を教えて。`,
+    toolName: "search_messages",
+    // The wait for the index, the filler posts, then the reply.
+    timeoutMs: 420_000,
+    before: async (channelId, request, env) => {
+      const problems = await inputPreconditions(channelId, request, env, {
+        history: true,
+        search: true,
+      });
+      if (problems.length) return problems;
+      const channel = await request(`/channels/${channelId}`);
+      if (!channel.ok) return [`cannot read channel: HTTP ${channel.status}`];
+      const { guild_id: guildId } = (await channel.json()) as { guild_id: string };
+      const fixture = await request(`/channels/${channelId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: `Search fixture ${SEARCH_TOKEN}\n合言葉: ${SEARCH_SECRET}`,
+          allowed_mentions: { parse: [] },
+        }),
+      });
+      if (!fixture.ok) return [`cannot post search fixture: HTTP ${fixture.status}`];
+      searchFixtureId = ((await fixture.json()) as { id: string }).id;
+      return waitForSearchIndex(
+        () =>
+          request(
+            `/guilds/${guildId}/messages/search?content=${SEARCH_TOKEN}&channel_id=${channelId}`,
+          ),
+        searchFixtureId,
+      );
+    },
+    check: (reply) => [
+      ...hasUsageFooter(reply),
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...(!reply.body.includes(SEARCH_SECRET)
+        ? ["the reply does not contain the secret of the searched message"]
+        : []),
+    ],
+    cleanup: async (_triggerId, channelId, request) => {
+      if (!searchFixtureId) return [];
+      const path = `/channels/${channelId}/messages/${searchFixtureId}`;
+      searchFixtureId = undefined;
+      const response = await request(path, { method: "DELETE" });
+      return response.ok || response.status === 404
+        ? []
+        : [`cannot clean up ${path}: HTTP ${response.status}`];
     },
   },
   {
@@ -1260,6 +1364,24 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    // Manual for the same reasons as `search`: it needs `/config → 機能 → Web 検索 enabled`
+    // and each fetch is billed. The answer is part of an image digest in this
+    // repository's Dockerfile at a fixed commit, which a model cannot know or
+    // guess, so a reply that holds it read the page.
+    name: "fetch",
+    manual: true,
+    prompt: `[e2e] ${FETCH_URL} を読んで、最初の FROM 行にある sha256: の後ろの先頭 12 文字を、「値: 」に続けて1行で答えて。`,
+    check: (reply) => [
+      ...(/(?:^|\|)\s*Fetches:\s*[1-9]\d*\s*(?=\||$)/.test(lastPageFooter(reply) ?? "")
+        ? []
+        : ["the usage footer reports no page fetch (is /config → 機能 → Web 検索 enabled?)"]),
+      ...(reply.body.includes(FETCH_ANSWER)
+        ? []
+        : [`the reply does not contain ${FETCH_ANSWER} from the fetched page`]),
+      ...hasUsageFooter(reply),
+    ],
+  },
+  {
     // Requires `/config → 応答 → 推論表示 enabled`, `/config → 機能 → 会話履歴 enabled`, and a
     // model/provider that returns displayable reasoning. The tool call makes
     // the loop send the first turn's reasoning items back to OpenRouter, so
@@ -1521,5 +1643,30 @@ export const SCENARIOS: Scenario[] = [
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []
         : ["the reply did not end with the restart-stopped footer"],
+  },
+  {
+    name: "missed-mention",
+    manual: true,
+    before: recordEarlierMentions,
+    postBeforeStart: true,
+    prompt: "[e2e] 「了解」とだけ答えて。",
+    check: hasUsageFooter,
+    verify: async (triggerId, channelId, request, botId) => {
+      const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+      if (!response.ok) return [`cannot read the reply's reference: HTTP ${response.status}`];
+      const messages = (await response.json()) as Array<
+        DiscordMessage & { message_reference?: { message_id?: string } }
+      >;
+      // On one page: the bot can also answer other missed mentions during the run, with the same note.
+      return messages.some(
+        (message) =>
+          message.author.id === botId &&
+          message.message_reference?.message_id === triggerId &&
+          footerOf(message)?.startsWith("Bot の停止中に届いた発言への返答"),
+      )
+        ? []
+        : ["no reply to the missed mention has the late-reply note in its footer"];
+    },
+    cleanup: deleteUnansweredMention,
   },
 ];

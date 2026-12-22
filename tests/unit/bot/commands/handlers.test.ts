@@ -153,6 +153,7 @@ describe("public command replies", () => {
     expect(text).toContain("/release-note [version]");
     expect(text).toContain("右クリック");
     expect(text).toContain("「解説する」");
+    expect(text).toContain("「返答を報告」");
     expect(text).not.toContain("/LLM 入力を見る");
     expect(text).not.toContain("/connect");
   });

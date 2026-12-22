@@ -293,7 +293,12 @@ describe("falling back to a text reply", () => {
     await fixture.handler(fixture.message);
     expect(fixture.send).toHaveBeenCalledTimes(1);
     expect(fixture.generateChatResponse).toHaveBeenCalledTimes(1);
-    expect(fixture.replyRecordService.finalize).toHaveBeenCalledWith("trigger", "completed", 1);
+    expect(fixture.replyRecordService.finalize).toHaveBeenCalledWith(
+      "trigger",
+      "completed",
+      1,
+      "test-model:fixture",
+    );
     expect(fixture.replyRecordService.deletePendingWithoutPages).not.toHaveBeenCalled();
   });
 

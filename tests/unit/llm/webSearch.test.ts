@@ -273,6 +273,7 @@ describe("describeSearchBilling", () => {
         "1応答の検索はその分だけ増えることがあります",
       );
       expect(describeSearchBilling(engine)).not.toContain("1応答あたり");
+      expect(describeSearchBilling(engine)).toContain("読めたページ1件ごとに $0.001 かかり");
     }
     expect(describeSearchBilling("native")).toContain(
       "Anthropic 以外のモデルの native 検索には、この上限が効きません",
