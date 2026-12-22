@@ -87,7 +87,7 @@ Collapsible の型は `discord-api-types` 0.38.64 に入っており、#11758 �
 - `scripts/admin.ts`: `messageText` は `content` だけを集めるので、そのままでは推論の見出しと、途中で切ったという案内が出力から消え、推論と回答を見分けられなくなる。Collapsible の項目の `label` と `description` も出す。
 - `scripts/e2e/scenarios.ts`: `reasoningProblems` を、モデル名の次に目印の ID の Collapsible があり、その中に推論の文章か `reasoning.md` があることの検査に変える。
 - `scripts/preview/`: Collapsible と File を描画し（`payloadToMarkup.ts` は今、File を空文字にする）、見た目の指定と、推論のある返答の例を足す。`README.md` にある、描画できるコンポーネントの一覧も合わせる。
-- `AGENTS.md`: `reasoning` シナリオの説明にある「推論の TextDisplay」を合わせる。
+- `docs/e2e.md`: `reasoning` シナリオの説明にある「推論の TextDisplay」を合わせる。
 - `docs/changes/image-generation/design.md`: 推論の分のコンポーネントの数え方と、`reasoning.md` の File を探す場所を合わせる（その design が残っていれば）。
 - `tests/unit/` の `utils/chatContainerBuilder.test.ts`、`utils/discordMessageNormalizer.test.ts`、`bot/events/messageCreate.test.ts`、`bot/events/explainCommand.test.ts`、`scripts/e2eScenarios.test.ts`、`scripts/previewMarkup.test.ts`、`scripts/previewFixtures.test.ts` と、`messageText` のテスト
 
@@ -104,7 +104,7 @@ Collapsible の型は `discord-api-types` 0.38.64 に入っており、#11758 �
 - [ ] 推論を Collapsible で組み立て、切り詰めとファイルの添付を合わせる
 - [ ] 「解説する」の入力から推論を除く
 - [ ] 単体テスト、e2e の検査、プレビューを更新する
-- [ ] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e reasoning` を実行する（`reasoning` に要るほかの設定は `AGENTS.md` の End-to-end 節にある）
+- [ ] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e reasoning` を実行する（`reasoning` の条件は `docs/e2e.md` にある）
 - [ ] 手動確認: PC とスマートフォンの Discord で、推論が閉じた状態で表示され、押すと開き、長い推論では `reasoning.md` を開ける
 - [ ] `docs/changes/reasoning-collapsible/` 削除（リリース完了時、git 履歴がアーカイブ）
 
