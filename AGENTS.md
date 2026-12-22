@@ -72,7 +72,7 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
   To use another database, change `DATABASE_PATH` in `.env`: mise's `env_file` setting loads `.env` over the shell's environment, so `DATABASE_PATH=... bun run e2e` has no effect when mise's shim or `mise exec` starts bun.
 - Each scenario declares the `/config` switches it needs as `settings` in `scripts/e2e/scenarios.ts`, and every scenario needs LLM 詳細表示, because the usage footer is how the script recognises a finished reply.
   A run that starts the bot sets them in the guild's row of `DATABASE_PATH` before the start, prints each one it switches, and puts the original values back after the bot stops, also after a failure or an interrupt; a killed run (SIGKILL) leaves them switched, and a value that cannot be put back is printed.
-  A cron scenario stops instead when the guild has active jobs of its own in that database, because turning 定期実行 on would run them too.
+  A run that would turn 定期実行 on stops instead when the guild has active jobs of its own in that database, because the bot would run them too.
   With `--no-spawn` nothing is switched: a scenario that declares settings stops with the reason when `DATABASE_PATH` holds another value.
   To exercise a path that depends on a setting the selected scenarios do not declare, update the column yourself before the run: `SettingsService` reads the row on every request, and the column is the `field` of `CONFIG_SWITCHES` in `src/utils/configPanel.ts` in snake case, for example `sqlite3 "${DATABASE_PATH:-data/disqord.db}" "update guild_settings set reply_gate_enabled=1 where guild_id='<guild of E2E_CHANNEL_ID>'"`. Put it back afterwards.
 - It runs on the model the development guild selected with `/model <model>`.

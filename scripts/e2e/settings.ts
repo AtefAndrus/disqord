@@ -62,6 +62,7 @@ export function applySettings(
 ): () => void {
   const db = new Database(databasePath, { readwrite: true, create: false });
   const changed: [column: string, original: number][] = [];
+  const switched: string[] = [];
   try {
     db.run(BUSY_TIMEOUT);
     // The bot has not started yet, so the database can still lack a column.
@@ -80,11 +81,10 @@ export function applySettings(
           guildId,
         );
         changed.push([column, original]);
-        console.log(
-          `  settings: ${CONFIG_SWITCHES[key].label} ${enabled ? "on" : "off"} for this run`,
-        );
+        switched.push(`${CONFIG_SWITCHES[key].label} ${enabled ? "on" : "off"}`);
       }
     })();
+    for (const change of switched) console.log(`  settings: ${change} for this run`);
   } finally {
     db.close();
   }

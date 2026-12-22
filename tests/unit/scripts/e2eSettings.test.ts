@@ -11,6 +11,7 @@ import {
   type ScenarioSettings,
   settingProblems,
 } from "../../../scripts/e2e/settings";
+import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
 import { CONFIG_SWITCHES, type ConfigSwitch } from "../../../src/utils/configPanel";
 
@@ -52,10 +53,17 @@ const problems = (
     required,
   );
 
-test("every switch of the panel has its column", () => {
-  const columns = Object.keys(row() ?? {});
-  for (const key of Object.keys(CONFIG_SWITCHES) as ConfigSwitch[])
-    expect(columns).toContain(columnOf(key));
+test("every switch of the panel has the column that the bot reads it from", async () => {
+  const repository = new GuildSettingsRepository(db, "m");
+  for (const key of Object.keys(CONFIG_SWITCHES) as ConfigSwitch[]) {
+    const { field } = CONFIG_SWITCHES[key];
+    for (const enabled of [true, false]) {
+      db.query(`UPDATE guild_settings SET ${columnOf(key)}=? WHERE guild_id='guild'`).run(
+        Number(enabled),
+      );
+      expect((await repository.findByGuildId("guild"))?.[field]).toBe(enabled);
+    }
+  }
 });
 
 describe("requiredSettings", () => {
@@ -166,12 +174,16 @@ describe("applySettings", () => {
     };
     addJob("other", "active");
     addJob("guild", "paused");
-    applySettings(databasePath, "guild", { cron: true })();
+    const restore = applySettings(databasePath, "guild", { cron: true });
+    expect(row()?.cron_enabled).toBe(1);
+    restore();
     addJob("guild", "active");
+    log.mockClear();
     expect(() => applySettings(databasePath, "guild", { history: true, cron: true })).toThrow(
       "3 morning",
     );
     expect(row()).toMatchObject({ cron_enabled: 0, history_enabled: 0 });
+    expect(log).not.toHaveBeenCalled();
   });
 
   test("names the values to set by hand when they cannot be put back", () => {
