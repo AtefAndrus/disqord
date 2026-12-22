@@ -543,6 +543,21 @@ describe("chatContainerBuilder", () => {
       ).not.toContain("Searches");
     });
 
+    test("ページを読んだ応答だけ取得回数を含む", () => {
+      expect(buildUsageDetailsText({ showDetails: true, usage, fetchCount: 2 })).toContain(
+        "Fetches: 2",
+      );
+      expect(buildUsageDetailsText({ showDetails: true, usage, fetchCount: 0 })).not.toContain(
+        "Fetches",
+      );
+    });
+
+    test("usage が無くても、ページを読んだ回数は表示する", () => {
+      expect(buildUsageDetailsText({ showDetails: true, fetchCount: 1 })).toBe("Fetches: 1");
+      expect(buildUsageDetailsText({ showDetails: true, fetchCount: 0 })).toBeUndefined();
+      expect(buildUsageDetailsText({ showDetails: false, fetchCount: 1 })).toBeUndefined();
+    });
+
     test("pageInfo.total>1のときページ番号をprefixする", () => {
       const metadata: FinalMetadata = { showDetails: true, usage };
       const text = buildFinalFooterText(metadata, { page: 2, total: 3 });

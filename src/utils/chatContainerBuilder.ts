@@ -82,6 +82,8 @@ export interface FinalMetadata {
   usage?: UsageMetadata;
   /** Shown next to the search count; only replies that searched show it. */
   webSearchEngine?: string;
+  /** Pages `openrouter:web_fetch` returned; `usage` counts only searches. */
+  fetchCount?: number;
   /** Generated images attached to the reply. */
   imageCount?: number;
   /**
@@ -438,15 +440,15 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Images/TPS）の " | " 区切り文字列。
- * showDetails=false または usage 未取得の場合は undefined。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Fetches/Images/TPS）の " | " 区切り文字列。
+ * showDetails=false の場合と、usage 未取得で取得したページも無い場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
-  if (!metadata.showDetails || !metadata.usage) {
-    return undefined;
-  }
-
+  if (!metadata.showDetails) return undefined;
   const { usage } = metadata;
+  const fetches = metadata.fetchCount ? `Fetches: ${metadata.fetchCount}` : undefined;
+  if (!usage) return fetches;
+
   const details: string[] = [
     `Tokens: ${usage.prompt_tokens}+${usage.completion_tokens}=${usage.total_tokens}`,
   ];
@@ -479,6 +481,7 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
     const engine = metadata.webSearchEngine ? ` (${metadata.webSearchEngine})` : "";
     details.push(`Searches: ${usage.server_tool_use_details.web_search_requests}${engine}`);
   }
+  if (fetches) details.push(fetches);
   if (metadata.imageCount) {
     details.push(`Images: ${metadata.imageCount}`);
   }

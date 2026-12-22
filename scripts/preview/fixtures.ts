@@ -86,6 +86,7 @@ const settings: GuildSettings = {
   reasoningDisplayEnabled: true,
   twitterExpandEnabled: true,
   historyEnabled: false,
+  messageSearchEnabled: false,
   discordToolsEnabled: false,
   cronEnabled: true,
   replyGateEnabled: false,

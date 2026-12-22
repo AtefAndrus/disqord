@@ -10,6 +10,7 @@ import {
   AppError,
   BadRequestError,
   CronRunError,
+  ModerationError,
   WebSearchFailedError,
 } from "../errors";
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
@@ -27,9 +28,15 @@ import type {
   DiscordInfoContext,
   DiscordToolContext,
   ImageToolContext,
+  MessageSearchContext,
   ToolRegistry,
   TweetToolContext,
 } from "../llm/tools/registry";
+import {
+  buildWebFetchServerTool,
+  countFetchedPages,
+  hasRoomForWebFetch,
+} from "../llm/tools/webFetch";
 import {
   buildWebSearchServerTool,
   buildWebSearchStaticSystemMessage,
@@ -47,6 +54,7 @@ import type {
   ResponseArtifact,
   ResponsesInputContentPart,
   ServerTool,
+  WebFetchCall,
   WebSearchTrace,
 } from "../types";
 import type { ResolvedLlmParameters, ResolvedSettings } from "../types/settings";
@@ -104,6 +112,7 @@ export interface ChatUserInput {
   conversation?: ConversationWindowContext;
   discord?: DiscordToolContext;
   discordInfo?: DiscordInfoContext;
+  messageSearch?: MessageSearchContext;
   cron?: CronToolContext;
   /** The caller renders `artifacts`; image generation is offered only then. */
   rendersArtifacts?: boolean;
@@ -435,6 +444,7 @@ export class ChatService implements IChatService {
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
+    webFetches?: WebFetchCall[];
     webSearchSkipped?: true;
   }> {
     const startedAt = performance.now();
@@ -445,6 +455,7 @@ export class ChatService implements IChatService {
     const client = this.apiKeyService.clientFor(payer);
     const parameters: ResolvedLlmParameters = {};
     mergeLlmParameterLayer(parameters, settings.llmParams, "guild");
+    const search = job.webSearch && settings.webSearchEnabled;
     const details = Object.keys(parameters).length
       ? await raceWithAbort(
           this.modelService.getModelDetails(model).catch(() => null),
@@ -453,7 +464,9 @@ export class ChatService implements IChatService {
       : undefined;
     if (details && !details.ok) throw signal.reason;
     const requestFields = configuredRequestFields(parameters, details?.value ?? null);
-    const search = job.webSearch && settings.webSearchEnabled;
+    // Not awaited: the lookup can take 10 seconds of the job's deadline.
+    if (search && !details) this.modelService.refreshStaleCache();
+    let withFetch = search && this.modelHasRoomForWebFetch(model);
     const now = new Date();
     const request = (withSearch: boolean): ChatCompletionRequest => ({
       ...requestFields,
@@ -463,7 +476,7 @@ export class ChatService implements IChatService {
           ? [{ role: "system" as const, content: settings.systemPrompt }]
           : []),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
-        ...(withSearch ? [buildWebSearchStaticSystemMessage()] : []),
+        ...(withSearch ? [buildWebSearchStaticSystemMessage(withFetch)] : []),
         buildDateTimeSystemMessage(now, withSearch),
         { role: "system", content: "作業の経過を書かず、結論だけを書くこと。" },
         ...(job.silent
@@ -476,21 +489,37 @@ export class ChatService implements IChatService {
           : []),
         { role: "user", content: job.prompt },
       ],
-      ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
+      ...(withSearch ? { tools: this.buildWebTools(withFetch) } : {}),
     });
     let response: ChatResponse | undefined;
     let webSearchSkipped: true | undefined;
+    let retried = false;
     let responseReceived = false;
     const onResponse = (): void => {
       responseReceived = true;
     };
     try {
-      response = await client.chat(request(search), signal, undefined, onResponse);
-    } catch (error) {
-      if (!search || !(error instanceof WebSearchFailedError)) throw error;
-      webSearchSkipped = true;
-      response = await client.chat(request(false), signal, undefined, onResponse);
-      response.usage = withoutCacheWrites(response.usage);
+      while (!response) {
+        try {
+          response = await client.chat(
+            request(search && !webSearchSkipped),
+            signal,
+            undefined,
+            onResponse,
+          );
+        } catch (error) {
+          if (withFetch && error instanceof ModerationError) {
+            console.warn("[chatService] retrying without page fetches after a 403");
+          } else if (search && !webSearchSkipped && error instanceof WebSearchFailedError) {
+            webSearchSkipped = true;
+          } else {
+            throw error;
+          }
+          withFetch = false;
+          retried = true;
+        }
+      }
+      if (retried) response.usage = withoutCacheWrites(response.usage);
     } finally {
       if (responseReceived) {
         this.recordUsage({
@@ -500,7 +529,7 @@ export class ChatService implements IChatService {
           source: "cron",
           model: response?.model ?? model,
           outcome: response ? "completed" : "failed",
-          usageComplete: !webSearchSkipped && Number.isFinite(response?.usage?.cost),
+          usageComplete: !retried && Number.isFinite(response?.usage?.cost),
           usage: response?.usage,
           keySource: payer.source,
           latencyMs: Math.round(performance.now() - startedAt),
@@ -515,11 +544,19 @@ export class ChatService implements IChatService {
         searches: response.webSearch.calls,
       });
     }
+    if (response.webFetches) {
+      logger.info("Web fetch", {
+        guildId: job.guildId,
+        jobId: job.id,
+        fetches: response.webFetches,
+      });
+    }
     return {
       text: response.finalText ?? response.choices[0]?.message.content ?? "",
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),
+      ...(response.webFetches && { webFetches: response.webFetches }),
       ...(webSearchSkipped && { webSearchSkipped }),
     };
   }
@@ -570,6 +607,7 @@ export class ChatService implements IChatService {
     let turnCount = 0;
     let costReportedTurnCount = 0;
     let cacheWritesUnknown = false;
+    const webFetches: WebFetchCall[] = [];
     let images: ImageGenerationSession | undefined;
     const finish = (result: ToolLoopOutcome): GeneratedReply => {
       if (images?.cost !== undefined) {
@@ -605,9 +643,15 @@ export class ChatService implements IChatService {
           latencyMs: Math.round(performance.now() - startedAt),
         });
       }
+      // Logged here rather than with the finished reply, so that the pages of
+      // a failed or stopped one are recorded too.
+      if (webFetches.length > 0) {
+        logger.info("Web fetch", { guildId, messageId: requestId, fetches: webFetches });
+      }
       return {
         ...result,
         ...(usage && { usage }),
+        ...(webFetches.length > 0 && { webFetches }),
         generations,
         ...(result.status === "final" &&
           images && { artifacts: images.artifacts, warnings: images.warnings }),
@@ -729,7 +773,7 @@ export class ChatService implements IChatService {
           : undefined;
       const tweetParts = expansion?.parts ?? [];
       const webSearchInstruction = settings.webSearchEnabled
-        ? buildWebSearchStaticSystemMessage()
+        ? buildWebSearchStaticSystemMessage(true)
         : undefined;
       const commonSystemMessages: ChatMessage[] = [
         ...(resolved.systemPrompt
@@ -799,13 +843,23 @@ export class ChatService implements IChatService {
         : buildWithoutHistory();
 
       // A request the provider rejects because of one input (a tweet image,
-      // or the web search tool on the query the model chose) is answered
-      // again without that input, each at most once, and only while nothing
-      // has been shown and no client tool has run: a retry would repeat both.
-      const requestWithout = (images: boolean, search: boolean): ChatCompletionRequest => {
-        if (!images && !search) return request;
+      // the page fetch tool, or the web search tool on the query the model
+      // chose) is answered again without that input, each at most once, and
+      // only while nothing has been shown and no client tool has run: a retry
+      // would repeat both.
+      const requestWithout = (
+        images: boolean,
+        search: boolean,
+        fetch: boolean,
+      ): ChatCompletionRequest => {
+        if (!images && !search && !fetch) return request;
         const messages = request.messages
           .filter((message) => !search || message !== webSearchInstruction)
+          .map((message) =>
+            fetch && message === webSearchInstruction
+              ? buildWebSearchStaticSystemMessage(false)
+              : message,
+          )
           .map((message) =>
             images && message.role === "user" && Array.isArray(message.content)
               ? {
@@ -821,6 +875,9 @@ export class ChatService implements IChatService {
 
       let dropTweetImages = false;
       let dropWebSearch = false;
+      // The message handlers have just looked the model up, so a miss here is a
+      // lookup that failed, and is not repeated.
+      let dropWebFetch = settings.webSearchEnabled && !this.modelHasRoomForWebFetch(selectedModel);
       while (true) {
         let clientToolInvoked = false;
         const toolContext: ConversationWindowContext["toolContext"] | undefined = conversation
@@ -859,6 +916,16 @@ export class ChatService implements IChatService {
               listEvents: (...args) => {
                 clientToolInvoked = true;
                 return discordInfo.listEvents(...args);
+              },
+            }
+          : undefined;
+        const messageSearch =
+          conversation && settings.messageSearchEnabled ? input.messageSearch : undefined;
+        const messageSearchContext: MessageSearchContext | undefined = messageSearch
+          ? {
+              search: (...args) => {
+                clientToolInvoked = true;
+                return messageSearch.search(...args);
               },
             }
           : undefined;
@@ -918,10 +985,11 @@ export class ChatService implements IChatService {
           turnCount: attemptTurns,
           costReportedTurnCount: attemptCostReportedTurns,
           cacheWritesUnknown: attemptCacheWritesUnknown,
+          webFetches: attemptWebFetches = [],
           ...result
         } = await this.runChatLoop(
-          requestWithout(dropTweetImages, dropWebSearch),
-          settings.webSearchEnabled && !dropWebSearch,
+          requestWithout(dropTweetImages, dropWebSearch, dropWebFetch),
+          settings.webSearchEnabled && !dropWebSearch ? this.buildWebTools(!dropWebFetch) : [],
           guildId,
           ctx,
           tracked.updater,
@@ -931,6 +999,7 @@ export class ChatService implements IChatService {
           toolContext,
           discordContext,
           discordInfoContext,
+          messageSearchContext,
           cronContext,
           tweetContext,
           imageContext,
@@ -944,6 +1013,7 @@ export class ChatService implements IChatService {
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
         cacheWritesUnknown ||= attemptCacheWritesUnknown === true;
+        webFetches.push(...attemptWebFetches);
         const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
         if (result.status === "error" && untouched) {
           if (
@@ -953,6 +1023,21 @@ export class ChatService implements IChatService {
           ) {
             console.warn("[chatService] retrying after removing tweet images");
             dropTweetImages = true;
+            if (countFetchedPages(webFetches) > 0) dropWebFetch = true;
+            continue;
+          }
+          // A workspace that does not allow the fetch engine answers every
+          // request offering it with 403, which would fail replies that need no
+          // page. Any 403 is retried, because how that one differs from a
+          // moderation refusal is unverified; a refusal is only repeated once.
+          if (
+            result.error instanceof ModerationError &&
+            settings.webSearchEnabled &&
+            !dropWebFetch &&
+            countFetchedPages(webFetches) === 0
+          ) {
+            console.warn("[chatService] retrying without page fetches after a 403");
+            dropWebFetch = true;
             continue;
           }
           if (
@@ -962,6 +1047,7 @@ export class ChatService implements IChatService {
           ) {
             console.warn("[chatService] retrying without web search after it failed");
             dropWebSearch = true;
+            dropWebFetch = true;
             continue;
           }
         }
@@ -1054,9 +1140,22 @@ export class ChatService implements IChatService {
     };
   }
 
+  private modelHasRoomForWebFetch(model: string): boolean {
+    return hasRoomForWebFetch(
+      this.modelService.getCachedModelDetails(model)?.contextLength ?? null,
+    );
+  }
+
+  private buildWebTools(webFetch: boolean): ServerTool[] {
+    return [
+      buildWebSearchServerTool(this.webSearchEngine),
+      ...(webFetch ? [buildWebFetchServerTool()] : []),
+    ];
+  }
+
   private runChatLoop(
     request: ChatCompletionRequest,
-    webSearchEnabled: boolean,
+    webTools: ServerTool[],
     guildId: GuildId,
     ctx: ChatRequestContext,
     updater: IToolLoopUpdater,
@@ -1066,6 +1165,7 @@ export class ChatService implements IChatService {
     conversation: ConversationWindowContext["toolContext"] | undefined,
     discord: DiscordToolContext | undefined,
     discordInfo: DiscordInfoContext | undefined,
+    messageSearch: MessageSearchContext | undefined,
     cron: CronToolContext | undefined,
     tweets: TweetToolContext | undefined,
     images: ImageToolContext | undefined,
@@ -1088,8 +1188,8 @@ export class ChatService implements IChatService {
       },
       contextLength,
       registry: this.toolRegistry,
-      ...(webSearchEnabled
-        ? { serverTools: [buildWebSearchServerTool(this.webSearchEngine)] }
+      ...(webTools.length > 0
+        ? { serverTools: webTools }
         : conversation &&
           toolsAllowed &&
           !request.model.startsWith("anthropic/") && { serverTools: [DATETIME_SERVER_TOOL] }),
@@ -1102,6 +1202,7 @@ export class ChatService implements IChatService {
         ...(conversation && { conversation }),
         ...(discord && { discord }),
         ...(discordInfo && { discordInfo }),
+        ...(messageSearch && { messageSearch }),
         ...(cron && { cron }),
         ...(tweets && { tweets }),
         ...(images && { images }),

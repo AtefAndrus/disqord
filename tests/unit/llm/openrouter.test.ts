@@ -29,6 +29,7 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
 } from "../../../src/types";
 import { metrics } from "../../../src/utils/metrics";
@@ -56,6 +57,7 @@ type StreamYield =
   | StreamChunk
   | StreamToolCallChunk
   | StreamReasoningItemChunk
+  | StreamServerToolChunk
   | StreamHeartbeatChunk
   | StreamFinalResult;
 
@@ -417,6 +419,28 @@ describe("OpenRouterClient", () => {
           { url: "https://example.com", title: "Source" },
         ],
       });
+    });
+    test("non-stream page fetches are reduced to host and status, and text before the last one is not final", async () => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json({
+          output: [
+            { type: "message", content: [{ type: "output_text", text: "Reading. " }] },
+            {
+              type: "openrouter:web_fetch",
+              status: "completed",
+              url: "https://a.test/p?token=secret",
+              content: "body",
+              httpStatus: 200,
+            },
+            { type: "message", content: [{ type: "output_text", text: "Answer." }] },
+          ],
+        }),
+      );
+      const result = await client.chat(REQUEST);
+      expect(result.finalText).toBe("Answer.");
+      expect(result.webFetches).toEqual([{ host: "a.test", status: "completed", httpStatus: 200 }]);
+      expect(result.webSearch).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("secret");
     });
     test("no message after a search leaves the final text empty", async () => {
       mockFetch.mockResolvedValueOnce(
@@ -1318,6 +1342,65 @@ describe("OpenRouterClient", () => {
       );
     });
 
+    test("URL の取得は item が届いた時点で開始と完了を渡し、その後に stream が失敗しても失わない", async () => {
+      // Shapes from a capture of the live API (2026-12-22).
+      const fetchItem = (
+        phase: "added" | "done",
+        fields: Record<string, unknown>,
+      ): Record<string, unknown> => ({
+        type: `response.output_item.${phase}`,
+        output_index: 0,
+        item: { id: "st_tmp_1", type: "openrouter:web_fetch", ...fields },
+      });
+      mockFetch.mockResolvedValueOnce(
+        sseResponse([
+          sseData(fetchItem("added", { status: "in_progress" })),
+          sseData(
+            fetchItem("done", {
+              status: "completed",
+              url: "https://a.test/p?token=secret",
+              content: "body",
+              title: "A",
+              httpStatus: 200,
+              retrieved_at: "2026-12-22T06:28:52.753Z",
+            }),
+          ),
+          sseData(
+            fetchItem("done", {
+              status: "incomplete",
+              url: "https://x.com/a",
+              error: "URL domain is not allowed by domain filtering rules.",
+            }),
+          ),
+          "data: {broken\n\n",
+        ]),
+      );
+
+      const received: StreamYield[] = [];
+      const consume = async (): Promise<void> => {
+        for await (const chunk of client.chatStream(REQUEST)) received.push(chunk);
+      };
+      await expect(consume()).rejects.toBeInstanceOf(AppError);
+
+      const events = received.flatMap((chunk) => ("serverTool" in chunk ? [chunk.serverTool] : []));
+      const type = "openrouter:web_fetch";
+      expect(events).toEqual([
+        { phase: "started", index: 0, type },
+        {
+          phase: "finished",
+          index: 0,
+          type,
+          item: expect.objectContaining({ status: "completed", httpStatus: 200 }),
+        },
+        {
+          phase: "finished",
+          index: 0,
+          type,
+          item: expect.objectContaining({ status: "incomplete" }),
+        },
+      ]);
+    });
+
     describe("Web 検索の記録", () => {
       // Shapes from a capture of the live API (2026-09-22, engine perplexity).
       function webSearchItem(phase: "added" | "done", action?: unknown): Record<string, unknown> {
@@ -2043,6 +2126,27 @@ describe("OpenRouterClient", () => {
     });
 
     describe("malformed SSE フレーム", () => {
+      test("取得の item の途中で途切れた stream のエラーは、URL と本文を含まず長さだけを書く", async () => {
+        const frame = JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "openrouter:web_fetch",
+            status: "completed",
+            url: "https://a.test/p?token=secret",
+            content: "page body",
+          },
+        }).slice(0, -5);
+        mockFetch.mockResolvedValueOnce(sseResponse([`data: ${frame}`]));
+
+        const error = await drain(client.chatStream(REQUEST)).catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(StreamProtocolError);
+        expect((error as Error).message).toBe(
+          `Malformed SSE data frame (${frame.length} characters)`,
+        );
+      });
+
       test("不正な JSON の data: 行は protocol error になる（silent skip しない）", async () => {
         mockFetch.mockResolvedValueOnce(sseResponse(["data: {not valid json\n\n"]));
 

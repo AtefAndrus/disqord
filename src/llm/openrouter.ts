@@ -34,7 +34,9 @@ import type {
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
+  StreamServerToolChunk,
   StreamToolCallChunk,
+  WebFetchCall,
   WebSearchCall,
   WebSearchResultLink,
   WebSearchTrace,
@@ -42,6 +44,7 @@ import type {
 import { logger } from "../utils/logger";
 import { paragraphBreakBetween } from "../utils/message";
 import { metrics } from "../utils/metrics";
+import { readWebFetchCall, WEB_FETCH_TOOL_TYPE } from "./tools/webFetch";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const OPENROUTER_APP_URL = "https://github.com/AtefAndrus/disqord";
@@ -318,6 +321,7 @@ export interface ILLMClient {
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     void,
@@ -873,13 +877,19 @@ export class OpenRouterClient
       const { model, provider, usage } = readResultMetadata(data);
       const webSearch: WebSearchTrace = { calls: [], results: [] };
       const output: unknown[] = Array.isArray(data.output) ? data.output : [];
-      let lastSearchIndex = -1;
+      const webFetches: WebFetchCall[] = [];
+      let lastServerToolIndex = -1;
       for (const [index, item] of output.entries()) {
         if (!isPlainObject(item)) continue;
         if (item.type === "openrouter:web_search") {
-          lastSearchIndex = index;
+          lastServerToolIndex = index;
           const call = readWebSearchCall(item);
           if (call) webSearch.calls.push(call);
+        }
+        if (item.type === WEB_FETCH_TOOL_TYPE) {
+          lastServerToolIndex = index;
+          const call = readWebFetchCall(item);
+          if (call) webFetches.push(call);
         }
         if (item.type === "message" && Array.isArray(item.content))
           for (const part of item.content) {
@@ -897,9 +907,10 @@ export class OpenRouterClient
         ...(provider !== undefined && { provider }),
         choices: [{ message: { role: "assistant", content: text } }],
         finalText:
-          lastSearchIndex === -1 ? text : readOutputText(output.slice(lastSearchIndex + 1)),
+          lastServerToolIndex === -1 ? text : readOutputText(output.slice(lastServerToolIndex + 1)),
         ...(usage !== undefined && { usage }),
         ...(webSearch.calls.length > 0 || webSearch.results.length > 0 ? { webSearch } : {}),
+        ...(webFetches.length > 0 && { webFetches }),
       };
     } catch (err) {
       metrics.increment("openrouter.errors");
@@ -992,6 +1003,7 @@ export class OpenRouterClient
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     void,
@@ -1253,6 +1265,7 @@ export class OpenRouterClient
     | StreamChunk
     | StreamToolCallChunk
     | StreamReasoningItemChunk
+    | StreamServerToolChunk
     | StreamHeartbeatChunk
     | StreamFinalResult,
     boolean,
@@ -1310,7 +1323,9 @@ export class OpenRouterClient
     try {
       parsedData = JSON.parse(data);
     } catch {
-      throw new StreamProtocolError(`Malformed SSE data frame: ${data}`);
+      // The frame stays out of the message, which is logged: one cut off inside
+      // a page fetch holds the full URL and the page.
+      throw new StreamProtocolError(`Malformed SSE data frame (${data.length} characters)`);
     }
     // A top-level frame that parses but isn't an object (e.g. `null`, a bare
     // number) must not reach the property accesses below (`event.type`,
@@ -1432,6 +1447,18 @@ export class OpenRouterClient
           const call = readWebSearchCall(item);
           if (call) state.webSearch.calls.push(call);
           break;
+        }
+        if (item.type === WEB_FETCH_TOOL_TYPE) {
+          const index = readOutputIndex(event.output_index);
+          const { type } = item;
+          yield {
+            serverTool:
+              event.type === "response.output_item.done"
+                ? { phase: "finished", index, type, item }
+                : { phase: "started", index, type },
+            done: false,
+          };
+          return false;
         }
         if (item.type === "reasoning" && event.type === "response.output_item.done") {
           yield { reasoningItem: readReasoningItem(item), done: false };

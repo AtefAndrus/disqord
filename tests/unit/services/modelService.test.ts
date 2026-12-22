@@ -93,6 +93,16 @@ describe("ModelService", () => {
     expect(modelService.getAutocompleteModels(false)).toEqual([mockModels[1]]);
   });
 
+  test("cached details never start a request, and stay readable after they expire", async () => {
+    expect(modelService.getCachedModelDetails("free-model-1")).toBeNull();
+    expect(mockLLMClient.listModelsWithPricing).not.toHaveBeenCalled();
+    await modelService.getAllModels();
+    now += 3_600_000;
+    expect(modelService.getCachedModelDetails("free-model-1")?.id).toBe("free-model-1");
+    expect(modelService.getCachedModelDetails("unknown")).toBeNull();
+    expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+  });
+
   describe("getAllModels", () => {
     test("an empty strict model list rejects and preserves cached suggestions", async () => {
       await modelService.getAllModels();
