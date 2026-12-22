@@ -1,7 +1,7 @@
 import type { RESTPostAPIApplicationCommandsJSONBody } from "discord.js";
 import { flattenCommandDefinitions } from "../bot/commands/commandRows";
 import type { GuildSettings } from "../types";
-import { CONFIG_SWITCHES } from "./configPanel";
+import { type HiddenSwitches, visibleSwitches } from "./configPanel";
 
 export type AutoReplyAvailability = "off" | "available" | "missing-payer";
 
@@ -19,10 +19,12 @@ export function buildBotSelfDescription(
     autoReply,
     supportsTools,
     model = settings.defaultModel,
+    hiddenSwitches,
   }: {
     autoReply: AutoReplyAvailability;
     supportsTools: boolean;
     model?: string;
+    hiddenSwitches?: HiddenSwitches;
   },
   version: string,
   commands: readonly RESTPostAPIApplicationCommandsJSONBody[],
@@ -30,11 +32,14 @@ export function buildBotSelfDescription(
   const enabled: string[] = [];
   const disabled: string[] = [];
   const unavailable: string[] = [];
-  for (const { field, label, description } of Object.values(CONFIG_SWITCHES)) {
+  for (const [, { field, label, description }] of visibleSwitches(hiddenSwitches)) {
     const feature = `${label}（${description}）`;
     if (!settings[field]) {
       disabled.push(feature);
-    } else if (!supportsTools && field === "discordToolsEnabled") {
+    } else if (
+      !supportsTools &&
+      (field === "discordToolsEnabled" || field === "imageGenerationEnabled")
+    ) {
       unavailable.push(feature);
     } else if (!supportsTools && field === "cronEnabled") {
       unavailable.push(`${label}の提案（権限のある利用者は /cron から登録できる。）`);

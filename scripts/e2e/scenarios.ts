@@ -127,6 +127,7 @@ const TEXT_DISPLAY = 10;
 const CONTAINER = 17;
 const SEPARATOR = 14;
 const FILE = 13;
+const MEDIA_GALLERY = 12;
 const STOP_BUTTON_ID_PREFIX = "stop_response_";
 
 type Component = Record<string, unknown>;
@@ -413,7 +414,7 @@ export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean },
+  requirements: { history?: boolean; tweet?: boolean; images?: boolean },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -421,11 +422,11 @@ export async function inputPreconditions(
   const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
   if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
   const db = new Database(env.databasePath, { readonly: true });
-  let settings: { history: number; tweet: number; details: number } | null;
+  let settings: { history: number; tweet: number; images: number; details: number } | null;
   try {
     settings = db
-      .query<{ history: number; tweet: number; details: number }, [string]>(
-        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
+      .query<{ history: number; tweet: number; images: number; details: number }, [string]>(
+        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, image_generation_enabled AS images, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
       )
       .get(guildId);
   } finally {
@@ -440,6 +441,14 @@ export async function inputPreconditions(
     ...(requirements.tweet && settings?.tweet === 0
       ? [
           `ツイート展開 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → ツイート展開`,
+        ]
+      : []),
+    ...(requirements.images && !env.imageGenerationEnabled
+      ? ["image generation is off for this deployment: set IMAGE_GENERATION_ENABLED=true in .env"]
+      : []),
+    ...(requirements.images && !settings?.images
+      ? [
+          `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
         ]
       : []),
     ...(settings?.details === 0
@@ -1113,6 +1122,35 @@ export const SCENARIOS: Scenario[] = [
         : []),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    // Named-only: every run pays for an image.
+    name: "image-generate",
+    manual: true,
+    timeoutMs: 240_000,
+    prompt:
+      "[e2e] generate_image を必ず 1 回だけ使い、白い背景に赤い丸が 1 つある画像を作って。返信の本文には「作成しました」とだけ書いて。",
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { images: true }),
+    check: (reply) => {
+      const images = reply.messages.flatMap((message) =>
+        childrenOf(containerOf(message)).flatMap((c) =>
+          c.type === MEDIA_GALLERY && Array.isArray(c.items) ? c.items : [],
+        ),
+      );
+      const [image] = images as { media?: { url?: string; width?: number } }[];
+      return [
+        ...(images.length === 1 ? [] : [`the reply shows ${images.length} images, not 1`]),
+        // Discord reports a width only for a file it could read as an image.
+        ...(image?.media?.url?.includes("/img_") && image.media.width
+          ? []
+          : ["the image is not one the bot generated, or Discord could not read it"]),
+        ...(reply.footers.at(-1)?.includes("Images: 1")
+          ? []
+          : ["the footer does not say Images: 1"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
   },
   {
     // A thematic break must reach Discord as a Separator with a divider (the

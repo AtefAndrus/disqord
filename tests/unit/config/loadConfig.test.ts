@@ -8,6 +8,8 @@ const KEYS = [
   "NODE_ENV",
   "E2E_TESTER_BOT_ID",
   "WEB_SEARCH_ENGINE",
+  "IMAGE_GENERATION_ENABLED",
+  "IMAGE_GENERATION_MODEL",
   "REPLY_GATE_THRESHOLD",
   "FXTWITTER_API_BASE",
 ] as const;
@@ -101,6 +103,23 @@ describe("loadConfig: WEB_SEARCH_ENGINE", () => {
 
   test("エンジン名の誤記は起動時に拒否する", () => {
     process.env.WEB_SEARCH_ENGINE = "perplexcity";
+    expect(() => loadConfig()).toThrow();
+  });
+
+  test("image generation is off with its default model until set, and refuses other values", () => {
+    delete process.env.IMAGE_GENERATION_ENABLED;
+    process.env.IMAGE_GENERATION_MODEL = "";
+    expect(loadConfig()).toMatchObject({
+      imageGenerationEnabled: false,
+      imageGenerationModel: "meta/muse-image-2",
+    });
+    process.env.IMAGE_GENERATION_ENABLED = "true";
+    process.env.IMAGE_GENERATION_MODEL = "demo/image";
+    expect(loadConfig()).toMatchObject({
+      imageGenerationEnabled: true,
+      imageGenerationModel: "demo/image",
+    });
+    process.env.IMAGE_GENERATION_ENABLED = "yes";
     expect(() => loadConfig()).toThrow();
   });
 

@@ -26,6 +26,7 @@ import type {
   CronToolContext,
   DiscordInfoContext,
   DiscordToolContext,
+  ImageToolContext,
   ToolRegistry,
   TweetToolContext,
 } from "../llm/tools/registry";
@@ -43,6 +44,7 @@ import type {
   GuildSettings,
   MessageId,
   ResolvedApiKey,
+  ResponseArtifact,
   ResponsesInputContentPart,
   ServerTool,
   WebSearchTrace,
@@ -50,11 +52,13 @@ import type {
 import type { ResolvedLlmParameters, ResolvedSettings } from "../types/settings";
 import { isAutoReplyChannel } from "../utils/autoReplyChannel";
 import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/botSelfDescription";
+import type { HiddenSwitches } from "../utils/configPanel";
 import { formatMessageForModel } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
+import { ImageGenerationSession } from "./imageGenerationSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
 import {
@@ -64,6 +68,7 @@ import {
 } from "./tweetService";
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
+const IMAGE_SWITCH: HiddenSwitches = new Set(["image_generation"]);
 const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 function configuredRequestFields(
@@ -100,6 +105,8 @@ export interface ChatUserInput {
   discord?: DiscordToolContext;
   discordInfo?: DiscordInfoContext;
   cron?: CronToolContext;
+  /** The caller renders `artifacts`; image generation is offered only then. */
+  rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
 }
@@ -113,6 +120,14 @@ export interface ChatRequestContext {
   settings?: { guild: GuildSettings; resolved: ResolvedSettings };
 }
 
+export type GeneratedReply = ToolLoopOutcome & {
+  generations: ReplyGeneration[];
+  /** Set only on a finished answer: a stopped or failed reply shows neither. */
+  artifacts?: ResponseArtifact[];
+  /** Fixed sentences for the user about what could not be made. */
+  warnings?: string[];
+};
+
 export interface IChatService {
   generateChatResponse(
     guildId: GuildId,
@@ -120,7 +135,7 @@ export interface IChatService {
     requestId: MessageId,
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
-  ): Promise<ToolLoopOutcome & { generations: ReplyGeneration[] }>;
+  ): Promise<GeneratedReply>;
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
@@ -286,6 +301,8 @@ export class ChatService implements IChatService {
     private readonly apiKeyService: IApiKeyService,
     private readonly usageRepository?: Pick<UsageRepository, "insert">,
     private readonly safetyIdentifierKey?: string,
+    /** Undefined while the deployment has image generation off. */
+    private readonly imageModel?: string,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -504,9 +521,16 @@ export class ChatService implements IChatService {
     let usage: ToolLoopResult["usage"];
     let turnCount = 0;
     let costReportedTurnCount = 0;
-    const finish = (
-      result: ToolLoopOutcome,
-    ): ToolLoopOutcome & { generations: ReplyGeneration[] } => {
+    let images: ImageGenerationSession | undefined;
+    const finish = (result: ToolLoopOutcome): GeneratedReply => {
+      if (images?.cost !== undefined) {
+        usage = addUsage(usage, {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0,
+          cost: images.cost,
+        });
+      }
       if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
@@ -522,13 +546,22 @@ export class ChatService implements IChatService {
           model: model ?? requestedModel,
           outcome,
           usageComplete:
-            outcome === "completed" && turnCount > 0 && turnCount === costReportedTurnCount,
+            outcome === "completed" &&
+            turnCount > 0 &&
+            turnCount === costReportedTurnCount &&
+            images?.costComplete !== false,
           usage,
           keySource: ctx.payer.source,
           latencyMs: Math.round(performance.now() - startedAt),
         });
       }
-      return { ...result, ...(usage && { usage }), generations };
+      return {
+        ...result,
+        ...(usage && { usage }),
+        generations,
+        ...(result.status === "final" &&
+          images && { artifacts: images.artifacts, warnings: images.warnings }),
+      };
     };
 
     try {
@@ -596,12 +629,16 @@ export class ChatService implements IChatService {
 
       const discord = settings.discordToolsEnabled ? input.discord : undefined;
       const cron = settings.cronEnabled ? input.cron : undefined;
+      const imagesEnabled = Boolean(
+        input.rendersArtifacts && this.imageModel && settings.imageGenerationEnabled,
+      );
       let details: ModelDetails | null = null;
       // Look up the model when the request needs a budget or must filter configured fields.
       const needsContextBudget =
         conversation ||
         settings.discordToolsEnabled ||
         settings.cronEnabled ||
+        imagesEnabled ||
         settings.reasoningDisplayEnabled;
       if (needsContextBudget || Object.keys(resolved.llmParams).length > 0) {
         try {
@@ -623,9 +660,12 @@ export class ChatService implements IChatService {
           details.maxCompletionTokens,
         );
       const supportsTools = Boolean(
-        (conversation || settings.discordToolsEnabled || settings.cronEnabled) &&
+        (conversation || settings.discordToolsEnabled || settings.cronEnabled || imagesEnabled) &&
           details?.supportsTools,
       );
+      if (imagesEnabled && this.imageModel && supportsTools)
+        images = new ImageGenerationSession(payerClient, this.imageModel, requestId);
+      const imageSession = images;
       if (settings.reasoningDisplayEnabled && details?.supportedParameters.includes("reasoning"))
         requestFields.reasoning = { ...requestFields.reasoning, summary: "auto" };
 
@@ -657,6 +697,7 @@ export class ChatService implements IChatService {
               autoReply: this.getAutoReplyAvailability(settings, ctx),
               supportsTools,
               model: selectedModel,
+              ...(!this.imageModel && { hiddenSwitches: IMAGE_SWITCH }),
             },
             packageJson.version,
             COMMAND_DEFINITIONS,
@@ -799,6 +840,14 @@ export class ChatService implements IChatService {
               },
             }
           : undefined;
+        const imageContext: ImageToolContext | undefined = imageSession
+          ? {
+              generate: (...args) => {
+                clientToolInvoked = true;
+                return imageSession.generate(...args);
+              },
+            }
+          : undefined;
         const tracked = createTrackingUpdater(updater);
         const tweetContext: TweetToolContext | undefined = tweets
           ? {
@@ -826,6 +875,7 @@ export class ChatService implements IChatService {
           discordInfoContext,
           cronContext,
           tweetContext,
+          imageContext,
           supportsTools,
           contextLength,
           requestFields,
@@ -959,6 +1009,7 @@ export class ChatService implements IChatService {
     discordInfo: DiscordInfoContext | undefined,
     cron: CronToolContext | undefined,
     tweets: TweetToolContext | undefined,
+    images: ImageToolContext | undefined,
     toolsAllowed: boolean,
     contextLength: number | null,
     requestFields: ToolLoopRequestFields,
@@ -992,6 +1043,7 @@ export class ChatService implements IChatService {
         ...(discordInfo && { discordInfo }),
         ...(cron && { cron }),
         ...(tweets && { tweets }),
+        ...(images && { images }),
       },
       updater,
       signal,

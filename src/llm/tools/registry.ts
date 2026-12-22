@@ -93,6 +93,18 @@ export interface CronToolContext {
   propose(args: CronProposalArgs, signal: AbortSignal): Promise<string>;
 }
 
+export const IMAGE_ASPECT_RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"] as const;
+export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
+
+/** Built per response, only where image generation is enabled. */
+export interface ImageToolContext {
+  generate(
+    prompt: string,
+    aspectRatio: ImageAspectRatio | undefined,
+    signal: AbortSignal,
+  ): Promise<string>;
+}
+
 /**
  * Opaque render fragment interpreted by the chat-response-v2 updater. This
  * foundation only passes it through untouched — the shape is owned by each
@@ -111,6 +123,7 @@ export interface IToolContext {
   discord?: DiscordToolContext;
   discordInfo?: DiscordInfoContext;
   cron?: CronToolContext;
+  images?: ImageToolContext;
   /**
    * Tokens this call's result may add to the request, as estimated by
    * `estimateToolResultTokens()`. Set by the tool loop per call. A tool
