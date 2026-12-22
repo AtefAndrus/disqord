@@ -441,7 +441,7 @@ describe("config panel interactions", () => {
         "shows the same setting of a channel by now",
         (panel: ReturnType<typeof interaction>) =>
           panel.fetchReply.mockResolvedValue(
-            messageWithButtons(scopedEditId("llmParams", { scope: "channel", channelId: "101" })),
+            messageWithButtons(scopedEditId("sampling", { scope: "channel", channelId: "101" })),
           ),
       ],
       [
