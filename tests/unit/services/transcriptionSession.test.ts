@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
+  AuthenticationError,
   BadRequestError,
   InsufficientCreditsError,
   ModelNotServedError,
@@ -9,7 +10,11 @@ import {
   TimeoutError,
 } from "../../../src/errors";
 import type { ITranscriptionClient } from "../../../src/llm/openrouter";
-import { type IAttachmentInput, MAX_AUDIO_BYTES } from "../../../src/services/attachmentParser";
+import {
+  describeRejectedAttachments,
+  type IAttachmentInput,
+  MAX_AUDIO_BYTES,
+} from "../../../src/services/attachmentParser";
 import type { ITranscriptionModels } from "../../../src/services/mediaModelService";
 import { TranscriptionSession } from "../../../src/services/transcriptionSession";
 
@@ -127,6 +132,25 @@ describe("TranscriptionSession", () => {
     expect(session.usage).toEqual({ seconds: 17.4 });
   });
 
+  test("says what to do when the paying key is refused, and nothing for other failures", async () => {
+    const shown = async (error: Error): Promise<string> => {
+      const { session } = sessionOf(async () => {
+        throw error;
+      });
+      const { rejected } = await session.transcribeAll("m", [audio("a")]);
+      return describeRejectedAttachments(rejected, "on").split("\n").at(-1) ?? "";
+    };
+    const failed = "- a.ogg: 音声の文字起こしに失敗しました";
+    expect(await shown(new AuthenticationError("x", "キーを接続し直してください。"))).toBe(
+      `${failed}。キーを接続し直してください。`,
+    );
+    expect(await shown(new InsufficientCreditsError("x", "クレジットが不足しています。"))).toBe(
+      `${failed}。クレジットが不足しています。`,
+    );
+    expect(await shown(new BadRequestError("x"))).toBe(failed);
+    expect(await shown(new TimeoutError("x"))).toBe(failed);
+  });
+
   test.each([
     ["a refusal, which is not billed", new BadRequestError("SECRET-SPEECH"), undefined],
     ["a lost connection, which may be", new Error("SECRET-SPEECH"), {}],
@@ -190,6 +214,7 @@ describe("TranscriptionSession", () => {
     );
 
     test.each<[string, Error, object | undefined]>([
+      ["401", new AuthenticationError("x"), undefined],
       ["402", new InsufficientCreditsError("x"), undefined],
       ["408", new TimeoutError("x"), undefined],
       ["429", new RateLimitError("x"), undefined],
@@ -199,7 +224,9 @@ describe("TranscriptionSession", () => {
       const { session, transcribe } = sessionOf(async () => {
         throw error;
       }, CHOSEN);
-      expect(await session.transcribe("m", audio("a"))).toEqual({ error: "TRANSCRIPTION_FAILED" });
+      expect(await session.transcribe("m", audio("a"))).toMatchObject({
+        error: "TRANSCRIPTION_FAILED",
+      });
       expect(modelsOf(transcribe)).toEqual([CHOSEN]);
       expect(session.usage).toEqual(usage as never);
     });

@@ -22,7 +22,12 @@ const REQUEST_TIMEOUT_MS = 65_000;
  */
 const MODEL_REFUSED_STATUSES: readonly (number | undefined)[] = [400, 403, 404, 503];
 
-export type TranscriptionResult = { text: string } | { error: AttachmentRejectReason };
+/** The paying key is invalid or out of credit, which its owner can fix once told. */
+const KEY_REFUSED_STATUSES: readonly (number | undefined)[] = [401, 402];
+
+export type TranscriptionResult =
+  | { text: string }
+  | { error: AttachmentRejectReason; detail?: string };
 
 /** A missing field means the total is not known. */
 interface TranscriptionUsage {
@@ -87,7 +92,16 @@ export class TranscriptionSession {
     for (const audio of attachments) {
       const result = await this.transcribe(messageId, audio, signal);
       if ("error" in result)
-        return { texts: [], rejected: [{ filename: audio.name, reason: result.error }] };
+        return {
+          texts: [],
+          rejected: [
+            {
+              filename: audio.name,
+              reason: result.error,
+              ...(result.detail && { detail: result.detail }),
+            },
+          ],
+        };
       texts.push(formatTranscript(audio, result.text));
     }
     return { texts, rejected: [] };
@@ -155,9 +169,12 @@ export class TranscriptionSession {
         error: error instanceof Error ? error.name : typeof error,
         ...(error instanceof AppError && { status: error.statusCode }),
       });
-      return error instanceof AppError && MODEL_REFUSED_STATUSES.includes(error.statusCode)
-        ? "model-refused"
-        : { error: "TRANSCRIPTION_FAILED" };
+      if (!(error instanceof AppError)) return { error: "TRANSCRIPTION_FAILED" };
+      if (MODEL_REFUSED_STATUSES.includes(error.statusCode)) return "model-refused";
+      return {
+        error: "TRANSCRIPTION_FAILED",
+        ...(KEY_REFUSED_STATUSES.includes(error.statusCode) && { detail: error.userMessage }),
+      };
     }
   }
 

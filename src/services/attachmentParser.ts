@@ -16,6 +16,8 @@ export type AttachmentRejectReason =
 export interface RejectedAttachment {
   filename: string;
   reason: AttachmentRejectReason;
+  /** What the reader can do about it, in full sentences. */
+  detail?: string;
 }
 
 export interface AttachmentParseResult {
@@ -344,7 +346,10 @@ export function describeRejectedAttachments(
     "動画 (MP4 / MPEG / MOV / WebM、対応するモデルのみ)",
     ...(availability === "on" ? ["音声 (OGG / MP3 / WAV / FLAC / M4A / WebM / AAC)"] : []),
   ].join("、");
-  const lines = rejected.map(({ filename, reason }) => `- ${filename}: ${REJECTION_TEXT[reason]}`);
+  const lines = rejected.map(
+    ({ filename, reason, detail }) =>
+      `- ${filename}: ${REJECTION_TEXT[reason]}${detail ? `。${detail}` : ""}`,
+  );
   return `添付ファイルを処理できませんでした。\n対応形式: ${formats}\n\n${lines.join("\n")}`;
 }
 
