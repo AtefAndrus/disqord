@@ -187,7 +187,11 @@ describe("consecutive messages of one person", () => {
               id: name,
               name,
               url: `https://${name.endsWith(".ogg") ? "cdn.discordapp.com/attachments" : "cdn.test"}/${name}`,
-              contentType: name.endsWith(".ogg") ? "audio/ogg" : "image/png",
+              contentType: name.endsWith(".ogg")
+                ? "audio/ogg"
+                : name.endsWith(".zip")
+                  ? "application/zip"
+                  : "image/png",
               size: 1,
             },
           ]),
@@ -313,6 +317,22 @@ describe("consecutive messages of one person", () => {
       expect(bot.input().text).toBe(
         `これ聞いて\n${heard("a", 1)}\n[添付ファイルあり、内容は未取得: cat.png]\nどう思う？`,
       );
+    });
+
+    test("one beside a file nobody can open is transcribed in an earlier message only", async () => {
+      const attachments = ["a.ogg", "b.zip"];
+      const earlier = setup({ settings });
+      await earlier.post("10", "これ聞いて", { attachments });
+      await earlier.post("11", "どう思う？");
+      await earlier.wait();
+      expect(earlier.input().text).toBe(`${heard("a", 1)}\nどう思う？`);
+
+      const last = setup({ settings });
+      await last.post("20", "これ聞いて");
+      await last.post("21", "どう思う？", { attachments });
+      await last.wait();
+      expect(last.transcribe).not.toHaveBeenCalled();
+      expect(last.generate).not.toHaveBeenCalled();
     });
 
     test("one that fails is reported instead of answered around", async () => {

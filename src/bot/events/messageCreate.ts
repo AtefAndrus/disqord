@@ -658,7 +658,11 @@ export function createMessageCreateHandler(
     const recordings = new Map(
       [...fragments.map((fragment) => fragment.message), message].map((source) => [
         source.id,
-        transcribableAudio(source.attachments, audioUse),
+        // With history on, nothing checks the other attachments of an earlier message, so a refused
+        // one does not keep the reply from being given.
+        source !== message && settings.historyEnabled
+          ? [...source.attachments.values()].flatMap((one) => transcribableAudio([one], audioUse))
+          : transcribableAudio(source.attachments, audioUse),
       ]),
     );
     // A recording is billed and leaves Discord, so not for an answer that could not be posted.
