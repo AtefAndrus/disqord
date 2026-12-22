@@ -295,8 +295,8 @@ e2e の tester bot の発言に bot が答えるのは、本文で bot をメン
 - [x] 過去の動画を開くときの、トークン数の見積もり方を決める（Decisions の「動画のトークン数の見積もり」）
 - [x] 動画の入力と、`view_attachment` で過去の動画を開くことを実装する
 - [x] `video` のシナリオと fixture を足し、`AGENTS.md` の End-to-end 節に実行の条件を書く
-- [ ] PR の前に、`bun run e2e chat image pdf video view-attachment view-image` を実行する
-- [ ] PR の前に、`view_attachment` の説明を変えた影響を `bun scripts/tool-choice-eval.ts` で測る（有料。手順と合格の条件は [evals.md](../../evals.md) にある）
+- [x] PR の前に、`bun run e2e chat image pdf video view-attachment view-image` を実行する
+- [x] PR の前に、`view_attachment` の説明を変えた影響を `bun scripts/tool-choice-eval.ts` で測る（有料。手順と合格の条件は [evals.md](../../evals.md) にある）。`z-ai/glm-5.3-flash` で 2 回測り、train はどちらも全部合格、test は 16 回中 15 回と 14 回の合格だった。変更の前は、train が 32 回中 31 回と 32 回、test が 16 回中 13 回と 11 回の合格だった（2026-12-22 実測）
 
 リリース:
 

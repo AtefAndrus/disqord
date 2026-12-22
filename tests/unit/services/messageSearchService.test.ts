@@ -666,6 +666,7 @@ function botReplyServer(pagesAt: number[] = [8]) {
     status: "completed" as const,
     pageCount: pageIds.length,
     finalizedAt: NOW - 30_000,
+    settledAt: NOW - 30_000,
     createdAt: NOW - 30_000,
   };
   const pages = pagesAt.map((minutesAgo, seq) =>

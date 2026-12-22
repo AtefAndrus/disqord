@@ -7,6 +7,7 @@ import { createInspectInputHandler } from "./bot/events/inspectInputCommand";
 import { createInteractionCreateHandler } from "./bot/events/interactionCreate";
 import { createMessageCreateHandler } from "./bot/events/messageCreate";
 import { onReady } from "./bot/events/ready";
+import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
 import { loadConfig } from "./config";
@@ -240,6 +241,9 @@ async function bootstrap(): Promise<void> {
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
     createReportReplyHandler(replyRecordService, replyReportService),
     hiddenSwitches,
+    createRegenerateHandler(replyRecordService, chatService, (message, regeneration) =>
+      messageCreateHandler(message, undefined, regeneration),
+    ),
   );
 
   const botState = new BotStateRepository(db);

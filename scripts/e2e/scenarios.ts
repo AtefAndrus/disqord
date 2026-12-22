@@ -5,6 +5,7 @@ import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
 import { EmbedColors } from "../../src/types/embed";
+import { REGENERATE_BUTTON_PREFIX } from "../../src/utils/buttonBuilder";
 import { REASONING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
 import { GUILD_EMOJI_LIST_LIMIT } from "../../src/utils/customEmoji";
 import {
@@ -271,17 +272,15 @@ export function toReply(messages: DiscordMessage[]): Reply {
   };
 }
 
-function hasStopButton(node: unknown): boolean {
-  if (Array.isArray(node)) return node.some(hasStopButton);
+function hasButton(node: unknown, idPrefix: string): boolean {
+  if (Array.isArray(node)) return node.some((child) => hasButton(child, idPrefix));
   if (!isComponent(node)) return false;
-  if (typeof node.custom_id === "string" && node.custom_id.startsWith(STOP_BUTTON_ID_PREFIX)) {
-    return true;
-  }
-  return hasStopButton(node.components) || hasStopButton(node.accessory);
+  if (typeof node.custom_id === "string" && node.custom_id.startsWith(idPrefix)) return true;
+  return hasButton(node.components, idPrefix) || hasButton(node.accessory, idPrefix);
 }
 
 export function isStreaming(reply: Reply): boolean {
-  return reply.messages.some((message) => hasStopButton(message.components));
+  return reply.messages.some((message) => hasButton(message.components, STOP_BUTTON_ID_PREFIX));
 }
 
 /** Changes whenever a message is added, removed, or edited. */
@@ -387,6 +386,8 @@ export const IMAGE_TOKEN = randomSixDigits();
 const VIEW_IMAGE_TOKEN = randomSixDigits();
 const DISCORD_INFO_TOKEN = `PIN-${crypto.randomUUID()}`;
 const DISCORD_INFO_SECRET = crypto.randomUUID();
+/** The last page of this run's `chat` reply, whose regenerate button the next reply removes. */
+let chatLastPage: DiscordMessage | undefined;
 let discordInfoFixtureId: string | undefined;
 let discordInfoPinNoticeId: string | undefined;
 let discordInfoChannelName = "";
@@ -1161,10 +1162,17 @@ export const SCENARIOS: Scenario[] = [
   {
     name: "chat",
     prompt: "[e2e] 「接続確認OK」という語を含めて、1文で返事をして。",
-    check: (reply) => [
-      ...(reply.body.includes("接続確認OK") ? [] : ["the reply does not contain 接続確認OK"]),
-      ...hasUsageFooter(reply),
-    ],
+    check: (reply) => {
+      const lastPage = reply.messages.at(-1);
+      chatLastPage = lastPage;
+      return [
+        ...(reply.body.includes("接続確認OK") ? [] : ["the reply does not contain 接続確認OK"]),
+        ...hasUsageFooter(reply),
+        ...(hasButton(lastPage?.components, REGENERATE_BUTTON_PREFIX)
+          ? []
+          : ["the last page has no regenerate button"]),
+      ];
+    },
   },
   {
     name: "tweet",
@@ -1176,6 +1184,29 @@ export const SCENARIOS: Scenario[] = [
       ...(reply.isError ? ["the tweet reply ended in an error"] : []),
       ...(reply.body.includes("twttr") ? [] : ["the reply does not contain twttr"]),
     ],
+    // Only a reply of the same run: an earlier one may be missing from this bot's database.
+    verify: async (_triggerId, channelId, request) => {
+      if (!chatLastPage) return [];
+      const before = toReply([chatLastPage]);
+      // The bot removes it in the background, so it can outlast the new reply for a moment.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        if (attempt > 0) await Bun.sleep(1_000);
+        const page = await request(`/channels/${channelId}/messages/${chatLastPage.id}`);
+        if (!page.ok) return [`cannot read the chat reply: HTTP ${page.status}`];
+        const message = (await page.json()) as DiscordMessage;
+        if (hasButton(message.components, REGENERATE_BUTTON_PREFIX)) continue;
+        const after = toReply([message]);
+        return [
+          ...(after.body === before.body
+            ? []
+            : ["removing the regenerate button changed the text of the chat reply"]),
+          ...(after.footers.join() === before.footers.join()
+            ? []
+            : ["removing the regenerate button changed the footer of the chat reply"]),
+        ];
+      }
+      return ["the chat reply still has its regenerate button after the next reply"];
+    },
   },
   {
     name: "history-tweet",

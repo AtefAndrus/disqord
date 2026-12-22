@@ -134,7 +134,9 @@ const LONG_ANSWER = (() => {
 function buildFinalMessages(
   text: string,
   metadata: FinalMetadata,
-  rest: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning">> = {},
+  rest: Partial<
+    Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning" | "regenerateMessageId">
+  > = {},
 ): ContainerBuilder[] {
   return planFinalMessages({
     pages: splitTextIntoMessages(
@@ -146,6 +148,7 @@ function buildFinalMessages(
     modelName: DEMO_MODEL,
     color: DEMO_COLOR,
     metadata,
+    regenerateMessageId: TRIGGER_MESSAGE_ID,
     ...rest,
   }).map(({ container }) => container);
 }
@@ -169,6 +172,7 @@ export function buildFixtures(): IFixture[] {
       buildFinalMessages(
         "**WAL（先行書き込みログ）**\nSQLite がデータベース本体を更新する前に、変更を記録するログです。\nほかの接続が書き込み中でも、読み取りを続けられます。",
         { showDetails: false },
+        { regenerateMessageId: undefined },
       ),
     ),
   });
@@ -764,6 +768,7 @@ export function buildFixtures(): IFixture[] {
           isLast: i === stoppedChunks.length - 1,
           elapsedSeconds: stoppedElapsedSeconds,
           receivedChars: stoppedText.length,
+          regenerateMessageId: TRIGGER_MESSAGE_ID,
         }),
       ),
     ),
@@ -785,6 +790,7 @@ export function buildFixtures(): IFixture[] {
         elapsedSeconds: stoppedElapsedSeconds,
         receivedChars: restartStoppedText.length,
         reason: "shutdown",
+        regenerateMessageId: TRIGGER_MESSAGE_ID,
       }),
     ]),
   });

@@ -1,4 +1,4 @@
-import { ButtonBuilder, ButtonStyle } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import type { MessageId } from "../types";
 
 export function stopButtonCustomId(messageId: MessageId): string {
@@ -15,4 +15,16 @@ export function createStopButton(messageId: MessageId): ButtonBuilder {
     .setLabel("停止")
     .setStyle(ButtonStyle.Danger)
     .setEmoji("🛑");
+}
+
+export const REGENERATE_BUTTON_PREFIX = "regenerate_response_";
+
+export function createRegenerateRow(messageId: MessageId): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${REGENERATE_BUTTON_PREFIX}${messageId}`)
+      .setLabel("再生成")
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji("🔄"),
+  );
 }
