@@ -39,7 +39,7 @@ bot の挙動を調べたい場面の多くで、このコマンドが役に立�
 ### 現状
 
 - Web 検索が有効なギルドでは、chat service は毎回のリクエストに `openrouter:web_search` を渡す（`src/services/chatService.ts` の `buildWebSearchServerTool` の呼び出し）。検索しなかった返答も含む。
-- Web 検索が無効でも、会話履歴が有効で、モデルが tool に対応していれば、`openrouter:datetime` を渡す（同じファイルの `DATETIME_SERVER_TOOL`）。
+- Web 検索が無効でも、会話履歴が有効で、モデルが tool に対応していれば、`openrouter:datetime` を渡す（同じファイルの `DATETIME_SERVER_TOOL`）。`anthropic/` のモデルには渡さないので、そのモデルの返答は、Web 検索が無効なら入力を見られる。
 - `openrouter:datetime` は、`google/gemini-3.8-flash` で `view_attachment` が画像を返した後の turn が HTTP 400（"Corrupted thought signature"）になるのを避けるために渡している。2026-09-24 に、サーバーツールが無いと 3 回中 3 回失敗し、`openrouter:web_search` か `openrouter:datetime` があると 3 回中 3 回成功した（`DATETIME_SERVER_TOOL` の注記）。
 - サーバーツールを渡した generation は `reply_generations.server_tools` に記録され、「LLM 入力を見る」はその generation を問い合わせずに、入力が残っていないと表示する。
 

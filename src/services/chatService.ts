@@ -1090,7 +1090,9 @@ export class ChatService implements IChatService {
       registry: this.toolRegistry,
       ...(webSearchEnabled
         ? { serverTools: [buildWebSearchServerTool(this.webSearchEngine)] }
-        : conversation && toolsAllowed && { serverTools: [DATETIME_SERVER_TOOL] }),
+        : conversation &&
+          toolsAllowed &&
+          !request.model.startsWith("anthropic/") && { serverTools: [DATETIME_SERVER_TOOL] }),
       ctx: {
         guildId,
         channelId: ctx.channelId,
@@ -1185,6 +1187,10 @@ function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatM
  * The tool has no charge beyond token usage, and with the date already in the
  * system prompt the models called it in 2 of 48 requests, both asking for the
  * time of day.
+ *
+ * Not sent to Anthropic models: with any server tool in the request OpenRouter
+ * ignored the cache breakpoint and wrote the whole prompt to the cache, so the
+ * next reply read nothing (anthropic/claude-haiku-5.5, 2026-12-22).
  */
 const DATETIME_SERVER_TOOL: ServerTool = {
   type: "openrouter:datetime",
