@@ -15,7 +15,16 @@ import {
   TextInputStyle,
 } from "discord.js";
 import type { MediaModel } from "../llm/openrouter";
-import { supportsLlmParameter } from "../llm/parameters";
+import {
+  formatParameterValues,
+  type LlmParameters,
+  PARAMETER_FORM_LABELS,
+  type ParameterForm,
+  type ParameterFormValues,
+  parameterFields,
+  parseLlmParameters,
+  supportsLlmParameter,
+} from "../llm/parameters";
 import type { ConnectionStatus, ConnectionTarget } from "../services/apiKeyService";
 import type { GuildSettings } from "../types";
 import type {
@@ -787,6 +796,11 @@ const SOURCE_LABELS: Record<SettingsSource, string> = {
 type SettingItem = keyof typeof SETTING_LABELS;
 type ModelItem = "model" | "imageModel";
 export type EditableSettingItem = Exclude<SettingItem, ModelItem>;
+export type EditableSettingForm = "systemPrompt" | ParameterForm;
+
+export function settingItemForForm(form: EditableSettingForm): EditableSettingItem {
+  return form === "systemPrompt" ? "systemPrompt" : "llmParams";
+}
 
 function isModelItem(item: SettingItem): item is ModelItem {
   return item === "model" || item === "imageModel";
@@ -806,9 +820,9 @@ export type ScopedConfigAction =
   | { action: "personal" }
   | { action: "scope" | "channel" }
   | { action: "draft"; id: string }
-  | { action: "edit"; item: EditableSettingItem; target: ScopedSettingsTarget }
+  | { action: "edit"; form: EditableSettingForm; target: ScopedSettingsTarget }
   | { action: "remove"; item: SettingItem; target: ScopedSettingsTarget }
-  | { action: "submit"; item: EditableSettingItem; target: ScopedSettingsTarget; version: number };
+  | { action: "submit"; form: EditableSettingForm; target: ScopedSettingsTarget; version: number };
 
 function targetId(target: ScopedSettingsTarget): string {
   if (target.scope === "guild") return target.scope;
@@ -826,64 +840,118 @@ export function parseScopedConfigId(
   if (value === "cfg:prompts:channel") return { action: "channel" };
   const draft = /^cfg:draft:([\w-]{12})$/.exec(value);
   if (draft) return { action: "draft", id: draft[1] };
-  const match =
-    /^cfg:(modal:|prompts:(?:edit|remove):)(model|imageModel|llmParams|systemPrompt):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
+  const remove =
+    /^cfg:prompts:remove:(model|imageModel|llmParams|systemPrompt):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
       value,
     );
-  if (!match) return undefined;
-  const [, prefix, item, rawTarget, argument] = match;
+  if (remove) {
+    const [, item, rawTarget, argument] = remove;
+    const [scope, id] = rawTarget.split(":");
+    if ((scope === "user") !== (argument !== undefined)) return undefined;
+    const target: ScopedSettingsTarget =
+      scope === "channel"
+        ? { scope, channelId: id }
+        : scope === "user"
+          ? { scope, userId: argument }
+          : { scope: "guild" };
+    if (item === "model" && target.scope === "guild") return undefined;
+    return { action: "remove", item: item as SettingItem, target };
+  }
+  const formMatch =
+    /^cfg:(prompts:edit:|modal:)(systemPrompt|sampling|output):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
+      value,
+    );
+  if (!formMatch) return undefined;
+  const [, prefix, form, rawTarget, argument] = formMatch;
   const [scope, id] = rawTarget.split(":");
-  const target: ScopedSettingsTarget =
-    scope === "channel"
-      ? { scope, channelId: id }
-      : scope === "user"
-        ? { scope, userId: prefix === "modal:" ? actorId : argument }
-        : { scope: "guild" };
   if (prefix === "modal:") {
-    if (
-      isModelItem(item as SettingItem) ||
-      argument === undefined ||
-      !Number.isSafeInteger(Number(argument))
-    )
-      return undefined;
+    if (argument === undefined || !Number.isSafeInteger(Number(argument))) return undefined;
+    const target: ScopedSettingsTarget =
+      scope === "channel"
+        ? { scope, channelId: id }
+        : scope === "user"
+          ? { scope, userId: actorId }
+          : { scope: "guild" };
     return {
       action: "submit",
-      item: item as EditableSettingItem,
+      form: form as EditableSettingForm,
       target,
       version: Number(argument),
     };
   }
   if ((scope === "user") !== (argument !== undefined)) return undefined;
-  if (prefix === "prompts:remove:" && (item !== "model" || target.scope !== "guild"))
-    return { action: "remove", item: item as SettingItem, target };
-  if (prefix === "prompts:edit:" && !isModelItem(item as SettingItem))
-    return { action: "edit", item: item as EditableSettingItem, target };
-  return undefined;
+  const target: ScopedSettingsTarget =
+    scope === "channel"
+      ? { scope, channelId: id }
+      : scope === "user"
+        ? { scope, userId: argument }
+        : { scope: "guild" };
+  return { action: "edit", form: form as EditableSettingForm, target };
 }
 
-export function scopedEditId(item: EditableSettingItem, target: ScopedSettingsTarget): string {
-  return `cfg:prompts:edit:${item}:${targetId(target)}`;
+export function scopedEditId(form: EditableSettingForm, target: ScopedSettingsTarget): string {
+  return `cfg:prompts:edit:${form}:${targetId(target)}`;
 }
 
 export function buildSettingsModal(
-  item: EditableSettingItem,
+  form: EditableSettingForm,
   target: ScopedSettingsTarget,
   version: number,
   value: string | null,
+  draft?: ParameterFormValues,
 ): ModalBuilder {
-  const label = SETTING_LABELS[item];
-  const input = new TextInputBuilder()
-    .setCustomId("value")
-    .setStyle(TextInputStyle.Paragraph)
-    .setMaxLength(2000)
-    .setRequired(item === "llmParams");
-  if (item === "llmParams") input.setPlaceholder('{"temperature":0.7}');
-  if (value) input.setValue(value);
   const scope = target.scope === "user" ? "user" : targetId(target);
-  return new ModalBuilder()
-    .setCustomId(`cfg:modal:${item}:${scope}:${version}`)
-    .setTitle(`${label}を編集`)
-    .addLabelComponents(new LabelBuilder().setLabel(label).setTextInputComponent(input));
+  if (form === "systemPrompt") {
+    const label = SETTING_LABELS.systemPrompt;
+    const input = new TextInputBuilder()
+      .setCustomId("value")
+      .setStyle(TextInputStyle.Paragraph)
+      .setMaxLength(2000)
+      .setRequired(false);
+    if (value) input.setValue(value);
+    return new ModalBuilder()
+      .setCustomId(`cfg:modal:systemPrompt:${scope}:${version}`)
+      .setTitle(`${label}を編集`)
+      .addLabelComponents(new LabelBuilder().setLabel(label).setTextInputComponent(input));
+  }
+
+  const parsed = value ? parseLlmParameters(value) : null;
+  const stored: LlmParameters = parsed && "value" in parsed ? parsed.value : {};
+  const modal = new ModalBuilder()
+    .setCustomId(`cfg:modal:${form}:${scope}:${version}`)
+    .setTitle(`${PARAMETER_FORM_LABELS[form]}を編集`);
+  for (const field of parameterFields(form)) {
+    const label = new LabelBuilder().setLabel(field.key).setDescription(field.description);
+    if (field.kind === "enum") {
+      const raw = draft ? draft[field.key] : stored[field.key];
+      const selected = typeof raw === "string" && field.options.includes(raw) ? raw : "unset";
+      const select = new StringSelectMenuBuilder()
+        .setCustomId(field.key)
+        .setRequired(false)
+        .addOptions(
+          { label: "上書きしない", value: "unset", default: selected === "unset" },
+          ...field.options.map((option) => ({
+            label: option,
+            value: option,
+            default: option === selected,
+          })),
+        );
+      modal.addLabelComponents(label.setStringSelectMenuComponent(select));
+      continue;
+    }
+    const prefill = draft
+      ? (draft[field.key] ?? "")
+      : stored[field.key] !== undefined
+        ? String(stored[field.key])
+        : "";
+    const input = new TextInputBuilder()
+      .setCustomId(field.key)
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false);
+    if (prefill) input.setValue(prefill);
+    modal.addLabelComponents(label.setTextInputComponent(input));
+  }
+  return modal;
 }
 
 const CHANGE_HINTS: Partial<Record<SettingItem, string>> = {
@@ -898,6 +966,16 @@ function settingsPreview(value: string | null): string {
     escapeMarkdown(head.replace(/\s+/g, " ").trim() || "（空白）") +
     (head.length < value.length ? "…" : "")
   );
+}
+
+function savedSettingText(item: SettingItem, saved: string | null): string {
+  if (saved === null) return "未設定";
+  if (item === "llmParams") {
+    const parsed = parseLlmParameters(saved);
+    if ("error" in parsed) return `\`${saved}\``;
+    return formatParameterValues(parsed.value) || "未設定";
+  }
+  return item === "systemPrompt" ? settingsPreview(saved) : `\`${saved}\``;
 }
 
 function addScopedSettings(container: ContainerBuilder, view?: ScopedSettingsView): void {
@@ -965,15 +1043,23 @@ function addScopedSettings(container: ContainerBuilder, view?: ScopedSettingsVie
   for (const item of ["model", "imageModel", "llmParams", "systemPrompt"] as const) {
     if (item === "imageModel" && !defaultImageModel) continue;
     const saved = stored[item];
-    const savedText =
-      item === "systemPrompt" || saved === null ? settingsPreview(saved) : `\`${saved}\``;
+    const savedText = savedSettingText(item, saved);
     container.addTextDisplayComponents((text) =>
       text.setContent(
         `### ${SETTING_LABELS[item]}\n**保存値** ${savedText}\n**実効値** ${item === "llmParams" && params.length ? "\n" : ""}${effective[item]}${CHANGE_HINTS[item] ?? ""}`,
       ),
     );
     const buttons = new ActionRowBuilder<ButtonBuilder>();
-    if (!isModelItem(item)) {
+    if (item === "llmParams") {
+      for (const form of Object.keys(PARAMETER_FORM_LABELS) as ParameterForm[]) {
+        buttons.addComponents(
+          new ButtonBuilder()
+            .setCustomId(scopedEditId(form, target))
+            .setLabel(`${PARAMETER_FORM_LABELS[form]}を編集`)
+            .setStyle(ButtonStyle.Primary),
+        );
+      }
+    } else if (!isModelItem(item)) {
       buttons.addComponents(
         new ButtonBuilder()
           .setCustomId(scopedEditId(item, target))

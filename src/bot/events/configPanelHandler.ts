@@ -20,8 +20,19 @@ import {
   AppError,
   isSettingsRejection,
   SettingsConflictError,
+  SettingsRuleError,
 } from "../../errors";
-import { withModelParameterDefaults } from "../../llm/parameters";
+import {
+  formatParameterValues,
+  type LlmParameters,
+  PARAMETER_FORMS,
+  type ParameterForm,
+  type ParameterFormValues,
+  parameterFields,
+  parseLlmParameters,
+  parseParameterFormValues,
+  withModelParameterDefaults,
+} from "../../llm/parameters";
 import { describeSearchBilling, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IMediaModelService } from "../../services/mediaModelService";
@@ -51,7 +62,7 @@ import {
   CONFIG_SWITCHES,
   type ConfigAction,
   type ConfigPage,
-  type EditableSettingItem,
+  type EditableSettingForm,
   type HiddenSwitches,
   type IConfigPanelOptions,
   isConfigPage,
@@ -59,6 +70,7 @@ import {
   parseConfigCustomId,
   parseScopedConfigId,
   scopedEditId,
+  settingItemForForm,
 } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
 
@@ -102,9 +114,10 @@ type ConfigInteraction =
 interface SettingsDraft {
   guildId: string;
   userId: string;
-  item: EditableSettingItem;
+  form: EditableSettingForm;
   target: ScopedSettingsTarget;
-  value: string;
+  value: string | null;
+  parameterValues?: ParameterFormValues;
   expiresAt: number;
   /** The submission made from the panel itself. Its token can still edit that panel. */
   panel?: ModalSubmitInteraction;
@@ -292,7 +305,7 @@ export function createConfigPanelHandler(
 
       const edit = draft ?? (action?.action === "edit" ? action : undefined);
       if (edit && interaction.isButton()) {
-        const { target, item } = edit;
+        const { target, form } = edit;
         if (target.scope === "user" && target.userId !== userId) {
           await refuse("自分の設定だけを変更できます。");
           return;
@@ -306,26 +319,43 @@ export function createConfigPanelHandler(
         }
         const stored = await settingsService.getScopedSettings(serverId, target);
         await interaction.showModal(
-          buildSettingsModal(item, target, stored.version, draft?.value ?? stored[item]),
+          buildSettingsModal(
+            form,
+            target,
+            stored.version,
+            draft ? draft.value : stored[settingItemForForm(form)],
+            draft?.parameterValues,
+          ),
         );
         return;
       }
 
       const removing = action?.action === "remove" && interaction.isButton();
       const submitting = action?.action === "submit" && interaction.isModalSubmit();
-      if (!removing && !submitting) {
+      if (!action || (!removing && !submitting)) {
         await refuse("この操作は無効です。`/config` から開き直してください。");
         return;
       }
-      const { target, item } = action;
+      const { target } = action;
+      const submittedForm = action.action === "submit" ? action.form : null;
       if (target.scope === "user" && target.userId !== userId) {
         await refuse("自分の設定だけを変更できます。");
         return;
       }
-      const value = submitting ? (interaction.fields.getTextInputValue("value") ?? "") : null;
+      const systemPromptValue =
+        submittedForm === "systemPrompt" && interaction.isModalSubmit()
+          ? (interaction.fields.getTextInputValue("value") ?? "")
+          : null;
+      const parameterValues =
+        submittedForm && submittedForm !== "systemPrompt" && interaction.isModalSubmit()
+          ? readParameterFormValues(interaction, submittedForm)
+          : null;
       const pressedFrom =
         submitting && interaction.isFromMessage() ? buttonIds(interaction.message) : [];
-      const stillOnTarget = submitting && pressedFrom.includes(scopedEditId(action.item, target));
+      const stillOnTarget =
+        submitting &&
+        submittedForm !== null &&
+        pressedFrom.includes(scopedEditId(submittedForm, target));
       const draftId = pressedFrom.find((id) => id.startsWith(DRAFT_ID_PREFIX));
       const panel =
         submitting && stillOnTarget
@@ -348,23 +378,52 @@ export function createConfigPanelHandler(
           return;
         }
       }
+      let submittedParameters: LlmParameters | null = null;
       try {
-        await settingsService.writeScopedSetting(
-          serverId,
-          target,
-          item === "model" ? { item, value: null } : { item, value },
-          { userId, actor },
-          submitting ? action.version : undefined,
-        );
+        if (action.action === "remove") {
+          await settingsService.writeScopedSetting(
+            serverId,
+            target,
+            { item: action.item, value: null },
+            { userId, actor },
+          );
+        } else if (action.form === "systemPrompt") {
+          await settingsService.writeScopedSetting(
+            serverId,
+            target,
+            { item: "systemPrompt", value: systemPromptValue ?? "" },
+            { userId, actor },
+            action.version,
+          );
+        } else {
+          const parsed = parseParameterFormValues(action.form, parameterValues ?? {});
+          if ("errors" in parsed) {
+            throw new SettingsRuleError("invalid LLM parameters", parsed.errors.join("\n"));
+          }
+          submittedParameters = parsed.value;
+          const stored = await settingsService.getScopedSettings(serverId, target);
+          const merged = parsedParameterObject(stored.llmParams);
+          for (const field of parameterFields(action.form)) delete merged[field.key];
+          Object.assign(merged, parsed.value);
+          const value = Object.keys(merged).length ? JSON.stringify(merged) : null;
+          await settingsService.writeScopedSetting(
+            serverId,
+            target,
+            { item: "llmParams", value },
+            { userId, actor },
+            action.version,
+          );
+        }
       } catch (error) {
-        if (!submitting || value === null || !isSettingsRejection(error)) throw error;
+        if (!submitting || submittedForm === null || !isSettingsRejection(error)) throw error;
         const id = randomBytes(9).toString("base64url");
         drafts.set(id, {
           guildId: serverId,
           userId,
-          item: action.item,
+          form: submittedForm,
           target,
-          value,
+          value: systemPromptValue,
+          parameterValues: parameterValues ?? undefined,
           expiresAt: now() + DRAFT_TTL_MS,
           panel: panel || undefined,
         });
@@ -374,11 +433,18 @@ export function createConfigPanelHandler(
           conflict ? "編集中に設定が変わったため、保存しませんでした。" : error.userMessage,
           "設定エラー",
         );
-        const current = conflict
-          ? (await settingsService.getScopedSettings(serverId, target))[item]
-          : null;
-        const currentText = `**現在の保存値**\n${current === null ? "未設定" : literalSetting(current)}`;
-        const draftText = `**送信した下書き**\n${literalSetting(value)}`;
+        let currentText = "";
+        let draftText = "";
+        if (conflict) {
+          const stored = await settingsService.getScopedSettings(serverId, target);
+          if (submittedForm === "systemPrompt") {
+            currentText = `**現在の保存値**\n${stored.systemPrompt === null ? "未設定" : literalSetting(stored.systemPrompt)}`;
+            draftText = `**送信した下書き**\n${literalSetting(systemPromptValue ?? "")}`;
+          } else {
+            currentText = `**現在の保存値**\n${storedFormValue(stored.llmParams, submittedForm)}`;
+            draftText = `**送信した下書き**\n${formatFormValue(submittedParameters ?? {}, submittedForm)}`;
+          }
+        }
         if (conflict && currentText.length + draftText.length > 3700) {
           await privateReply(toNoticePayload(notice, true));
           await privateReply(toNoticePayload(buildErrorContainer(currentText), true));
@@ -402,7 +468,8 @@ export function createConfigPanelHandler(
         submitting &&
         draftId &&
         panel &&
-        (await updatePanel(panel, action.item, target, payload))
+        submittedForm &&
+        (await updatePanel(panel, submittedForm, target, payload))
       )
         await interaction.deleteReply().catch((error: unknown) => {
           logger.debug("Failed to delete the settings notice", { error });
@@ -440,12 +507,12 @@ function buttonIds(message: Message): string[] {
 /** Returns false when the panel shows another page or scope by now, or can no longer be edited. */
 async function updatePanel(
   panel: ModalSubmitInteraction,
-  item: EditableSettingItem,
+  form: EditableSettingForm,
   target: ScopedSettingsTarget,
   payload: ReturnType<typeof buildConfigPanel>,
 ): Promise<boolean> {
   try {
-    if (!buttonIds(await panel.fetchReply()).includes(scopedEditId(item, target))) return false;
+    if (!buttonIds(await panel.fetchReply()).includes(scopedEditId(form, target))) return false;
     await panel.editReply(payload);
     return true;
   } catch (error) {
@@ -465,6 +532,40 @@ function draftActionRow(id: string): ActionRowBuilder<ButtonBuilder> {
 
 function literalSetting(value: string): string {
   return value ? `\`\`\`\n${value.replaceAll("```", "``\u200b`")}\n\`\`\`` : "（空欄）";
+}
+
+function readParameterFormValues(
+  interaction: ModalSubmitInteraction,
+  form: ParameterForm,
+): ParameterFormValues {
+  const values: ParameterFormValues = {};
+  for (const field of parameterFields(form)) {
+    values[field.key] =
+      field.kind === "enum"
+        ? (interaction.fields.getStringSelectValues(field.key)[0] ?? "unset")
+        : (interaction.fields.getTextInputValue(field.key) ?? "");
+  }
+  return values;
+}
+
+function parsedParameterObject(raw: string | null): Record<string, number | string> {
+  if (raw === null) return {};
+  const parsed = parseLlmParameters(raw);
+  return "error" in parsed ? {} : { ...parsed.value };
+}
+
+function formatFormValue(
+  values: Partial<Record<keyof LlmParameters, number | string>>,
+  form: ParameterForm,
+): string {
+  return formatParameterValues(values, PARAMETER_FORMS[form], "\n") || "未設定";
+}
+
+function storedFormValue(raw: string | null, form: ParameterForm): string {
+  if (raw === null) return "未設定";
+  const parsed = parseLlmParameters(raw);
+  if ("error" in parsed) return literalSetting(raw);
+  return formatFormValue(parsed.value, form);
 }
 
 async function handleConfigPanelInteraction(
