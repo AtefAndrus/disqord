@@ -217,6 +217,7 @@ describe("consecutive messages of one person", () => {
     return {
       batcher,
       build,
+      flush,
       generate,
       handler,
       input,
@@ -389,6 +390,31 @@ describe("consecutive messages of one person", () => {
     expect(bot.generate).toHaveBeenCalledTimes(1);
     expect(bot.judge).not.toHaveBeenCalled();
   });
+
+  test.each([false, true])(
+    "regenerating a batch's reply answers its last message at once (mention: %p)",
+    async (mentioned) => {
+      const bot = setup();
+      await bot.post("10", "CSV の話");
+      const last = await bot.post("11", "Python で読むには？", { mentioned });
+      await bot.wait();
+      expect(bot.generate).toHaveBeenCalledTimes(1);
+      await bot.post("12", "別の話");
+      const page = { id: "page", edit: mock(async () => {}) } as unknown as Message;
+      void bot.handler(last, undefined, {
+        pages: [page],
+        begin: async () => true,
+        notify: async () => {},
+      });
+      await bot.flush();
+      expect(bot.generate).toHaveBeenCalledTimes(2);
+      expect(bot.generate.mock.calls[1]?.[2]).toBe("11");
+      expect(bot.input().text).toBe("Python で読むには？");
+      await bot.wait();
+      expect(bot.generate).toHaveBeenCalledTimes(3);
+      expect(bot.input().text).toBe("別の話");
+    },
+  );
 
   test("a mention with a GIF link takes over before it waits for the embed", async () => {
     const embed = Promise.withResolvers<void>();

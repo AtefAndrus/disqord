@@ -87,6 +87,8 @@ const records = (): IReplyRecordRepository => ({
   finalize: mock(() => true),
   findByTrigger: mock(() => null),
   findByPage: mock(() => null),
+  reopenLatest: mock(() => false),
+  findLatestReply: mock(() => null),
   listPages: mock(() => []),
   appendGenerations: mock(() => 0),
   listGenerations: mock(() => []),
@@ -329,6 +331,7 @@ test.each(["inside", "outside", "deleted-page", "deleted-trigger"])(
       pageCount: 2,
       createdAt: NOW - 3000,
       finalizedAt: NOW - 1000,
+      settledAt: NOW - 1000,
     };
     const repository = records();
     repository.findByTrigger = mock((id: string) => (id === "800" ? record : null));
@@ -465,6 +468,7 @@ test.each(["slow", "failed"])(
       pageCount: 1,
       createdAt: Date.parse(oldTime),
       finalizedAt: Date.parse(oldTime) + 1000,
+      settledAt: Date.parse(oldTime) + 1000,
     };
     const repository = records();
     repository.findByTrigger = mock((id: string) => (id === "100" ? record : null));
@@ -541,6 +545,7 @@ test.each(["known", "fetched", "deleted-trigger", "deleted-page"])(
       pageCount: 2,
       createdAt: Date.parse(oldTime),
       finalizedAt: Date.parse(oldTime) + 1000,
+      settledAt: Date.parse(oldTime) + 1000,
     };
     const repository = records();
     repository.findByTrigger = mock((id: string) => (id === trigger.id ? record : null));
@@ -614,6 +619,7 @@ test.each([false, true])(
       pageCount: 2,
       createdAt: Date.parse(oldTime),
       finalizedAt: NOW - 500,
+      settledAt: NOW - 500,
     };
     const repository = records();
     repository.findByTrigger = mock((id: string) => (id === "100" ? record : null));
@@ -901,6 +907,7 @@ test("excludes an exchange when the extend anchor is externally deleted", async 
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const pages: ReplyPage[] = [{ pageMsgId: "100", triggerMsgId: "90", seq: 0 }];
@@ -963,6 +970,7 @@ test("shrinking filters the original order instead of flattening exchange groups
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1011,6 +1019,7 @@ test("keeps a reply selected by page position stable when its trigger falls befo
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1096,6 +1105,7 @@ test("keeps the extend window state when reply-target deletion removes the over-
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1188,6 +1198,7 @@ test("includes a verified reply when its trigger is outside the fetched window",
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1218,6 +1229,7 @@ test("reuses a fetched reply target when only two REST calls remain", async () =
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1272,6 +1284,7 @@ test("read_earlier_messages scans past a split reply positioned before the curso
     status: "completed",
     pageCount: 2,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1320,6 +1333,7 @@ test("read_earlier_messages holds back a split reply when paging fails mid-scan"
     status: "completed",
     pageCount: 2,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1727,6 +1741,7 @@ test("memoizes a deleted exchange across raw pages and reply-target lookup", asy
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const missingPage: ReplyPage = { pageMsgId: "9999", triggerMsgId: "900", seq: 0 };
@@ -1770,6 +1785,7 @@ test("removes a trigger when reply-target lookup confirms its deletion", async (
     status: "pending",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1819,6 +1835,7 @@ test("excludes an attachment exchange after the message re-fetch confirms deleti
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1870,6 +1887,7 @@ test("keeps an exchange when its pinned attachment is gone but the message remai
     status: "completed",
     pageCount: 1,
     finalizedAt: NOW - 1_000,
+    settledAt: NOW - 1_000,
     createdAt: NOW - 2_000,
   };
   const repository = records();
@@ -1908,6 +1926,7 @@ test("returns a split reply whose first page is older than 24 hours", async () =
       status: "completed",
       pageCount: 2,
       finalizedAt: NOW - 1_000,
+      settledAt: NOW - 1_000,
       createdAt: NOW - 2_000,
     };
     const repository = records();
@@ -2212,4 +2231,40 @@ test("reactions read with the history reach the window and read_earlier_messages
     (await context?.toolContext.readEarlierMessages(5, new AbortController().signal)) as string,
   ) as { messages: Array<{ reactions?: string }> };
   expect(result.messages.map((entry) => entry.reactions)).toEqual(["[リアクション 👍 2]"]);
+});
+
+test("leaves out a reply that was regenerated after the window began reading", async () => {
+  for (const [settledAt, shown] of [
+    [NOW - 1, 1],
+    [NOW + 1, 0],
+  ]) {
+    const replyRecord: ReplyRecord = {
+      triggerMsgId: "90",
+      channelId: "channel",
+      guildId: "guild",
+      status: "completed",
+      pageCount: 1,
+      finalizedAt: NOW - 1_000,
+      settledAt,
+      createdAt: NOW - 2_000,
+    };
+    const repository = records();
+    repository.findByTrigger = mock((id: string) => (id === "90" ? replyRecord : null));
+    repository.findByPage = mock((id: string) => (id === "100" ? replyRecord : null));
+    repository.listPages = mock(() => [{ pageMsgId: "100", triggerMsgId: "90", seq: 0 }]);
+    const reader = new FakeReader();
+    reader.listResponses.push({
+      status: "ok",
+      messages: [
+        message("100", undefined, {
+          author: { id: "bot", username: "bot", bot: true },
+          content: "",
+        }),
+      ],
+    });
+    reader.fetchResponses.push({ status: "found", message: message("90") });
+    const service = new ConversationWindowService(reader, repository, () => NOW);
+    const context = await service.build(input(message("102", new Date(NOW + 5).toISOString())));
+    expect(context?.messages).toHaveLength(shown);
+  }
 });

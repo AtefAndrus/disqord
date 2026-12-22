@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { ReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import { applyMigrations } from "../../../src/db/schema";
 import type {
@@ -69,6 +69,93 @@ describe("ReplyRecordRepository", () => {
     });
     expect(repository.appendPage("trigger", "late-page")).toBe(false);
     expect(repository.listPages("trigger")).toHaveLength(1);
+  });
+
+  function finishedReply(triggerMsgId: string, pageMsgId: string, channelId = "channel"): void {
+    repository.createPending({ triggerMsgId, channelId, guildId: "guild" });
+    repository.appendPage(triggerMsgId, pageMsgId);
+    repository.finalize(triggerMsgId, "completed", 1, 100);
+  }
+
+  test("finds the latest reply by its first page, as a number, and only among replies with pages", () => {
+    finishedReply("1", "999");
+    finishedReply("3", "1000");
+    finishedReply("2", "1001");
+    finishedReply("other", "5000", "other-channel");
+    repository.createPending({ triggerMsgId: "4", channelId: "channel", guildId: "guild" });
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("2");
+    expect(repository.findLatestReply("empty-channel")).toBeNull();
+
+    expect(repository.reopenLatest("2", 100)).toBe(true);
+    repository.appendPage("4", "2000");
+    repository.appendPage("2", "3000");
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("4");
+  });
+
+  test("reopens only the latest finished reply, once, and keeps its first finalized time", () => {
+    finishedReply("1", "1001");
+    finishedReply("2", "1002");
+    repository.appendGenerations("2", [{ id: "old", keySource: "default", serverTools: false }]);
+
+    expect(repository.reopenLatest("1", 100)).toBe(false);
+    expect(repository.reopenLatest("2", 99)).toBe(false);
+    expect(repository.reopenLatest("missing", 100)).toBe(false);
+    expect(repository.reopenLatest("2", 100)).toBe(true);
+    expect(repository.reopenLatest("2", 100)).toBe(false);
+    expect(repository.findByTrigger("1")?.status).toBe("completed");
+    expect(repository.findByTrigger("2")?.status).toBe("pending");
+    expect(repository.listGenerations("2")).toEqual([]);
+
+    expect(repository.appendPage("2", "1003")).toBe(true);
+    expect(repository.finalize("2", "stopped", 2, 500)).toBe(true);
+    expect(repository.findByTrigger("2")).toMatchObject({
+      status: "stopped",
+      pageCount: 2,
+      finalizedAt: 100,
+      settledAt: 500,
+    });
+  });
+
+  test("gives every finished answer its own settled time, whatever the clock says", () => {
+    finishedReply("1", "1001");
+    for (const expected of [101, 102]) {
+      const settledAt = repository.findByTrigger("1")?.settledAt ?? null;
+      expect(repository.reopenLatest("1", settledAt)).toBe(true);
+      expect(repository.finalize("1", "completed", 1, 100)).toBe(true);
+      expect(repository.findByTrigger("1")?.settledAt).toBe(expected);
+    }
+  });
+
+  test("a reply whose first page was removed is not the latest until it gets another", () => {
+    finishedReply("1", "1001");
+    repository.createPending({ triggerMsgId: "2", channelId: "channel", guildId: "guild" });
+    repository.appendPage("2", "1002");
+    repository.removePage("1002");
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("1");
+    repository.appendPage("2", "1003");
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("2");
+  });
+
+  test("finds the latest reply from the index alone, without sorting the channel's records", () => {
+    const query = spyOn(database, "query");
+    repository.findLatestReply("channel");
+    const sql = query.mock.calls.at(-1)?.[0] ?? "";
+    query.mockRestore();
+    const plan = database
+      .query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all("channel")
+      .map(({ detail }) => detail);
+    expect(plan).toHaveLength(1);
+    expect(plan[0]).toContain("idx_reply_records_latest (channel_id=? AND first_page_id>?)");
+  });
+
+  test("fills in the first page of records written without it on the next start", () => {
+    finishedReply("1", "999");
+    finishedReply("2", "1000");
+    database.run("UPDATE reply_records SET first_page_id = NULL");
+    expect(repository.findLatestReply("channel")).toBeNull();
+    applyMigrations(database);
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("2");
   });
 
   test("marks pending records failed and keeps records of any age", () => {
@@ -308,6 +395,7 @@ describe("ReplyRecordRepository", () => {
       page,
       {
         currentTimestampMs,
+        readStartedAtMs: currentTimestampMs,
         botUserId: "bot",
         channelId: "channel",
       },
