@@ -46,7 +46,7 @@ import type { IApiKeyService } from "../src/services/apiKeyService";
 import { ChatService, type ChatUserInput } from "../src/services/chatService";
 import type { ConversationWindowContext } from "../src/services/conversationWindow";
 import { ModelService } from "../src/services/modelService";
-import type { ISettingsService } from "../src/services/settingsService";
+import { type ISettingsService, SettingsService } from "../src/services/settingsService";
 import type { ITweetService } from "../src/services/tweetService";
 import type { ChatCompletionRequest, GuildSettings, ResolvedApiKey } from "../src/types";
 import { authorNames, type NormalizedMessage } from "../src/utils/discordMessageNormalizer";
@@ -226,6 +226,8 @@ function settingsFor(model: string): GuildSettings {
     discordToolsEnabled: true,
     cronEnabled: true,
     replyGateEnabled: false,
+    llmParams: null,
+    systemPrompt: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -254,6 +256,12 @@ async function runCase(
   const apiKeyService = { clientFor: () => client } as unknown as IApiKeyService;
   const settingsService = {
     getGuildSettings: async () => settingsFor(model),
+    // Production's resolution, with no channel or user override stored.
+    resolveSettings: (...args: Parameters<ISettingsService["resolveSettings"]>) =>
+      SettingsService.prototype.resolveSettings.apply(
+        { repo: { scoped: { find: () => null } } } as unknown as SettingsService,
+        args,
+      ),
   } as unknown as ISettingsService;
   const tweetService = { extractTweetIds: () => [] } as unknown as ITweetService;
   const registry = new ToolRegistry();
