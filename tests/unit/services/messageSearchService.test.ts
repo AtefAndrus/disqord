@@ -599,6 +599,45 @@ describe("access lost while a search runs", () => {
     expect(await f.search()).toEqual({ error: "no_permission" } as never);
   });
 
+  test.each([
+    [
+      "the channels are",
+      (f: Fixture, wait: () => Promise<void>) => {
+        const list = f.guild.channels.fetch.getMockImplementation();
+        if (!list) throw new Error("no channel list");
+        f.guild.channels.fetch.mockImplementation(async (id) => {
+          await wait();
+          return list(id);
+        });
+      },
+    ],
+    [
+      "the thread membership is",
+      (f: Fixture, wait: () => Promise<void>) => {
+        f.guild.channels.cache.get("t")?.members.fetch.mockImplementation(async () => {
+          await wait();
+          return {};
+        });
+      },
+    ],
+  ])(
+    "allowed_channels changed while %s read for the last time drops the hit",
+    async (_label, delay) => {
+      const server = threadServer();
+      const f = await setup(server, [{ messages: [hit("general", 5)] }]);
+      expect((await f.search()).messages).toHaveLength(1);
+      const pages = f.searcher.search.mock.calls.length;
+      delay(f, async () => {
+        // The second search asks for the same pages; the check after the last one is the final check.
+        const last = f.searcher.search.mock.calls.length === pages * 2;
+        await Bun.sleep(1);
+        if (last) server.allowedChannels = ["t"];
+      });
+      expect(await f.search()).toEqual({ messages: [], has_more: "unknown", stop_reason: null });
+      expect(server.allowedChannels).toEqual(["t"]);
+    },
+  );
+
   test.each(["user", "bot"] as const)(
     "a called voice channel needs Connect for the %s",
     async (lost) => {
@@ -694,7 +733,12 @@ describe("the bot's own replies", () => {
       const reply = botReplyServer();
       reply.remote.delete(deleted === "question" ? reply.triggerId : reply.replyPage.id);
       const f = await withRemote(reply, [reply.replyPage, reply.trigger]);
-      expect(await f.raw()).not.toContain("the answer");
+      const result = await f.search();
+      // Only a search that worked shows that the reply was left out.
+      expect(result).toMatchObject({ has_more: "unknown", stop_reason: null });
+      expect(result.error).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("the answer");
+      expect(f.searcher.search.mock.calls.map(([, query]) => query.offset)).toEqual([0, 25]);
     },
   );
 
@@ -855,6 +899,67 @@ describe("limits", () => {
     expect(f.searcher.search).toHaveBeenCalledTimes(requests);
   });
 
+  const answerInTurn = (f: Fixture, answers: DiscordMessageSearchResult[]): void => {
+    for (const answer of answers) {
+      f.searcher.search.mockImplementationOnce(async (_guildId, _query, budget) => {
+        budget.consume();
+        return answer;
+      });
+    }
+  };
+  const page = (...messages: RawDiscordMessage[]): DiscordMessageSearchResult => ({
+    status: "ok",
+    messages,
+    threads: [],
+  });
+  const notReady: DiscordMessageSearchResult = { status: "not-ready", retryAfterSeconds: 0.01 };
+  const offsets = (f: Fixture): unknown[] =>
+    f.searcher.search.mock.calls.map(([, query]) => query.offset);
+
+  test("an index that is not ready for a later page is asked once more", async () => {
+    const f = await setup({ channels: [here] });
+    answerInTurn(f, [page(hit("here", 5)), notReady, page(hit("here", 6)), page()]);
+    const result = await f.search();
+    expect(result.messages.map((message) => message.text)).toEqual([
+      "text in here at 5",
+      "text in here at 6",
+    ]);
+    expect(offsets(f)).toEqual([0, 25, 25, 50]);
+  });
+
+  test("one search waits for the index once, whichever pages were not ready", async () => {
+    const f = await setup({ channels: [here] });
+    answerInTurn(f, [notReady, page(hit("here", 5)), notReady]);
+    const result = await f.search();
+    expect(result.messages).toHaveLength(1);
+    expect(result).toMatchObject({ has_more: "unknown", stop_reason: null });
+    expect(offsets(f)).toEqual([0, 0, 25]);
+  });
+
+  test("a later page is not asked again without a request left", async () => {
+    const f = await setup({ channels: [here] });
+    const budget = f.context.toolRestBudget;
+    while (budget && budget.used < budget.limit - 2) budget.consume();
+    answerInTurn(f, [page(hit("here", 5)), notReady]);
+    expect((await f.search()).messages).toHaveLength(1);
+    expect(offsets(f)).toEqual([0, 25]);
+  });
+
+  test("a first permission check that leaves no time to search is reported as the deadline", async () => {
+    // The check ends between the page deadline (300 ms) and the overall one.
+    const f = await setup({ channels: [here], deadlineMs: 400 }, [{ messages: [hit("here", 5)] }]);
+    f.guild.members.fetch.mockImplementationOnce(async () => {
+      await Bun.sleep(340);
+      return { id: "user" };
+    });
+    expect(await f.search()).toEqual({
+      messages: [],
+      has_more: true,
+      stop_reason: "fetch_deadline",
+    });
+    expect(f.searcher.search).not.toHaveBeenCalled();
+  });
+
   test("a wait past the deadline stops there and asks nothing more", async () => {
     const f = await setup({ channels: [here], deadlineMs: 30 }, [
       { status: "not-ready", retryAfterSeconds: 0.06 },
@@ -1008,6 +1113,34 @@ describe("what a hit shows", () => {
     const [first] = (await f.search()).messages;
     expect((await f.search()).messages).toEqual([{ ref: first?.ref ?? "", channel: "here" }]);
   });
+
+  test.each([
+    ["some", [72, 73], ["text in here at 75", "text in here at 74"]],
+    ["all", [72, 73, 74, 75], []],
+  ])(
+    "read_earlier_messages goes on past %s of its messages that a search showed",
+    async (_label, found, rest) => {
+      const history = [70, 71, 72, 73, 74, 75].map((minutesAgo) => hit("here", minutesAgo));
+      const f = await setup({ channels: [here], history }, [
+        { messages: found.map((minutesAgo) => hit("here", minutesAgo)) },
+      ]);
+      const readEarlier = async () => {
+        const result = await f.context.toolContext.readEarlierMessages(2, signal, 10_000);
+        return JSON.parse(typeof result === "string" ? result : JSON.stringify(result)) as {
+          messages: { text: string }[];
+          has_more: boolean;
+        };
+      };
+      expect(await readEarlier()).toMatchObject({
+        messages: [{ text: "text in here at 71" }, { text: "text in here at 70" }],
+        has_more: true,
+      });
+      expect((await f.search()).messages).toHaveLength(found.length);
+      const next = await readEarlier();
+      expect(next.messages.map((message) => message.text)).toEqual(rest);
+      expect(next.has_more).toBe(false);
+    },
+  );
 
   test("a link to a hit points at the hit's own channel", async () => {
     const f = await setup({ channels: [here, { id: "general", name: "general" }] }, [

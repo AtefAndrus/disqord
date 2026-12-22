@@ -146,6 +146,15 @@ export class MessageSearchService implements MessageSearchContext {
     let scope: ISearchScope | undefined;
     let channelFilter: DiscordRestQuery | undefined;
     let pages = 0;
+    let waitedForIndex = false;
+    const waitForIndex = async (seconds: number, pageSignal: AbortSignal): Promise<boolean> => {
+      const waitMs = seconds * 1000 || DEFAULT_INDEX_WAIT_MS;
+      const hasBudget = toolRestBudget.used < toolRestBudget.limit;
+      if (waitedForIndex || !hasBudget || waitMs > MAX_INDEX_WAIT_MS) return false;
+      waitedForIndex = true;
+      await untilAborted(Bun.sleep(waitMs), pageSignal);
+      return !pageSignal.aborted;
+    };
     const source: ISearchHitsSource = {
       confirmScope: async (scopeSignal) => {
         const loaded = await this.loadScope(threads, scopeSignal);
@@ -168,6 +177,7 @@ export class MessageSearchService implements MessageSearchContext {
           { ...query, ...channelFilter, offset: pages * API_PAGE_SIZE },
           toolRestBudget,
           pageSignal,
+          waitForIndex,
         );
         if ("error" in page) return page;
         pages += 1;
@@ -190,17 +200,13 @@ export class MessageSearchService implements MessageSearchContext {
     query: DiscordRestQuery,
     budget: DiscordRestBudget,
     signal: AbortSignal,
+    waitForIndex: (seconds: number, signal: AbortSignal) => Promise<boolean>,
   ): Promise<{ messages: RawDiscordMessage[]; threads: SearchedThread[] } | { error: string }> {
     const run = (): ReturnType<IGuildMessageSearcher["search"]> =>
       this.searcher.search(this.trigger.guild.id, query, budget, signal);
     let page = await run();
-    if (page.status === "not-ready" && query.offset === 0) {
-      const waitMs = page.retryAfterSeconds * 1000 || DEFAULT_INDEX_WAIT_MS;
-      if (waitMs <= MAX_INDEX_WAIT_MS) {
-        await untilAborted(Bun.sleep(waitMs), signal);
-        if (signal.aborted) return { error: "index_not_ready" };
-        page = await run();
-      }
+    if (page.status === "not-ready" && (await waitForIndex(page.retryAfterSeconds, signal))) {
+      page = await run();
     }
     if (page.status === "ok") return page;
     if (page.status === "not-ready") return { error: "index_not_ready" };
@@ -222,7 +228,6 @@ export class MessageSearchService implements MessageSearchContext {
     try {
       const loaded = await untilAborted(
         Promise.all([
-          this.loadSettings(),
           guild.members.fetch({ user: author.id, force: true, cache: false }),
           guild.members.fetch({ user: client.user.id, force: true }),
           guild.channels.fetch(),
@@ -230,16 +235,13 @@ export class MessageSearchService implements MessageSearchContext {
         signal,
       );
       if (!loaded) return "search_failed";
-      const [settings, user, bot, channels] = loaded;
-      const isAllowed = (id: string, parentId?: string): boolean =>
-        getChannelResponseMode(settings, id, parentId) !== "blocked";
+      const [user, bot, channels] = loaded;
       const called: GuildBasedChannel | null | undefined =
         channels.get(channelId) ??
         // The channel list holds no threads.
         (await untilAborted(guild.channels.fetch(channelId, { force: true }), signal));
       if (!called || signal.aborted) return "search_failed";
       const parentId = called.isThread() ? (called.parentId ?? undefined) : undefined;
-      if (!isAllowed(channelId, parentId)) return "no_permission";
       const access = await checkConversationAccess(
         {
           channel: called as unknown as AuthorizationChannelLike,
@@ -252,6 +254,12 @@ export class MessageSearchService implements MessageSearchContext {
         signal,
       );
       if (access !== "allowed") return access === "denied" ? "no_permission" : "search_failed";
+
+      // Read after every wait for Discord, so that a change made during one is not missed.
+      const settings = await this.loadSettings();
+      const isAllowed = (id: string, parent?: string): boolean =>
+        getChannelResponseMode(settings, id, parent) !== "blocked";
+      if (!isAllowed(channelId, parentId)) return "no_permission";
 
       const ageRestricted = parentId ? channels.get(parentId) : called;
       const includeNsfw = !!ageRestricted && "nsfw" in ageRestricted && ageRestricted.nsfw;

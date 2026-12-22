@@ -1229,6 +1229,7 @@ export class ConversationWindowService {
       let scope = await untilAborted(source.confirmScope(confirmSignal), confirmSignal);
       if (!scope) return interrupted();
       if ("error" in scope) return JSON.stringify({ error: scope.error });
+      if (pagesSignal.aborted) return interrupted();
       let { channelName } = scope;
       for (let reading = true, first = true; reading && !pagesSignal.aborted; first = false) {
         const page = await untilAborted(source.nextPage(pagesSignal), pagesSignal);
@@ -1545,6 +1546,8 @@ export class ConversationWindowService {
 
     draft.buffer = draft.buffer.filter(
       (message) =>
+        // A search can have shown a message after it was buffered.
+        !draft.shown.has(message.id) &&
         compareMessageIds(entryPositionId(message), draft.current.id) < 0 &&
         !draft.externalDeletions.has(message.exchangeId),
     );
@@ -1555,9 +1558,7 @@ export class ConversationWindowService {
       : draft.buffer.filter(
           (message) => compareMessageIds(entryPositionId(message), draft.cursor) >= 0,
         );
-    const candidates = selectable
-      .slice(Math.max(0, selectable.length - count))
-      .filter((message) => !draft.shown.has(message.id));
+    const candidates = selectable.slice(Math.max(0, selectable.length - count));
     const safeReferences =
       draft.replyTarget && draft.externalDeletions.has(draft.replyTarget.exchangeId)
         ? []
