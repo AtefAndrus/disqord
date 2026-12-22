@@ -189,7 +189,7 @@ async function bootstrap(): Promise<void> {
     new ReplyReportRepository(db),
     replyRecordRepository,
     messageReader,
-    (guildId, since) => hasLeftGuildSince(client, guildId, since),
+    (guildId, since) => hasLeftGuildSince(client, isGatewayConnected, guildId, since),
   );
   replyReportService.deleteExpired();
 

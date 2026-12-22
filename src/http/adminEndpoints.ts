@@ -109,7 +109,10 @@ export function createAdminHandlers(options: AdminHandlersOptions): AdminHandler
       const sinceRaw = new URL(req.url).searchParams.get("since");
       const since = sinceRaw === null ? undefined : Date.parse(sinceRaw);
       if (Number.isNaN(since)) return jsonError(400, "Invalid since");
-      return Response.json({ reports: replyReports?.list(since) ?? [] });
+      return Response.json(
+        { reports: replyReports?.list(since) ?? [] },
+        { headers: { "Cache-Control": "no-store" } },
+      );
     },
 
     async handleAdminReportConversation(req) {

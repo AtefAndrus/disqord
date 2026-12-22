@@ -86,7 +86,7 @@ export async function checkConversationAccess(
 }
 
 export async function reauthorizeConversationAccess(
-  trigger: Message<true>,
+  trigger: Pick<Message<true>, "guild" | "author" | "channelId" | "client">,
   budget: DiscordRestBudget,
   signal: AbortSignal,
 ): Promise<ConversationAccess> {

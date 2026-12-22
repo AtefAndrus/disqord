@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { Client } from "discord.js";
+import { EventEmitter } from "node:events";
+import { type Client, Collection, Events } from "discord.js";
 import { ReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import { ReplyReportRepository } from "../../../src/db/repositories/replyReport";
 import { applyMigrations } from "../../../src/db/schema";
+import { trackGatewayConnection } from "../../../src/health";
 import type {
   DiscordMessageFetchResult,
   DiscordMessageListResult,
@@ -64,10 +66,13 @@ describe("reply reports", () => {
     records.finalize(trigger, "completed", pages, 2, "answering/model");
   }
 
-  function confirm(trigger: string): Promise<ReplyPagesState> {
+  function confirm(
+    trigger: string,
+    whilePresent?: () => Promise<unknown>,
+  ): Promise<ReplyPagesState> {
     const record = records.findByTrigger(trigger);
     if (!record) throw new Error(`no record for ${trigger}`);
-    return service.confirmPages(record);
+    return service.confirmPages(record, whilePresent);
   }
 
   function reportIdOf(trigger: string): number {
@@ -257,6 +262,11 @@ describe("reply reports", () => {
     });
     expect(await confirm("t")).toBe("deleted");
     expect(await confirm("t")).toBe("present");
+    expect(await confirm("t", async () => service.deleteByPages(["t-3"]))).toBe("deleted");
+    const whilePresent = mock(async () => {});
+    fetch.mockImplementationOnce(async () => ({ status: "failed", error: new Error("503") }));
+    await confirm("t", whilePresent);
+    expect(whilePresent).not.toHaveBeenCalled();
 
     service.report("t", "alice", "slow");
     fetch.mockImplementationOnce(async () => ({ status: "not-found" }));
@@ -282,13 +292,58 @@ describe("reply reports", () => {
     ["rejoined after the time", { available: true, joinedTimestamp: 30 }, true, true],
     ["is not in the guild", undefined, true, true],
     ["is in an unavailable guild", { available: false, joinedTimestamp: 10 }, true, null],
-    ["is not connected yet", undefined, false, null],
+    ["is disconnected", undefined, false, null],
+    [
+      "is disconnected with the guild cached",
+      { available: true, joinedTimestamp: 10 },
+      false,
+      null,
+    ],
   ])("tells whether the bot left when it %s", (_name, guild, ready, expected) => {
     const client = {
-      isReady: () => ready,
       guilds: { cache: new Map(guild ? [["guild", guild]] : []) },
     } as unknown as Client;
-    expect(hasLeftGuildSince(client, "guild", 20)).toBe(expected);
+    expect(hasLeftGuildSince(client, () => ready, "guild", 20)).toBe(expected);
+  });
+
+  test("returns nothing once the Gateway disconnects, although the client stays ready", async () => {
+    const client = Object.assign(new EventEmitter(), {
+      isReady: () => true,
+      ws: { shards: new Collection([[0, { id: 0 }]]) },
+      guilds: { cache: new Map([["guild", { available: true, joinedTimestamp: 1 }]]) },
+    }) as unknown as Client;
+    const isConnected = trackGatewayConnection(client);
+    client.emit(Events.Raw, { t: "READY" } as never, 0);
+    const connected = new ReplyReportService(
+      new ReplyReportRepository(database),
+      records,
+      { fetch, list },
+      (guildId, since) => hasLeftGuildSince(client, isConnected, guildId, since),
+      () => now,
+    );
+    addReply("t");
+    connected.report("t", "alice", "slow");
+    const id = reportIdOf("t");
+    list.mockImplementationOnce(async () => {
+      client.emit(Events.ShardReconnecting, 0);
+      return { status: "ok", messages: [message("earlier")] };
+    });
+    expect(await connected.readConversation(id)).toEqual({ status: "unreadable" });
+    expect(service.list()).toHaveLength(1);
+    client.emit(Events.Raw, { t: "RESUMED" } as never, 0);
+    expect((await connected.readConversation(id)).status).toBe("ok");
+  });
+
+  test("a channel found deleted while reading the surroundings ends the report", async () => {
+    addReply("t");
+    service.report("t", "alice", "slow");
+    list.mockImplementationOnce(async () => ({
+      status: "failed",
+      messages: [],
+      error: Object.assign(new Error("Unknown Channel"), { status: 404, code: 10003 }),
+    }));
+    expect(await service.readConversation(reportIdOf("t"))).toEqual({ status: "reply-deleted" });
+    expect(service.list()).toEqual([]);
   });
 
   test("does not read the surroundings of a reply deleted from Discord", async () => {

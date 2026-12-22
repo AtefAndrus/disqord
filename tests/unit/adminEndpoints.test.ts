@@ -218,6 +218,7 @@ describe("adminEndpoints", () => {
       const replyReports = reports();
       const handlers = createAdminHandlers({ adminApiSecret: SECRET, replyReports });
       const res = await handlers.handleAdminReports(await signedRequest("GET", URL_BASE));
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
       expect(await res.json()).toEqual({ reports: [report] });
       await handlers.handleAdminReports(
         await signedRequest("GET", `${URL_BASE}?since=1970-01-01T00:00:01Z`),
@@ -289,8 +290,8 @@ describe("adminEndpoints", () => {
         const res = await Promise.race([pending, Bun.sleep(1000)]);
         expect(res?.status).toBe(502);
         expect(await res?.json()).toHaveProperty("error");
-        // Bun closes the connection of this route after 30 seconds (health.ts).
-        expect(timeout.mock.calls[0]?.[0]).toBeLessThan(30_000);
+        // In milliseconds, and before Bun closes this route's connection at 30 seconds (health.ts).
+        expect(timeout.mock.calls).toEqual([[25_000]]);
       } finally {
         timeout.mockRestore();
       }

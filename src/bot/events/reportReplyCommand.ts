@@ -13,8 +13,8 @@ import type { ReplyRecord } from "../../db/repositories/replyRecord";
 import { REPLY_REPORT_REASONS, type ReplyReportReason } from "../../db/repositories/replyReport";
 import { DiscordRestBudget } from "../../services/discordMessageReader";
 import {
-  type AuthorizationChannelLike,
-  checkConversationAccess,
+  type ConversationAccess,
+  reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import {
@@ -50,6 +50,8 @@ const REASON_LABELS: Record<ReplyReportReason, string> = {
 
 const NOT_REPORTABLE =
   "この発言は報告できません。報告できるのは、すべてのページの記録が残っている Bot の返答だけです。エラーの通知、定期実行の投稿、「解説する」の解説は対象外です。";
+/** A check that takes longer than this fails instead of saving a report on an old answer. */
+const ACCESS_TIMEOUT_MS = 60_000;
 const RETRY_LATER = "少し待ってからもう一度お試しください。";
 
 export function buildReportPanel(triggerMsgId: string): ContainerBuilder {
@@ -59,7 +61,7 @@ export function buildReportPanel(triggerMsgId: string): ContainerBuilder {
       "",
       `- 報告すると、Bot の運営者が内容を確認するために、この返答と、その前と後のそれぞれ ${REPORT_CONTEXT_MESSAGES} 件の発言（ほかの人の発言を含む）を読むことがあります。`,
       "- 運営者が読んだ発言の本文は、Bot に保存しません。",
-      `- 報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、${REPORT_RETENTION_DAYS} 日で自動的に消えます。`,
+      `- 報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、${REPORT_RETENTION_DAYS} 日を過ぎると運営者も読めなくなり、その後 1 日以内に自動的に消えます。`,
       "- 報告とは別に、Bot は返答の ID やモデルなどの記録を、チャンネルが削除されるか Bot がサーバーから外れるまで保存しています。ログには報告の番号と理由が残り、どちらにも上の日数の期限はありません。",
     ].join("\n"),
     REPORT_REPLY_COMMAND_NAME,
@@ -110,30 +112,30 @@ export function createReportReplyHandler(
     // The model is recorded, and pages stop being removed, once the reply is finalized.
     if (record.status === "pending")
       return "この返答はまだ生成中です。生成が終わってからもう一度報告してください。";
-    // interaction.channel reads only the cache, which lacks threads archived before the bot started.
-    const channel =
-      interaction.channel ??
-      (await interaction.client.channels.fetch(interaction.channelId).catch(() => null));
-    if (!channel) return `このチャンネルの情報を取得できませんでした。${RETRY_LATER}`;
-    const access = await checkConversationAccess(
-      {
-        channel: channel as unknown as AuthorizationChannelLike,
-        author: interaction.user,
-        member: interaction.member,
-        client: interaction.client,
-      },
-      interaction.client.user,
-      new DiscordRestBudget(),
-    );
+    const { guild } = interaction;
+    let access = "failed" as ConversationAccess;
+    const pages = await replyReportService.confirmPages(record, async () => {
+      if (!guild) return;
+      // The cached member and the one in the interaction keep a role removed since, because the
+      // bot has no GuildMembers intent.
+      access = await reauthorizeConversationAccess(
+        {
+          guild,
+          author: interaction.user,
+          channelId: record.channelId,
+          client: interaction.client,
+        },
+        new DiscordRestBudget(),
+        AbortSignal.timeout(ACCESS_TIMEOUT_MS),
+      );
+    });
+    if (pages === "deleted") return "この返答は削除されているので、報告できません。";
+    if (pages === "incomplete") return NOT_REPORTABLE;
+    if (pages === "unconfirmed") return `この返答を Discord で確認できませんでした。${RETRY_LATER}`;
     if (access === "denied")
       return "報告には、あなたと Bot の両方に、このチャンネルのメッセージ履歴を読む権限が必要です。";
     if (access !== "allowed")
       return `このチャンネルを読む権限を確認できませんでした。${RETRY_LATER}`;
-    // Last, so that nothing is awaited between the pages being confirmed and the report being saved.
-    const pages = await replyReportService.confirmPages(record);
-    if (pages === "deleted") return "この返答は削除されているので、報告できません。";
-    if (pages === "incomplete") return NOT_REPORTABLE;
-    if (pages === "unconfirmed") return `この返答を Discord で確認できませんでした。${RETRY_LATER}`;
     return null;
   };
 

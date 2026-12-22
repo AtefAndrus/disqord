@@ -1,4 +1,4 @@
-import type { Client } from "discord.js";
+import { type Client, RESTJSONErrorCodes } from "discord.js";
 import type { IReplyRecordRepository, ReplyRecord } from "../db/repositories/replyRecord";
 import type {
   IReplyReportRepository,
@@ -47,8 +47,14 @@ export type ReportedConversation =
 export type ReplyPagesState = "present" | "deleted" | "incomplete" | "unconfirmed";
 
 export interface IReplyReportService {
-  /** Asks Discord for every page of the reply. Reports left behind by a missed deletion are removed. */
-  confirmPages(record: ReplyRecord): Promise<ReplyPagesState>;
+  /**
+   * Asks Discord for every page of the reply. Reports left behind by a missed deletion are removed.
+   * `whilePresent` runs once every page was found, and a page deleted during it still counts.
+   */
+  confirmPages(
+    record: ReplyRecord,
+    whilePresent?: () => Promise<unknown>,
+  ): Promise<ReplyPagesState>;
   report(triggerMsgId: string, reporterId: string, reason: ReplyReportReason): void;
   cancel(triggerMsgId: string, reporterId: string): boolean;
   list(since?: number): ReplyReport[];
@@ -80,11 +86,13 @@ function toReportedMessage(message: RawDiscordMessage): ReportedMessage {
  * cannot tell. The join time catches a guild the bot left and rejoined without seeing either event.
  */
 export function hasLeftGuildSince(
-  client: Pick<Client, "isReady" | "guilds">,
+  client: Pick<Client, "guilds">,
+  /** From `trackGatewayConnection`: deletions and departures are not seen while disconnected. */
+  isGatewayConnected: () => boolean,
   guildId: string,
   since: number,
 ): boolean | null {
-  if (!client.isReady()) return null;
+  if (!isGatewayConnected()) return null;
   const guild = client.guilds.cache.get(guildId);
   if (!guild) return true;
   // The cached join time of an unavailable guild may predate a rejoin.
@@ -103,7 +111,10 @@ export class ReplyReportService implements IReplyReportService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async confirmPages(record: ReplyRecord): Promise<ReplyPagesState> {
+  async confirmPages(
+    record: ReplyRecord,
+    whilePresent?: () => Promise<unknown>,
+  ): Promise<ReplyPagesState> {
     const pageIds = this.recordedPages(record.triggerMsgId);
     if (!pageIds) return "incomplete";
     const remaining = new Set(pageIds);
@@ -114,13 +125,15 @@ export class ReplyReportService implements IReplyReportService {
         pageIds,
         new DiscordRestBudget(pageIds.length),
       );
+      const present = pages.every(({ status }) => status === "found");
+      if (present) await whilePresent?.();
       // Discord may have answered before a deletion whose event arrived first.
       if (remaining.size < pageIds.length) return "deleted";
       if (pages.some(({ status }) => status === "not-found")) {
         this.repository.deleteByPages(pageIds);
         return "deleted";
       }
-      return pages.every(({ status }) => status === "found") ? "present" : "unconfirmed";
+      return present ? "present" : "unconfirmed";
     } finally {
       this.confirming.delete(remaining);
     }
@@ -170,6 +183,16 @@ export class ReplyReportService implements IReplyReportService {
     );
     const afterContext = this.readable(id);
     if (afterContext.status !== "ok") return afterContext;
+    if (
+      [before, after].some(
+        (result) =>
+          (result?.error as { code?: unknown } | undefined)?.code ===
+          RESTJSONErrorCodes.UnknownChannel,
+      )
+    ) {
+      this.repository.deleteByPages(pageIds);
+      return { status: "reply-deleted" };
+    }
     if (before?.status !== "ok" || after?.status !== "ok") return { status: "unreadable" };
     return {
       status: "ok",

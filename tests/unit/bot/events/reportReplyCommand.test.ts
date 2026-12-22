@@ -25,26 +25,43 @@ const RECORD: ReplyRecord = {
 };
 
 function setup(record: Partial<ReplyRecord> = {}) {
-  const state: { pages: ReplyPagesState; denied: bigint | null; channel: object | null } = {
+  const state: {
+    pages: ReplyPagesState;
+    denied: bigint | null;
+    channel: object;
+    /** Runs while the pages are being fetched. */
+    whileFetching: () => void;
+  } = {
     pages: "present",
     denied: null,
-    channel: null,
+    channel: {
+      type: ChannelType.GuildText,
+      isThread: () => false,
+      // Only the freshly fetched member reflects a permission taken away.
+      permissionsFor: (subject: unknown) => ({
+        has: (permission: bigint) => subject !== CURRENT_MEMBER || permission !== state.denied,
+      }),
+    },
+    whileFetching: () => {},
   };
-  const channel = {
-    type: ChannelType.GuildText,
-    permissionsFor: (subject: unknown) => ({
-      has: (permission: bigint) => subject !== MEMBER || permission !== state.denied,
-    }),
+  const guild = {
+    members: {
+      fetch: async ({ user, force }: { user: string; force: boolean }) =>
+        user === "bot" ? { id: "bot" } : force ? CURRENT_MEMBER : MEMBER,
+    },
+    channels: { fetch: async () => state.channel },
   };
-  state.channel = channel;
-  const fetchChannel = mock(async () => channel);
   const found = { ...RECORD, ...record };
   const records = {
     findByPage: mock((id: string) => (id === "page" ? found : null)),
     findByTrigger: mock((id: string) => (id === "trigger" ? found : null)),
   };
   const reports = {
-    confirmPages: mock(async (_record: ReplyRecord) => state.pages),
+    confirmPages: mock(async (_record: ReplyRecord, whilePresent?: () => Promise<unknown>) => {
+      state.whileFetching();
+      if (state.pages === "present") await whilePresent?.();
+      return state.pages;
+    }),
     report: mock(() => {}),
     cancel: mock(() => true),
   };
@@ -71,7 +88,8 @@ function setup(record: Partial<ReplyRecord> = {}) {
     await handler(
       interaction(kind, {
         channel: state.channel,
-        client: { user: { id: "bot" }, channels: { fetch: fetchChannel } },
+        guild,
+        client: { user: { id: "bot" } },
         deferReply,
         deferUpdate,
         editReply,
@@ -92,7 +110,7 @@ function setup(record: Partial<ReplyRecord> = {}) {
     customId: string,
     values: string[] = [],
   ): Promise<Answer> => send(kind, { customId, values });
-  return { state, fetchChannel, reports, open, press };
+  return { state, reports, open, press };
 }
 
 interface Answer {
@@ -101,7 +119,10 @@ interface Answer {
   flags: number | undefined;
 }
 
+/** The member as the interaction and the cache hold it. */
 const MEMBER = { id: "reporter" };
+/** The same member as Discord returns it now. */
+const CURRENT_MEMBER = { id: "reporter" };
 
 function interaction(
   kind: "command" | "select" | "button",
@@ -139,7 +160,7 @@ describe("返答を報告", () => {
       "運営者",
       "それぞれ 10 件",
       "保存しません",
-      "報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、90 日",
+      "報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、90 日を過ぎると運営者も読めなくなり、その後 1 日以内",
       "ログには報告の番号と理由が残り、どちらにも上の日数の期限はありません",
     ])
       expect(json).toContain(text);
@@ -209,6 +230,8 @@ describe("返答を報告", () => {
     const { state, reports, press } = setup();
     state.channel = {
       type: ChannelType.PrivateThread,
+      isThread: () => true,
+      parentId: "parent",
       permissionsFor: () => ({
         has: (permission: bigint) => permission !== PermissionFlagsBits.ManageThreads,
       }),
@@ -219,11 +242,14 @@ describe("返答を報告", () => {
     expect(reports.report).not.toHaveBeenCalled();
   });
 
-  test("fetches a channel missing from the cache", async () => {
-    const { state, fetchChannel, open } = setup();
-    state.channel = null;
-    expect((await open()).json).toContain("report:reason:");
-    expect(fetchChannel).toHaveBeenCalledTimes(1);
+  test("refuses a reason when the member loses access while the pages are fetched", async () => {
+    const { state, reports, press } = setup();
+    state.whileFetching = () => {
+      state.denied = PermissionFlagsBits.ReadMessageHistory;
+    };
+    const { json } = await press("select", "report:reason:trigger", ["slow"]);
+    expect(json).toContain("権限が必要");
+    expect(reports.report).not.toHaveBeenCalled();
   });
 
   test("asks to wait while the reply is still being generated", async () => {
