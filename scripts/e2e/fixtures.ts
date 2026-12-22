@@ -105,3 +105,9 @@ export const SPEECH_OGG: Uint8Array<ArrayBuffer> = new Uint8Array(
 export const DINNER_OGG: Uint8Array<ArrayBuffer> = new Uint8Array(
   readFileSync(new URL("./dinner.ogg", import.meta.url)),
 );
+
+/** Five silent seconds of H.264 that show `VIDEO_NUMBER` in black on white. */
+export const DIGITS_MP4: Uint8Array<ArrayBuffer> = new Uint8Array(
+  readFileSync(new URL("./digits.mp4", import.meta.url)),
+);
+export const VIDEO_NUMBER = "529174";

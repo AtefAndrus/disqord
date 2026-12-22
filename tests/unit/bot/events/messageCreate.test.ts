@@ -2105,6 +2105,51 @@ describe("createMessageCreateHandler", () => {
       expect(mockChatService.generateChatResponse).toHaveBeenCalled();
     });
 
+    test.each([
+      [true, true],
+      [null, true],
+      [false, false],
+    ])(
+      "動画添付 + isMultimodalCapable=%p → chatService の呼び出しは %p",
+      async (capable, called) => {
+        mockMessage.attachments = makeAttachments([
+          {
+            id: "1",
+            name: "clip.mp4",
+            url: "https://cdn.discordapp.com/attachments/1/clip.mp4",
+            contentType: "video/mp4",
+          },
+        ]);
+        mockFetch.mockResolvedValueOnce(
+          new Response(new Uint8Array([1]), { headers: { "content-type": "video/mp4" } }),
+        );
+        const isCapable = mock(async () => capable);
+        mockModelService.isMultimodalCapable = isCapable;
+
+        const handler = createMessageCreateHandler(
+          mockChatService,
+          mockSettingsService,
+          mockModelService,
+          createMockApiKeyService(),
+        );
+
+        await handler(mockMessage as never);
+
+        expect(isCapable.mock.calls as unknown[]).toEqual([[expect.any(String), "video"]]);
+        const generate = mockChatService.generateChatResponse as ReturnType<typeof mock>;
+        if (called) {
+          expect(generate.mock.calls[0]?.[1].parts).toEqual([
+            { type: "video_url", video_url: { url: "data:video/mp4;base64,AQ==" } },
+          ]);
+        } else {
+          expect(generate).not.toHaveBeenCalled();
+          const text = extractTextContents(toContainerJSON(lastCallArg(mockReply))).join("\n");
+          expect(text).toContain("モデル非対応");
+          expect(text).toContain("動画入力に対応していません");
+        }
+      },
+    );
+
     test("PDF 添付 → fetch して data URL 化、モデル判定なしで chatService を呼ぶ", async () => {
       mockMessage.attachments = makeAttachments([
         {
@@ -2213,7 +2258,7 @@ describe("createMessageCreateHandler", () => {
       const replyArg = lastCallArg(mockReply);
       const text = extractTextContents(toContainerJSON(replyArg)).join("\n");
       expect(text).toContain("添付ファイルエラー");
-      expect(text).toContain("PDF のサイズ上限");
+      expect(text).toContain("PDF と動画のサイズ上限");
       expect(text).toContain("20MB");
       expect(text).toContain("40MB");
       expect(text).toContain("huge.pdf");

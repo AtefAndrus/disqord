@@ -22,7 +22,9 @@ import {
   audioAvailability,
   audioFormat,
   describeRejectedAttachments,
+  describeUnsupportedInput,
   type IAttachmentInput,
+  isSupportedVideo,
   parseAttachments,
   type RejectedAttachment,
   SUPPORTED_FILE_MIME,
@@ -206,6 +208,7 @@ function collectAttachments(
       !!contentType &&
       (SUPPORTED_IMAGE_MIME.has(contentType) ||
         SUPPORTED_FILE_MIME.has(contentType) ||
+        isSupportedVideo(contentType) ||
         (includeAudio && audioFormat(contentType) !== undefined))
     );
   }
@@ -519,16 +522,18 @@ export async function handleExplainCommand(
     const model = resolved.model.value;
     modelName = (await modelService.getModelName(model)) ?? model;
     color = getColorForModel(model);
-    if (
-      attachmentResult.hasImage &&
-      (await modelService.isMultimodalCapable(model, "image")) === false
-    ) {
+    const unsupported =
+      attachmentResult.hasVideo &&
+      (await modelService.isMultimodalCapable(model, "video")) === false
+        ? "動画"
+        : attachmentResult.hasImage &&
+            (await modelService.isMultimodalCapable(model, "image")) === false
+          ? "画像"
+          : undefined;
+    if (unsupported) {
       await destination.edit(
         ORIGINAL_REPLY,
-        buildErrorContainer(
-          `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
-          "モデル非対応",
-        ),
+        buildErrorContainer(describeUnsupportedInput(model, unsupported), "モデル非対応"),
       );
       return;
     }
