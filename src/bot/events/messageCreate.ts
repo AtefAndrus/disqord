@@ -82,6 +82,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
+import type { IReplyDeletion } from "../replyDeletion";
 import {
   deleteShellResults,
   publishShellResults,
@@ -348,6 +349,7 @@ export function createMessageCreateHandler(
     messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
     replyResults?: IReplyResultRepository;
+    replyDeletion?: IReplyDeletion;
     cronService?: ICronService;
     replyGate?: IReplyGateService;
     reactionGate?: IReactionGateService;
@@ -705,6 +707,7 @@ export function createMessageCreateHandler(
       return;
     }
 
+    const isDeleted = (): boolean => options.replyDeletion?.isDeleted(message.id) ?? false;
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
@@ -758,6 +761,14 @@ export function createMessageCreateHandler(
         });
       }
     }
+
+    const endDeleted = async (): Promise<void> => {
+      logger.info("Not answering a deleted message", { guildId, messageId: message.id });
+      if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
+      else if (replyRecordCreated) await endWithoutReply();
+    };
+    // Before the first step that is paid for.
+    if (isDeleted()) return endDeleted();
 
     // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
@@ -1018,6 +1029,7 @@ export function createMessageCreateHandler(
       replyRecordCreated &&
       !hasUnrecordedPage &&
       options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
+    if (isDeleted()) return endDeleted();
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
     if (regeneration) {
@@ -1060,6 +1072,18 @@ export function createMessageCreateHandler(
         await botMessageCreated(initialPages[0]);
         if (previous && options.replyRecordService)
           void clearRegenerateButton(message.channel, options.replyRecordService, previous);
+      }
+
+      // From here on the deletion cancels the request itself.
+      if (isDeleted()) {
+        updater.markFinalized();
+        await options.replyRecordService?.finalize(
+          message.id,
+          "stopped",
+          destination.messages.length,
+          selectedModel,
+        );
+        return;
       }
 
       const startTime = Date.now();
@@ -1139,18 +1163,20 @@ export function createMessageCreateHandler(
         const elapsedSeconds = updater.elapsedSeconds;
         // コードポイント数（UTF-16 コードユニット数だと絵文字等が 2 字以上に数えられる）
         const receivedChars = Array.from(updater.text).length;
-        const renderedPageCount = await updateStoppedMessages(
-          destination,
-          transformText
-            ? transformText(updater.text || "（応答なし）")
-            : updater.text || "（応答なし）",
-          modelName,
-          color,
-          elapsedSeconds,
-          receivedChars,
-          reason,
-          recovered ? RECOVERED_NOTE : undefined,
-        );
+        const renderedPageCount = isDeleted()
+          ? destination.messages.length
+          : await updateStoppedMessages(
+              destination,
+              transformText
+                ? transformText(updater.text || "（応答なし）")
+                : updater.text || "（応答なし）",
+              modelName,
+              color,
+              elapsedSeconds,
+              receivedChars,
+              reason,
+              recovered ? RECOVERED_NOTE : undefined,
+            );
         if (replyRecordCreated) {
           await options.replyRecordService?.finalize(
             message.id,
@@ -1273,7 +1299,7 @@ export function createMessageCreateHandler(
           : updater.text
         : "";
       const renderedPageCount =
-        destination && updater
+        destination && updater && !isDeleted()
           ? await cleanupBotMessagesOnFatalError(
               destination,
               // The old answer is gone from the pages, so one has to stay and say what happened.
@@ -1293,6 +1319,9 @@ export function createMessageCreateHandler(
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
 
+      // The pages were edited or sent after their trigger had gone, which nobody needs to hear of.
+      if (isDeleted()) return;
+
       const userMessage =
         error instanceof AppError
           ? error.userMessage
@@ -1308,10 +1337,18 @@ export function createMessageCreateHandler(
           guildId: message.guild.id,
         });
       }
+    } finally {
+      // The deletion removed the pages it found, but some can have been sent since.
+      if (isDeleted())
+        await options.replyDeletion?.deleteReply(
+          message.id,
+          () => message.channel.messages,
+          destination?.messages,
+        );
     }
 
     // After the record above is final, so that a slow file or send cannot delay the answer.
-    if (shell)
+    if (shell && !isDeleted())
       await publishShellResults({
         ...shell,
         trigger: message,

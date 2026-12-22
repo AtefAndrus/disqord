@@ -10,7 +10,7 @@ import { onReady } from "./bot/events/ready";
 import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
-import { deleteShellResultsOnPacket } from "./bot/shellResultPublisher";
+import { ReplyDeletion } from "./bot/replyDeletion";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
@@ -224,6 +224,12 @@ async function bootstrap(): Promise<void> {
   replyReportService.deleteExpired();
 
   const batcher = new MessageBatcher();
+  const replyDeletion = new ReplyDeletion(
+    replyRecordService,
+    replyResults,
+    (id) => chatService.cancelRequest(id),
+    (id) => client.channels.fetch(id),
+  );
   const messageCreateHandler = createMessageCreateHandler(
     chatService,
     settingsService,
@@ -236,6 +242,7 @@ async function bootstrap(): Promise<void> {
       messageSearcher: messageReader,
       replyRecordService,
       replyResults,
+      replyDeletion,
       cronService,
       replyGate: new ReplyGateService(llmClient, config.replyGateThreshold),
       reactionGate: new ReactionGateService(),
@@ -292,11 +299,7 @@ async function bootstrap(): Promise<void> {
     );
     void releaseAnnouncer.announce(packageJson.version, releaseNotes);
   });
-  client.on(
-    Events.Raw,
-    (packet) =>
-      void deleteShellResultsOnPacket(packet, replyResults, (id) => client.channels.fetch(id)),
-  );
+  client.on(Events.Raw, (packet) => void replyDeletion.rawPacket(packet));
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
   client.on(Events.Raw, (packet, shardId) => void replyRecordCleanup.rawPacket(packet, shardId));

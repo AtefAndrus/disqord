@@ -124,6 +124,8 @@ async function clearPage(
     if (after?.status === "pending" || after?.settledAt !== before?.settledAt) return;
     await removeRegenerateButton(page);
   } catch (error) {
+    // A reply goes together with the message it answered.
+    if (isUnknown(error, RESTJSONErrorCodes.UnknownMessage)) return;
     logger.warn("Failed to read a reply to remove its regenerate button", {
       error: error instanceof Error ? error.name : typeof error,
       messageId: pageId,

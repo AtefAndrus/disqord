@@ -1,7 +1,6 @@
 import { posix } from "node:path";
 import {
   AttachmentBuilder,
-  type Channel,
   ContainerBuilder,
   DiscordAPIError,
   type Message,
@@ -397,16 +396,35 @@ async function lookUp(
   }
 }
 
-type ResultMessages = Pick<Message["channel"]["messages"], "delete">;
+export type OwnMessages = Pick<Message["channel"]["messages"], "delete">;
 
-async function deleteResult(messages: ResultMessages, id: string): Promise<void> {
+async function deleteOwnMessage(messages: OwnMessages, id: string): Promise<void> {
   try {
     await messages.delete(id);
   } catch (error) {
     if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage)
       return;
-    logger.warn("Failed to delete a shell result message", {
+    logger.warn("Failed to delete a message of a reply", {
       messageId: id,
+      error: error instanceof Error ? error.name : typeof error,
+    });
+  }
+}
+
+/** Deletes what belongs to the answer to `triggerId`. A message already gone is passed over. */
+export async function deleteOwnMessages(
+  triggerId: string,
+  list: () => readonly string[],
+  findMessages: () => OwnMessages | Promise<OwnMessages>,
+): Promise<void> {
+  try {
+    const ids = list();
+    if (ids.length === 0) return;
+    const messages = await findMessages();
+    for (const id of ids) await deleteOwnMessage(messages, id);
+  } catch (error) {
+    logger.warn("Failed to look up the messages of a reply to delete", {
+      messageId: triggerId,
       error: error instanceof Error ? error.name : typeof error,
     });
   }
@@ -419,43 +437,10 @@ const publishing = new Map<string, AbortController>();
 export async function deleteShellResults(
   triggerId: string,
   results: IReplyResultRepository,
-  findMessages: () => ResultMessages | Promise<ResultMessages>,
+  findMessages: () => OwnMessages | Promise<OwnMessages>,
 ): Promise<void> {
   publishing.get(triggerId)?.abort();
-  try {
-    const ids = results.list(triggerId);
-    if (ids.length === 0) return;
-    const messages = await findMessages();
-    for (const id of ids) await deleteResult(messages, id);
-  } catch (error) {
-    logger.warn("Failed to look up the shell results to delete", {
-      messageId: triggerId,
-      error: error instanceof Error ? error.name : typeof error,
-    });
-  }
-}
-
-/**
- * Takes the deletion from the raw packet, because discord.js emits `messageDelete` only for a
- * channel in its cache, which lacks threads archived before the bot started.
- */
-export async function deleteShellResultsOnPacket(
-  packet: { t?: string | null; d?: unknown },
-  results: IReplyResultRepository,
-  findChannel: (id: string) => Promise<Channel | null>,
-): Promise<void> {
-  if (packet.t !== "MESSAGE_DELETE" && packet.t !== "MESSAGE_DELETE_BULK") return;
-  const { id, ids, channel_id } = packet.d as { id?: string; ids?: string[]; channel_id: string };
-  // All at once: each call first stops its publication, which must not wait for other deletions.
-  await Promise.all(
-    (ids ?? (id ? [id] : [])).map((triggerId) =>
-      deleteShellResults(triggerId, results, async () => {
-        const channel = await findChannel(channel_id);
-        if (!channel?.isTextBased()) throw new Error("no channel to delete from");
-        return channel.messages;
-      }),
-    ),
-  );
+  await deleteOwnMessages(triggerId, () => results.list(triggerId), findMessages);
 }
 
 export interface ShellPublication {
@@ -509,7 +494,7 @@ export async function publishShellResults({
         error: error instanceof Error ? error.name : typeof error,
       });
       // Without the record, nothing would delete it together with the trigger.
-      await deleteResult(channel.messages, id);
+      await deleteOwnMessage(channel.messages, id);
       throw error;
     }
     sent.push(id);
@@ -520,7 +505,7 @@ export async function publishShellResults({
       ? "unknown"
       : await lookUp(trigger, AbortSignal.any([ended, AbortSignal.timeout(LOOKUP_DEADLINE_MS)]));
     if (state === "deleted" || deletion.signal.aborted) {
-      for (const id of sent.splice(0)) await deleteResult(channel.messages, id);
+      for (const id of sent.splice(0)) await deleteOwnMessage(channel.messages, id);
       return true;
     }
     return closing.aborted || state === "unknown";

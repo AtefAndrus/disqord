@@ -23,6 +23,7 @@ import {
   createRegenerateHandler,
   withoutRegenerateButton,
 } from "../../../../src/bot/events/regenerateButton";
+import { ReplyDeletion } from "../../../../src/bot/replyDeletion";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
 import { ReplyResultRepository } from "../../../../src/db/repositories/replyResult";
 import { applyMigrations } from "../../../../src/db/schema";
@@ -38,6 +39,7 @@ import type { IModelService } from "../../../../src/services/modelService";
 import type { IReplyGateService } from "../../../../src/services/replyGateService";
 import { ReplyRecordService } from "../../../../src/services/replyRecordService";
 import type { GuildSettings } from "../../../../src/types";
+import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -90,6 +92,8 @@ describe("regenerate button", () => {
   let members: Set<string>;
   let send: ReturnType<typeof mock>;
   let replyResults: ReplyResultRepository;
+  let deletion: ReplyDeletion;
+  let cancelRequest: ReturnType<typeof mock>;
   const apiKeys = createMockApiKeyService();
   const judgeReply = mock(async () => "silent" as const);
   let chatService: IChatService;
@@ -114,7 +118,7 @@ describe("regenerate button", () => {
         return found;
       }),
       delete: mock(async (id: string) => {
-        messages.delete(id);
+        if (!messages.delete(id)) throw unknown(RESTJSONErrorCodes.UnknownMessage);
       }),
     },
     get send() {
@@ -149,6 +153,7 @@ describe("regenerate button", () => {
         }));
       },
       edit: mock(async (edited: { components: unknown[] }) => {
+        if (!messages.has(id)) throw unknown(RESTJSONErrorCodes.UnknownMessage);
         page.json = edited.components.map((c) =>
           typeof c === "object" && c !== null && "toJSON" in c
             ? (c as { toJSON(): APIMessageTopLevelComponent }).toJSON()
@@ -245,6 +250,13 @@ describe("regenerate button", () => {
         generate(updater, input, ctx),
       ),
     } satisfies IChatService;
+    cancelRequest = mock(() => {});
+    deletion = new ReplyDeletion(
+      records,
+      replyResults,
+      cancelRequest,
+      async () => channel as never,
+    );
     onMessage = createMessageCreateHandler(
       chatService,
       { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
@@ -258,6 +270,7 @@ describe("regenerate button", () => {
           wasAnswered: () => false,
         } as unknown as IReplyGateService,
         replyResults,
+        replyDeletion: deletion,
       },
     );
     const respond = (message: Message, regeneration: ReplyRegeneration): Promise<void> =>
@@ -277,6 +290,173 @@ describe("regenerate button", () => {
     await onPress(press(trigger.id).interaction);
     expect(messages.has(result.id)).toBe(false);
     expect(shown().join()).toContain("二度目の回答");
+  });
+
+  describe("the message a reply answered is deleted", () => {
+    const remove = (trigger: Message, bulk = false): Promise<void> => {
+      messages.delete(trigger.id);
+      return deletion.rawPacket(
+        bulk
+          ? { t: "MESSAGE_DELETE_BULK", d: { ids: ["1", trigger.id], channel_id: CHANNEL } }
+          : { t: "MESSAGE_DELETE", d: { id: trigger.id, channel_id: CHANNEL } },
+      );
+    };
+
+    test.each([false, true])(
+      "every page and shell result goes with it (bulk: %p)",
+      async (bulk) => {
+        const kept = await reply("ほかの返答");
+        const trigger = await reply("a".repeat(5_000));
+        replyResults.append(trigger.id, addPage({ components: [] }).id);
+        expect(shown()).toHaveLength(4);
+        await remove(trigger, bulk);
+        expect(shown()).toHaveLength(1);
+        expect(shown()[0]).toContain("ほかの返答");
+        expect(messages.has(kept.id)).toBe(true);
+        // The report of a reply is found by the row of its deleted page.
+        expect(records.listPages(trigger.id)).toHaveLength(2);
+        expect(records.findByTrigger(trigger.id)?.status).toBe("completed");
+      },
+    );
+
+    test("a page that is already gone is passed over, and another failure is logged", async () => {
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      try {
+        const trigger = await reply("a".repeat(5_000));
+        const [first, second] = records.listPages(trigger.id).map(({ pageMsgId }) => pageMsgId);
+        messages.delete(first ?? "");
+        await remove(trigger);
+        expect(messages.has(second ?? "")).toBe(false);
+        const failure = [
+          "Failed to delete a message of a reply",
+          expect.objectContaining({ error: "Error" }),
+        ] as const;
+        expect(warn).not.toHaveBeenCalledWith(failure[0], expect.anything());
+        channel.messages.delete.mockImplementationOnce(async () => {
+          throw new Error("network");
+        });
+        await remove(await reply());
+        expect(warn).toHaveBeenCalledWith(...failure);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    test("the next reply does not warn about the button of the deleted one", async () => {
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      try {
+        await remove(await reply());
+        await reply("次の返答");
+        expect(warn).not.toHaveBeenCalledWith(
+          "Failed to read a reply to remove its regenerate button",
+          expect.anything(),
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    const stopped = async (): Promise<GeneratedReply> => ({
+      status: "cancelled",
+      history: [],
+      generations: [],
+    });
+
+    test.each([
+      ["the first answer", false],
+      ["a regeneration", true],
+    ])("during %s, the request is cancelled and no page is left", async (_name, again) => {
+      const trigger = again ? await reply() : ask();
+      generate = async (updater, input, ctx) => {
+        await remove(trigger);
+        // A page on its way when the deletion arrived.
+        await answer("b".repeat(5_000))(updater, input, ctx);
+        return stopped();
+      };
+      const pressed = again ? press(trigger.id) : undefined;
+      await (pressed ? onPress(pressed.interaction) : onMessage(trigger));
+      expect(cancelRequest).toHaveBeenCalledWith(trigger.id);
+      expect(shown()).toEqual([]);
+      expect(records.findByTrigger(trigger.id)?.status).toBe("stopped");
+      expect(trigger.reply).not.toHaveBeenCalled();
+      expect(pressed?.notices ?? []).toEqual([]);
+    });
+
+    test("an answer that finished meanwhile leaves neither a page nor an error notice", async () => {
+      const error = spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        const trigger = ask();
+        generate = async (updater, input, ctx) => {
+          const result = await answer("b".repeat(5_000))(updater, input, ctx);
+          await remove(trigger);
+          return result;
+        };
+        await onMessage(trigger);
+        expect(shown()).toEqual([]);
+        expect(trigger.reply).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    test("before the first page, nothing is posted or generated", async () => {
+      const trigger = ask();
+      await remove(trigger);
+      await onMessage(trigger);
+      expect(send).not.toHaveBeenCalled();
+      expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+      expect(records.findByTrigger(trigger.id)).toBeNull();
+    });
+
+    test("before the reply gate, the paid judgment is not asked", async () => {
+      settings = createMockGuildSettings({ replyGateEnabled: true, autoReplyChannels: [CHANNEL] });
+      const judged = ask("質問", false);
+      await onMessage(judged);
+      expect(judgeReply).toHaveBeenCalledTimes(1);
+      const trigger = ask("質問", false);
+      await remove(trigger);
+      await onMessage(trigger);
+      expect(judgeReply).toHaveBeenCalledTimes(1);
+    });
+
+    test("in the last wait before the first page, nothing is posted", async () => {
+      const trigger = ask();
+      const fetch = async (): Promise<Collection<string, never>> => {
+        await remove(trigger);
+        return new Collection();
+      };
+      Object.assign(trigger, { guild: { ...guild, emojis: { cache: new Collection(), fetch } } });
+      await onMessage(trigger);
+      expect(cancelRequest).toHaveBeenCalledWith(trigger.id);
+      expect(send).not.toHaveBeenCalled();
+      expect(records.findByTrigger(trigger.id)).toBeNull();
+    });
+
+    test("while the first page is sent, nothing is generated and the page goes", async () => {
+      const trigger = ask();
+      send.mockImplementationOnce(async (payload: Parameters<typeof addPage>[0]) => {
+        await remove(trigger);
+        return addPage(payload);
+      });
+      await onMessage(trigger);
+      expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+      expect(shown()).toEqual([]);
+      expect(records.findByTrigger(trigger.id)?.status).toBe("stopped");
+    });
+
+    test("after a press was checked, nothing is generated and the presser is told", async () => {
+      const trigger = await reply();
+      (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+      guild.members.fetch.mockImplementationOnce(async ({ user }) => {
+        await remove(trigger);
+        return { id: user, isCommunicationDisabled: () => false };
+      });
+      const { interaction, notices } = press(trigger.id);
+      await onPress(interaction);
+      expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+      expect(notices.join()).toContain("元の発言が削除されたため");
+      expect(records.findByTrigger(trigger.id)?.status).toBe("completed");
+    });
   });
 
   test("a new reply takes the button from the one before it", async () => {
