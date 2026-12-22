@@ -239,6 +239,37 @@ describe("conversation-context request construction", () => {
     expect(system.some((m) => String(m.content).includes("自動応答の判定"))).toBe(sent);
   });
 
+  test.each([true, false])(
+    "a missed message carries its posting time next to the current time (history %s)",
+    async (withHistory) => {
+      const fixture = createRetryFixture(false, false);
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        return finalTurn("answer");
+      });
+      const input = retryInput(fixture.readEarlier);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        {
+          ...input,
+          text: "question",
+          ...(!withHistory && { conversation: undefined }),
+          missedAt: Date.UTC(2026, 11, 22, 3, 4, 0),
+        },
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+      const system = (fixture.requests[0]?.messages ?? [])
+        .filter((m) => m.role === "system")
+        .map((m) => String(m.content));
+      expect(system.filter((text) => text.startsWith("現在日時"))).toHaveLength(1);
+      const missed = system.find((text) => text.includes("Bot の停止中に届いた"));
+      expect(missed).toContain("2026/12/22");
+      expect(missed).toContain("12:04");
+    },
+  );
+
   test("without history, an auto-reply still gets the instruction", async () => {
     const llmClient = createMockLLMClient();
     const chatService = new ChatService(
