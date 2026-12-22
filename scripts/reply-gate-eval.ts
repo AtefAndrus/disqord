@@ -13,14 +13,27 @@
  *
  * Usage:
  *   bun scripts/reply-gate-eval.ts [--runs N] [--thresholds 0.3,0.4,0.5]
- *     [--originals <file>] [--extra <file>] [--sets hand,production,original,extra]
+ *     [--originals <file>] [--extra <file>]
+ *     [--sets hand,held-out,production,original,extra] [--split train|test|all]
  *     [--only id,id] [--per-case] [model ...]
  *
- * - `--extra` reads more cases, a JSON array of `ReplyGateCase`, as the set
- *   `extra`, for cases kept outside the repository.
- * - `--originals` reads the original lines of the production thread from a
- *   JSON array of `<author>: <text>` strings kept outside the repository; they
- *   use the judgments of `scripts/reply-gate-thread-cases.ts`.
+ * Every case is in the train or the test split, fixed in the case files: the
+ * hand-written cases of `reply-gate-cases.ts` and the production thread are
+ * train, `held-out` (`reply-gate-test-cases.ts`) is test. Each set is
+ * reported per split, then each split's total. Cases of the test split are
+ * reported only in totals, without `--per-case` or the per-case lines under a
+ * threshold, and only at the first threshold given, so a change can be judged
+ * on them without being fitted to them.
+ *
+ * - `--extra` reads more cases, a JSON array of `ReplyGateCase`, as the train
+ *   set `extra`, for cases kept outside the repository. Held-out cases belong
+ *   in the repository's test files: a file of one test case would show its
+ *   result through the totals.
+ * - `--originals` reads the original lines of the production threads, one
+ *   comma-separated file per thread in the order of `productionThreads` (an
+ *   empty entry skips a thread), each a JSON array of `<author>: <text>`
+ *   strings kept outside the repository; they use the judgments of
+ *   `scripts/reply-gate-thread-cases.ts`.
  * - `--per-case` prints each case's judgments, for comparing a paraphrase
  *   with its original; `--only` limits a run to the listed case IDs.
  *
@@ -28,6 +41,7 @@
  * Reads OPENROUTER_API_KEY from the environment; Bun loads `.env`. Costs
  * about $0.002 per 100 judgments on Jev.
  */
+
 import { readFileSync } from "node:fs";
 import { envVarDefinitions } from "../src/config/envVars";
 import { OpenRouterClient } from "../src/llm/openrouter";
@@ -38,16 +52,32 @@ import {
   REPLY_GATE_TIMEOUT_MS,
 } from "../src/services/replyGateService";
 import { authorNames, type NormalizedMessage } from "../src/utils/discordMessageNormalizer";
-import { BOT_NAME, casesFromThread, type ReplyGateCase, replyGateCases } from "./reply-gate-cases";
-import { productionThread } from "./reply-gate-thread-cases";
+import { silenceClientLogs } from "./eval-logs";
+import {
+  BOT_NAME,
+  casesFromThread,
+  type EvalSplit,
+  type ReplyGateCase,
+  replyGateCases,
+} from "./reply-gate-cases";
+import { replyGateTestCases } from "./reply-gate-test-cases";
+import { productionThreads } from "./reply-gate-thread-cases";
 
-type SetName = "hand" | "production" | "original" | "extra";
+type SetName = "hand" | "held-out" | "production" | "original" | "extra";
+
+interface EvalCase {
+  set: SetName;
+  split: EvalSplit;
+  c: ReplyGateCase;
+}
 
 interface Judgment {
   set: SetName;
+  split: EvalSplit;
   id: string;
   expect: boolean;
   restraint: boolean;
+  required: boolean;
   /** Absent when the judgment timed out or failed, which production answers as a reply. */
   noul?: number;
   ms: number;
@@ -68,7 +98,7 @@ const usernames = new Map<string, string>();
 
 /**
  * Names a case's speaker as production does, `<display name> (@<username>)`.
- * The cases give display names only, so each distinct one gets a stable
+ * The cases give display names only, so each distinct one in a case gets a
  * made-up username.
  */
 function labelFor(displayName: string): string {
@@ -98,6 +128,8 @@ function toNormalized(line: string, index: number): NormalizedMessage {
 }
 
 function stateFor(c: ReplyGateCase): Record<string, unknown> {
+  // Numbered per case, so a case gets the same input whichever other cases run with it.
+  usernames.clear();
   const messages = c.history.map(toNormalized);
   const targetIndex = c.replyTarget === undefined ? -1 : c.history.indexOf(c.replyTarget);
   if (c.replyTarget !== undefined && targetIndex < 0)
@@ -126,15 +158,22 @@ function auc(positive: number[], negative: number[]): number {
 async function judgeAll(
   client: OpenRouterClient,
   model: string,
-  cases: { set: SetName; c: ReplyGateCase }[],
+  cases: EvalCase[],
   runs: number,
 ): Promise<Judgment[]> {
   const judgments: Judgment[] = [];
   for (let run = 0; run < runs; run++) {
     // Sequential per model: Perplexity's decision models answered 429 to a few requests a second.
-    for (const { set, c } of cases) {
+    for (const { set, split, c } of cases) {
       const started = performance.now();
-      const base = { set, id: c.id, expect: c.expect, restraint: c.restraint === true };
+      const base = {
+        set,
+        split,
+        id: c.id,
+        expect: c.expect,
+        restraint: c.restraint === true,
+        required: c.required === true,
+      };
       try {
         const result = await client.decideNoul(
           {
@@ -173,13 +212,14 @@ function percentile(sorted: number[], p: number): number {
   return Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? 0);
 }
 
-function reportSet(
-  set: SetName,
-  judgments: Judgment[],
+/** `showCases` is false for the test split, whose cases are reported only in totals. */
+function reportGroup(
+  label: string,
+  ofSet: Judgment[],
   thresholds: number[],
   perCase: boolean,
+  showCases: boolean,
 ): void {
-  const ofSet = judgments.filter((j) => j.set === set);
   if (ofSet.length === 0) return;
   const byCase = new Map<string, Judgment[]>();
   for (const j of ofSet) byCase.set(j.id, [...(byCase.get(j.id) ?? []), j]);
@@ -202,27 +242,35 @@ function reportSet(
   const silent = ofSet.filter((j) => !j.expect);
   const silentCases = means.filter((m) => !m.expect);
 
-  console.log(`\n### ${set} (${byCase.size} cases, ${ofSet.length} judgments)`);
+  console.log(`\n### ${label} (${byCase.size} cases, ${ofSet.length} judgments)`);
   console.log(
     [
       positive.length > 0 && negative.length > 0
         ? `AUC ${auc(positive, negative).toFixed(3)}`
         : "AUC n/a",
-      `lowest single reply judgment ${Math.min(...reply.flatMap((j) => (j.noul === undefined ? [] : [j.noul]))).toFixed(2)}`,
-      `failed (timeout or error, counted as replies) ${failed.length}/${ofSet.length}${failed[0] ? `: ${failed[0].error}` : ""}`,
+      // A single score or error text can identify one test case.
+      ...(showCases
+        ? [
+            `lowest single reply judgment ${Math.min(...reply.flatMap((j) => (j.noul === undefined ? [] : [j.noul]))).toFixed(2)}`,
+          ]
+        : []),
+      `failed (timeout or error, counted as replies) ${failed.length}/${ofSet.length}${showCases && failed[0] ? `: ${failed[0].error}` : ""}`,
       `latency median ${percentile(ms, 0.5)}ms p90 ${percentile(ms, 0.9)}ms`,
       `cost $${ofSet.reduce((sum, j) => sum + j.cost, 0).toFixed(6)}`,
     ].join("\n"),
   );
   for (const threshold of thresholds) {
     const missed = reply.filter((j) => !replies(j, threshold)).length;
+    const requiredWrong = ofSet.filter(
+      (j) => j.required && j.expect !== replies(j, threshold),
+    ).length;
     const answered = silent.filter((j) => replies(j, threshold)).length;
     const restraintAnswered = silent.filter((j) => j.restraint && replies(j, threshold)).length;
     const silencedCases = silentCases.filter((m) => m.values.every((j) => !replies(j, threshold)));
     console.log(
-      `  threshold ${threshold}: missed ${missed}/${reply.length} reply judgments, answered ${answered}/${silent.length} silent judgments, restraint answered ${restraintAnswered}, silent cases silenced every run ${silencedCases.length}/${silentCases.length}`,
+      `  threshold ${threshold}: missed ${missed}/${reply.length} reply judgments, answered ${answered}/${silent.length} silent judgments, restraint answered ${restraintAnswered}, wrong required judgments ${requiredWrong}, silent cases silenced every run ${silencedCases.length}/${silentCases.length}`,
     );
-    for (const m of means) {
+    for (const m of showCases ? means : []) {
       const crossing = m.values.filter((j) =>
         m.expect ? !replies(j, threshold) : replies(j, threshold),
       );
@@ -232,7 +280,7 @@ function reportSet(
       );
     }
   }
-  if (perCase) {
+  if (perCase && showCases) {
     for (const m of means) {
       console.log(
         `  ${m.id} expect=${m.expect ? "reply" : "silent"} mean=${m.mean?.toFixed(3) ?? "n/a"} [${m.values.map((j) => (j.noul === undefined ? "fail" : j.noul.toFixed(2))).join(" ")}]`,
@@ -243,11 +291,25 @@ function reportSet(
 
 function option(args: string[], name: string): string | undefined {
   const at = args.indexOf(name);
-  return at < 0 ? undefined : args[at + 1];
+  if (at < 0) return undefined;
+  const value = args[at + 1];
+  // Read as absent, a forgotten value would start the default, paid run.
+  if (value === undefined || value.startsWith("--")) throw new Error(`${name} needs a value`);
+  return value;
 }
 
 const args = process.argv.slice(2);
-const valued = new Set(["--runs", "--thresholds", "--originals", "--sets", "--only", "--extra"]);
+// The client logs an API error's body before the eval sees it, and a body can identify a test case.
+silenceClientLogs();
+const valued = new Set([
+  "--runs",
+  "--thresholds",
+  "--originals",
+  "--sets",
+  "--split",
+  "--only",
+  "--extra",
+]);
 const models = args.filter((arg, i) => !arg.startsWith("--") && !valued.has(args[i - 1] ?? ""));
 const runs = Number(option(args, "--runs") ?? "3");
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a positive integer");
@@ -257,42 +319,90 @@ const thresholds = (
   (process.env.REPLY_GATE_THRESHOLD || defaultThreshold || "")
 )
   .split(",")
-  .map(Number);
+  // Number("") is 0, which would score every judgment as a reply.
+  .map((t) => (t.trim() === "" ? Number.NaN : Number(t)));
 if (thresholds.some((t) => !Number.isFinite(t) || t < 0 || t > 1))
   throw new Error("--thresholds takes numbers from 0 to 1, comma-separated");
 const originalsPath = option(args, "--originals");
 const sets = (
-  option(args, "--sets") ?? (originalsPath ? "hand,production,original" : "hand,production")
+  option(args, "--sets") ??
+  (originalsPath ? "hand,held-out,production,original" : "hand,held-out,production")
 ).split(",") as SetName[];
+if (option(args, "--extra") && !sets.includes("extra"))
+  throw new Error("--extra is read only with --sets including extra");
+const splitOption = option(args, "--split") ?? "all";
+if (!["train", "test", "all"].includes(splitOption))
+  throw new Error("--split takes train, test, or all");
+const splits: EvalSplit[] = splitOption === "all" ? ["train", "test"] : [splitOption as EvalSplit];
 const apiKey = process.env.OPENROUTER_API_KEY;
 if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
 
-const cases: { set: SetName; c: ReplyGateCase }[] = [];
-if (sets.includes("hand")) cases.push(...replyGateCases.map((c) => ({ set: "hand" as const, c })));
-if (sets.includes("production"))
+const cases: EvalCase[] = [];
+if (sets.includes("hand"))
+  cases.push(...replyGateCases.map((c) => ({ set: "hand" as const, split: "train" as const, c })));
+if (sets.includes("held-out"))
   cases.push(
-    ...casesFromThread(productionThread, "p").map((c) => ({ set: "production" as const, c })),
+    ...replyGateTestCases.map((c) => ({ set: "held-out" as const, split: "test" as const, c })),
   );
+if (sets.includes("production"))
+  for (const { prefix, thread } of productionThreads)
+    cases.push(
+      ...casesFromThread(thread, prefix).map((c) => ({
+        set: "production" as const,
+        split: thread.split,
+        c,
+      })),
+    );
 const extraPath = option(args, "--extra");
 if (sets.includes("extra")) {
   if (!extraPath) throw new Error("--sets extra needs --extra <file>");
   const extra = JSON.parse(readFileSync(extraPath, "utf8")) as ReplyGateCase[];
-  cases.push(...extra.map((c) => ({ set: "extra" as const, c })));
+  // Extra cases count as train, so one sharing a built-in id would show a test case one by one.
+  const builtIn = new Set(
+    [
+      ...replyGateCases,
+      ...replyGateTestCases,
+      ...productionThreads.flatMap(({ prefix, thread }) => casesFromThread(thread, prefix)),
+    ].map((c) => c.id),
+  );
+  const clash = extra.find(
+    (c, i) => builtIn.has(c.id) || extra.findIndex((other) => other.id === c.id) !== i,
+  );
+  // The id is left out of the message, since it can name a test case.
+  if (clash)
+    throw new Error("--extra: a case reuses the id of a built-in case or another extra case");
+  cases.push(...extra.map((c) => ({ set: "extra" as const, split: "train" as const, c })));
 }
 if (sets.includes("original")) {
   if (!originalsPath) throw new Error("--sets original needs --originals <file>");
-  const lines: unknown = JSON.parse(readFileSync(originalsPath, "utf8"));
-  if (!Array.isArray(lines) || !lines.every((line) => typeof line === "string"))
-    throw new Error(`${originalsPath}: expected a JSON array of "<author>: <text>" strings`);
-  if (lines.length !== productionThread.lines.length)
-    throw new Error(
-      `${originalsPath}: expected ${productionThread.lines.length} lines, got ${lines.length}`,
+  // One file per production thread, in the order of `productionThreads`; an empty entry skips one.
+  for (const [i, path] of originalsPath.split(",").entries()) {
+    const entry = productionThreads[i];
+    if (!entry)
+      throw new Error(`--originals: more files than the ${productionThreads.length} threads`);
+    if (path === "") continue;
+    const lines: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!Array.isArray(lines) || !lines.every((line) => typeof line === "string"))
+      throw new Error(`${path}: expected a JSON array of "<author>: <text>" strings`);
+    if (lines.length !== entry.thread.lines.length)
+      throw new Error(`${path}: expected ${entry.thread.lines.length} lines, got ${lines.length}`);
+    const originals = casesFromThread({ lines, judgments: entry.thread.judgments }, entry.prefix);
+    cases.push(
+      ...originals.map((c) => ({ set: "original" as const, split: entry.thread.split, c })),
     );
-  const originals = casesFromThread({ lines, judgments: productionThread.judgments }, "p");
-  cases.push(...originals.map((c) => ({ set: "original" as const, c })));
+  }
 }
 const only = option(args, "--only")?.split(",");
-if (only) cases.splice(0, cases.length, ...cases.filter(({ c }) => only.includes(c.id)));
+cases.splice(
+  0,
+  cases.length,
+  // `--only` picks train cases alone: run on one test case, the totals are that case's result.
+  ...cases.filter(
+    ({ split, c }) =>
+      splits.includes(split) && (!only || (split === "train" && only.includes(c.id))),
+  ),
+);
+if (cases.length === 0) throw new Error("no case matches --sets, --split, and --only");
 
 const client = new OpenRouterClient(apiKey);
 const targets = models.length > 0 ? models : [REPLY_GATE_MODEL];
@@ -300,5 +410,37 @@ console.log(`runs ${runs}, timeout ${REPLY_GATE_TIMEOUT_MS}ms`);
 const results = await Promise.all(targets.map((model) => judgeAll(client, model, cases, runs)));
 for (const [i, model] of targets.entries()) {
   console.log(`\n## ${model}`);
-  for (const set of sets) reportSet(set, results[i] ?? [], thresholds, args.includes("--per-case"));
+  const judgments = results[i] ?? [];
+  const perCase = args.includes("--per-case");
+  for (const split of splits) {
+    const ofSplit = judgments.filter((j) => j.split === split);
+    // A threshold picked from the test split's sweep would be fitted to it.
+    const shown = split === "train" ? thresholds : thresholds.slice(0, 1);
+    for (const set of sets)
+      reportGroup(
+        `${set} / ${split}`,
+        ofSplit.filter((j) => j.set === set),
+        shown,
+        perCase,
+        split === "train",
+      );
+    // The originals repeat the production thread in other words, so a total counts only one of them.
+    reportGroup(
+      `${split} total`,
+      ofSplit.filter((j) => j.set !== "original"),
+      shown,
+      false,
+      false,
+    );
+    // A production case is swapped for its original only where a thread's original was given.
+    const originalIds = new Set(ofSplit.filter((j) => j.set === "original").map((j) => j.id));
+    if (originalIds.size > 0)
+      reportGroup(
+        `${split} total with the original wording`,
+        ofSplit.filter((j) => j.set !== "production" || !originalIds.has(j.id)),
+        shown,
+        false,
+        false,
+      );
+  }
 }
