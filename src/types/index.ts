@@ -27,6 +27,7 @@ export interface GuildSettings {
   reasoningDisplayEnabled: boolean;
   twitterExpandEnabled: boolean;
   historyEnabled: boolean;
+  messageSearchEnabled: boolean;
   discordToolsEnabled: boolean;
   cronEnabled: boolean;
   replyGateEnabled: boolean;

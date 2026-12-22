@@ -1,73 +1,161 @@
 ---
 title: "サーバー内のメッセージ検索ツール"
-status: investigating
+status: in-progress
 priority: medium
-summary: "Discord の Search Guild Messages をクライアントツールにし、会話の窓より前やほかのチャンネルの発言を、依頼した人が読める範囲で探せるようにする"
+summary: "Discord の Search Guild Messages をクライアントツールにし、全員が読めるチャンネルと依頼されたチャンネルの過去の発言を、モデルが条件を付けて探せるようにする"
 ---
 
 # サーバー内のメッセージ検索ツール
 
 ## Why
 
-今のモデルが Discord の発言を読む手段は、会話の窓（直近 1 時間、40 件、8,000 トークンまで）と、同じチャンネルを遡る `read_earlier_messages` だけである。
-「前に誰かが貼ったあのリンク」「別のチャンネルで決めたこと」のような依頼には、遡って全件を読むか、答えられないかのどちらかになる。
-本番でも、ある言い回しの例を探すために `read_earlier_messages` を繰り返し呼び、ツールを使える最後のターンまで進んだ返答があった（その後の失敗は、最終ターンを拒否するモデルへの対応漏れという別の原因による）。
+検索が無いとき、モデルが Discord の発言を読む手段は、会話の窓（直近 1 時間、40 件、8,000 トークンまで）と、同じチャンネルをさかのぼる `read_earlier_messages` だけである。
+「前に誰かが貼ったあのリンク」「別のチャンネルで決めたこと」のような依頼には、さかのぼって全件を読むか、答えられないかのどちらかになる。
 
-Discord は 2026-03-19 に Search Guild Messages（`GET /guilds/{guild.id}/messages/search`）を公開 API の文書に加え、changelog で bot が使えると明記した。
-これをクライアントツールにすれば、内容、発言者、チャンネル、添付の有無などで絞り込んで、必要な発言だけを読める。
+Discord は Search Guild Messages（`GET /guilds/{guild.id}/messages/search`）を公開 API として文書に載せ、bot が使えると明記している。
+これをクライアントツールにし、内容、発言者、チャンネル、期間、添付の有無で絞り込んで、必要な発言だけを読めるようにする。
 
 ## 依存 / 関連 change
 
-- 連携: 実装済みの `read_earlier_messages` と `list_pins` — 結果の発言の形と、読める範囲の再確認（`src/services/messageAuthorization.ts`）を共有する
+- 連携: 実装済みの `read_earlier_messages` と `list_pins` — 発言番号、結果の発言の形、適格性の確認、読める範囲の再確認（`src/services/messageAuthorization.ts`）を共有する
+- 連携: [URL の先のページと PDF を読む](../web-fetch-tool/design.md) — 取得先の URL に会話の内容を載せて外へ送らせる攻撃では、検索で読んだ発言も漏れうる
 
 ## Goals / Non-Goals
 
 **Goals:**
 
 - モデルが、内容、発言者、チャンネル、期間、添付やリンクの有無で、サーバー内の発言を検索できる
-- 検索結果は、依頼した人がそのチャンネルで読める発言だけに限る
+- 検索結果は、サーバーの全員が読めるチャンネルと、依頼されたチャンネルの発言だけに限る
+- 範囲外の発言は、本文も、当たりがあったことも、モデルに伝えない
 
 **Non-Goals:**
 
 - サーバーをまたぐ検索、DM の検索
 - 検索結果の本文をデータベースに保存すること
+- 依頼されたチャンネル以外の発言の添付ファイルを `view_attachment` で開くこと
+- 別の Bot と Webhook の発言を検索結果に含めること（会話の窓と同じ扱いにする）
 
 ## Decisions
 
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
-| 使う API | Search Guild Messages | `READ_MESSAGE_HISTORY` 権限と Message Content intent で bot が呼べる（Discord の文書の Message リソースの「Search Guild Messages」と、2026-03-19 の changelog）。DisQord は返答のために Message Content intent を既に使っている |
-| 検索できるチャンネル | 要判断。候補は (a) 依頼したチャンネルだけ、(b) 依頼した人が閲覧と履歴の閲覧の権限を持つ、bot の利用が許されたチャンネル | bot は依頼した人が読めないチャンネルも読めることがあるので、どちらでも結果をチャンネルごとの権限で絞る。(b) は便利だが、別のチャンネルの話題を今の会話に持ち込む |
-| 結果の件数 | 1 回の呼び出しで最大 25 件（API の上限）。モデルは `offset` で続きを取れる | 文書には、`messages` の件数で続きの有無を決めないよう書かれているので、`total_results` と `offset` で判断する |
-| 索引の準備中（HTTP 202、code 110000） | `retry_after` 秒待って 1 回だけ再試行し、それでも 202 ならその旨をツールの結果として返す | 文書は `retry_after` の後に再試行するよう求めている。応答ループの時間を使い切らないよう、再試行は 1 回にする |
-| 機能の切り替え | 要判断。「会話履歴」と同じ設定に含めるか、独立した設定にするか | 検索は会話の窓の外の発言を読むので、会話履歴を無効にしている guild では使わせない |
+| 使う API | Search Guild Messages | `READ_MESSAGE_HISTORY` 権限を持つ bot が呼べる。DisQord は返答のために Message Content intent を既に使っている |
+| 検索の範囲 | @everyone が閲覧と履歴の閲覧をできるチャンネルと、依頼されたチャンネル | 返答は依頼されたチャンネルの全員が読む。依頼した人だけが読めるチャンネルを含めると、その内容を読めない人にも見せることになる |
+| 範囲に重ねる条件 | 依頼した人と bot の両方が閲覧と履歴の閲覧をでき、`allowed_channels` でも許されていること | @everyone の権限があっても、個人やロールの上書きで読めない人がいる。bot の利用を許していないチャンネルは、読む対象にもしない |
+| スレッド | 親チャンネルで判断する。非公開スレッドは、依頼されたスレッド自身だけを含める | 公開スレッドの閲覧の権限は親から決まる。非公開スレッドは参加者だけのものなので、親が公開でも含めない |
+| ボイスチャンネル | 接続の権限も条件に加える | ボイスチャンネルのチャットは、接続の権限が無い人には読めない |
+| 年齢制限付きのチャンネル | 依頼されたチャンネル（スレッドなら親）が年齢制限付きのときだけ含める | 年齢制限の無いチャンネルの返答に、年齢制限付きのチャンネルの内容を出さない |
+| 範囲の守り方 | API の `channel_id` で絞り、返った発言も 1 件ずつ確認する | `channel_id` に親を渡したとき非公開スレッドの発言が混ざるかは文書に無い。種類や親が分からないスレッドの発言は捨てる |
+| 範囲外の当たり | 件数を含めて何も返さない | `total_results` は範囲外の当たりを含みうるので、ページ送りを止める判定だけに使い、結果にもログにも出さない |
+| 存在を隠すチャンネル | 範囲外のチャンネル名と存在しない名前に、同じ `channel_not_found` を返す | 答えが違うと、名前を試すだけで非公開チャンネルの有無が分かる |
+| 発言者の指定 | モデルに示した名前だけを受け付け、ID に変換する | API は ID だけを受け取る。サーバー全体のメンバーを名前で引くと、会話に出ていない人がメンバーかどうかまで分かる |
+| 続きの取り方 | 最後の項目の発言番号を `before` に渡す | `offset` では、呼び出しの間に発言が増減するとずれる。適格でない発言を除いた後の件数とも合わない |
+| 結果の件数 | 既定 10 件、最大 25 件。API の 1 ページは 25 件で、1 回の呼び出しで最大 3 ページ読む | 適格でない発言がページを占めるとき、続きを読まないと結果が空になる。上限が無いと、Webhook の多いチャンネルで読み続ける |
+| 呼び出しの回数 | 1 応答あたり 4 回 | 検索に固有のレート制限は文書に無いので、ツールの側で上限を決める |
+| 索引の準備中（HTTP 202、code 110000） | `retry_after` 秒待って 1 回だけ再試行する。10 秒を超える待ちが要るとき、または再び 202 のときは `index_not_ready` を返す | 文書は待ってからの再試行を求めている。検索全体の期限は 20 秒なので、それ以上待つと検索する時間が残らない |
+| 機能の切り替え | `/config` の「機能」に独立した「メッセージ検索」を置き、既定は無効。会話履歴が無効の guild では、有効にしても使わせない | 会話履歴はチャンネルの中に閉じるが、検索は別のチャンネルの発言を読むので、別に選べるようにする。会話履歴を無効にした guild では、過去の発言をモデルに送らない |
 
 ## Design
 
-### 変更対象ファイル（候補）
+### 変更対象ファイル
 
-- 新規: `src/llm/tools/searchMessages.ts` — 検索ツールの定義と結果の整形
-- 修正: `src/llm/tools/registry.ts` — ツールの登録
-- 修正: `src/services/messageAuthorization.ts` — 結果の各発言について、依頼した人が読めるかを確認する
-- 修正: `scripts/e2e/scenarios.ts` — 窓の外にある固定の合言葉を検索で見つけるシナリオ
+- 新規: `src/llm/tools/searchMessages.ts` — `search_messages` の定義と引数の検証
+- 新規: `src/services/messageSearchService.ts` — 範囲の計算、検索条件への変換、呼び出し回数と 202 の扱い
+- 修正: `src/services/discordMessageReader.ts` — 検索の REST 呼び出しと、配列を含む query の組み立て
+- 修正: `src/services/conversationWindow.ts` — 当たりの適格性の確認、発言番号の割り当て、発言者の名前から ID への変換
+- 修正: `src/utils/discordMessageNormalizer.ts` — 正規化した発言に発言者の ID を持たせる
+- 修正: `src/llm/tools/registry.ts`、`src/services/chatService.ts`、`src/bot/events/messageCreate.ts`、`src/index.ts` — ツールの登録と受け渡し
+- 修正: `src/types/index.ts`、`src/db/schema.ts`、`src/db/repositories/guildSettings.ts`、`src/services/settingsService.ts`、`src/bot/events/configPanelHandler.ts`、`src/utils/configPanel.ts`、`src/utils/botSelfDescription.ts` — 設定
+- 修正: `scripts/e2e/scenarios.ts` — シナリオ `message-search`
+
+### DBスキーマ変更
+
+`guild_settings` に `message_search_enabled INTEGER NOT NULL DEFAULT 0` を足す。
+
+### 引数
+
+少なくとも `content`、`author`、`channel`、`has`、`from`、`until` のどれか 1 つを必須にする。
+
+| 引数 | 内容 | API の条件 |
+| ---- | ---- | ---------- |
+| `content` | 1,024 文字までの語句 | `content` |
+| `author` | 会話に出てきた人のユーザー名。bot 自身は `assistant` | `author_id` |
+| `channel` | チャンネル名かスレッド名、`<#id>`、または依頼されたチャンネルを指す `current` | `channel_id` |
+| `has` | `image`、`video`、`sound`、`file`、`link`、`sticker`、`poll` の配列 | `has` |
+| `from` | オフセット付きの ISO 8601。その時刻を含む | `min_id` |
+| `until` | オフセット付きの ISO 8601。その時刻を含まない | `max_id` |
+| `before` | 発言番号。それより古い発言に絞る | `max_id` |
+| `count` | 返す件数。既定 10、最大 25 | なし |
+
+`max_id` には、`before`、`until`、今答えている発言のうち最も古いものを渡す。
+チャンネル名は範囲内のチャンネルだけから探し、同じ名前が複数あればすべてを対象にする。
+チャンネルを指定すると、範囲内にあるそのチャンネルのスレッドも対象になる。
+
+### 範囲の計算
+
+検索のたびに、依頼した人、bot、チャンネルの一覧を Discord から取り直し、応答の途中で権限が変わっても反映する。
+依頼されたチャンネルの読み取りは `checkConversationAccess` で確認し、非公開スレッドではスレッドへの参加も確認する。
+
+`channel_id` には、依頼されたチャンネル、範囲内のチャンネル、範囲内の進行中の公開スレッドを、この順に最大 500 件（API の上限）渡す。
+返った発言のチャンネルがスレッドのときは、応答の `threads` にある種類と親で判断する。
+
+### 結果
+
+新しい順に、次の形で返す。
+
+```json
+{
+  "messages": [{ "ref": "m12", "channel": "general", "author": "...", "time": "...", "text": "..." }],
+  "has_more": false,
+  "stop_reason": null
+}
+```
+
+- 発言の適格性は、会話の窓と同じ `MessageEligibilityService` で確認する。bot の返答は、返答の記録、元の発言、全ページをその発言のチャンネルで確認し、推論、モデル名、footer を除いた本文だけを返す
+- 会話で既に示した発言は、`ref` と `channel` だけを返す
+- `has_more` は、範囲内の適格な発言が `count` より多く見つかったとき、または途中で止めたときだけ `true` にする
+- `stop_reason` は `read_earlier_messages` と同じ値を使う。結果に使えるトークンの上限も同じ方法で守る
+
+検索できないときは `{"error": "..."}` を返す。
+値は `limit_reached`、`channel_not_found`、`author_not_shown`、`message_ref_not_shown`、`index_not_ready`、`no_permission`、`rest_budget_exhausted`、`search_failed`、`history_unavailable` である。
+
+依頼されたチャンネル以外の発言の添付を `view_attachment` で開こうとすると、`attachment_in_other_channel` を返す。
+添付を開く前の権限の確認は、依頼されたチャンネルだけを対象にしているためである。
 
 ### 設計メモ
 
-API の主な絞り込みは、`content`（1,024 文字まで）、`author_id`、`channel_id`、`mentions`、`has`（画像、ファイル、リンク、埋め込みなど）、`min_id` と `max_id`、`pinned` である。
-発言者を名前で絞る引数は無いので、モデルが名前で発言者を指定したときは、会話の窓に出てくる発言者の ID に変換して渡す。
-結果の発言は、会話の窓と同じ `[m<N>] <発言者>: <本文>` の形にして、返答で `[m<N>]` と同じように発言へのリンクにできるようにする。
+- 検索語を含むツールの引数は、ほかのツールと同じく `Tool call` のログに先頭 200 文字まで残る
+- 応答のうちに検索を呼んだ後は、Web 検索の失敗などで応答を最初からやり直さない。`read_earlier_messages` と同じ扱いである
 
 ## Tasks
 
-- [ ] 要判断の項目を決める
-- [ ] 開発 bot で API を呼び、検索結果の形、202 の頻度、Message Content intent の有無で本文がどう返るかを確認する
-- [ ] 決めた範囲で設計を詰め、`status` を `planned` にする
+- [x] 検索の REST 呼び出しと、範囲の計算を実装する
+- [x] `search_messages` と発言番号の割り当てを実装する
+- [x] `/config` の設定と、bot の自己紹介への反映を実装する
+- [x] 単体テストを書き、範囲を守るコードを壊すと失敗することを確認する
+- [x] e2e シナリオ `message-search` を書く
+- [ ] `bun run e2e message-search` と、AGENTS.md が会話履歴の変更に求めるシナリオを実行する
+- [ ] 開発 bot で「Open Questions / Risks」の未確認の項目を調べ、違っていた点を実装に反映する
+- [ ] 手動確認: 会話履歴とメッセージ検索を有効にしたサーバーで、別の公開チャンネルの発言を bot に探させ、返答のリンクがその発言を開くことを見る
 - [ ] `docs/changes/message-search-tool/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
 
-- 検索に固有のレート制限は文書に書かれていない。応答 1 回あたりの呼び出し回数の上限をツールの側で決める
-- 長い間読まれていない発言は、上限より少ない件数しか返らないことがあると文書にある
+次の項目は公開の文書に書かれておらず、実際の API では未確認である。
+
+- 親チャンネルの ID を `channel_id` に渡したとき、スレッドの発言が返るか。返らないときは、進行中のスレッドだけが検索でき、アーカイブ済みのスレッドの発言は見つからない
+- 日本語の `content` がどの単位で一致するか
+- 投稿や削除が索引に反映されるまでの時間。人の発言は、削除の後も索引に残っている間は返りうる
+- 202 が返る頻度と、検索に固有のレート制限
+
+文書には、`total_results` が不正確なことがあり、上限より少ない件数しか返らないこともあると書かれている。
+このため、見つからなくても存在しないとは言い切れないことを、ツールの説明でモデルに伝える。
+
+アーカイブ済みのスレッドは名前や ID で指定できず、`channel_not_found` になる。
+チャンネルとスレッドの合計が 500 件を超えるサーバーでは、超えた分を検索しない。
+
+範囲外の発言がページを占めると、その分だけ範囲内の結果が減ることがある。
+`channel_id` で先に絞っているので、起きるのは API が範囲外のスレッドの発言を混ぜて返すときに限られる。
 
 ## 参照
 

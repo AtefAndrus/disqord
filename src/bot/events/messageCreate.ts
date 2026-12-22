@@ -14,11 +14,13 @@ import type { ICronService } from "../../services/cronService";
 import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
+import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
+import { MessageSearchService } from "../../services/messageSearchService";
 import type { IModelService } from "../../services/modelService";
 import {
   type IReactionGateService,
@@ -257,6 +259,7 @@ export function createMessageCreateHandler(
     e2eTesterBotId?: string;
     webSearchEngine?: WebSearchEngine;
     conversationWindow?: ConversationWindowService;
+    messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
     cronService?: ICronService;
     replyGate?: IReplyGateService;
@@ -740,6 +743,16 @@ export function createMessageCreateHandler(
               toRawDiscordMessage,
             ),
           }),
+          ...(conversation &&
+            settings.messageSearchEnabled &&
+            options.messageSearcher && {
+              messageSearch: new MessageSearchService(
+                message as Message<true>,
+                conversation,
+                options.messageSearcher,
+                settings,
+              ),
+            }),
           ...(settings.discordToolsEnabled && {
             discord: new DiscordActionService(message as Message<true>, (ref) =>
               conversation?.toolContext.resolveMessageRef(ref),

@@ -580,6 +580,9 @@ async function handleConfigPanelInteraction(
           case "history":
             await settingsService.setHistoryEnabled(guildId, enabled, actorId);
             break;
+          case "message_search":
+            await settingsService.setMessageSearchEnabled(guildId, enabled, actorId);
+            break;
           case "discord_tools":
             await settingsService.setDiscordToolsEnabled(guildId, enabled, actorId);
             break;

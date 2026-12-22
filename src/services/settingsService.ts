@@ -97,6 +97,11 @@ export interface ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings>;
   setHistoryEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
+  setMessageSearchEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings>;
   setDiscordToolsEnabled(
     guildId: string,
     enabled: boolean,
@@ -304,6 +309,14 @@ export class SettingsService implements ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings> {
     return this.repo.update(guildId, () => ({ cronEnabled: enabled }), actorId);
+  }
+
+  async setMessageSearchEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings> {
+    return this.repo.update(guildId, () => ({ messageSearchEnabled: enabled }), actorId);
   }
 
   async setDiscordToolsEnabled(

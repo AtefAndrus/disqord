@@ -364,6 +364,7 @@ describe("createMessageCreateHandler", () => {
       reasoningDisplayEnabled: false,
       twitterExpandEnabled: true,
       historyEnabled: true,
+      messageSearchEnabled: false,
       discordToolsEnabled: false,
       cronEnabled: false,
       replyGateEnabled: false,
@@ -1172,6 +1173,34 @@ describe("createMessageCreateHandler", () => {
     expect(build).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ["both settings on", true, true, true],
+    ["message search off", true, false, false],
+    ["history off", false, true, false],
+  ])("a search context is passed only with %s", async (_label, history, search, passed) => {
+    const settings = await mockSettingsService.getGuildSettings("guild-123");
+    (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
+      ...settings,
+      historyEnabled: history,
+      messageSearchEnabled: search,
+    });
+    const build = mock(async () => ({ messages: [], toolContext: {} }));
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      {
+        conversationWindow: { build } as unknown as ConversationWindowService,
+        messageSearcher: { search: mock(async () => ({ status: "failed" as const })) },
+      },
+    );
+    await handler(mockMessage as never);
+    const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+      .calls[0]?.[1] as ChatUserInput;
+    expect(input.messageSearch !== undefined).toBe(passed);
+  });
+
   test("Botからのメッセージは無視する", async () => {
     mockMessage.author.bot = true;
     const handler = createMessageCreateHandler(
@@ -1244,6 +1273,7 @@ describe("createMessageCreateHandler", () => {
             reasoningDisplayEnabled: false,
             twitterExpandEnabled: true,
             historyEnabled: false,
+            messageSearchEnabled: false,
             discordToolsEnabled: false,
             cronEnabled: false,
             replyGateEnabled: false,

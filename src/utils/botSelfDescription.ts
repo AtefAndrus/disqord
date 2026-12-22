@@ -32,9 +32,12 @@ export function buildBotSelfDescription(
   const unavailable: string[] = [];
   for (const { field, label, description } of Object.values(CONFIG_SWITCHES)) {
     const feature = `${label}（${description}）`;
-    if (!settings[field]) {
+    if (!settings[field] || (field === "messageSearchEnabled" && !settings.historyEnabled)) {
       disabled.push(feature);
-    } else if (!supportsTools && field === "discordToolsEnabled") {
+    } else if (
+      !supportsTools &&
+      (field === "discordToolsEnabled" || field === "messageSearchEnabled")
+    ) {
       unavailable.push(feature);
     } else if (!supportsTools && field === "cronEnabled") {
       unavailable.push(`${label}の提案（権限のある利用者は /cron から登録できる。）`);

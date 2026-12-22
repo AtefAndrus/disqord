@@ -8,6 +8,7 @@ import type {
 } from "../llm/tools/registry";
 import type { NormalizedMessage, RawDiscordMessage } from "../utils/discordMessageNormalizer";
 import {
+  authorNames,
   buildConversationUntrustedDataSystemMessage,
   estimateNormalizedMessageTokens,
   extractComponentsV2ReplyBody,
@@ -150,7 +151,20 @@ export interface ConversationWindowContext {
     signal: AbortSignal,
     budgetTokens?: number,
   ) => Promise<string>;
+  readSearchHits?: (
+    nextPage: (signal: AbortSignal) => Promise<ISearchHitsPage>,
+    count: number,
+    signal: AbortSignal,
+    budgetTokens?: number,
+  ) => Promise<string>;
+  /** The ID behind an author label or username the model was shown; `assistant` is the bot. */
+  resolveAuthorId?: (author: string) => string | undefined;
 }
+
+/** Hits newest first, already limited to channels whose content may reach the model. */
+export type ISearchHitsPage =
+  | { messages: RawDiscordMessage[]; channelName: (channelId: string) => string; last: boolean }
+  | { error: string };
 
 export interface IPinsPage {
   items: { message: RawDiscordMessage; pinnedAt: string }[];
@@ -381,6 +395,18 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
+function resolveAuthorId(state: ResponseState, author: string): string | undefined {
+  if (author === "assistant") return state.botUserId;
+  const usernameOf = (label: string): string =>
+    /\(@([^()]*)\)$/u.exec(label)?.[1] ?? label.replace(/^@/u, "");
+  const wanted = usernameOf(author.trim());
+  return [
+    { author: authorNames(state.current.author).label, authorId: state.current.author.id },
+    ...state.shown.values(),
+    ...state.pinShown.values(),
+  ].find((message) => message.authorId && usernameOf(message.author) === wanted)?.authorId;
+}
+
 export class ConversationWindowService {
   private readonly states = new Map<string, WindowState>();
   private generationCounter = 0;
@@ -565,6 +591,15 @@ export class ConversationWindowService {
         toolRestBudget: toolBudget,
         readPins: (fetch, signal, budgetTokens) =>
           this.readPins(responseState, fetch, signal, budgetTokens ?? Number.POSITIVE_INFINITY),
+        readSearchHits: (nextPage, count, signal, budgetTokens) =>
+          this.readSearchHits(
+            responseState,
+            nextPage,
+            count,
+            signal,
+            budgetTokens ?? Number.POSITIVE_INFINITY,
+          ),
+        resolveAuthorId: (author) => resolveAuthorId(responseState, author),
         toolContext: {
           describeMessageRef,
           resolveMessageRef: (ref) => describeMessageRef(ref)?.messageId,
@@ -838,7 +873,7 @@ export class ConversationWindowService {
           botUserId: input.botUserId,
           e2eTesterBotId: input.e2eTesterBotId,
           nodeEnv: input.nodeEnv,
-          channelId: input.current.channel_id,
+          channelId: message.channel_id,
         },
         budget,
         known,
@@ -1148,6 +1183,124 @@ export class ConversationWindowService {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Shows the newest `count` eligible hits. `has_more` means a further eligible
+   * hit was seen, never that Discord counted more: that count can include
+   * messages the model must not learn about.
+   */
+  private async readSearchHits(
+    state: ResponseState,
+    nextPage: (signal: AbortSignal) => Promise<ISearchHitsPage>,
+    count: number,
+    signal: AbortSignal,
+    budgetTokens: number,
+  ): Promise<string> {
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), this.readEarlierDeadlineMs);
+    const fetchSignal = AbortSignal.any([signal, deadline.signal]);
+    const hits = new Map<string, { message: NormalizedMessage; channel: string }>();
+    let stopReason: ConversationStopReason = null;
+    try {
+      for (let last = false; !last && hits.size <= count; ) {
+        const page = await untilAborted(nextPage(fetchSignal), fetchSignal);
+        if (page && "error" in page) {
+          if (hits.size === 0) return JSON.stringify({ error: page.error });
+          stopReason = state.toolBudget.refused ? "rest_budget_exhausted" : "fetch_failed";
+          break;
+        }
+        const entries = page
+          ? await this.eligibleEntries(
+              page.messages,
+              {
+                current: state.current,
+                guildId: state.current.guild_id ?? "",
+                userId: state.userId,
+                botUserId: state.botUserId,
+                botUser: undefined,
+                channel: state.channel,
+                historyEnabled: true,
+                e2eTesterBotId: state.e2eTesterBotId,
+                nodeEnv: state.nodeEnv,
+              },
+              messageTime(state.current),
+              state.toolBudget,
+              false,
+              state.verificationCache,
+              state.externalDeletions,
+              fetchSignal,
+              state.fetchedMessages,
+            )
+          : [];
+        // As in readEarlierPages, a check cut short is no verdict, so its page is dropped.
+        if (!page || fetchSignal.aborted) {
+          stopReason = deadline.signal.aborted ? "fetch_deadline" : "fetch_failed";
+          break;
+        }
+        if (state.toolBudget.refused) {
+          stopReason = "rest_budget_exhausted";
+          break;
+        }
+        for (const message of entries) {
+          hits.set(message.id, { message, channel: page.channelName(message.channelId) });
+        }
+        last = page.last;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const found = [...hits.values()]
+      .filter(({ message }) => !state.externalDeletions.has(message.exchangeId))
+      .sort((left, right) => byChronology(right.message, left.message));
+    const messages: Array<
+      (ReturnType<typeof formatMessageForTool> | { ref: string }) & { channel: string }
+    > = [];
+    const size = (entry: (typeof messages)[number]): number =>
+      estimateToolResultTokens(
+        JSON.stringify({
+          messages: [...messages, entry],
+          has_more: true,
+          stop_reason: LONGEST_STOP_REASON,
+        }),
+      );
+    for (const { message, channel } of found.slice(0, count)) {
+      const shown = state.shown.get(message.id);
+      if (shown?.ref) {
+        const entry = { ref: shown.ref, channel };
+        if (size(entry) > budgetTokens) {
+          stopReason = "result_budget_exhausted";
+          break;
+        }
+        messages.push(entry);
+        continue;
+      }
+      const ref = state.pinShown.get(message.id)?.ref ?? `m${state.refCounter + 1}`;
+      const entryOf = (value: NormalizedMessage): (typeof messages)[number] => ({
+        ...formatMessageForTool({ ...value, ref }),
+        channel,
+      });
+      const whole = size(entryOf(message)) <= budgetTokens;
+      const fitted = whole
+        ? message
+        : messages.length === 0
+          ? this.truncateToFit(message, ref, budgetTokens, (value) => size(entryOf(value)))
+          : undefined;
+      if (fitted) {
+        messages.push(entryOf(fitted));
+        this.addShown(state, fitted);
+      }
+      if (!whole) {
+        stopReason = "result_budget_exhausted";
+        break;
+      }
+    }
+    return JSON.stringify({
+      messages,
+      has_more: found.length > messages.length || stopReason !== null,
+      stop_reason: stopReason,
+    });
   }
 
   private async readEarlier(
@@ -1507,6 +1660,11 @@ export class ConversationWindowService {
       : `${state.current.id}:${attachment.id}`;
     const cached = state.attachmentResults.get(cacheKey);
     if (cached) return Array.isArray(cached) ? '{"status":"already_loaded"}' : cached;
+    // The access check above covers only this channel, and fetching a search hit from the wrong
+    // channel answers 404, which would mark the message as deleted.
+    if (message.channelId !== state.current.channel_id) {
+      return '{"error":"attachment_in_other_channel"}';
+    }
     // Checked before anything is marked, so a later call with more room could
     // still open it; the budget never grows within a response, though.
     if (

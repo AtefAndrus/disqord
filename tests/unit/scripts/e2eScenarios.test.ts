@@ -628,6 +628,70 @@ describe("costOf", () => {
   });
 });
 
+test("message-search is named-only, checks both settings, waits for the index and cleans up", async () => {
+  const scenario = SCENARIOS.find((item) => item.name === "message-search");
+  if (!scenario?.before || !scenario.cleanup) throw new Error("missing message-search scenario");
+  expect(scenario.manual).toBe(true);
+  expect(scenario.toolName).toBe("search_messages");
+  expect(scenario.setup?.fillerCount).toBeGreaterThanOrEqual(WINDOW_RAW_MESSAGE_LIMIT);
+  const directory = mkdtempSync(join(tmpdir(), "disqord-search-"));
+  const databasePath = join(directory, "settings.db");
+  const db = new Database(databasePath);
+  db.run(
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, message_search_enabled INTEGER)",
+  );
+  db.run("INSERT INTO guild_settings VALUES ('guild', 1, 0, 1, 0)");
+  const requests: Array<{ path: string; method?: string }> = [];
+  let fixtureContent = "";
+  let searchStatus = 200;
+  const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
+    requests.push({ path, method: init?.method });
+    if (init?.method === "POST") {
+      fixtureContent = (JSON.parse(init.body as string) as { content: string }).content;
+      return Response.json({ id: "fixture" });
+    }
+    if (init?.method === "DELETE") return new Response(null, { status: 204 });
+    if (path.startsWith("/guilds/guild/messages/search?"))
+      return Response.json({ messages: [[{ id: "fixture" }]] }, { status: searchStatus });
+    return Response.json({ guild_id: "guild" });
+  });
+  const searchEnv = { databasePath, testerBotId: "tester" };
+  try {
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([
+      expect.stringContaining("メッセージ検索 is off"),
+    ]);
+    db.run("UPDATE guild_settings SET history_enabled=0, message_search_enabled=1");
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([
+      expect.stringContaining("会話履歴 is off"),
+    ]);
+    expect(requests.some((call) => call.method === "POST")).toBe(false);
+    db.run("UPDATE guild_settings SET history_enabled=1");
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([]);
+    const secret = fixtureContent.split("合言葉: ")[1] ?? "";
+    expect(secret).not.toBe("");
+    expect(scenario.prompt).not.toContain(secret);
+    expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toEqual([]);
+    expect(scenario.check(toReply([page("reply", [scenario.prompt], USAGE)]))).toContain(
+      "the reply does not contain the secret of the searched message",
+    );
+    expect(await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now())).toEqual(
+      [],
+    );
+    expect(requests.at(-1)).toEqual({
+      path: "/channels/channel/messages/fixture",
+      method: "DELETE",
+    });
+    searchStatus = 403;
+    expect(await scenario.before("channel", request, searchEnv)).toEqual([
+      "cannot search messages: HTTP 403",
+    ]);
+    await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now());
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("discord-info is named-only, checks history, pins its fixture and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-info");
   if (!scenario?.before || !scenario.cleanup) throw new Error("missing discord-info scenario");
@@ -637,9 +701,9 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   const databasePath = join(directory, "settings.db");
   const db = new Database(databasePath);
   db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER)",
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, message_search_enabled INTEGER)",
   );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1)");
+  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
