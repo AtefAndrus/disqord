@@ -73,6 +73,21 @@ describe("generated images in a bot reply", () => {
     expect(body).toBe("できました\n[生成した画像: 赤い 猫]\n[生成した画像]");
   });
 
+  test("math and generated images in one gallery keep their order", () => {
+    const body = extractComponentsV2ReplyBody(
+      page([
+        gallery(
+          ["math_1_1.png", "a+b"],
+          ["img_1_1.png", "猫"],
+          ["math_1_2.png"],
+          ["math_1_3.png", "c"],
+        ),
+      ]),
+      true,
+    );
+    expect(body).toBe("$$\na+b\n$$\n[生成した画像: 猫]\n$$\nc\n$$");
+  });
+
   test("a warning below the answer is not part of it", () => {
     const body = extractComponentsV2ReplyBody(
       page([
@@ -332,6 +347,47 @@ describe("Discord message normalization", () => {
         { ...page, page: { pageMsgId: "1", triggerMsgId: "trigger", seq: 0 } },
       ]).text,
     ).toBe("上\n---\n下");
+  });
+
+  test("数式の画像を元の位置へ TeX で戻し、ほかの画像は戻さない", () => {
+    const image = (path: string | undefined, description: string): object => ({
+      type: 12,
+      items: [
+        { description, media: path ? { url: `https://cdn.discordapp.com${path}?ex=1` } : {} },
+      ],
+    });
+    const page: RawDiscordMessage = {
+      id: "1",
+      channel_id: "channel",
+      content: "",
+      timestamp: "2026-09-22T12:00:01Z",
+      author: { id: "bot", username: "bot", bot: true },
+      components: [
+        {
+          type: 17,
+          components: [
+            { type: 10, content: "**Model:** test-model" },
+            { type: 10, content: "上" },
+            image("/attachments/1/2/math_req_1.png", "a+b"),
+            { type: 14, divider: true },
+            image("/attachments/1/2/%6Dath_req_2.png", "c"),
+            image("/attachments/1/2/image_req_1.png", "prompt"),
+            image("/external/math_x.png", "not an attachment"),
+            image("/attachments/1/2/%E0%A4%A.png", "undecodable"),
+            image(undefined, "no url"),
+            { type: 10, content: "下" },
+            { type: 14, divider: false },
+            { type: 10, content: "Tokens: 1+1=2" },
+          ],
+        },
+      ],
+    };
+
+    expect(
+      normalizeBotReply("trigger", [
+        { ...page, page: { pageMsgId: "1", triggerMsgId: "trigger", seq: 0 } },
+      ]).text,
+    ).toBe("上\n$$\na+b\n$$\n---\n$$\nc\n$$\n下");
   });
 
   test("normalizes human labels and exposes attachment metadata without CDN URLs", () => {

@@ -639,6 +639,7 @@ test.each([false, true])(
     ];
     expect(request.model).toBe("model-1");
     expect(request.messages[0]?.content).toContain("Markdown の表");
+    expect(JSON.stringify(request.messages)).not.toContain("$$ … $$");
     expect(request.messages[1]?.content).toContain("現在日時");
     expect(request.messages.at(-1)).toEqual({ role: "user", content: "saved prompt" });
     expect(request.messages.some((message) => String(message.content).includes("[SILENT]"))).toBe(
@@ -2678,6 +2679,27 @@ describe("ChatService", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test.each([
+    [true, true],
+    [false, false],
+    [undefined, false],
+  ])("数式の書き方は rendersArtifacts=%s の返答に渡す: %s", async (rendersArtifacts, sent) => {
+    const fixture = createFixture();
+    await fixture.chatService.generateChatResponse(
+      "guild-123",
+      { text: "質問", rendersArtifacts },
+      "req-math-format",
+      createUpdater(),
+      {
+        channelId: "channel-1",
+        userId: "user-1",
+        payer: { key: "test-default", source: "default" },
+      },
+    );
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.some(({ content }) => String(content).includes("$$ … $$"))).toBe(sent);
   });
 
   test("ツイートURLが無ければ展開せず、ツイート用のsystem messageもpartsも足さない", async () => {

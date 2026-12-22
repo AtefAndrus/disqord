@@ -504,6 +504,13 @@ describe("chatContainerBuilder", () => {
       );
     });
 
+    test("会話の使用量が無く画像の費用だけがあるときは、Tokens を出さない", () => {
+      const imageOnly = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0.02 };
+      expect(buildUsageDetailsText({ showDetails: true, usage: imageOnly, imageCount: 1 })).toBe(
+        "Cost: $0.020000 | Images: 1",
+      );
+    });
+
     test("Cached/Reasoningはusage detailsにある場合のみ含む", () => {
       const metadata: FinalMetadata = {
         showDetails: true,

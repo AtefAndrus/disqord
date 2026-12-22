@@ -37,7 +37,7 @@ function isEscaped(text: string, cursor: number): boolean {
   return backslashes % 2 === 1;
 }
 
-function readMaskedLinkAt(
+export function readMaskedLinkAt(
   text: string,
   cursor: number,
 ): { text: string; labelEnd: number } | undefined {
@@ -64,6 +64,14 @@ function readMaskedLinkAt(
     }
   }
   return undefined;
+}
+
+/** A custom emoji, mention, timestamp, or command link. */
+export function readDiscordMarkupAt(text: string, cursor: number): string | undefined {
+  if (text[cursor] !== "<") return undefined;
+  return /^<(?:a?:\w{2,32}:\d{1,20}|[@#][!&]?\d+|t:\d+(?::[\w])?|\/[\w -]+:\d+)>/u.exec(
+    text.slice(cursor),
+  )?.[0];
 }
 
 /** A complete masked link (nested/escaped brackets allowed), URL, or autolink. */
@@ -120,15 +128,11 @@ function segmentsOf(outside: string, protectDiscord = false): Segment[] {
       cursor += link.length;
       continue;
     }
-    if (protectDiscord && outside[cursor] === "<") {
-      const markup = /^<(?:a?:\w{2,32}:\d{1,20}|[@#][!&]?\d+|t:\d+(?::[\w])?|\/[\w -]+:\d+)>/u.exec(
-        outside.slice(cursor),
-      );
-      if (markup) {
-        push("discord", markup[0]);
-        cursor += markup[0].length;
-        continue;
-      }
+    const markup = protectDiscord ? readDiscordMarkupAt(outside, cursor) : undefined;
+    if (markup) {
+      push("discord", markup);
+      cursor += markup.length;
+      continue;
     }
     if (outside[cursor] === "`" && !isEscaped(outside, cursor)) {
       const run = /^`+/u.exec(outside.slice(cursor))?.[0] ?? "`";
