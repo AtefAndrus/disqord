@@ -18,6 +18,10 @@ export interface GuildSettings {
   settingsVersion: number;
   updatedBy: string | null;
   defaultModel: string;
+  /** Null when the guild has not chosen one, and then the deployment's model is used. */
+  imageModel: string | null;
+  /** Null when the guild has not chosen one, and then the built-in default is used. */
+  transcriptionModel: string | null;
   llmParams: string | null;
   systemPrompt: string | null;
   freeModelsOnly: boolean;

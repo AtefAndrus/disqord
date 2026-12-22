@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import { WebSearchFailedError } from "../../../src/errors";
-import type { ImageResult } from "../../../src/llm/openrouter";
+import type { ImageRequest, ImageResult } from "../../../src/llm/openrouter";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createGenerateImageTool } from "../../../src/llm/tools/generateImage";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
@@ -31,6 +31,8 @@ interface Options {
   /** What the model writes after the image. */
   answer?: string;
   finishReason?: "stop" | "length";
+  /** The image model the settings resolve to. */
+  chosen?: string;
 }
 
 async function run(options: Options = {}): Promise<{
@@ -38,6 +40,7 @@ async function run(options: Options = {}): Promise<{
   offered: string[];
   insert: ReturnType<typeof mock>;
   requests: ChatCompletionRequest[];
+  imageModels: string[];
 }> {
   const requests: ChatCompletionRequest[] = [];
   let turn = 0;
@@ -99,6 +102,12 @@ async function run(options: Options = {}): Promise<{
       webSearchEnabled: options.webSearchFails ?? false,
     }),
   );
+  settingsService.resolveSettings = mock(async (guild) => ({
+    model: { value: guild.defaultModel, source: "guild" as const },
+    imageModel: options.chosen ? { value: options.chosen, source: "user" as const } : null,
+    llmParams: {},
+    systemPrompt: null,
+  }));
   const registry = new ToolRegistry();
   registry.register(createGenerateImageTool());
   const insert = mock(() => {});
@@ -148,6 +157,11 @@ async function run(options: Options = {}): Promise<{
     ),
     insert,
     requests,
+    imageModels: (
+      llmClient.generateImage as unknown as ReturnType<
+        typeof mock<(request: ImageRequest) => Promise<ImageResult>>
+      >
+    ).mock.calls.map(([request]) => request.model),
   };
 }
 
@@ -162,6 +176,13 @@ describe("ChatService image generation", () => {
     // The image adds a cost without being a turn that failed to report its cache writes.
     expect(result.usage?.prompt_tokens_details?.cache_write_tokens).toBe(6);
     expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: true });
+  });
+
+  test.each([
+    [undefined, "demo/image"],
+    ["chosen/image", "chosen/image"],
+  ])("with the choice %s, draws with %s", async (chosen, expected) => {
+    expect((await run({ chosen })).imageModels).toEqual([expected]);
   });
 
   test.each(["stop", "length"] as const)(
@@ -204,6 +225,7 @@ describe("ChatService image generation", () => {
   test.each<[string, Options]>([
     ["the guild setting is off", { enabled: false }],
     ["the deployment has no image model", { model: undefined }],
+    ["the deployment has it off, whatever is chosen", { model: undefined, chosen: "x/image" }],
     ["the caller cannot show images", { rendersArtifacts: false }],
     ["the model takes no tools", { supportsTools: false }],
   ])("is not offered when %s", async (_name, options) => {

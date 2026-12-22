@@ -18,6 +18,7 @@ import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
+  createMockMediaModels,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -94,6 +95,13 @@ function createStatusHarness(
     { countJobs: mock(() => 2) } as unknown as ICronService,
     inspectInput,
     apiKeyService,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    createMockMediaModels(),
   );
   return { handler, settingsService, modelService };
 }

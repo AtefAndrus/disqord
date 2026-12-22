@@ -356,6 +356,8 @@ describe("createMessageCreateHandler", () => {
       settingsVersion: 0,
       updatedBy: null,
       defaultModel: "test-model:fixture",
+      imageModel: null,
+      transcriptionModel: null,
       llmParams: null,
       systemPrompt: null,
       freeModelsOnly: false,
@@ -1312,6 +1314,8 @@ describe("createMessageCreateHandler", () => {
             settingsVersion: 0,
             updatedBy: null,
             defaultModel: "test-model",
+            imageModel: null,
+            transcriptionModel: null,
             llmParams: null,
             systemPrompt: null,
             freeModelsOnly: false,
@@ -1670,6 +1674,8 @@ describe("createMessageCreateHandler", () => {
       allowedChannels: null,
       guildId: "guild-123",
       defaultModel: "test-model:fixture",
+      imageModel: null,
+      transcriptionModel: null,
       freeModelsOnly: false,
       showLlmDetails: true,
       autoReplyChannels: ["auto-reply-channel-id"],
@@ -2007,6 +2013,7 @@ describe("createMessageCreateHandler", () => {
       (mockModelService.isMultimodalCapable as ReturnType<typeof mock>).mockResolvedValueOnce(true);
       const resolved = {
         model: { value: "inherited/image-model", source: "parent_channel" as const },
+        imageModel: null,
         llmParams: {},
         systemPrompt: null,
       };

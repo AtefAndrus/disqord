@@ -11,6 +11,7 @@ const KEYS = [
   "WEB_SEARCH_ENGINE",
   "IMAGE_GENERATION_ENABLED",
   "IMAGE_GENERATION_MODEL",
+  "TRANSCRIPTION_ZDR_REQUIRED",
   "REPLY_GATE_THRESHOLD",
   "FXTWITTER_API_BASE",
   "CODE_EXECUTION_ENABLED",
@@ -124,6 +125,19 @@ describe("loadConfig: WEB_SEARCH_ENGINE", () => {
     });
     process.env.IMAGE_GENERATION_ENABLED = "yes";
     expect(() => loadConfig()).toThrow(/imageGenerationEnabled|IMAGE_GENERATION_ENABLED/);
+  });
+
+  test("recordings go only to providers that keep nothing until that is turned off", () => {
+    for (const [value, expected] of [
+      ["", true],
+      ["true", true],
+      ["false", false],
+    ] as const) {
+      process.env.TRANSCRIPTION_ZDR_REQUIRED = value;
+      expect(loadConfig().transcriptionZdrRequired).toBe(expected);
+    }
+    process.env.TRANSCRIPTION_ZDR_REQUIRED = "no";
+    expect(() => loadConfig()).toThrow(/transcriptionZdrRequired/);
   });
 
   test("reply gate threshold defaults to 0.45 and accepts both boundaries", () => {

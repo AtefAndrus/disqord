@@ -48,7 +48,7 @@ planner は画像に限らない生成物を扱う形にし、[コード実行](
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
 | producer | 画像専用の Images API（`POST /api/v1/images`）を、client tool `generate_image` の handler から呼ぶ | 候補の比較は Design「producer の比較」。応答が base64 のバイト列を持つので外部 URL を取得せずに済み、呼び出し回数と費用を Bot 側で数えられる |
-| 画像生成のモデル | 環境変数 `IMAGE_GENERATION_MODEL` で Bot 全体に 1 つ決める。既定は `meta/muse-image-2` | 会話のモデル（`/model`）とは別物であり、guild ごとの選択は需要を見てから別 change で扱う。既定は、日本語の文字と 3 本の矢印の向きを指定した図を 5 つのモデルに 1 枚ずつ描かせて選んだ（Design「既定のモデル」） |
+| 画像生成のモデル | サーバー、チャンネル、ユーザーの設定で決め、どこにも無ければ環境変数 `IMAGE_GENERATION_MODEL` のモデルを使う（[画像生成と文字起こしのモデルの選択](../media-model-selection/design.md)）。環境変数の既定は `meta/muse-image-2` | 費用と得意な絵柄がモデルごとに違う。環境変数の既定は、日本語の文字と 3 本の矢印の向きを指定した図を 5 つのモデルに 1 枚ずつ描かせて選んだ（Design「既定のモデル」） |
 | 1 回の生成で作る枚数 | handler 1 回につき `n = 1`、1 回の生成（1 回の `runToolLoop()`）で最大 4 枚（定数）。枠は Images API を呼ぶ前に予約し、失敗しても戻さない。上限に達した後の呼び出しは生成せずに上限到達を tool の結果として返す | client loop の `MAX_TOOL_CALLS_PER_TURN` と `MAX_TURNS` だけでは 1 回の生成で 30 枚を超えうる。1 枚ずつ呼ばせると、上限の判定と失敗の切り分けが 1 枚単位になる。失敗の後にやり直させても、費用が枠を超えない |
 | 有効化ゲート | `guild_settings.image_generation_enabled`（既定 0）と、環境変数 `IMAGE_GENERATION_ENABLED`（既定 `false`） | 1 枚ごとに課金されるので opt-in にする。環境変数は、料金や挙動が変わったときに guild の設定を触らずに止めるためのもの |
 | 環境変数が無効なとき | 設定パネルにも `/status` にも項目を出さない。保存済みの guild の設定は変えない | 押しても効かないボタンを見せない |
@@ -110,7 +110,7 @@ Bot がその URL を取得するには、取得先の origin の allowlist、re
 既定は、図が正しく描けたもののうち最も安い `meta/muse-image-2` にする。
 このモデルの料金は、解像度によらず 1 枚 0.01 ドルの定額である。
 `quality` と `resolution` は送らない。
-対応する値がモデルごとに違い、`IMAGE_GENERATION_MODEL` を変えたときに 400 になりうるためである。
+対応する値がモデルごとに違い、別のモデルを選んだときに 400 になりうるためである。
 
 ### 変更の全体像
 
@@ -203,7 +203,7 @@ ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL 
 | 変数 | 既定 | 用途 |
 | ---- | ---- | ---- |
 | `IMAGE_GENERATION_ENABLED` | `false` | 機能全体の有効化 |
-| `IMAGE_GENERATION_MODEL` | `meta/muse-image-2` | 画像生成に使うモデル |
+| `IMAGE_GENERATION_MODEL` | `meta/muse-image-2` | サーバー、チャンネル、ユーザーのどこにも選ばれていないときに、画像生成に使うモデル |
 
 ### 変更対象ファイル
 

@@ -46,6 +46,7 @@ import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
+  createMockMediaModels,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -185,6 +186,7 @@ function fixture(
         chatService,
         apiKeyService,
         "perplexity",
+        createMockMediaModels(),
         conversation,
       ),
     dispatch(tracker: IInFlightTracker): Promise<void> {
@@ -199,6 +201,11 @@ function fixture(
         apiKeyService,
         tracker,
         conversation,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        createMockMediaModels(),
       );
       return handler(
         Object.assign(interaction, {

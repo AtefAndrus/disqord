@@ -87,8 +87,16 @@ export const envVarDefinitions: EnvVarDefinition[] = [
   {
     name: "IMAGE_GENERATION_MODEL",
     required: false,
-    description: "画像生成に使うモデル。1 枚あたりの費用はモデルごとに異なる",
+    description:
+      "サーバー、チャンネル、利用者が選んでいないときに画像生成に使うモデル。1 枚あたりの費用はモデルごとに異なる",
     default: "meta/muse-image-2",
+  },
+  {
+    name: "TRANSCRIPTION_ZDR_REQUIRED",
+    required: false,
+    description:
+      "音声の文字起こしを、録音を保存しない事業者だけに限る（true または false）。false なら選べるモデルが増えるが、録音を保存する事業者にも送りうる",
+    default: "true",
   },
   {
     name: "CODE_EXECUTION_ENABLED",

@@ -47,6 +47,7 @@ import {
   buildAccountPanel,
   buildConfigPanel,
   buildPersonalSettingsPanel,
+  buildTranscriptionModelsPanel,
   CONFIG_PAGES,
   type ConfigPage,
 } from "../../src/utils/configPanel";
@@ -84,6 +85,8 @@ const settings: GuildSettings = {
   settingsVersion: 1,
   updatedBy: "200000000000000000",
   defaultModel: DEMO_MODEL,
+  imageModel: null,
+  transcriptionModel: null,
   llmParams: null,
   systemPrompt: null,
   freeModelsOnly: true,
@@ -275,18 +278,53 @@ export async function buildFixtures(): Promise<IFixture[]> {
       title: `/config · ${CONFIG_PAGES[page]}`,
       note: "公開の設定パネル",
       messages: packContainers(
-        buildConfigPanel(page, settings, { guildConnection: CONNECTED }).components,
+        buildConfigPanel(page, settings, {
+          guildConnection: CONNECTED,
+          usedTranscriptionModel: "demo/preview-stt-0",
+        }).components,
       ),
     });
   }
+  const transcriptionModels = Array.from({ length: 27 }, (_, i) => ({
+    id: `demo/preview-stt-${i}`,
+    name: `Demo: Preview STT ${i}`,
+    created: 0,
+  }));
+  fixtures.push({
+    id: "config-transcription-models",
+    title: "/config · 文字起こしのモデルを選ぶ",
+    note: "押した人だけに見える一覧、選んだモデルを使えないとき、一覧を取得できないとき",
+    messages: packContainers([
+      buildTranscriptionModelsPanel({
+        settings,
+        used: "demo/preview-stt-0",
+        models: transcriptionModels,
+        zdr: true,
+      }),
+      buildTranscriptionModelsPanel({
+        settings: { ...settings, transcriptionModel: "demo/removed-stt" },
+        used: "demo/preview-stt-0",
+        models: transcriptionModels.slice(0, 3),
+        zdr: true,
+      }),
+      buildTranscriptionModelsPanel({
+        settings,
+        used: "demo/preview-stt-0",
+        models: null,
+        zdr: true,
+      }),
+    ]),
+  });
   const stored: ScopedSettings = {
     model: DEMO_MODEL,
+    imageModel: "demo/preview-image:placeholder",
     llmParams: '{"temperature":0.3}',
     systemPrompt: "技術用語には短い説明を添えてください。",
     version: 2,
   };
   const resolved: ResolvedSettings = {
     model: { value: DEMO_MODEL, source: "channel" },
+    imageModel: { value: "demo/preview-image:placeholder", source: "channel" },
     llmParams: {
       temperature: { value: 0.3, source: "channel" },
       top_p: { value: 0.9, source: "model_default" },
@@ -304,6 +342,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
           stored,
           resolved,
           payerNote: "サーバーまたは Bot の既定のキーで支払う場合の実効値",
+          defaultImageModel: "demo/default-image:placeholder",
         },
       }).components,
     ),
@@ -318,6 +357,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
         stored: { ...stored, systemPrompt: null, llmParams: null },
         resolved: { ...resolved, model: { value: DEMO_MODEL, source: "user" } },
         payerNote: "自分の OpenRouter アカウントで支払う場合の実効値",
+        defaultImageModel: "demo/default-image:placeholder",
       }).components,
     ),
   });

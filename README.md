@@ -158,7 +158,8 @@ bot は Discord との接続が切れている間 `/health` に 503 を返すの
 | LOG_MAX_BYTES | No | ログローテーション閾値（バイト）（デフォルト: `10485760`） |
 | WEB_SEARCH_ENGINE | No | Web検索のエンジン（perplexity / exa / parallel / native / auto / firecrawl）。料金はエンジンごとに異なる（デフォルト: `perplexity`） |
 | IMAGE_GENERATION_ENABLED | No | 画像生成を使えるようにする（true / false）。使うサーバーは /config でも有効にする（デフォルト: `false`） |
-| IMAGE_GENERATION_MODEL | No | 画像生成に使うモデル。1 枚あたりの費用はモデルごとに異なる（デフォルト: `meta/muse-image-2`） |
+| IMAGE_GENERATION_MODEL | No | サーバー、チャンネル、利用者が選んでいないときに画像生成に使うモデル。1 枚あたりの費用はモデルごとに異なる（デフォルト: `meta/muse-image-2`） |
+| TRANSCRIPTION_ZDR_REQUIRED | No | 音声の文字起こしを、録音を保存しない事業者だけに限る（true または false）。false なら選べるモデルが増えるが、録音を保存する事業者にも送りうる（デフォルト: `true`） |
 | CODE_EXECUTION_ENABLED | No | コード実行を使えるようにする（true または false）。false ならサーバーの設定に関係なく使わず、設定の項目も出さない（デフォルト: `false`） |
 | CODE_EXECUTION_ALLOWED_DOMAINS | No | コード実行に通信を許可したサーバーで、サンドボックスから接続できるホスト名（カンマ区切り。50 件、合計 3,000 文字まで。`*`、スキーム、パス、ポートは書けない）（デフォルト: `pypi.org,files.pythonhosted.org,registry.npmjs.org`） |
 | REPLY_GATE_THRESHOLD | No | 自動応答の取捨選択で返答する確率のしきい値（0〜1）（デフォルト: `0.45`） |
@@ -184,7 +185,10 @@ X と Discord の URL はこの方法では読まない。
 
 画像生成は、運営者が `IMAGE_GENERATION_ENABLED=true` を設定し、サーバーの管理者が `/config` の「機能」ページで「画像生成」を有効にすると使える。
 画像を頼まれるとモデルが `generate_image` を呼び、作った画像を返信に付ける。
-1 枚ごとに `IMAGE_GENERATION_MODEL` の料金が返答と同じ支払い元にかかり、1 つの返答で作る画像は失敗した分も数えて最大 4 枚である。
+画像生成のモデルは、`/model kind:画像生成` でサーバー、チャンネル（スレッド）、自分のそれぞれに選べる。
+自分に選んだモデルは、自分が接続した OpenRouter のキーで支払う返答だけに使う。
+どこにも選んでいなければ `IMAGE_GENERATION_MODEL` のモデルを使う。
+1 枚ごとに選んだモデルの料金が返答と同じ支払い元にかかり、1 つの返答で作る画像は失敗した分も数えて最大 4 枚である。
 「無料モデル限定」を有効にしているサーバーでも、画像生成を有効にすれば費用がかかる。
 会話のモデルが tool に対応しないときは使えない。
 
@@ -207,7 +211,11 @@ Bot は、コマンドと出力をデータベースに保存しない。元の�
 MP3、WAV、FLAC、M4A、WebM、AAC のファイルも文字起こしの事業者へ送るが、文字にできるかは確認していない。
 会話のモデルが音声に対応していなくても使える。
 録音は OpenRouter を通じて文字起こしの事業者へ送る。
-リクエストごとに、データを残さない事業者だけを使うよう指定する（OpenRouter の `zdr`）。
+既定では、リクエストごとに、データを残さない事業者だけを使うよう指定する（OpenRouter の `zdr`）。
+文字起こしのモデルは、サーバーの管理者が同じページの「モデルを選ぶ」で選べる。
+選べるのは、OpenRouter の一覧で、提供する事業者がどれも録音を保存しないモデルだけである。
+運営者が `TRANSCRIPTION_ZDR_REQUIRED=false` を設定すると、この指定と制限を外し、録音を保存する事業者のモデルも選べる。
+選んだモデルを使えないときは、既定のモデルで文字にする。
 自動応答の取捨選択を有効にしているチャンネルでは、返答するかを決める前に文字にするので、Bot が答えない音声も送られ、費用がかかる。
 費用は録音の長さに応じて、返答と同じ支払い元にかかる。
 1 つの音声の大きさの上限は 8 MB である。
@@ -250,7 +258,7 @@ Discord上で既にLLMへ送られた内容は、後から発言や添付ファ�
 | `/help` | DisQordの使い方を表示 |
 | `/account` | 自分の OpenRouter アカウントの接続を管理する |
 | `/status` | このチャンネルでの Bot の動きを確認する |
-| `/model [model] [scope]` | モデルを表示または変更する |
+| `/model [model] [scope] [kind]` | モデルを表示または変更する |
 | `/config` | 設定パネルを開く |
 | `/cron` | 定期実行のパネルを開く |
 | `/release-note [version]` | リリースノート（変更点）を表示 |

@@ -125,6 +125,8 @@ export interface TranscriptionRequest {
   /** Base64 without the data URL prefix. */
   audio: string;
   format: string;
+  /** Keeps the recording off providers that retain it, at the cost of the cheaper models. */
+  zdr: boolean;
 }
 
 export interface TranscriptionResponse {
@@ -136,6 +138,42 @@ export interface TranscriptionResponse {
 
 export interface ITranscriptionClient {
   transcribe(request: TranscriptionRequest, signal?: AbortSignal): Promise<TranscriptionResponse>;
+}
+
+/** What a list of models to choose from shows. */
+export interface MediaModel {
+  id: string;
+  name: string;
+  created: number;
+}
+
+export interface ImageModel extends MediaModel {
+  inputModalities: string[];
+  aspectRatios: string[];
+  /** Empty when the model does not state them. */
+  outputFormats: string[];
+  /** How many reference images a request must carry. */
+  minReferences: number;
+}
+
+export interface ImagePrice {
+  billable: string;
+  unit: string;
+  costUsd: number;
+}
+
+export interface ZdrEndpoint {
+  modelId: string;
+  /** Whether the provider may keep what its safety classifiers flag, `zdr` notwithstanding. */
+  safetyRetention: boolean;
+}
+
+/** Each throws when the list could not be read, and leaves out the entries that are malformed. */
+export interface IMediaCatalogClient {
+  listImageModels(): Promise<ImageModel[]>;
+  listImagePrices(modelId: string): Promise<ImagePrice[]>;
+  listTranscriptionModels(): Promise<MediaModel[]>;
+  listZdrEndpoints(): Promise<ZdrEndpoint[]>;
 }
 
 const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
@@ -335,6 +373,57 @@ function readReasoningItem(item: Record<string, unknown>): ResponsesReasoningIte
  */
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readStrings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
+}
+
+function readMediaModel(value: unknown): MediaModel | undefined {
+  if (!isPlainObject(value) || typeof value.id !== "string" || !value.id) return undefined;
+  return {
+    id: value.id,
+    name: typeof value.name === "string" && value.name ? value.name : value.id,
+    created: typeof value.created === "number" ? value.created : 0,
+  };
+}
+
+function readImageModel(value: unknown): ImageModel | undefined {
+  const model = readMediaModel(value);
+  if (!model || !isPlainObject(value)) return undefined;
+  const architecture = isPlainObject(value.architecture) ? value.architecture : {};
+  const parameters = isPlainObject(value.supported_parameters) ? value.supported_parameters : {};
+  const parameter = (name: string): Record<string, unknown> => {
+    const entry = parameters[name];
+    return isPlainObject(entry) ? entry : {};
+  };
+  const minReferences = parameter("input_references").min;
+  return {
+    ...model,
+    inputModalities: readStrings(architecture.input_modalities),
+    aspectRatios: readStrings(parameter("aspect_ratio").values),
+    outputFormats: readStrings(parameter("output_format").values),
+    minReferences: typeof minReferences === "number" ? minReferences : 0,
+  };
+}
+
+function readImagePrice(value: unknown): ImagePrice | undefined {
+  if (
+    !isPlainObject(value) ||
+    typeof value.billable !== "string" ||
+    typeof value.unit !== "string" ||
+    typeof value.cost_usd !== "number" ||
+    !Number.isFinite(value.cost_usd) ||
+    value.cost_usd < 0
+  )
+    return undefined;
+  return { billable: value.billable, unit: value.unit, costUsd: value.cost_usd };
+}
+
+function readZdrEndpoint(value: unknown): ZdrEndpoint | undefined {
+  if (!isPlainObject(value) || typeof value.model_id !== "string") return undefined;
+  // The field is required, so a row without a readable one is not taken as a promise to keep nothing.
+  return { modelId: value.model_id, safetyRetention: value.safety_retention !== false };
 }
 
 export interface ChatResponse extends ChatCompletionResponse {
@@ -830,7 +919,8 @@ export class OpenRouterClient
     IDecisionsClient,
     IDecisionsAnswersClient,
     IImageClient,
-    ITranscriptionClient
+    ITranscriptionClient,
+    IMediaCatalogClient
 {
   private rateLimitResetAt: number | null = null;
 
@@ -1034,10 +1124,9 @@ export class OpenRouterClient
 
   /**
    * Turns speech into text. Neither the recording nor the transcript reaches the log.
-   * `zdr` keeps the recording off providers that retain it, at the cost of the cheaper models.
    */
   async transcribe(
-    { model, audio, format }: TranscriptionRequest,
+    { model, audio, format, zdr }: TranscriptionRequest,
     signal?: AbortSignal,
   ): Promise<TranscriptionResponse> {
     if (signal?.aborted) throw signal.reason;
@@ -1049,7 +1138,7 @@ export class OpenRouterClient
         body: JSON.stringify({
           model,
           input_audio: { data: audio, format },
-          provider: { zdr: true },
+          ...(zdr && { provider: { zdr: true } }),
         }),
         signal,
       });
@@ -1787,6 +1876,46 @@ export class OpenRouterClient
         maxCompletionTokens: readMaxCompletionTokens(model.top_provider),
       }),
     }));
+  }
+
+  async listImageModels(): Promise<ImageModel[]> {
+    return this.listCatalog("/images/models", "data", readImageModel);
+  }
+
+  async listImagePrices(modelId: string): Promise<ImagePrice[]> {
+    const path = modelId.split("/").map(encodeURIComponent).join("/");
+    const endpoints = await this.listCatalog(
+      `/images/models/${path}/endpoints`,
+      "endpoints",
+      (endpoint) => (isPlainObject(endpoint) ? endpoint.pricing : undefined),
+    );
+    return endpoints.flatMap((pricing) =>
+      Array.isArray(pricing) ? pricing.flatMap((entry) => readImagePrice(entry) ?? []) : [],
+    );
+  }
+
+  async listTranscriptionModels(): Promise<MediaModel[]> {
+    return this.listCatalog("/audio/transcriptions/models", "data", readMediaModel);
+  }
+
+  async listZdrEndpoints(): Promise<ZdrEndpoint[]> {
+    return this.listCatalog("/endpoints/zdr", "data", readZdrEndpoint);
+  }
+
+  /** Without the API key, which these public lists do not need. */
+  private async listCatalog<T>(
+    path: string,
+    field: string,
+    read: (entry: unknown) => T | undefined,
+  ): Promise<T[]> {
+    const response = await fetch(`${OPENROUTER_BASE_URL}${path}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
+    const body: unknown = await response.json();
+    const entries = isPlainObject(body) ? body[field] : undefined;
+    if (!Array.isArray(entries)) throw new Error(`${path} returned no list`);
+    return entries.map((entry) => read(entry)).filter((entry) => entry !== undefined);
   }
 
   async getCredits(): Promise<{ remaining: number }> {

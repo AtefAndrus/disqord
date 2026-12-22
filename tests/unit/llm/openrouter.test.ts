@@ -240,7 +240,7 @@ describe("OpenRouterClient", () => {
   });
 
   describe("transcribe", () => {
-    const request = { model: "demo/stt", audio: "AQID", format: "ogg" };
+    const request = { model: "demo/stt", audio: "AQID", format: "ogg", zdr: true };
 
     test("asks only providers that keep nothing, and returns the text with its cost", async () => {
       mockFetch.mockResolvedValueOnce(
@@ -257,6 +257,15 @@ describe("OpenRouterClient", () => {
         model: "demo/stt",
         input_audio: { data: "AQID", format: "ogg" },
         provider: { zdr: true },
+      });
+    });
+
+    test("names no retention requirement when there is none", async () => {
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ text: "x" })));
+      await client.transcribe({ ...request, zdr: false });
+      expect(JSON.parse(mockFetch.mock.calls[0]?.[1].body)).toEqual({
+        model: "demo/stt",
+        input_audio: { data: "AQID", format: "ogg" },
       });
     });
 
@@ -289,6 +298,100 @@ describe("OpenRouterClient", () => {
       expect(logged).not.toContain("SECRET-SPEECH");
       mockFetch.mockResolvedValueOnce(new Response("{}"));
       await expect(client.transcribe(request)).rejects.toThrow("has no text");
+    });
+  });
+
+  describe("lists of image and transcription models", () => {
+    const respond = (body: unknown): void => {
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(body)));
+    };
+
+    test("reads what the choice of an image model depends on, and drops only broken entries", async () => {
+      respond({
+        data: [
+          {
+            id: "demo/image",
+            name: "Demo",
+            created: 5,
+            architecture: { input_modalities: ["text", 1], output_modalities: ["image"] },
+            supported_parameters: {
+              aspect_ratio: { type: "enum", values: ["1:1"] },
+              output_format: { type: "enum", values: ["svg"] },
+              input_references: { type: "range", min: 1, max: 10 },
+            },
+          },
+          null,
+          { name: "no id" },
+          { id: "demo/bare", supported_parameters: { aspect_ratio: null } },
+        ],
+      });
+      expect(await client.listImageModels()).toEqual([
+        {
+          id: "demo/image",
+          name: "Demo",
+          created: 5,
+          inputModalities: ["text"],
+          aspectRatios: ["1:1"],
+          outputFormats: ["svg"],
+          minReferences: 1,
+        },
+        {
+          id: "demo/bare",
+          name: "demo/bare",
+          created: 0,
+          inputModalities: [],
+          aspectRatios: [],
+          outputFormats: [],
+          minReferences: 0,
+        },
+      ]);
+    });
+
+    test("reads the prices of every provider", async () => {
+      const row = { billable: "output_image", unit: "image", cost_usd: 0.04 };
+      respond({
+        id: "demo/image:x",
+        endpoints: [
+          {
+            pricing: [
+              { ...row, variant: "2k" },
+              { ...row, cost_usd: "0.1" },
+            ],
+          },
+          { pricing: null },
+          { pricing: [{ ...row, unit: "token", cost_usd: 0 }] },
+        ],
+      });
+      expect(await client.listImagePrices("demo/image:x")).toEqual([
+        { billable: "output_image", unit: "image", costUsd: 0.04 },
+        { billable: "output_image", unit: "token", costUsd: 0 },
+      ]);
+      const [url, init] = mockFetch.mock.calls[0] ?? [];
+      expect(url).toBe("https://openrouter.ai/api/v1/images/models/demo/image%3Ax/endpoints");
+      expect(init.headers).toBeUndefined();
+    });
+
+    test("a row that does not say whether recordings are kept counts as keeping them", async () => {
+      respond({
+        data: [
+          { model_id: "a", safety_retention: false },
+          { model_id: "b", safety_retention: true },
+          { model_id: "c" },
+          { safety_retention: false },
+        ],
+      });
+      expect(await client.listZdrEndpoints()).toEqual([
+        { modelId: "a", safetyRetention: false },
+        { modelId: "b", safetyRetention: true },
+        { modelId: "c", safetyRetention: true },
+      ]);
+    });
+
+    test("a failed or shapeless answer is an error, not an empty list", async () => {
+      mockFetch.mockResolvedValueOnce(new Response("{}", { status: 500 }));
+      await expect(client.listTranscriptionModels()).rejects.toThrow("HTTP 500");
+      respond({ data: {} });
+      await expect(client.listTranscriptionModels()).rejects.toThrow("no list");
     });
   });
 

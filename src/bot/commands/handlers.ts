@@ -7,7 +7,9 @@ import {
 } from "discord.js";
 import packageJson from "../../../package.json";
 import { ApiKeyUnreadableError, isSettingsRejection } from "../../errors";
+import type { MediaModel } from "../../llm/openrouter";
 import type { IApiKeyService } from "../../services/apiKeyService";
+import type { IMediaModelService } from "../../services/mediaModelService";
 import type { IModelService, ModelDetails } from "../../services/modelService";
 import {
   buildReleaseNotePages,
@@ -72,6 +74,7 @@ export function createCommandHandlers(
   apiKeyService?: IApiKeyService,
   statsService?: StatsService,
   hiddenSwitches?: HiddenSwitches,
+  mediaModels?: IMediaModelService,
 ): CommandHandlers {
   return {
     stats: statsService && createStatsHandler(settingsService, statsService),
@@ -88,6 +91,13 @@ export function createCommandHandlers(
         return;
       }
 
+      const image = interaction.options.getString("kind") === "image";
+      if (image && !mediaModels?.defaultImageModel) {
+        await interaction.reply(
+          errorNotice("この Bot では画像生成を使えません。", "モデル設定エラー", true),
+        );
+        return;
+      }
       const model = interaction.options.getString("model");
       const scope = interaction.options.getString("scope");
       const target: ScopedSettingsTarget =
@@ -98,6 +108,18 @@ export function createCommandHandlers(
             : { scope: "guild" };
       if (target.scope === "user") await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       else await interaction.deferReply();
+      if (image && mediaModels) {
+        await handleImageModel(
+          interaction,
+          guildId,
+          target,
+          model,
+          settingsService,
+          mediaModels,
+          apiKeyService,
+        );
+        return;
+      }
       const settings = await settingsService.getGuildSettings(guildId);
       if (model === null) {
         const currentModel =
@@ -330,6 +352,88 @@ export function createCommandHandlers(
   };
 }
 
+async function handleImageModel(
+  interaction: ChatInputCommandInteraction,
+  guildId: string,
+  target: ScopedSettingsTarget,
+  model: string | null,
+  settingsService: ISettingsService,
+  mediaModels: IMediaModelService,
+  apiKeys?: IApiKeyService,
+): Promise<void> {
+  const show = async (container: ContainerBuilder): Promise<void> => {
+    await interaction.editReply(toNoticeEditPayload(container));
+  };
+  if (model === null) {
+    const { imageModel } = await settingsService.getScopedSettings(guildId, target);
+    const current =
+      imageModel ?? (target.scope === "guild" ? mediaModels.defaultImageModel : undefined);
+    await show(
+      buildSuccessNoticeContainer(
+        current
+          ? `現在の画像生成のモデルは \`${current}\` です。`
+          : "この範囲では画像生成のモデルを継承しています。実際に使うモデルは `/config` で確認できます。",
+        "画像生成のモデル",
+      ),
+    );
+    return;
+  }
+
+  const reject = (message: string): Promise<void> =>
+    show(buildErrorContainer(message, "モデル設定エラー"));
+  const settings = await settingsService.getGuildSettings(guildId);
+  if (
+    target.scope !== "user" &&
+    !canManageGuildSettings(settingsActorFromInteraction(interaction), settings)
+  ) {
+    await reject(settingsPermissionDeniedMessage(settings));
+    return;
+  }
+  try {
+    if (!(await mediaModels.getFreshImageModel(model))) {
+      await reject(
+        `\`${model}\` は画像生成に選べるモデルにありません。\`model\` の入力中に出る候補から選んでください。`,
+      );
+      return;
+    }
+  } catch (error) {
+    logger.warn("Failed to fetch image models for model change", { error });
+    await reject(
+      "OpenRouter の画像生成のモデル一覧を取得できませんでした。時間をおいてやり直してください。",
+    );
+    return;
+  }
+  let actor: SettingsActor | undefined;
+  try {
+    if (target.scope !== "user")
+      actor = await fetchSettingsActor(interaction.client, guildId, interaction.user.id);
+  } catch (error) {
+    logger.warn("Failed to verify model change permissions", { error });
+    await reject("サーバーを管理する権限を確認できませんでした。");
+    return;
+  }
+  try {
+    await settingsService.writeScopedSetting(
+      guildId,
+      target,
+      { item: "imageModel", value: model },
+      { userId: interaction.user.id, actor },
+    );
+  } catch (error) {
+    if (!isSettingsRejection(error)) throw error;
+    await reject(error.userMessage);
+    return;
+  }
+  const lines = [`画像生成のモデルを \`${model}\` に変更しました。`];
+  const price = await mediaModels.describeImagePrice(model);
+  if (price) lines.push(price);
+  if (target.scope === "user" && !hasPersonalKey(apiKeys, target.userId, guildId))
+    lines.push(
+      "このモデルは、自分の OpenRouter を接続しているときだけ使います。接続するには `/account` を使います。",
+    );
+  await show(buildSuccessNoticeContainer(lines.join("\n"), "画像生成のモデル"));
+}
+
 function hasPersonalKey(
   apiKeys: IApiKeyService | undefined,
   userId: string,
@@ -348,6 +452,7 @@ export async function handleAutocomplete(
   settingsService: ISettingsService,
   modelService: IModelService,
   apiKeys?: IApiKeyService,
+  mediaModels?: IMediaModelService,
 ): Promise<void> {
   try {
     const guildId = interaction.guildId;
@@ -357,11 +462,16 @@ export async function handleAutocomplete(
     }
 
     const focusedValue = interaction.options.getFocused().toLowerCase();
-    const settings = await settingsService.getGuildSettings(guildId);
-    const userPays =
-      interaction.options.getString("scope") === "user" &&
-      hasPersonalKey(apiKeys, interaction.user.id, guildId);
-    const models = modelService.getAutocompleteModels(settings.freeModelsOnly && !userPays);
+    let models: readonly MediaModel[] = [];
+    if (interaction.options.getString("kind") !== "image") {
+      const settings = await settingsService.getGuildSettings(guildId);
+      const userPays =
+        interaction.options.getString("scope") === "user" &&
+        hasPersonalKey(apiKeys, interaction.user.id, guildId);
+      models = modelService.getAutocompleteModels(settings.freeModelsOnly && !userPays);
+    } else if (mediaModels?.defaultImageModel) {
+      models = mediaModels.getAutocompleteImageModels();
+    }
     const filtered = models
       .filter(
         (model) =>

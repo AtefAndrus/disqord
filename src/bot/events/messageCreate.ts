@@ -27,6 +27,7 @@ import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
 import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
+import type { ITranscriptionModels } from "../../services/mediaModelService";
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
@@ -351,6 +352,8 @@ export function createMessageCreateHandler(
     replyGate?: IReplyGateService;
     reactionGate?: IReactionGateService;
     batcher?: MessageBatcher;
+    /** Audio is transcribed only with it. */
+    mediaModels?: ITranscriptionModels;
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
@@ -545,8 +548,13 @@ export function createMessageCreateHandler(
     const guildId = message.guild.id;
     const audioUse = audioAvailability(settings);
     const transcription =
-      audioUse === "on"
-        ? new TranscriptionSession(apiKeyService.clientFor(payer), message.id)
+      audioUse === "on" && options.mediaModels
+        ? new TranscriptionSession(
+            apiKeyService.clientFor(payer),
+            message.id,
+            settings.transcriptionModel,
+            options.mediaModels,
+          )
         : undefined;
     const replyRejected = async (rejected: readonly RejectedAttachment[]): Promise<void> => {
       const errorContainer = buildErrorContainer(

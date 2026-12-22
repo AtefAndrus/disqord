@@ -126,4 +126,26 @@ describe("conversation-context migration", () => {
       history_enabled: 1,
     });
   });
+
+  test("adds the image and transcription model columns to tables that predate them, unset", () => {
+    using db = new Database(":memory:");
+    applyMigrations(db);
+    for (const table of ["guild_settings", "channel_settings", "user_settings"])
+      db.run(`ALTER TABLE ${table} DROP COLUMN image_model`);
+    db.run("ALTER TABLE guild_settings DROP COLUMN transcription_model");
+    db.run(
+      "INSERT INTO guild_settings (guild_id, default_model, created_at, updated_at) VALUES ('g', 'm', '', '')",
+    );
+    db.run("INSERT INTO channel_settings (channel_id, guild_id, model) VALUES ('c', 'g', 'm')");
+    applyMigrations(db);
+    applyMigrations(db);
+    expect(
+      db.query("SELECT default_model, image_model, transcription_model FROM guild_settings").get(),
+    ).toEqual({ default_model: "m", image_model: null, transcription_model: null });
+    expect(db.query("SELECT model, image_model FROM channel_settings").get()).toEqual({
+      model: "m",
+      image_model: null,
+    });
+    expect(db.query("SELECT image_model FROM user_settings").all()).toEqual([]);
+  });
 });

@@ -7,6 +7,8 @@ export type GuildSettingsChanges = Partial<
   Pick<
     GuildSettings,
     | "defaultModel"
+    | "imageModel"
+    | "transcriptionModel"
     | "llmParams"
     | "systemPrompt"
     | "freeModelsOnly"
@@ -56,6 +58,8 @@ interface RawGuildSettings {
   settingsVersion: number;
   updatedBy: string | null;
   defaultModel: string;
+  imageModel: string | null;
+  transcriptionModel: string | null;
   llmParams: string | null;
   systemPrompt: string | null;
   freeModelsOnly: number;
@@ -97,6 +101,8 @@ function rawToGuildSettings(raw: RawGuildSettings): GuildSettings {
     settingsVersion: raw.settingsVersion,
     updatedBy: raw.updatedBy,
     defaultModel: raw.defaultModel,
+    imageModel: raw.imageModel,
+    transcriptionModel: raw.transcriptionModel,
     llmParams: raw.llmParams,
     systemPrompt: raw.systemPrompt,
     freeModelsOnly: Boolean(raw.freeModelsOnly),
@@ -128,6 +134,7 @@ const SELECT_ROW = `SELECT guild_id as guildId, admin_role_id as adminRoleId, de
   settings_version as settingsVersion, updated_by as updatedBy,
   release_announce_channel_id as releaseAnnounceChannelId,
   llm_params as llmParams, system_prompt as systemPrompt, message_search_enabled as messageSearchEnabled,
+  image_model as imageModel, transcription_model as transcriptionModel,
   created_at as createdAt, updated_at as updatedAt
   FROM guild_settings WHERE guild_id = ?`;
 
@@ -247,7 +254,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
              allowed_channels = ?, admin_role_id = ?, settings_version = ?, updated_by = ?,
              release_announce_channel_id = ?, llm_params = ?, system_prompt = ?,
              message_search_enabled = ?, code_execution_enabled = ?,
-             code_execution_network_enabled = ?
+             code_execution_network_enabled = ?, image_model = ?, transcription_model = ?
          WHERE guild_id = ?`,
       )
       .run(
@@ -275,6 +282,8 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.messageSearchEnabled ? 1 : 0,
         settings.codeExecutionEnabled ? 1 : 0,
         settings.codeExecutionNetworkEnabled ? 1 : 0,
+        settings.imageModel,
+        settings.transcriptionModel,
         settings.guildId,
       );
   }

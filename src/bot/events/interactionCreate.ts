@@ -10,6 +10,7 @@ import type { WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IChatService } from "../../services/chatService";
 import type { ICronService } from "../../services/cronService";
+import type { IMediaModelService } from "../../services/mediaModelService";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
 import { REGENERATE_BUTTON_PREFIX } from "../../utils/buttonBuilder";
@@ -71,6 +72,7 @@ export function createInteractionCreateHandler(
   hiddenSwitches?: HiddenSwitches,
   codeExecutionAllowedDomains?: readonly string[],
   regenerate?: (interaction: ButtonInteraction) => Promise<void>,
+  mediaModels?: IMediaModelService,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -81,6 +83,7 @@ export function createInteractionCreateHandler(
     undefined,
     hiddenSwitches,
     codeExecutionAllowedDomains,
+    mediaModels,
   );
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
@@ -95,7 +98,13 @@ export function createInteractionCreateHandler(
         await handlers.releaseNoteAutocomplete(interaction);
         return;
       }
-      await handleAutocomplete(interaction, settingsService, modelService, apiKeyService);
+      await handleAutocomplete(
+        interaction,
+        settingsService,
+        modelService,
+        apiKeyService,
+        mediaModels,
+      );
       return;
     }
 
@@ -162,7 +171,7 @@ export function createInteractionCreateHandler(
     }
 
     if (interaction.isMessageContextMenuCommand()) {
-      if (interaction.commandName === EXPLAIN_COMMAND_NAME && apiKeyService) {
+      if (interaction.commandName === EXPLAIN_COMMAND_NAME && apiKeyService && mediaModels) {
         if (chatService.isClosing) {
           try {
             await interaction.reply(
@@ -184,6 +193,7 @@ export function createInteractionCreateHandler(
           chatService,
           apiKeyService,
           webSearchEngine,
+          mediaModels,
           explainConversation,
         );
         tracker?.track(explanation);

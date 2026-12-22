@@ -3,6 +3,7 @@ import { ComponentType, MessageFlags } from "discord.js";
 import {
   buildConfigPanel,
   buildSwitchConfirmation,
+  buildTranscriptionModelsPanel,
   CONFIG_PAGES,
   CONFIG_SWITCHES,
   type ConfigAction,
@@ -30,6 +31,10 @@ const actions: ConfigAction[] = [
   { page: "admin", action: "clear" },
   { page: "admin", action: "release" },
   { page: "admin", action: "release-clear" },
+  { page: "features", action: "stt-open" },
+  { page: "features", action: "stt-list", index: 1 },
+  { page: "features", action: "stt-pick", version: 12 },
+  { page: "features", action: "stt-reset", version: 0 },
   ...(["auto", "allowed"] as const).flatMap((list): ConfigAction[] => [
     { page: "channels", action: "add", list },
     { page: "channels", action: "remove", list },
@@ -83,6 +88,11 @@ describe("config custom IDs", () => {
     "cfg:channels:list:allowed:1:1.2:0",
     "cfg:channels:list:auto:1:0:0:extra",
     "cfg:admin:role:extra",
+    "cfg:features:stt-open:1",
+    "cfg:features:stt-list",
+    "cfg:features:stt-pick:01",
+    "cfg:features:stt-reset:9007199254740992",
+    "cfg:admin:stt-open",
     `cfg:${"a".repeat(100)}`,
   ])("reject %s", (id) => expect(parseConfigCustomId(id)).toBeUndefined());
 });
@@ -240,7 +250,7 @@ describe("config pages", () => {
       allowedChannels: channels.map((id) => `${BigInt(id) + 1000n}`),
       updatedBy: "200000000000000000",
     });
-    const panel = buildConfigPanel(page, settings);
+    const panel = buildConfigPanel(page, settings, { usedTranscriptionModel: "demo/stt" });
     const json = panel.components[0].toJSON();
     expect(countParts(json)).toBeLessThanOrEqual(40);
     expect(panel.flags).toBe(MessageFlags.IsComponentsV2);
@@ -304,5 +314,76 @@ describe("config pages", () => {
     expect(json).toContain('{"label":"name-c25","value":"c25"}');
     expect(json).toContain('{"label":"ID: c26","value":"c26","description":"上の一覧の 2 番目"}');
     expect(json).toContain("<#c26> — Bot が閲覧できないチャンネル");
+  });
+});
+describe("transcription model", () => {
+  const models = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `demo/stt-${i}`,
+      name: `STT ${i}`,
+      created: 0,
+    }));
+  const show = (
+    overrides: Partial<Parameters<typeof buildTranscriptionModelsPanel>[0]> = {},
+    selected: string | null = null,
+  ): string =>
+    JSON.stringify(
+      buildTranscriptionModelsPanel({
+        settings: createMockGuildSettings({ transcriptionModel: selected, settingsVersion: 7 }),
+        used: selected ?? "default/stt",
+        models: models(27),
+        zdr: true,
+        ...overrides,
+      }).toJSON(),
+    );
+
+  test.each([
+    [null, "default/stt", ["default/stt"]],
+    ["demo/a", "demo/a", ["demo/a"]],
+    ["demo/a", "default/stt", ["demo/a", "default/stt"]],
+    ["demo/a", null, ["使えるモデルがありません"]],
+  ])("the features page shows the choice %s used as %s", (transcriptionModel, used, expected) => {
+    const page = JSON.stringify(
+      buildConfigPanel("features", createMockGuildSettings({ transcriptionModel }), {
+        usedTranscriptionModel: used,
+      }).components[0].toJSON(),
+    );
+    for (const text of expected) expect(page).toContain(text);
+    expect(page).toContain("cfg:features:stt-open");
+  });
+
+  test("the page without a resolved model offers no choice", () => {
+    expect(
+      JSON.stringify(buildConfigPanel("features", createMockGuildSettings()).components[0]),
+    ).not.toContain("stt-open");
+  });
+
+  test("lists 25 models a page, and opens on the page of the chosen one", () => {
+    const first = show();
+    expect(first).toContain('"demo/stt-24"');
+    expect(first).not.toContain('"demo/stt-25"');
+    expect(first).toContain("cfg:features:stt-pick:7");
+    expect(first).toContain("cfg:features:stt-reset:7");
+    for (const second of [show({ index: 1 }), show({ index: 99 }), show({}, "demo/stt-26")]) {
+      expect(second).toContain('"demo/stt-26"');
+      expect(second).not.toContain('"demo/stt-24"');
+    }
+    expect(show({ models: models(25) })).not.toContain("stt-list");
+  });
+
+  test("says that providers keep nothing only while that is required", () => {
+    expect(show()).toContain("録音を保存しない事業者");
+    expect(show({ zdr: false })).not.toContain("録音を保存しない事業者");
+  });
+
+  test.each([
+    ["cannot be read", null, "取得できませんでした"],
+    ["is empty", [], "選べるモデルがありません"],
+  ])("a list that %s leaves only the way back to the default", (_name, list, text) => {
+    const panel = show({ models: list });
+    expect(panel).toContain(text);
+    expect(panel).toContain("stt-reset");
+    expect(panel).not.toContain("stt-pick");
+    expect(panel).not.toContain("stt-list");
   });
 });

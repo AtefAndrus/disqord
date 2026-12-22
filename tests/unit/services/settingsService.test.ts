@@ -257,6 +257,7 @@ describe("SettingsService", () => {
       );
     expect(await resolve()).toEqual({
       model: { value: FREE_PARENT.model, source: "parent_channel" },
+      imageModel: null,
       systemPrompt: { value: "parent", source: "parent_channel" },
       llmParams: {
         top_k: { value: 20, source: "guild" },
@@ -566,5 +567,79 @@ describe("SettingsService", () => {
     );
 
     expect(await repo.findByGuildId("new-guild")).toBeNull();
+  });
+
+  describe("image model", () => {
+    const context = {
+      channelId: THREAD.channelId,
+      parentChannelId: PARENT.channelId,
+      userId: USER.userId,
+    };
+    const resolve = async (keySource: "user" | "guild" | "default") =>
+      (
+        await service.resolveSettings(
+          await service.getGuildSettings(G),
+          { ...context, keySource },
+          { isFreeModelWithFreshData: mock(async () => true) },
+        )
+      ).imageModel;
+    const save = (
+      target: Parameters<SettingsService["writeScopedSetting"]>[1],
+      value: string | null,
+    ): Promise<void> =>
+      service.writeScopedSetting(G, target, { item: "imageModel", value }, MANAGER);
+
+    test("each narrower scope wins, and the user's only where the user pays", async () => {
+      expect(await resolve("user")).toBeNull();
+      await save(USER, "user/image");
+      expect(await resolve("guild")).toBeNull();
+      expect(await resolve("default")).toBeNull();
+      await save(GUILD, "guild/image");
+      expect(await resolve("guild")).toEqual({ value: "guild/image", source: "guild" });
+      await save(PARENT, "parent/image");
+      expect(await resolve("guild")).toEqual({ value: "parent/image", source: "parent_channel" });
+      await save(THREAD, "thread/image");
+      for (const keySource of ["guild", "default"] as const)
+        expect(await resolve(keySource)).toEqual({ value: "thread/image", source: "channel" });
+      expect(await resolve("user")).toEqual({ value: "user/image", source: "user" });
+    });
+
+    test("the guild's goes back to none, while its chat model cannot", async () => {
+      await save(GUILD, "guild/image");
+      await service.setFreeModelsOnly(G, true, { model: DEFAULT_MODEL, isFree: true });
+      await save(GUILD, "guild/other");
+      await save(GUILD, null);
+      expect((await service.getGuildSettings(G)).imageModel).toBeNull();
+      await expect(
+        service.writeScopedSetting(G, GUILD, { item: "model", value: null }, MANAGER),
+      ).rejects.toBeInstanceOf(SettingsRuleError);
+    });
+
+    test("saving another item keeps it", async () => {
+      await save(THREAD, "thread/image");
+      await service.writeScopedSetting(G, THREAD, { item: "systemPrompt", value: "x" }, MANAGER);
+      expect(await service.getScopedSettings(G, THREAD)).toMatchObject({
+        imageModel: "thread/image",
+        systemPrompt: "x",
+      });
+    });
+  });
+
+  test("the transcription model is written only with permission and against the version shown", async () => {
+    const { settingsVersion } = await service.getGuildSettings(G);
+    const outsider = { userId: "u2", actor: { permissions: null, roleIds: [] } };
+    await expect(
+      service.setTranscriptionModel(G, "demo/stt", outsider, settingsVersion),
+    ).rejects.toBeInstanceOf(SettingsRuleError);
+    await service.setTranscriptionModel(G, "demo/stt", MANAGER, settingsVersion);
+    await expect(
+      service.setTranscriptionModel(G, null, MANAGER, settingsVersion),
+    ).rejects.toBeInstanceOf(SettingsConflictError);
+    expect(await service.getGuildSettings(G)).toMatchObject({
+      transcriptionModel: "demo/stt",
+      updatedBy: "u1",
+    });
+    await service.setTranscriptionModel(G, null, MANAGER, settingsVersion + 1);
+    expect((await service.getGuildSettings(G)).transcriptionModel).toBeNull();
   });
 });

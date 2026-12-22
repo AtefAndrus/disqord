@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import {
   type AutocompleteInteraction,
   type ChatInputCommandInteraction,
@@ -24,6 +24,7 @@ import {
   createMockApiKeyService,
   createMockGuildSettings,
   createMockLLMClient,
+  createMockMediaModels,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -104,6 +105,7 @@ describe("public command replies", () => {
     const settings = createMockSettingsService();
     settings.getScopedSettings = mock(async () => ({
       model: "channel/model",
+      imageModel: null,
       llmParams: '{"temperature":0.25}',
       systemPrompt: "channel prompt text",
       version: 3,
@@ -335,6 +337,7 @@ describe("/model", () => {
           required: false,
           choices: [{ value: "guild" }, { value: "channel" }, { value: "user" }],
         },
+        { name: "kind", required: false, choices: [{ value: "chat" }, { value: "image" }] },
       ],
     });
     expect(modelCommand.toJSON().default_member_permissions).toBeUndefined();
@@ -574,4 +577,166 @@ describe("/model", () => {
       else expect(keys.resolveForMention).not.toHaveBeenCalled();
     },
   );
+});
+describe("/model kind:image", () => {
+  const IMAGE = "demo/image";
+  let db: Database;
+  let settings: SettingsService;
+  beforeEach(() => {
+    db = new Database(":memory:");
+    db.run("PRAGMA foreign_keys = ON");
+    applyMigrations(db);
+    settings = new SettingsService(new GuildSettingsRepository(db, "chat/model"));
+  });
+  afterEach(() => {
+    db.close();
+  });
+
+  function imageCommand(model: string | null, scope: string, manager = true) {
+    const c = command(model, undefined, manager, scope);
+    const values: Record<string, string | null> = { model, scope, kind: "image" };
+    c.interaction.options.getString = mock((name: string) => values[name] ?? null) as never;
+    return c;
+  }
+  function handlersWith(
+    overrides: Parameters<typeof createMockMediaModels>[0] = {},
+    keys = createMockApiKeyService(),
+  ) {
+    const mediaModels = createMockMediaModels({
+      defaultImageModel: "default/image",
+      getFreshImageModel: mock(async (id: string) =>
+        id === IMAGE ? { id, name: "Demo", created: 0 } : null,
+      ) as never,
+      describeImagePrice: mock(async () => "PRICE-LINE"),
+      ...overrides,
+    });
+    const handlers = createCommandHandlers(
+      settings,
+      new ModelService(createMockLLMClient()),
+      undefined,
+      keys,
+      undefined,
+      undefined,
+      mediaModels,
+    );
+    return { handlers, mediaModels };
+  }
+
+  test.each([
+    ["guild", { scope: "guild" }],
+    ["channel", { scope: "channel", channelId: "thread-1" }],
+    ["user", { scope: "user", userId: "actor-1" }],
+  ] as const)(
+    "changes only the image model of the %s and shows its price",
+    async (scope, target) => {
+      const { handlers } = handlersWith();
+      const c = imageCommand(IMAGE, scope);
+      await handlers.model(c.interaction);
+      expect(repliedText(c.editReply)).toContain(IMAGE);
+      expect(repliedText(c.editReply)).toContain("PRICE-LINE");
+      expect((await settings.getScopedSettings("guild-1", target)).imageModel).toBe(IMAGE);
+      expect((await settings.getGuildSettings("guild-1")).defaultModel).toBe("chat/model");
+    },
+  );
+
+  test("tells a member without a connected key that the choice waits for one", async () => {
+    const keys = createMockApiKeyService();
+    keys.resolveForMention = mock(() => ({ key: "fixture", source: "guild" as const }));
+    const c = imageCommand(IMAGE, "user", false);
+    await handlersWith({}, keys).handlers.model(c.interaction);
+    expect(repliedText(c.editReply)).toContain("自分の OpenRouter を接続しているときだけ");
+    keys.resolveForMention = mock(() => ({ key: "fixture", source: "user" as const }));
+    const connected = imageCommand(IMAGE, "user", false);
+    await handlersWith({}, keys).handlers.model(connected.interaction);
+    expect(repliedText(connected.editReply)).not.toContain("接続しているときだけ");
+  });
+
+  test("refuses a model that is not offered, and says so when the list cannot be read", async () => {
+    const unknown = imageCommand("demo/svg-only", "guild");
+    await handlersWith().handlers.model(unknown.interaction);
+    expect(repliedText(unknown.editReply)).toContain("選べるモデルにありません");
+    const offline = imageCommand(IMAGE, "guild");
+    await handlersWith({
+      getFreshImageModel: mock(async () => {
+        throw new Error("offline");
+      }),
+    }).handlers.model(offline.interaction);
+    expect(repliedText(offline.editReply)).toContain("取得できませんでした");
+    expect((await settings.getGuildSettings("guild-1")).imageModel).toBeNull();
+  });
+
+  test.each(["guild", "channel"])(
+    "refuses the %s to a member who may not manage, also when that changes during the request",
+    async (scope) => {
+      const { handlers, mediaModels } = handlersWith();
+      const outsider = imageCommand(IMAGE, scope, false);
+      await handlers.model(outsider.interaction);
+      expect(repliedText(outsider.editReply)).toContain("「サーバーの管理」権限");
+      expect(mediaModels.getFreshImageModel).not.toHaveBeenCalled();
+      const revoked = imageCommand(IMAGE, scope);
+      revoked.fetchMember.mockImplementation(async () => ({
+        permissions: new PermissionsBitField(0n),
+        roles: { cache: new Map() },
+      }));
+      await handlers.model(revoked.interaction);
+      expect(repliedText(revoked.editReply)).toContain("「サーバーの管理」権限");
+      for (const target of [
+        { scope: "guild" },
+        { scope: "channel", channelId: "thread-1" },
+      ] as const)
+        expect((await settings.getScopedSettings("guild-1", target)).imageModel).toBeNull();
+    },
+  );
+
+  test("without a model, shows the one in use or that the scope inherits", async () => {
+    const guild = imageCommand(null, "guild", false);
+    await handlersWith().handlers.model(guild.interaction);
+    expect(repliedText(guild.editReply)).toContain("default/image");
+    const channel = imageCommand(null, "channel", false);
+    await handlersWith().handlers.model(channel.interaction);
+    expect(repliedText(channel.editReply)).toContain("継承しています");
+  });
+
+  test("is refused, and completes nothing, where the deployment makes no images", async () => {
+    const { handlers, mediaModels } = handlersWith({
+      defaultImageModel: undefined,
+      getAutocompleteImageModels: mock(() => [{ id: IMAGE, name: "Demo", created: 0 }]) as never,
+    });
+    const c = imageCommand(IMAGE, "guild");
+    await handlers.model(c.interaction);
+    const calls = JSON.stringify([c.reply.mock.calls, c.editReply.mock.calls]);
+    expect(calls).toContain("この Bot では画像生成を使えません");
+    expect((await settings.getGuildSettings("guild-1")).imageModel).toBeNull();
+    expect(await complete(mediaModels)).toEqual([]);
+  });
+
+  async function complete(mediaModels: ReturnType<typeof createMockMediaModels>) {
+    const respond = mock(async (_choices: { name: string; value: string }[]) => {});
+    const values: Record<string, string> = { kind: "image", scope: "guild" };
+    await handleAutocomplete(
+      {
+        commandName: "model",
+        guildId: "guild-1",
+        user: { id: "actor-1" },
+        options: { getFocused: () => "demo", getString: (name: string) => values[name] ?? null },
+        respond,
+      } as unknown as AutocompleteInteraction,
+      settings,
+      new ModelService(createMockLLMClient()),
+      createMockApiKeyService(),
+      mediaModels,
+    );
+    return respond.mock.calls[0]?.[0].map(({ value }) => value);
+  }
+
+  test("completes from the image models, free-only or not", async () => {
+    await settings.setFreeModelsOnly("guild-1", true, { model: "chat/model", isFree: true });
+    const { mediaModels } = handlersWith({
+      getAutocompleteImageModels: mock(() => [
+        { id: IMAGE, name: "Demo", created: 1 },
+        { id: "other/image", name: "Other", created: 2 },
+      ]) as never,
+    });
+    expect(await complete(mediaModels)).toEqual([IMAGE]);
+  });
 });

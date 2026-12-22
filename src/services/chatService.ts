@@ -370,7 +370,7 @@ export class ChatService implements IChatService {
     private readonly apiKeyService: IApiKeyService,
     private readonly usageRepository?: Pick<UsageRepository, "insert">,
     private readonly safetyIdentifierKey?: string,
-    /** Undefined while the deployment has image generation off. */
+    /** Used where no setting names one; undefined while the deployment has image generation off. */
     private readonly imageModel?: string,
     /** Undefined when the deployment has code execution off, whatever a guild has set. */
     private readonly codeExecution?: { allowedDomains: readonly string[] },
@@ -793,7 +793,11 @@ export class ChatService implements IChatService {
           details?.supportsTools,
       );
       if (imagesEnabled && this.imageModel && supportsTools)
-        images = new ImageGenerationSession(payerClient, this.imageModel, requestId);
+        images = new ImageGenerationSession(
+          payerClient,
+          resolved.imageModel?.value ?? this.imageModel,
+          requestId,
+        );
       const imageSession = images;
       if (settings.reasoningDisplayEnabled && details?.supportedParameters.includes("reasoning"))
         requestFields.reasoning = { ...requestFields.reasoning, summary: "auto" };

@@ -744,6 +744,7 @@ describe("ChatService", () => {
       const f = createFixture({ defaultModel: "model-1" });
       f.settingsService.resolveSettings = mock(async () => ({
         model: { value: "model-1", source: "guild" as const },
+        imageModel: null,
         systemPrompt: null,
         llmParams: { max_output_tokens: { value: configured, source: "guild" as const } },
       }));
@@ -1042,6 +1043,7 @@ describe("ChatService", () => {
     const fixture = createFixture({ discordToolsEnabled: true });
     fixture.settingsService.resolveSettings = mock(async (guild: GuildSettings) => ({
       model: { value: guild.defaultModel, source: "guild" as const },
+      imageModel: null,
       systemPrompt: null,
       llmParams: { temperature: { value: 0.5, source: "guild" as const } },
     }));
