@@ -90,6 +90,7 @@ async function run(options: Options = {}) {
     }),
     deletePendingWithoutPages,
     findByTrigger: () => ({}),
+    findLatestReply: () => null,
     appendPage: mock(async () => ({ recorded: true, finalized: false })),
     removePage: mock(async () => true),
     finalize,

@@ -129,6 +129,7 @@ interface WindowState {
 
 interface ResponseState {
   current: RawDiscordMessage;
+  readStartedAtMs: number;
   botUserId: string;
   e2eTesterBotId?: string;
   nodeEnv?: string;
@@ -219,6 +220,11 @@ export interface BuildConversationWindowInput {
   detached?: boolean;
   e2eTesterBotId?: string;
   nodeEnv?: string;
+}
+
+interface WindowReadInput extends BuildConversationWindowInput {
+  /** When this response began reading messages; see `MessageEligibilityInput`. */
+  readStartedAtMs: number;
 }
 
 function compareMessageIds(left: string, right: string): number {
@@ -455,8 +461,9 @@ export class ConversationWindowService {
     this.eligibility = new MessageEligibilityService(reader, records);
   }
 
-  async build(input: BuildConversationWindowInput): Promise<ConversationWindowContext | null> {
+  async build(buildInput: BuildConversationWindowInput): Promise<ConversationWindowContext | null> {
     const now = this.now();
+    const input: WindowReadInput = { ...buildInput, readStartedAtMs: now };
     this.sweepStaleChannels(now);
     if (!input.historyEnabled) return null;
     const currentTime = messageTime(input.current) || now;
@@ -553,6 +560,7 @@ export class ConversationWindowService {
       if (!result) return null;
       const responseState: ResponseState = {
         current: input.current,
+        readStartedAtMs: input.readStartedAtMs,
         botUserId: input.botUserId,
         e2eTesterBotId: input.e2eTesterBotId,
         nodeEnv: input.nodeEnv,
@@ -695,7 +703,7 @@ export class ConversationWindowService {
   }
 
   private async rebuild(
-    input: BuildConversationWindowInput,
+    input: WindowReadInput,
     currentTime: number,
     now: number,
     budget: DiscordRestBudget,
@@ -788,7 +796,7 @@ export class ConversationWindowService {
   }
 
   private async extend(
-    input: BuildConversationWindowInput,
+    input: WindowReadInput,
     state: WindowState,
     currentTime: number,
     now: number,
@@ -879,7 +887,7 @@ export class ConversationWindowService {
 
   private async eligibleEntries(
     rawMessages: readonly RawDiscordMessage[],
-    input: BuildConversationWindowInput,
+    input: WindowReadInput,
     currentTime: number,
     budget: DiscordRestBudget,
     requireCompleteExchange: boolean,
@@ -903,6 +911,7 @@ export class ConversationWindowService {
         message,
         {
           currentTimestampMs: currentTime,
+          readStartedAtMs: input.readStartedAtMs,
           botUserId: input.botUserId,
           e2eTesterBotId: input.e2eTesterBotId,
           nodeEnv: input.nodeEnv,
@@ -947,7 +956,7 @@ export class ConversationWindowService {
   }
 
   private async findReplyTarget(
-    input: BuildConversationWindowInput,
+    input: WindowReadInput,
     rawMessages: readonly RawDiscordMessage[],
     currentTime: number,
     budget: DiscordRestBudget,
@@ -996,6 +1005,7 @@ export class ConversationWindowService {
       target.message,
       {
         currentTimestampMs: currentTime,
+        readStartedAtMs: input.readStartedAtMs,
         botUserId: input.botUserId,
         e2eTesterBotId: input.e2eTesterBotId,
         nodeEnv: input.nodeEnv,
@@ -1112,6 +1122,7 @@ export class ConversationWindowService {
             message,
             {
               currentTimestampMs: messageTime(state.current),
+              readStartedAtMs: state.readStartedAtMs,
               botUserId: state.botUserId,
               e2eTesterBotId: state.e2eTesterBotId,
               nodeEnv: state.nodeEnv,
@@ -1311,6 +1322,7 @@ export class ConversationWindowService {
         historyEnabled: true,
         e2eTesterBotId: state.e2eTesterBotId,
         nodeEnv: state.nodeEnv,
+        readStartedAtMs: state.readStartedAtMs,
       },
       messageTime(state.current),
       state.toolBudget,
@@ -1500,6 +1512,7 @@ export class ConversationWindowService {
         beforeCurrent,
         {
           current: draft.current,
+          readStartedAtMs: draft.readStartedAtMs,
           guildId: draft.current.guild_id ?? "",
           userId: draft.userId,
           botUserId: draft.botUserId,

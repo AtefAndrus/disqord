@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -646,6 +646,70 @@ describe("e2e scenarios: check", () => {
     expect(check("pdf", [page("1", ["PINEAPPLE"])])).not.toEqual([]);
     expect(check("chat", [page("1", ["接続確認OK"])])).not.toEqual([]);
     expect(check("pdf", [page("1", ["PINEAPPLE"], USAGE)])).toEqual([]);
+  });
+});
+
+describe("regenerate button", () => {
+  afterEach(() => {
+    mock.restore();
+  });
+
+  function finalPage(
+    id: string,
+    regenerateMessageId?: string,
+    { text = "接続確認OK", showDetails = true } = {},
+  ): DiscordMessage {
+    return {
+      ...page(id, []),
+      components: [
+        buildFinalContainer({
+          color: 0x123456,
+          isFirst: true,
+          isLast: true,
+          modelName: "Model X",
+          text,
+          metadata: {
+            showDetails,
+            provider: "P",
+            usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+          },
+          regenerateMessageId,
+        }).toJSON(),
+      ],
+    };
+  }
+
+  test("chat needs the button, and tweet needs it gone from an otherwise unchanged chat reply", async () => {
+    expect(check("chat", [finalPage("chat-page")])).toEqual([
+      "the last page has no regenerate button",
+    ]);
+    expect(check("chat", [finalPage("chat-page", "1")])).toEqual([]);
+
+    const tweet = SCENARIOS.find((s) => s.name === "tweet");
+    const sleep = spyOn(Bun, "sleep").mockResolvedValue(undefined);
+    const verify = (...reads: DiscordMessage[]): Promise<string[]> | undefined =>
+      tweet?.verify?.(
+        "trigger",
+        "channel",
+        async (path) => {
+          expect(path).toBe("/channels/channel/messages/chat-page");
+          return Response.json(reads.length > 1 ? reads.shift() : reads[0]);
+        },
+        "bot",
+        env,
+      );
+    const [withButton, without] = [finalPage("chat-page", "1"), finalPage("chat-page")];
+    expect(await verify(without)).toEqual([]);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(await verify(withButton, withButton, without)).toEqual([]);
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(await verify(withButton)).toHaveLength(1);
+    expect(await verify(finalPage("chat-page", undefined, { text: "別の本文" }))).toEqual([
+      "removing the regenerate button changed the text of the chat reply",
+    ]);
+    expect(await verify(finalPage("chat-page", undefined, { showDetails: false }))).toEqual([
+      "removing the regenerate button changed the footer of the chat reply",
+    ]);
   });
 });
 
