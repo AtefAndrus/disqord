@@ -125,6 +125,8 @@ async function bootstrap(): Promise<void> {
     config.transcriptionZdrRequired,
     config.imageGenerationEnabled ? config.imageGenerationModel : undefined,
   );
+  // Autocomplete cannot wait for the list, so the first one after a start would offer nothing.
+  if (config.imageGenerationEnabled) mediaModels.getAutocompleteImageModels();
   const tweetService = new TweetService(config.fxtwitterApiBase, packageJson.version);
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(createReadEarlierMessagesTool());
