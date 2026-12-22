@@ -52,6 +52,7 @@ export interface IReplyRecordRepository {
     status: Exclude<ReplyRecordStatus, "pending">,
     pageCount: number,
     at?: number,
+    model?: string,
   ): boolean;
   findByTrigger(triggerMsgId: string): ReplyRecord | null;
   findByPage(pageMsgId: string): ReplyRecord | null;
@@ -189,6 +190,7 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
     status: Exclude<ReplyRecordStatus, "pending">,
     pageCount: number,
     at = Date.now(),
+    model?: string,
   ): boolean {
     return this.db
       .transaction(
@@ -201,10 +203,10 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
           const result = this.db
             .query(
               `UPDATE reply_records
-             SET status = ?, page_count = ?, finalized_at = ?
+             SET status = ?, page_count = ?, finalized_at = ?, model = ?
              WHERE trigger_msg_id = ? AND status = 'pending'`,
             )
-            .run(nextStatus, expectedPageCount, time, triggerId);
+            .run(nextStatus, expectedPageCount, time, model ?? null, triggerId);
           return result.changes > 0;
         },
       )
@@ -299,6 +301,12 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
     return this.db
       .transaction((): number => {
         // foreign_keys が無効な接続でもページの行を残さないよう、ON DELETE CASCADE に頼らず先に消す。
+        this.db
+          .query(
+            `DELETE FROM reply_reports WHERE trigger_msg_id IN
+               (SELECT trigger_msg_id FROM reply_records WHERE ${condition})`,
+          )
+          .run(...params);
         this.db
           .query(
             `DELETE FROM reply_pages WHERE trigger_msg_id IN
