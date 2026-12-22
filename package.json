@@ -8,7 +8,7 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch src/index.ts",
-    "test": "bun typecheck && bun test",
+    "test": "bun typecheck && bun test --parallel=8",
     "typecheck": "tsc --noEmit",
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",

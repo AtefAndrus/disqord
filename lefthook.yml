@@ -25,7 +25,7 @@ pre-commit:
     04_typecheck:
       run: bun run typecheck
     05_test:
-      run: bun test
+      run: bun test --parallel=8
 
 # bun.lock が変わった後に node_modules が古いままだと、次のコミットの typecheck が
 # 見つからないモジュールで落ちる。Renovate の PR で lockfile は頻繁に変わる。
