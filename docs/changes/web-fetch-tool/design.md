@@ -1,6 +1,6 @@
 ---
 title: "URL の先のページと PDF を読む"
-status: in-progress
+status: implemented
 priority: medium
 summary: "Web 検索を有効にしたサーバーで、OpenRouter の openrouter:web_fetch サーバーツールを使い、貼られた URL や検索で見つけたページと PDF をモデルが読めるようにする"
 ---
@@ -203,7 +203,7 @@ digest は推測できないので、返答にあれば本文を読んだと判�
 - [x] 注意書き、`/config` の説明文、有効にしたときの案内に、ページを読むことと料金を足す
 - [x] item の読み取り、ログ、footer の `Fetches: N` を実装する
 - [x] `fetch` シナリオを足し、`AGENTS.md` の End-to-end 節に実行の条件を書く
-- [ ] PR の前に、`bun run e2e chat fetch search cron-search` を実行する（要る設定は `AGENTS.md` の End-to-end 節にある）
+- [x] PR の前に、`bun run e2e chat fetch search cron-search` を実行する（要る設定は `AGENTS.md` の End-to-end 節にある）
 - [ ] `docs/changes/web-fetch-tool/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
