@@ -5,10 +5,10 @@ import {
   type Message,
   type MessageCreateOptions,
 } from "discord.js";
+import { ReplyDeletion } from "../../../src/bot/replyDeletion";
 import {
   buildShellRunContainer,
   deleteShellResults,
-  deleteShellResultsOnPacket,
   FULL_OUTPUT_FILENAME,
   MAX_ATTACHMENT_TOTAL_BYTES,
   MAX_CONTAINER_FILE_BYTES,
@@ -16,6 +16,7 @@ import {
   type ShellPublication,
   selectCandidates,
 } from "../../../src/bot/shellResultPublisher";
+import type { IReplyResultRepository } from "../../../src/db/repositories/replyResult";
 import type { IContainerFileClient } from "../../../src/llm/containerFileClient";
 import type {
   ShellCommandOutput,
@@ -121,6 +122,20 @@ function textOf(payload: MessageCreateOptions): string {
 
 function shownText(item: ShellItem): string {
   return (buildShellRunContainer(item, 1).container.toJSON() as Json).components?.[0].content ?? "";
+}
+
+/** The deletion of a message whose reply has no page in the record. */
+function onPacket(
+  packet: { t: string; d: object },
+  results: IReplyResultRepository,
+  findChannel: (id: string) => Promise<unknown>,
+): Promise<void> {
+  return new ReplyDeletion(
+    { listPages: () => [] },
+    results,
+    () => {},
+    findChannel as never,
+  ).rawPacket(packet);
 }
 
 let channel: FakeChannel;
@@ -544,13 +559,13 @@ describe("ending a publication early", () => {
     };
     let deletion: Promise<void> | undefined;
     channel.onSend = async () => {
-      deletion ??= deleteShellResultsOnPacket(
+      deletion ??= onPacket(
         { t: "MESSAGE_DELETE_BULK", d: { channel_id: "c", ids: ["first", "trigger"] } },
         results,
-        (async () => {
+        async () => {
           await held;
           return null;
-        }) as never,
+        },
       );
     };
     await publish(runs(three));
@@ -671,7 +686,7 @@ describe("the messages of a publication", () => {
       messages: channel.messages,
     }));
     const deletion = (d: object, t = "MESSAGE_DELETE"): Promise<void> =>
-      deleteShellResultsOnPacket({ t, d: { channel_id: "thread", ...d } }, results, find as never);
+      onPacket({ t, d: { channel_id: "thread", ...d } }, results, find);
     results.list = (trigger) => (trigger === "trigger" ? recorded : []);
     await deletion({ id: "trigger" }, "MESSAGE_CREATE");
     await deletion({ id: "other" });
@@ -705,7 +720,7 @@ describe("the messages of a publication", () => {
     });
     try {
       await publish(runs([run(["x"], [output()])]), { results: { append: locked, list: locked } });
-      expect(warn).toHaveBeenCalledWith("Failed to delete a shell result message", {
+      expect(warn).toHaveBeenCalledWith("Failed to delete a message of a reply", {
         messageId: "result-1",
         error: expect.any(String),
       });

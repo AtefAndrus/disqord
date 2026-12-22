@@ -1,6 +1,6 @@
 ---
 title: "画像生成"
-status: in-progress
+status: implemented
 priority: medium
 summary: "OpenRouter で画像を生成し、生成画像と生成ファイルを Discord の MediaGallery / File で表示する"
 ---
@@ -191,7 +191,7 @@ component の数と添付の件数は 2026-12-22 に Discord の API で実測�
 
 ### footer と使用統計
 
-画像の費用は、会話の `usage.cost` に足して `Cost:` に出し（費用の一部が分からないときは `Cost:` を出さない）、生成した枚数を `Images: N` として足す。
+画像の費用は、会話の `usage.cost` に足して `Cost:` に出し（費用の一部が分からないときは `Cost:` を出さない）、生成した枚数と画像のモデルを `Images: N (<モデル>)` として足す。
 足し算は `generateChatResponse()` が結果を組み立てるときに行い、使用統計の `cost` にも同じ合計を記録する。
 
 ### DB と設定
@@ -234,7 +234,7 @@ ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL 
 - [x] `bun run preview` の fixture（画像 1 枚、続くメッセージ、警告あり、推論の添付と同居、画像だけの返答）
 - [x] e2e シナリオ `image-generate`。名前を指定したときだけ実行する（1 回ごとに画像の費用がかかる）
 - [x] README に費用とトグルを追記
-- [ ] 手動確認: 実クライアントで、生成した画像が返信に表示されること
+- [x] 手動確認: 実クライアントで、生成した画像が返信に表示されること
 - [ ] `docs/changes/image-generation/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks

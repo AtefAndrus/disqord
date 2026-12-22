@@ -87,6 +87,8 @@ export interface FinalMetadata {
   fetchCount?: number;
   /** Generated images attached to the reply. */
   imageCount?: number;
+  /** Shown next to the image count. */
+  imageModel?: string;
   /** Seconds of audio transcribed for the reply. */
   audioSeconds?: number;
   /**
@@ -488,7 +490,8 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   }
   if (fetches) details.push(fetches);
   if (metadata.imageCount) {
-    details.push(`Images: ${metadata.imageCount}`);
+    const model = metadata.imageModel ? ` (${metadata.imageModel})` : "";
+    details.push(`Images: ${metadata.imageCount}${model}`);
   }
   // The total of every metered server tool, already part of `Cost`. Which tool
   // it went to is not reported, so it is not labelled as the shell's.
@@ -546,7 +549,6 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
-  note?: string,
 ): string {
   const label = {
     user: "Stopped",
@@ -554,8 +556,7 @@ export function buildStoppedFooterText(
     deadline: "Stopped (time limit)",
   }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
-  const stopped = receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
-  return note ? `${stopped} | ${note}` : stopped;
+  return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
 }
 
 /**
@@ -818,7 +819,8 @@ export interface StreamingContainerParams extends ChatContainerBaseParams {
  */
 export function buildStreamingContainer(params: StreamingContainerParams): ContainerBuilder {
   const container = new ContainerBuilder().setAccentColor(params.color);
-  addBadgeAndBody(container, params);
+  // A tool can run before any text, and the label already says that the reply is being made.
+  addBadgeAndBody(container, params, { omitEmptyBody: params.isLast });
 
   if (params.isLast) {
     container.addSeparatorComponents((sep) =>
@@ -1003,7 +1005,6 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   receivedChars: number;
   /** As in `FinalContainerParams`. */
   regenerateMessageId?: MessageId;
-  note?: string;
 }
 
 /**
@@ -1021,12 +1022,7 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
     );
     container.addTextDisplayComponents((td) =>
       td.setContent(
-        buildStoppedFooterText(
-          params.elapsedSeconds,
-          params.receivedChars,
-          params.reason,
-          params.note,
-        ),
+        buildStoppedFooterText(params.elapsedSeconds, params.receivedChars, params.reason),
       ),
     );
   }

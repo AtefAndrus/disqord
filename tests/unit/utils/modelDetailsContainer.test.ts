@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ComponentType } from "discord.js";
 import type { ModelDetails } from "../../../src/services/modelService";
 import {
+  buildImageModelChangeContainer,
   buildModelChangeContainer,
   buildModelDetailsContainer,
   getOpenRouterModelUrl,
@@ -60,6 +61,53 @@ describe("modelDetailsContainer", () => {
     expect(container.accent_color).toBeDefined();
     expect(text?.type).toBe(ComponentType.TextDisplay);
     expect(text?.content).toBe(expectedContent);
+  });
+});
+
+describe("buildImageModelChangeContainer", () => {
+  const next = { id: "demo/new", name: "Demo New", price: "$0.007" };
+  const content = (...args: Parameters<typeof buildImageModelChangeContainer>): string =>
+    JSON.stringify(buildImageModelChangeContainer(...args).toJSON()).replaceAll("\\n", "\n");
+
+  test("shows the models and the prices as a diff, as a chat model's change does", () => {
+    expect(content(next, { id: "demo/old", name: "Demo Old", price: "$0.01" }, ["NOTE"])).toContain(
+      [
+        "## [画像生成のモデル変更](https://openrouter.ai/demo/new)",
+        "```diff",
+        "- Demo Old",
+        "-   demo/old",
+        "+ Demo New",
+        "+   demo/new",
+        "```",
+        "OpenRouter で見る: [変更前のモデル](https://openrouter.ai/demo/old) / [変更後のモデル](https://openrouter.ai/demo/new)",
+        "### 価格",
+        "```diff",
+        "  1 枚",
+        "- $0.01",
+        "+ $0.007",
+        "```",
+        "",
+        "NOTE",
+      ].join("\n"),
+    );
+  });
+
+  test("does not call two unknown prices unchanged, and names a removed model by its id", () => {
+    const text = content({ ...next, price: undefined }, { id: "demo/removed" });
+    expect(text).toContain("- demo/removed\n+ Demo New");
+    expect(text).toContain("  1 枚\n  不明\n");
+    expect(text).not.toContain("変更なし");
+    expect(content(next, { id: "demo/old", price: "$0.007" })).toContain("$0.007（変更なし）");
+  });
+
+  test.each([
+    ["the first choice of a scope", null, "に変更しました"],
+    ["the same model", { id: "demo/new" }, "変更前と同じ"],
+  ])("shows no diff for %s", (_name, previous, text) => {
+    const card = content(next, previous);
+    expect(card).toContain(text);
+    expect(card).toContain("**1 枚の価格** $0.007");
+    expect(card).not.toContain("```diff");
   });
 });
 

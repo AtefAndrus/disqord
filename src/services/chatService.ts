@@ -1432,7 +1432,7 @@ function buildAutoReplySystemMessage(): ChatMessage {
 function buildMissedMessageSystemMessage(postedAt: number): ChatMessage {
   return {
     role: "system",
-    content: `今回の発言は ${dateTimeFormat.format(postedAt)} (JST) に投稿され、Bot の停止中に届いたので、遅れて返答している。発言の「今日」「さっき」などの時を表す言葉は、現在日時ではなく投稿日時を基準に解釈すること。遅れた返答であることは返答の下に表示されるので、本文で断らないこと。`,
+    content: `今回の発言は ${dateTimeFormat.format(postedAt)} (JST) に投稿され、Bot の停止中に届いたので、遅れて返答している。発言の「今日」「さっき」などの時を表す言葉は、現在日時ではなく投稿日時を基準に解釈すること。返答が遅れたことには、聞かれない限り触れないこと。`,
   };
 }
 

@@ -1,7 +1,10 @@
 import type { Message } from "discord.js";
 
-/** From the author's last message, when nothing shows that they are typing another. */
-export const BATCH_WAIT_MS = 2_000;
+/**
+ * From the author's last message, when nothing shows that they are typing another. Someone who types
+ * on at once is seen doing so only 1.8 to 2.5 seconds after that message (measured 2026-12-23).
+ */
+export const BATCH_WAIT_MS = 4_000;
 /** From the author's last message too, so that typing signals which keep arriving cannot hold a reply back for longer. */
 export const BATCH_TYPING_LIMIT_MS = 15_000;
 /** As long as the reply gate remembers what it judged, and for the same reason: the event can arrive again. */

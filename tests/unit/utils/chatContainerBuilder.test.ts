@@ -509,6 +509,14 @@ describe("chatContainerBuilder", () => {
       expect(buildUsageDetailsText({ showDetails: true, usage: imageOnly, imageCount: 1 })).toBe(
         "Cost: $0.020000 | Images: 1",
       );
+      expect(
+        buildUsageDetailsText({
+          showDetails: true,
+          usage: imageOnly,
+          imageCount: 2,
+          imageModel: "demo/image",
+        }),
+      ).toBe("Cost: $0.020000 | Images: 2 (demo/image)");
     });
 
     test("Cached/Reasoningはusage detailsにある場合のみ含む", () => {
@@ -622,13 +630,26 @@ describe("chatContainerBuilder", () => {
 
     test("受信文字数がある場合は末尾に「NNN字」を追加する", () => {
       expect(buildStoppedFooterText(12.34, 840)).toBe("🛑 Stopped | 12.3s | 840字");
-      expect(buildStoppedFooterText(12.34, 840, "user", "注記")).toBe(
-        "🛑 Stopped | 12.3s | 840字 | 注記",
-      );
     });
   });
 
   describe("buildStreamingContainer", () => {
+    test("does not say that there is no answer while a tool runs before any text", () => {
+      const json = toJSON(
+        buildStreamingContainer({
+          text: "",
+          modelName: "gpt-5-mini",
+          color: 0x123456,
+          isFirst: true,
+          isLast: true,
+          triggerMessageId: "msg-1",
+          label: "生成中...\n-# コード実行 1: 完了（1 コマンド）",
+        }),
+      );
+      expect(JSON.stringify(json)).not.toContain("（応答なし）");
+      expect(JSON.stringify(json)).toContain("コード実行 1");
+    });
+
     test("isFirst=trueのときModel badgeを含む", () => {
       const json = toJSON(
         buildStreamingContainer({

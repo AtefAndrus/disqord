@@ -98,7 +98,11 @@ describe("ImageGenerationSession", () => {
     });
     expect(session.artifacts).toHaveLength(1);
     const [artifact] = session.artifacts;
-    expect(artifact).toMatchObject({ kind: "image", filename: "img_42_1.png" });
+    expect(artifact).toMatchObject({
+      kind: "image",
+      filename: "img_42_1.png",
+      model: "demo/image",
+    });
     expect(Buffer.from(artifact?.bytes ?? [])).toEqual(PNG);
     expect(artifact?.description).toHaveLength(1024);
     expect(session.cost).toBe(0.02);

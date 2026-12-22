@@ -104,6 +104,9 @@ export interface MessageRefLink {
   url: string;
 }
 
+/** Null for a number that no message has, and undefined for a ref to leave as written. */
+export type ResolveMessageRef = (ref: string) => MessageRefLink | null | undefined;
+
 /** The label of a link whose sentence already names the message's author. */
 export const UNNAMED_REF_LABEL = "発言";
 
@@ -190,10 +193,7 @@ function namesAuthor(prose: string, start: number, end: number, name: string): b
   );
 }
 
-export function linkMessageRefs(
-  text: string,
-  resolve: (ref: string) => MessageRefLink | undefined,
-): string {
+export function linkMessageRefs(text: string, resolve: ResolveMessageRef): string {
   return rewriteMessageRefs(text, resolve);
 }
 
@@ -210,7 +210,7 @@ export interface LinkedMessageText {
 
 export function linkMessageRefsWithPositions(
   text: string,
-  resolve: (ref: string) => MessageRefLink | undefined,
+  resolve: ResolveMessageRef,
   replaceEmoji?: (text: string, cursor: number) => { length: number; markup: string } | undefined,
 ): LinkedMessageText {
   const replacements: TextReplacement[] = [];
@@ -220,7 +220,7 @@ export function linkMessageRefsWithPositions(
 
 function rewriteMessageRefs(
   text: string,
-  resolve: (ref: string) => MessageRefLink | undefined,
+  resolve: ResolveMessageRef,
   replacements?: TextReplacement[],
   replaceEmoji?: (text: string, cursor: number) => { length: number; markup: string } | undefined,
 ): string {
@@ -301,6 +301,23 @@ function rewriteMessageRefs(
             replacedEnd = end;
             continue;
           }
+          if (ref && target === null) {
+            // The window heads each message with its number, and a model can go on with the next one.
+            const heading =
+              outside.slice(0, cursor).trim() === "" && outsideStart === 0
+                ? /^\[m\d+\](?: assistant:[ \t]*|[ \t]*\n\s*)/u.exec(segment.text.slice(index))
+                : null;
+            const removed = (heading ?? ref)[0].length;
+            const written = heading ? "" : UNNAMED_REF_LABEL;
+            result += written;
+            replacements?.push({
+              start: outsideStart + cursor,
+              end: outsideStart + cursor + removed,
+              outputLength: written.length,
+            });
+            index += removed;
+            continue;
+          }
         }
         result += segment.text[index];
         index++;
@@ -317,10 +334,10 @@ export function createMessageRefResolver(
   context: ConversationToolContext,
   botName: string,
   current?: MessageRefTarget,
-): (ref: string) => MessageRefLink | undefined {
+): ResolveMessageRef {
   return (ref) => {
     const target = ref === "current" ? current : context.describeMessageRef(ref);
-    if (!target?.messageId) return undefined;
+    if (!target?.messageId) return ref === "current" ? undefined : null;
     const name = target.kind === "assistant" ? botName : target.author;
     return {
       name,

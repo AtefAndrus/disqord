@@ -215,10 +215,14 @@ export function rewriteOutsideMath(source: string, rewrite: (text: string) => st
 
 /** Inline math as a code span that keeps any backticks in the TeX. */
 export function inlineMathCode(tex: string): string {
-  const content = tex.replace(/\s*\n\s*/gu, " ");
-  const longest = Math.max(0, ...Array.from(content.matchAll(/`+/gu), ([run]) => run.length));
-  const fence = "`".repeat(longest + 1);
-  // CommonMark strips the padding only when both ends have it.
-  const pad = /^`|`$/u.test(content) ? " " : "";
-  return `${fence}${pad}${content}${pad}${fence}`;
+  const line = tex.replace(/\s*\n\s*/gu, " ");
+  // Discord reads three backticks as a code block even within a line, so the fence is one or
+  // two long, and a zero-width space breaks the pairs when the TeX holds both lengths.
+  const hasSingle = /(?<!`)`(?!`)/u.test(line);
+  const fence = hasSingle ? "``" : "`";
+  const content = hasSingle ? line.replace(/(?<!`)``(?!`)/gu, "`\u200B`") : line;
+  // Unlike CommonMark, Discord strips a space only at an end where a backtick follows it.
+  const before = content.startsWith("`") ? " " : "";
+  const after = content.endsWith("`") ? " " : "";
+  return `${fence}${before}${content}${after}${fence}`;
 }

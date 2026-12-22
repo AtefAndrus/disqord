@@ -24,7 +24,6 @@ import {
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
-const LATE_NOTE = "Bot の停止中に届いた発言への返答";
 const POSTED_AT = Date.UTC(2026, 11, 22, 3, 0, 0);
 
 describe("a message recovered after the bot was down", () => {
@@ -55,7 +54,6 @@ describe("a message recovered after the bot was down", () => {
       closing?: boolean;
       /** Shutdown begins while the conversation window is being built. */
       closesDuringWindow?: boolean;
-      stopped?: boolean;
       shellRuns?: ShellRunRecord;
       /** The answer is not finished before this resolves. */
       hold?: Promise<void>;
@@ -99,7 +97,7 @@ describe("a message recovered after the bot was down", () => {
     const generate = mock(async (_guildId: string, _input: ChatUserInput) => {
       await options.hold;
       return {
-        status: options.stopped ? "cancelled" : "final",
+        status: "final",
         text: "答え",
         finishReason: "stop",
         history: [],
@@ -173,7 +171,7 @@ describe("a message recovered after the bot was down", () => {
     records.markPendingFailed();
   }
 
-  test("is answered as a reply, with the note, a detached window, and its posting time", async () => {
+  test("is answered as a reply, with a detached window, and its posting time", async () => {
     const fixture = setup();
     await fixture.recover();
     expect(fixture.send).not.toHaveBeenCalled();
@@ -181,7 +179,6 @@ describe("a message recovered after the bot was down", () => {
     expect(fixture.reply.mock.calls[0]?.[0]).toMatchObject({
       allowedMentions: { parse: [], repliedUser: false },
     });
-    expect(fixture.edits.at(-1)).toContain(LATE_NOTE);
     expect(fixture.build.mock.calls[0]?.[0].detached).toBe(true);
     expect(fixture.generate.mock.calls[0]?.[1].missedAt).toBe(POSTED_AT);
     expect(records.findByTrigger("trigger")?.status).toBe("completed");
@@ -231,7 +228,6 @@ describe("a message recovered after the bot was down", () => {
     await fixture.handler(fixture.message);
     expect(fixture.send).toHaveBeenCalledTimes(1);
     expect(fixture.reply).not.toHaveBeenCalled();
-    expect(fixture.edits.at(-1)).not.toContain(LATE_NOTE);
     expect(fixture.build.mock.calls[0]?.[0].detached).toBeUndefined();
     expect(fixture.generate.mock.calls[0]?.[1].missedAt).toBeUndefined();
   });
@@ -260,19 +256,6 @@ describe("a message recovered after the bot was down", () => {
       expect(records.listPages("trigger")).toHaveLength(1);
     },
   );
-
-  test("keeps the note when it is stopped", async () => {
-    const recovered = setup({ stopped: true });
-    await recovered.recover();
-    expect(recovered.edits.at(-1)).toContain("🛑 Stopped");
-    expect(recovered.edits.at(-1)).toContain(LATE_NOTE);
-
-    records.deleteByGuild("guild");
-    const normal = setup({ stopped: true });
-    await normal.handler(normal.message);
-    expect(normal.edits.at(-1)).toContain("🛑 Stopped");
-    expect(normal.edits.at(-1)).not.toContain(LATE_NOTE);
-  });
 
   test("the paid gate is not asked once shutdown has begun", async () => {
     const recovered = setup({ mentioned: false, closesDuringWindow: true });

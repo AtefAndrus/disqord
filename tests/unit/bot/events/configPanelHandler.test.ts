@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   ChannelType,
+  ComponentType,
   type Interaction,
   MessageFlags,
   type ModalBuilder,
@@ -75,7 +76,8 @@ function interaction(
     isChannelSelectMenu: () => kind === "channel",
     isRoleSelectMenu: () => kind === "role",
     isModalSubmit: () => kind === "modal",
-    isFromMessage: () => false,
+    message: undefined as unknown,
+    isFromMessage: () => fixture.message !== undefined,
     fields: { getTextInputValue: mock(() => values[0]) },
     showModal: mock(async (_modal: ModalBuilder): Promise<void> => {}),
     isChatInputCommand: () => false,
@@ -88,6 +90,8 @@ function interaction(
       fixture.replied = true;
     }),
     editReply: mock(async (_payload: unknown): Promise<void> => {}),
+    fetchReply: mock(async (): Promise<unknown> => fixture.message),
+    deleteReply: mock(async (): Promise<void> => {}),
     deferUpdate: mock(async (): Promise<void> => {
       fixture.deferred = true;
     }),
@@ -96,6 +100,22 @@ function interaction(
     }),
   };
   return fixture;
+}
+/** A posted message as discord.js returns it, holding only the given buttons. */
+function messageWithButtons(...customIds: string[]) {
+  return {
+    components: [
+      {
+        type: ComponentType.Container,
+        components: [
+          {
+            type: ComponentType.ActionRow,
+            components: customIds.map((customId) => ({ type: ComponentType.Button, customId })),
+          },
+        ],
+      },
+    ],
+  };
 }
 function flags(payload: unknown): number {
   return (payload as { flags: number }).flags;
@@ -303,6 +323,92 @@ describe("config panel interactions", () => {
       );
     },
   );
+
+  describe("saving a corrected draft", () => {
+    const guild = { scope: "guild" } as const;
+    const editId = scopedEditId("llmParams", guild);
+    const draftIdIn = (payload: unknown): string =>
+      JSON.stringify(payload).match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
+    /** Submits from the panel, and returns the submission and the draft button of its notice. */
+    const failFromPanel = async () => {
+      const panel = interaction("cfg:modal:llmParams:guild:0", "modal", ['{"temperature":5}']);
+      panel.message = messageWithButtons(editId);
+      await handler(panel as unknown as Interaction);
+      expect(panel.editReply).not.toHaveBeenCalled();
+      return { panel, draftId: draftIdIn(panel.followUp.mock.calls[0][0]) };
+    };
+    const submitFromNotice = async (draftId: string, value: string) => {
+      const press = interaction(draftId);
+      await handler(press as unknown as Interaction);
+      const submit = interaction(press.showModal.mock.calls[0][0].toJSON().custom_id, "modal", [
+        value,
+      ]);
+      submit.message = messageWithButtons(draftId);
+      await handler(submit as unknown as Interaction);
+      expect(submit.deferReply).not.toHaveBeenCalled();
+      return submit;
+    };
+
+    test("updates the panel it came from and removes the notice", async () => {
+      const { panel, draftId } = await failFromPanel();
+      const submit = await submitFromNotice(draftId, '{"temperature":0.5}');
+      expect(panel.editReply).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
+      expect(submit.deleteReply).toHaveBeenCalledTimes(1);
+      expect(submit.editReply).not.toHaveBeenCalled();
+      expect(submit.followUp).not.toHaveBeenCalled();
+    });
+
+    test("still updates that panel after a second rejected input", async () => {
+      const { panel, draftId } = await failFromPanel();
+      const second = await submitFromNotice(draftId, '{"temperature":6}');
+      expect(panel.editReply).not.toHaveBeenCalled();
+      expect(second.deleteReply).not.toHaveBeenCalled();
+      await submitFromNotice(draftIdIn(second.followUp.mock.calls[0][0]), '{"temperature":0.5}');
+      expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
+    });
+
+    test("reports the save as done when the notice is already dismissed", async () => {
+      const { panel, draftId } = await failFromPanel();
+      const press = interaction(draftId);
+      await handler(press as unknown as Interaction);
+      const submit = interaction("cfg:modal:llmParams:guild:0", "modal", ['{"temperature":0.5}']);
+      submit.message = messageWithButtons(draftId);
+      submit.deleteReply.mockRejectedValue(new Error("Unknown Message"));
+      await handler(submit as unknown as Interaction);
+      expect(submit.deleteReply).toHaveBeenCalledTimes(1);
+      expect(submit.followUp).not.toHaveBeenCalled();
+      expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
+      expect(await service.getScopedSettings("guild", guild)).toMatchObject({ version: 1 });
+    });
+
+    test.each([
+      [
+        "shows another page by now",
+        (panel: ReturnType<typeof interaction>) =>
+          panel.fetchReply.mockResolvedValue(messageWithButtons("cfg:page")),
+      ],
+      [
+        "shows the same setting of a channel by now",
+        (panel: ReturnType<typeof interaction>) =>
+          panel.fetchReply.mockResolvedValue(
+            messageWithButtons(scopedEditId("llmParams", { scope: "channel", channelId: "101" })),
+          ),
+      ],
+      [
+        "can no longer be edited",
+        (panel: ReturnType<typeof interaction>) =>
+          panel.editReply.mockRejectedValue(new Error("Invalid Webhook Token")),
+      ],
+    ] as const)("turns the notice into a panel when the first panel %s", async (_label, change) => {
+      const { panel, draftId } = await failFromPanel();
+      change(panel);
+      const submit = await submitFromNotice(draftId, '{"temperature":0.5}');
+      expect(JSON.stringify(submit.editReply.mock.calls[0][0])).toContain("0.5");
+      expect(submit.deleteReply).not.toHaveBeenCalled();
+      expect(await service.getScopedSettings("guild", guild)).toMatchObject({ version: 1 });
+    });
+  });
 
   test("keeps each invalid JSON draft separately and rejects other people, expiry and restart", async () => {
     let now = 1000;

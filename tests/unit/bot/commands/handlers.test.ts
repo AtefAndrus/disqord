@@ -639,6 +639,24 @@ describe("/model kind:image", () => {
     },
   );
 
+  test("compares with the deployment's model first, then with the one the guild had chosen", async () => {
+    const other = "demo/other";
+    const { handlers } = handlersWith({
+      getFreshImageModel: mock(async (id: string) => ({ id, name: "Demo", created: 0 })) as never,
+      getAutocompleteImageModels: mock(() => [
+        { id: "default/image", name: "Default Image", created: 0 },
+      ]) as never,
+      describeImagePrice: mock(async (id: string) => `PRICE-OF-${id}`),
+    });
+    const first = imageCommand(IMAGE, "guild");
+    await handlers.model(first.interaction);
+    expect(repliedText(first.editReply)).toContain("- Default Image\n-   default/image");
+    expect(repliedText(first.editReply)).toContain(`- PRICE-OF-default/image\n+ PRICE-OF-${IMAGE}`);
+    const second = imageCommand(other, "guild");
+    await handlers.model(second.interaction);
+    expect(repliedText(second.editReply)).toContain(`- ${IMAGE}\n+ Demo\n+   ${other}`);
+  });
+
   test("tells a member without a connected key that the choice waits for one", async () => {
     const keys = createMockApiKeyService();
     keys.resolveForMention = mock(() => ({ key: "fixture", source: "guild" as const }));

@@ -132,17 +132,15 @@ describe("image models", () => {
     [
       "a range",
       [price(0.041), price(0.607), price(9, "image", "input_image")],
-      "0.041〜0.607 ドル",
+      "$0.041〜$0.607（大きさや使い方で変わる）",
     ],
-    ["one price", [price(0.01), price(0.01)], "1 枚 0.01 ドルです"],
-    ["a small price", [price(0.0000005)], "1 枚 0.000001 ドルです"],
-    ["a token price", [price(0.04), price(0.00003, "token")], "大きさや内容で変わります"],
+    ["one price", [price(0.01), price(0.01)], "$0.01"],
+    ["a small price", [price(0.0000005)], "$0.000001"],
+    ["a token price", [price(0.04), price(0.00003, "token")], "画像の大きさや内容で変わる"],
     ["no output price", [price(1, "token", "input_text")], undefined],
   ])("describes %s", async (_name, prices, expected) => {
     const service = new MediaModelService(clientOf({ listImagePrices: async () => prices }), true);
-    const line = await service.describeImagePrice("demo/image");
-    if (expected === undefined) expect(line).toBeUndefined();
-    else expect(line).toContain(expected);
+    expect(await service.describeImagePrice("demo/image")).toBe(expected);
   });
 
   test("a price that cannot be read is left out rather than thrown", async () => {

@@ -165,7 +165,7 @@ DB は `PRAGMA foreign_keys = ON` で開く（`src/db/index.ts:11`）が、`guil
   guild スコープでは LLM パラメータとシステムプロンプトだけを削除でき、モデルは削除できない（`guild_settings.default_model` は NOT NULL で、解決の最後の段なので継承先が無い）。
   モデルの設定は `/model <model>` で行い、パネルでは表示と上書きの削除を扱う。
 - user スコープは、パネルの「自分の設定」ボタンから開く、本人にだけ見えるパネルで同じ操作を行う。
-- modal の版の比較、下書き、「入力を修正する」による復旧は設定パネルの仕組みをそのまま使う。`channel_settings` と `user_settings` は、`guild_settings.settings_version` と同じ意味の `version` 列を行ごとに持ち、書き換えるたびに 1 増やす。modal はその行の版と比べる。
+- modal のバージョンの比較、下書き、「入力を修正する」による復旧は設定パネルの仕組みを使う。下書きを直して保存したら、最初に「編集」を押したパネルを更新し、「入力を修正する」を押したエラーの表示は消す。長い設定を 3 つに分けて表示したときの前の 2 つと、前の回のエラーの表示は、本人だけに見えるまま残る。そのパネルが別のページか別の設定対象に切り替わっているか、もう書き換えられなければ、エラーの表示を更新後のパネルに変える。`channel_settings` と `user_settings` は、`guild_settings.settings_version` と同じ意味の `version` 列を行ごとに持ち、書き換えるたびに 1 増やす。modal はその行のバージョンと比べる。
 
 ### /status の表示
 
@@ -282,7 +282,7 @@ OpenRouter が `instructions` と `input` 内の system 項目を、OpenAI 以�
 - [x] 「自分の設定」のパネル（user スコープ、本人にだけ見える）
 - [x] 設定パネルの modal の仕組み（バージョンの比較と保存を同じトランザクションで行うこと、下書き、「入力を修正する」）を、[設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「modal の下書き」の仕様どおりに実装する
 - [x] modal の handler の単体テスト（書き込み時の認可、バージョンの衝突、入力エラー、下書きの期限切れと本人以外の押下）
-- [ ] 手動確認: PC とスマホで、プロンプトとパラメータを modal で編集し、入力エラーからの「入力を修正する」と版の衝突の表示を確かめる
+- [x] 手動確認: PC とスマホで、プロンプトとパラメータを modal で編集し、入力エラーからの「入力を修正する」とほかの人の変更と重なったときの表示を確認する
 - [x] プロンプトの適用
 - [x] `/status` に channel 上書きを表示
 - [ ] `docs/changes/settings-hierarchy/` 削除（リリース完了時、git 履歴がアーカイブ）

@@ -373,8 +373,17 @@ describe("transcription model", () => {
     expect(show({ models: models(25) })).not.toContain("stt-list");
   });
 
+  test("tells which part of a long list can be chosen", () => {
+    expect(show()).toContain("全 27 件のうち、1〜25 件目");
+    expect(show({ index: 1 })).toContain("全 27 件のうち、26〜27 件目");
+    expect(show({ models: models(26), index: 1 })).toContain("全 26 件のうち、26 件目");
+    expect(show({ models: models(25) })).not.toContain("件目");
+  });
+
   test("says that providers keep nothing only while that is required", () => {
-    expect(show()).toContain("録音を保存しない事業者");
+    expect(show()).toContain(
+      "録音を保存しない事業者だけが提供するモデルを表示しています。([ZDR - OpenRouter](https://openrouter.ai/docs/guides/features/zdr))",
+    );
     expect(show({ zdr: false })).not.toContain("録音を保存しない事業者");
   });
 

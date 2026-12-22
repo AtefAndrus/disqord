@@ -400,13 +400,24 @@ export function buildTranscriptionModelsPanel({
     index ?? Math.floor(Math.max(0, selectedIndex) / TRANSCRIPTION_MODELS_PER_PAGE),
     lastPage,
   );
+  const first = page * TRANSCRIPTION_MODELS_PER_PAGE;
+  const last = Math.min(first + TRANSCRIPTION_MODELS_PER_PAGE, count);
   const notes = !models
     ? ["モデルの一覧を取得できませんでした。時間をおいて開き直してください。"]
     : count === 0
       ? ["選べるモデルがありません。"]
       : [
           "日本語に対応しないモデルがあります。",
-          ...(zdr ? ["録音を保存しない事業者だけが提供するモデルを表示しています。"] : []),
+          ...(zdr
+            ? [
+                "録音を保存しない事業者だけが提供するモデルを表示しています。([ZDR - OpenRouter](https://openrouter.ai/docs/guides/features/zdr))",
+              ]
+            : []),
+          ...(lastPage > 0
+            ? [
+                `全 ${count} 件のうち、${first + 1 === last ? last : `${first + 1}〜${last}`} 件目を選べます。残りは「前へ」「次へ」で切り替えます。`,
+              ]
+            : []),
         ];
   const container = new ContainerBuilder().addTextDisplayComponents((text) =>
     text.setContent(
@@ -431,17 +442,12 @@ export function buildTranscriptionModelsPanel({
           )
           .setPlaceholder("文字起こしのモデルを選択")
           .addOptions(
-            models
-              .slice(
-                page * TRANSCRIPTION_MODELS_PER_PAGE,
-                (page + 1) * TRANSCRIPTION_MODELS_PER_PAGE,
-              )
-              .map(({ id, name }) => ({
-                label: name.slice(0, 100).replace(/[\uD800-\uDBFF]$/u, ""),
-                description: id,
-                value: id,
-                default: id === selected,
-              })),
+            models.slice(first, last).map(({ id, name }) => ({
+              label: name.slice(0, 100).replace(/[\uD800-\uDBFF]$/u, ""),
+              description: id,
+              value: id,
+              default: id === selected,
+            })),
           ),
       ),
     );

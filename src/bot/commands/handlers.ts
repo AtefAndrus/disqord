@@ -37,6 +37,7 @@ import { buildConfigPanel, type HiddenSwitches } from "../../utils/configPanel";
 import { logger } from "../../utils/logger";
 import {
   buildCurrentModelContainer,
+  buildImageModelChangeContainer,
   buildModelChangeContainer,
 } from "../../utils/modelDetailsContainer";
 import { buildStatusMessage, type GuildPayer } from "../../utils/statusMessage";
@@ -389,8 +390,10 @@ async function handleImageModel(
     await reject(settingsPermissionDeniedMessage(settings));
     return;
   }
+  let selected: MediaModel | null;
   try {
-    if (!(await mediaModels.getFreshImageModel(model))) {
+    selected = await mediaModels.getFreshImageModel(model);
+    if (!selected) {
       await reject(
         `\`${model}\` は画像生成に選べるモデルにありません。\`model\` の入力中に出る候補から選んでください。`,
       );
@@ -412,6 +415,9 @@ async function handleImageModel(
     await reject("サーバーを管理する権限を確認できませんでした。");
     return;
   }
+  const previousId =
+    (await settingsService.getScopedSettings(guildId, target)).imageModel ??
+    (target.scope === "guild" ? mediaModels.defaultImageModel : undefined);
   try {
     await settingsService.writeScopedSetting(
       guildId,
@@ -424,14 +430,24 @@ async function handleImageModel(
     await reject(error.userMessage);
     return;
   }
-  const lines = [`画像生成のモデルを \`${model}\` に変更しました。`];
-  const price = await mediaModels.describeImagePrice(model);
-  if (price) lines.push(price);
-  if (target.scope === "user" && !hasPersonalKey(apiKeys, target.userId, guildId))
-    lines.push(
-      "このモデルは、自分の OpenRouter を接続しているときだけ使います。接続するには `/account` を使います。",
-    );
-  await show(buildSuccessNoticeContainer(lines.join("\n"), "画像生成のモデル"));
+  const [price, previousPrice] = await Promise.all([
+    mediaModels.describeImagePrice(model),
+    previousId && previousId !== model ? mediaModels.describeImagePrice(previousId) : undefined,
+  ]);
+  const previous = previousId
+    ? {
+        id: previousId,
+        name: mediaModels.getAutocompleteImageModels().find(({ id }) => id === previousId)?.name,
+        price: previousPrice,
+      }
+    : null;
+  const notes =
+    target.scope === "user" && !hasPersonalKey(apiKeys, target.userId, guildId)
+      ? [
+          "このモデルは、自分の OpenRouter を接続しているときだけ使います。接続するには `/account` を使います。",
+        ]
+      : [];
+  await show(buildImageModelChangeContainer({ ...selected, price }, previous, notes));
 }
 
 function hasPersonalKey(

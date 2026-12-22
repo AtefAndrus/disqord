@@ -82,6 +82,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
+import type { IReplyDeletion } from "../replyDeletion";
 import {
   deleteShellResults,
   publishShellResults,
@@ -141,7 +142,6 @@ function operationError(error: unknown): string {
 const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 /** The permission checks behind a reaction take over a second; past this the message gets text instead. */
 const REACTION_TIMEOUT_MS = 10_000;
-const RECOVERED_NOTE = "Bot の停止中に届いた発言への返答";
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
 
 function joinTexts(fragments: readonly { text: string }[], last: string): string {
@@ -348,6 +348,7 @@ export function createMessageCreateHandler(
     messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
     replyResults?: IReplyResultRepository;
+    replyDeletion?: IReplyDeletion;
     cronService?: ICronService;
     replyGate?: IReplyGateService;
     reactionGate?: IReactionGateService;
@@ -372,12 +373,13 @@ export function createMessageCreateHandler(
     earlier?: readonly MessageFragment[],
   ): Promise<void> {
     const recovered = claimRecovered !== undefined;
+    const isDeleted = (): boolean => options.replyDeletion?.isDeleted(message.id) ?? false;
     // Another process can refuse the same message in its normal path, where no record is there to
     // stop the second refusal, and a refusal that arrives late helps nobody.
     const refuse = async (container: ContainerBuilder): Promise<void> => {
       if (regeneration) await regeneration.notify(container);
       else if (recovered) logger.info("Missed message not answered", { messageId: message.id });
-      else await message.reply(toComponentsV2ReplyPayload(container));
+      else if (!isDeleted()) await message.reply(toComponentsV2ReplyPayload(container));
     };
     const refuseRegeneration = async (reason: string): Promise<void> => {
       await regeneration?.notify(buildErrorContainer(reason, REGENERATE_REFUSED_TITLE));
@@ -759,6 +761,14 @@ export function createMessageCreateHandler(
       }
     }
 
+    const endDeleted = async (): Promise<void> => {
+      logger.info("Not answering a deleted message", { guildId, messageId: message.id });
+      if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
+      else if (replyRecordCreated) await endWithoutReply();
+    };
+    // Before the first step that is paid for.
+    if (isDeleted()) return endDeleted();
+
     // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
     const transcripts = new Map<string, string>();
@@ -777,6 +787,7 @@ export function createMessageCreateHandler(
     }
     // Nothing is posted about a recording the shutdown cut off, as for the replies below.
     if (transcription && chatService.isClosing) return;
+    if (isDeleted()) return endDeleted();
     const withTranscript = (id: string, text: string): string =>
       [text, transcripts.get(id)].filter(Boolean).join("\n");
     const lastText = withTranscript(message.id, inputText);
@@ -1018,6 +1029,7 @@ export function createMessageCreateHandler(
       replyRecordCreated &&
       !hasUnrecordedPage &&
       options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
+    if (isDeleted()) return endDeleted();
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
     if (regeneration) {
@@ -1060,6 +1072,18 @@ export function createMessageCreateHandler(
         await botMessageCreated(initialPages[0]);
         if (previous && options.replyRecordService)
           void clearRegenerateButton(message.channel, options.replyRecordService, previous);
+      }
+
+      // From here on the deletion cancels the request itself.
+      if (isDeleted()) {
+        updater.markFinalized();
+        await options.replyRecordService?.finalize(
+          message.id,
+          "stopped",
+          destination.messages.length,
+          selectedModel,
+        );
+        return;
       }
 
       const startTime = Date.now();
@@ -1139,18 +1163,19 @@ export function createMessageCreateHandler(
         const elapsedSeconds = updater.elapsedSeconds;
         // コードポイント数（UTF-16 コードユニット数だと絵文字等が 2 字以上に数えられる）
         const receivedChars = Array.from(updater.text).length;
-        const renderedPageCount = await updateStoppedMessages(
-          destination,
-          transformText
-            ? transformText(updater.text || "（応答なし）")
-            : updater.text || "（応答なし）",
-          modelName,
-          color,
-          elapsedSeconds,
-          receivedChars,
-          reason,
-          recovered ? RECOVERED_NOTE : undefined,
-        );
+        const renderedPageCount = isDeleted()
+          ? destination.messages.length
+          : await updateStoppedMessages(
+              destination,
+              transformText
+                ? transformText(updater.text || "（応答なし）")
+                : updater.text || "（応答なし）",
+              modelName,
+              color,
+              elapsedSeconds,
+              receivedChars,
+              reason,
+            );
         if (replyRecordCreated) {
           await options.replyRecordService?.finalize(
             message.id,
@@ -1180,6 +1205,7 @@ export function createMessageCreateHandler(
 
       // 最終更新（Components V2、footer 付き、Section なし）
       const latency = Date.now() - startTime;
+      const images = result.artifacts?.filter(({ kind }) => kind === "image");
       const metadata: FinalMetadata = {
         showDetails: settings.showLlmDetails,
         model: result.model,
@@ -1188,11 +1214,11 @@ export function createMessageCreateHandler(
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
         fetchCount: countFetchedPages(result.webFetches),
-        imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
+        imageCount: images?.length,
+        imageModel: images?.[0]?.model,
         audioSeconds: result.audioSeconds,
         note:
           [
-            recovered ? RECOVERED_NOTE : undefined,
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
             buildFinishReasonNote(result.finishReason),
           ]
@@ -1271,7 +1297,7 @@ export function createMessageCreateHandler(
           : updater.text
         : "";
       const renderedPageCount =
-        destination && updater
+        destination && updater && !isDeleted()
           ? await cleanupBotMessagesOnFatalError(
               destination,
               // The old answer is gone from the pages, so one has to stay and say what happened.
@@ -1283,13 +1309,16 @@ export function createMessageCreateHandler(
       if (replyRecordCreated) {
         await options.replyRecordService?.finalize(
           message.id,
-          "failed",
+          isDeleted() ? "stopped" : "failed",
           renderedPageCount,
           selectedModel,
         );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
+
+      // The pages were edited or sent after their trigger had gone, which nobody needs to hear of.
+      if (isDeleted()) return;
 
       const userMessage =
         error instanceof AppError
@@ -1306,10 +1335,18 @@ export function createMessageCreateHandler(
           guildId: message.guild.id,
         });
       }
+    } finally {
+      // The deletion removed the pages it found, but some can have been sent since.
+      if (isDeleted())
+        await options.replyDeletion?.deleteReply(
+          message.id,
+          () => message.channel.messages,
+          destination?.messages,
+        );
     }
 
     // After the record above is final, so that a slow file or send cannot delay the answer.
-    if (shell)
+    if (shell && !isDeleted())
       await publishShellResults({
         ...shell,
         trigger: message,
