@@ -691,9 +691,14 @@ function countServerToolCalls(
   const searched = seen.search || final.webSearch !== undefined;
   const details = final.usage.server_tool_use_details;
   if (!details) return seen.any || searched ? undefined : 0;
-  const { tool_calls_requested: requested, web_search_requests: searches } = details;
+  const {
+    tool_calls_requested: requested,
+    tool_calls_executed: executed,
+    web_search_requests: searches,
+  } = details;
   if (!searchesCountApart) return requested;
-  if (requested === undefined && (seen.requested || searches === undefined)) return undefined;
+  if (requested === undefined && (seen.requested || executed || searches === undefined))
+    return undefined;
   if (searches === undefined && searched) return undefined;
   return (requested ?? 0) + (searches ?? 0);
 }

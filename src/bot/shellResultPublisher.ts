@@ -446,12 +446,16 @@ export async function deleteShellResultsOnPacket(
 ): Promise<void> {
   if (packet.t !== "MESSAGE_DELETE" && packet.t !== "MESSAGE_DELETE_BULK") return;
   const { id, ids, channel_id } = packet.d as { id?: string; ids?: string[]; channel_id: string };
-  for (const triggerId of ids ?? (id ? [id] : []))
-    await deleteShellResults(triggerId, results, async () => {
-      const channel = await findChannel(channel_id);
-      if (!channel?.isTextBased()) throw new Error("no channel to delete from");
-      return channel.messages;
-    });
+  // All at once: each call first stops its publication, which must not wait for other deletions.
+  await Promise.all(
+    (ids ?? (id ? [id] : [])).map((triggerId) =>
+      deleteShellResults(triggerId, results, async () => {
+        const channel = await findChannel(channel_id);
+        if (!channel?.isTextBased()) throw new Error("no channel to delete from");
+        return channel.messages;
+      }),
+    ),
+  );
 }
 
 export interface ShellPublication {

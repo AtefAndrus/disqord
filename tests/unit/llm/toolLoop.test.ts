@@ -1138,6 +1138,12 @@ describe("runToolLoop: server tool budget", () => {
     ],
     ["more searches than are left", "native", { web_search_requests: 9 }, undefined],
     ["no search count to go by", "native", {}, undefined],
+    [
+      "calls that ran without a count of those requested",
+      "native",
+      { tool_calls_executed: 7, web_search_requests: 1 },
+      undefined,
+    ],
     ["other calls when no search was seen", "native", { tool_calls_requested: 2 }, 6],
   ])("counts %s", async (_label, engine, details, left) => {
     const { client, requests } = makeClient([

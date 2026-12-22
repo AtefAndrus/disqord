@@ -533,6 +533,32 @@ describe("ending a publication early", () => {
     expect(channel.posted).toEqual([]);
   });
 
+  test("a bulk deletion ends it while another message's results are still being deleted", async () => {
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const results = {
+      append: (): boolean => true,
+      list: (id: string): string[] => (id === "first" ? ["old"] : []),
+    };
+    let deletion: Promise<void> | undefined;
+    channel.onSend = async () => {
+      deletion ??= deleteShellResultsOnPacket(
+        { t: "MESSAGE_DELETE_BULK", d: { channel_id: "c", ids: ["first", "trigger"] } },
+        results,
+        (async () => {
+          await held;
+          return null;
+        }) as never,
+      );
+    };
+    await publish(runs(three));
+    expect(channel.posted).toHaveLength(1);
+    release();
+    await deletion;
+  });
+
   const stuckClient = (onSize: () => void): IContainerFileClient => ({
     ...client,
     size: (_file, signal) => {
