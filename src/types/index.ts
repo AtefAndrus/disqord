@@ -105,7 +105,16 @@ export interface FileContentPart {
   file: { filename: string; file_data: string };
 }
 
-export type ChatMessageContent = TextContentPart | ImageContentPart | FileContentPart;
+export interface VideoContentPart {
+  type: "video_url";
+  video_url: { url: string };
+}
+
+export type ChatMessageContent =
+  | TextContentPart
+  | ImageContentPart
+  | FileContentPart
+  | VideoContentPart;
 
 export interface FileParserPlugin {
   id: "file-parser";
@@ -270,7 +279,8 @@ export type ServerToolUseDetails = {
 export type ResponsesInputContentPart =
   | { type: "input_text"; text: string; prompt_cache_breakpoint?: PromptCacheBreakpoint }
   | { type: "input_image"; image_url: string; detail: "auto" }
-  | { type: "input_file"; filename: string; file_data: string };
+  | { type: "input_file"; filename: string; file_data: string }
+  | { type: "input_video"; video_url: string };
 
 /** An opaque Responses reasoning text part; unknown fields are preserved when the item is resent. */
 export interface ResponsesReasoningTextPart {

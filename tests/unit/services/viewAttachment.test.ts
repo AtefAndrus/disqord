@@ -434,6 +434,113 @@ describe("view_attachment", () => {
     });
   });
 
+  describe("video", () => {
+    async function open(
+      options: {
+        capable?: boolean;
+        budget?: number;
+        contentType?: string;
+        freshSize?: number;
+        /** Further attachments of the same message. */
+        others?: { filename: string; content_type: string }[];
+      } = {},
+    ) {
+      const clip = {
+        id: "clip",
+        filename: "clip.mp4",
+        url: "https://cdn.discordapp.com/attachments/1/clip.mp4",
+        content_type: options.contentType ?? "video/mp4",
+        size: 3,
+      };
+      const others = (options.others ?? []).map((other, index) => ({
+        ...clip,
+        ...other,
+        id: `other-${index}`,
+        url: `https://cdn.discordapp.com/attachments/1/${other.filename}`,
+      }));
+      const original = { ...humanWithAttachments(), attachments: [clip, ...others] };
+      const capability = mock(async (_model: string, _kind: string) => options.capable ?? true);
+      const service = new ConversationWindowService(
+        {
+          list: async () => ({ status: "ok", messages: [original] }),
+          fetch: async () => ({
+            status: "found",
+            message: {
+              ...original,
+              attachments: [{ ...clip, size: options.freshSize ?? 3 }, ...others],
+            },
+          }),
+        },
+        records(),
+        () => now,
+        capability,
+      );
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "video/mp4" } }),
+      ) as unknown as typeof fetch;
+      const context = await service.build({
+        current: {
+          ...original,
+          id: "101",
+          attachments: [],
+          timestamp: new Date(now + 1_000).toISOString(),
+        },
+        guildId: "guild",
+        userId: "user",
+        botUserId: "bot",
+        botUser: {},
+        channel: {},
+        historyEnabled: true,
+        authorize: async () => true,
+      });
+      if (!context) throw new Error("missing context");
+      const view = (index: number): ReturnType<typeof context.toolContext.viewAttachment> =>
+        context.toolContext.viewAttachment(
+          "m1",
+          index,
+          "model",
+          new AbortController().signal,
+          options.budget,
+        );
+      return { result: await view(1), view, capability };
+    }
+
+    test("comes back as an input_video part once the model is known to take video", async () => {
+      const { result, capability } = await open();
+      expect(result).toEqual([{ type: "input_video", video_url: "data:video/mp4;base64,AQ==" }]);
+      expect(capability.mock.calls).toEqual([["model", "video"]]);
+    });
+
+    test("leaves the attachment slots to what the model can take", async () => {
+      const { result, view } = await open({
+        capable: false,
+        others: [
+          { filename: "b.mp4", content_type: "video/mp4" },
+          { filename: "a.pdf", content_type: "application/pdf" },
+        ],
+      });
+      expect([result, await view(2)]).toEqual(
+        Array(2).fill('{"error":"model_does_not_support_videos"}'),
+      );
+      globalThis.fetch = mock(
+        async () =>
+          new Response(new Uint8Array([1]), { headers: { "content-type": "application/pdf" } }),
+      ) as unknown as typeof fetch;
+      expect(await view(3)).toMatchObject([{ type: "input_file", filename: "a.pdf" }]);
+    });
+
+    test.each<[string, Parameters<typeof open>[0], string]>([
+      ["the model takes no video", { capable: false }, "model_does_not_support_videos"],
+      ["its estimate would not fit", { budget: 40_000 }, "result_budget_exhausted"],
+      ["it is too large", { freshSize: 20 * 1024 * 1024 + 1 }, "attachment_too_large"],
+      ["its format is not listed", { contentType: "video/x-msvideo" }, "attachment_unavailable"],
+    ])("is not downloaded when %s", async (_name, options, error) => {
+      const { result } = await open(options);
+      expect(result).toBe(`{"error":"${error}"}`);
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   test("rejects oversized metadata before fetching the CDN body", async () => {
     const original = humanWithAttachments();
     const firstAttachment = original.attachments?.[0];

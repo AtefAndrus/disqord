@@ -102,6 +102,67 @@ describe("buildReplyGateState", () => {
     expect(state.reply_target).toBe("bot（自動応答）: answer 3");
   });
 
+  describe("a batch of one person's messages", () => {
+    const batch = (
+      texts: string[],
+      last: string,
+    ): { recent: unknown; newMessage: string | undefined } => {
+      const fragments = texts.map((text, index) => ({ id: String(index + 1), text }));
+      const state = buildReplyGateState({
+        botName: "bot",
+        botUserId: "100",
+        current: { ...current, text: last },
+        fragments,
+        isReplyToBot: false,
+        conversation: {
+          messages: [message(0), ...fragments.map(({ id, text }) => message(Number(id), text))],
+        },
+      });
+      return { recent: state.recent_messages, newMessage: state.new_message as string };
+    };
+
+    test("is one new message, and its fragments leave the recent ones", () => {
+      expect(batch(["<@100> 前", "中"], "後")).toEqual({
+        recent: ["author0: text 0"],
+        newMessage: "new author: @bot 前\n中\n後",
+      });
+    });
+
+    test("is cut at its start, and a fragment that lost a part stays in the recent ones", () => {
+      const long = `頭${"😀".repeat(395)}`;
+      const { recent, newMessage } = batch([long, "中"], "本題");
+      expect(recent).toEqual(["author0: text 0", `author1: ${long}`]);
+      expect(newMessage).toBe(`new author: …${"😀".repeat(395)}\n中\n本題`);
+    });
+
+    test("that fits exactly is not cut", () => {
+      const fits = "あ".repeat(397);
+      expect(batch([fits], "本題")).toEqual({
+        recent: ["author0: text 0"],
+        newMessage: `new author: ${fits}\n本題`,
+      });
+    });
+
+    test("counts no separator for a last message without text", () => {
+      const fits = "あ".repeat(400);
+      expect(batch(["前", fits], "")).toEqual({
+        recent: ["author0: text 0", "author1: 前"],
+        newMessage: `new author: …${fits}`,
+      });
+      expect(batch(["前", "あ".repeat(199), "", "い".repeat(200)], "").recent).toEqual([
+        "author0: text 0",
+        "author1: 前",
+      ]);
+    });
+
+    test("whose last message alone is too long keeps the start of that message", () => {
+      expect(batch(["前"], `頭${"あ".repeat(400)}`)).toEqual({
+        recent: ["author0: text 0", "author1: 前"],
+        newMessage: `new author: 頭${"あ".repeat(399)}…`,
+      });
+    });
+  });
+
   test("history off includes only the current message and reply flag", () => {
     expect(
       buildReplyGateState({ botName: "bot", botUserId: "100", current, isReplyToBot: true }),
@@ -165,14 +226,17 @@ describe("buildReplyGateState", () => {
     expect(state.reply_target).toBe(`author0: ${"😀".repeat(398)}\n投… [PDF target.pdf]`);
   });
 
-  test("names an earlier recording as the file it was before audio could be transcribed", () => {
-    const recording = {
+  test.each([
+    ["audio", "voice-message.ogg"],
+    ["video", "clip.mp4"],
+  ] as const)("names an earlier %s attachment as a file", (kind, filename) => {
+    const attachment = {
       index: 1,
-      id: "voice",
-      kind: "audio" as const,
-      filename: "voice-message.ogg",
+      id: "1",
+      kind,
+      filename,
       sizeBytes: 1,
-      mimeType: "audio/ogg",
+      mimeType: `${kind}/any`,
       url: "unused",
     };
     const state = buildReplyGateState({
@@ -180,9 +244,9 @@ describe("buildReplyGateState", () => {
       botUserId: "100",
       current,
       isReplyToBot: false,
-      conversation: { messages: [{ ...message(0), attachments: [recording] }] },
+      conversation: { messages: [{ ...message(0), attachments: [attachment] }] },
     });
-    expect(state.recent_messages).toEqual(["author0: text 0 [ファイル voice-message.ogg]"]);
+    expect(state.recent_messages).toEqual([`author0: text 0 [ファイル ${filename}]`]);
   });
 
   test("includes poll text after the message text", () => {

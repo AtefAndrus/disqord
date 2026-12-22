@@ -655,6 +655,8 @@ export function toResponsesContentPart(part: ChatMessageContent): ResponsesInput
       return { type: "input_image", image_url: part.image_url.url, detail: "auto" };
     case "file":
       return { type: "input_file", filename: part.file.filename, file_data: part.file.file_data };
+    case "video_url":
+      return { type: "input_video", video_url: part.video_url.url };
   }
 }
 

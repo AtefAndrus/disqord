@@ -68,6 +68,7 @@ export function buildBotSelfDescription(
     `OpenRouter 経由で、モデル（${model}）がこの返答を書いている。`,
     "メンションされた発言に返答する。",
     AUTO_REPLY_INSTRUCTIONS[autoReply],
+    "発言に添付された画像、PDF、動画を読める。画像と動画は、その入力に対応するモデルを使っているときだけ読める。",
     `このサーバーで有効な機能は ${enabled.join("、") || "なし"}。`,
     `このサーバーで無効な機能は ${disabled.join("、") || "なし"}。`,
     ...(unavailable.length > 0

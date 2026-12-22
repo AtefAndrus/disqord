@@ -29,6 +29,9 @@ describe("buildBotSelfDescription", () => {
     expect(enabled).not.toContain("定期実行");
     expect(disabled).toContain("定期実行（登録したプロンプトを指定時刻に実行して投稿します。）");
     expect(disabled).not.toContain("Web 検索");
+    expect(lines).toContain(
+      "発言に添付された画像、PDF、動画を読める。画像と動画は、その入力に対応するモデルを使っているときだけ読める。",
+    );
   });
 
   test("reports what takes effect, and nothing about switches the deployment hides", () => {

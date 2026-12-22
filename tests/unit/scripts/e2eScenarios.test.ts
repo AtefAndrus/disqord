@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComponentType, PermissionFlagsBits } from "discord.js";
 import { cronPreconditions, isProposalCard, type ScenarioEnv } from "../../../scripts/e2e/cron";
+import { VIDEO_NUMBER } from "../../../scripts/e2e/fixtures";
 import { checkInput, type InputObservation } from "../../../scripts/e2e/input";
 import {
   CODE_ANSWER,
@@ -115,6 +116,15 @@ test("the two recordings are told apart, so opening the other scenario's fails",
     1,
   );
   expect(check("audio", [page("1", [price], `${USAGE} | Audio: 26s`)])).toHaveLength(1);
+});
+
+test("the video scenario keeps its number out of the prompt and requires it in the reply", () => {
+  const scenario = SCENARIOS.find((item) => item.name === "video");
+  expect(scenario?.manual).toBe(true);
+  expect(scenario?.prompt).not.toContain(VIDEO_NUMBER);
+  expect(scenario?.files?.map(({ data }) => data.byteLength <= 20_000)).toEqual([true]);
+  expect(check("video", [page("1", [`数字: ${VIDEO_NUMBER}`], USAGE)])).toEqual([]);
+  expect(check("video", [page("1", ["数字: 123456"], USAGE)])).toHaveLength(1);
 });
 
 test("discord-tools cleanup removes its event with the bot token and removes thread and pin after a failed verification", async () => {

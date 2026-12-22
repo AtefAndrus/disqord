@@ -832,7 +832,7 @@ describe("OpenRouterClient", () => {
       expect(body.plugins).toEqual([{ id: "file-parser", pdf: { engine: "cloudflare-ai" } }]);
     });
 
-    test("content 配列 (text + image_url + file 混在) は input_text / input_image / input_file へ写像される", async () => {
+    test("content 配列 (text + image_url + file + video_url 混在) は Responses の input_* へ写像される", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: () => Promise.resolve({}),
@@ -850,6 +850,7 @@ describe("OpenRouterClient", () => {
                 type: "file",
                 file: { filename: "spec.pdf", file_data: "https://cdn.discord.test/spec.pdf" },
               },
+              { type: "video_url", video_url: { url: "data:video/mp4;base64,AA==" } },
             ],
           },
         ],
@@ -870,6 +871,7 @@ describe("OpenRouterClient", () => {
           filename: "spec.pdf",
           file_data: "https://cdn.discord.test/spec.pdf",
         },
+        { type: "input_video", video_url: "data:video/mp4;base64,AA==" },
       ]);
       expect(body.plugins).toEqual([{ id: "file-parser", pdf: { engine: "cloudflare-ai" } }]);
     });

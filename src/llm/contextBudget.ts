@@ -28,6 +28,12 @@ export const IMAGE_TOKEN_ESTIMATE = 1_600;
 /** One PDF in the input. A PDF's real cost grows with its pages; this is a fixed stand-in. */
 export const PDF_TOKEN_ESTIMATE = 10_000;
 /**
+ * One video in the input. Not derived from its length, which Discord does not always report, nor
+ * from its size, which says nothing about the count: 60 seconds at 1280x720 took 3,971 to 36,242
+ * tokens on six models (2026-12-22). A longer video can exceed it.
+ */
+export const VIDEO_TOKEN_ESTIMATE = 40_000;
+/**
  * Room for the `tool_call_id` every tool result is sent with. Provider ids
  * and the loop's synthetic ids (`synthetic-` plus a UUID) stay well under 64
  * ASCII characters; an id longer than that eats into the finishing reserve.
@@ -70,6 +76,9 @@ function estimatePartTokens(part: ChatMessageContent | ResponsesInputContentPart
     case "file":
     case "input_file":
       return PDF_TOKEN_ESTIMATE;
+    case "video_url":
+    case "input_video":
+      return VIDEO_TOKEN_ESTIMATE;
   }
 }
 

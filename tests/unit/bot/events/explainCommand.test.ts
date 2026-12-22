@@ -626,16 +626,63 @@ describe("解説する", () => {
     expect(f.visible.get("@original")).toContain(PARTIAL);
   });
 
-  test("continues with text and images when video, text, or untyped files are attached", async () => {
+  describe("a video", () => {
+    const clip = {
+      id: "video",
+      filename: "clip.mp4",
+      url: "https://cdn.discordapp.com/attachments/1/clip.mp4",
+      content_type: "video/mp4",
+      size: 1,
+    };
+    const useDownload = () => {
+      setSystemTime(NOW);
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "video/mp4" } }),
+      ) as unknown as typeof fetch;
+    };
+
+    test("is passed to the model, from an attachment or a media gallery", async () => {
+      useDownload();
+      const f = fixture({
+        content: "",
+        attachments: [clip],
+        components: [
+          {
+            type: ComponentType.MediaGallery,
+            items: [
+              { media: { attachment_id: "gallery", url: clip.url, content_type: "video/mp4" } },
+            ],
+          },
+        ],
+      });
+      await f.run();
+      const part = { type: "video_url", video_url: { url: "data:video/mp4;base64,AQ==" } };
+      expect(f.generate.mock.calls[0]?.[1]?.parts).toEqual([part, part] as never);
+      expect(f.isMultimodalCapable.mock.calls as unknown[]).toEqual([
+        ["test-model:fixture", "video"],
+      ]);
+    });
+
+    test("ends the explanation when the model takes no video", async () => {
+      useDownload();
+      const f = fixture({ content: "本文", attachments: [clip] });
+      f.isMultimodalCapable.mockResolvedValueOnce(false);
+      await f.run();
+      expect(f.visible.get("@original")).toContain("動画入力に対応していません");
+      expect(f.generate).not.toHaveBeenCalled();
+    });
+  });
+
+  test("continues with text and images when unsupported video, text, or untyped files are attached", async () => {
     setSystemTime(NOW);
     const f = fixture({
       content: "対象メッセージの本文",
       attachments: [
         {
           id: "video",
-          filename: "video.mp4",
-          url: "https://cdn.discordapp.com/video.mp4",
-          content_type: "video/mp4",
+          filename: "video.avi",
+          url: "https://cdn.discordapp.com/video.avi",
+          content_type: "video/x-msvideo",
         },
         {
           id: "text",
@@ -653,8 +700,8 @@ describe("解説する", () => {
             {
               media: {
                 attachment_id: "gallery-video",
-                url: "https://cdn.discordapp.com/gallery.mp4",
-                content_type: "video/mp4",
+                url: "https://cdn.discordapp.com/gallery.avi",
+                content_type: "video/x-msvideo",
               },
             },
             {
@@ -789,7 +836,7 @@ describe("解説する", () => {
   });
 
   test.each([
-    [MAX_PDF_BYTES + 1, "PDF のサイズ上限"],
+    [MAX_PDF_BYTES + 1, "PDF と動画のサイズ上限"],
     [100, "ファイルの取得に失敗しました"],
   ])("reports a PDF processing failure for a %i byte file", async (size, reason) => {
     setSystemTime(NOW);
