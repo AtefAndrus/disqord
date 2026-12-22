@@ -86,7 +86,7 @@ train と test に分けて合わせ込みを疑う必要があるのは、出�
 
 #### 例のファイルの変更
 
-- 返答判定: `scripts/reply-gate-cases.ts` の手書きの例を train、新しく書いた `scripts/reply-gate-test-cases.ts` の例を test（集合の名前は `held-out`）にする。`ReplyGateThread` は `split` を持ち、`casesFromThread` がスレッドの例すべてに同じ値を付ける。本番のスレッドは `scripts/reply-gate-thread-cases.ts` の `productionThreads` に並べ、`--originals` は各スレッドの元の文面のファイルを、その順にコンマで区切って受け取る
+- 返答判定: `scripts/reply-gate-cases.ts` の手書きの例を train、新しく書いた `scripts/reply-gate-test-cases.ts` の例を test（集合の名前は `held-out`）にする。`ReplyGateThread` は `split` を持ち、評価のスクリプトが、スレッドから作った例（言い換えと元の文面の両方）すべてに同じ値を付ける。本番のスレッドは `scripts/reply-gate-thread-cases.ts` の `productionThreads` に並べ、`--originals` は各スレッドの元の文面のファイルを、その順にコンマで区切って受け取る
 - 反応判定: `REACTION_GATE_SETS` の集合のうち、`REACTION_GATE_TEST_SETS` に並べた `validation` と、新しく書いた `scripts/reaction-gate-test-cases.ts` の `test` を test にし、残りを train にする
 - どちらの評価のスクリプトも、集合ごとの集計に分割の名前を添え、train と test の合計を出し、`--split train|test|all` で走らせる側を選べる
 

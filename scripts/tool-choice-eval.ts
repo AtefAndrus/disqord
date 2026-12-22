@@ -70,7 +70,10 @@ class RecordingClient extends OpenRouterClient {
   unnamedCalls = false;
   /** Set when the response ran out of tokens or was filtered, which the tool loop still reports as final. */
   truncated: string | undefined;
-  /** Set when the tool loop sent no tool, as it does when the context leaves no room for them. */
+  /**
+   * Set when the tool loop sent no client tool, as it does when the context leaves no room for
+   * them; server tools such as the clock stay in the request then, so they do not count.
+   */
   noToolsOffered = false;
 
   override async *chatStream(
@@ -79,7 +82,7 @@ class RecordingClient extends OpenRouterClient {
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): ReturnType<OpenRouterClient["chatStream"]> {
-    if (!request.tools?.length) this.noToolsOffered = true;
+    if (!request.tools?.some((tool) => tool.type === "function")) this.noToolsOffered = true;
     const pending = new Map<number, string>();
     let started = false;
     for await (const chunk of super.chatStream(request, signal, onGenerationId, onResponse)) {
@@ -296,7 +299,7 @@ async function runCase(
   // A response that only called tools reaches the tool loop with nothing left
   // once its calls are hidden, and the loop reports that as an empty response.
   const error = client.noToolsOffered
-    ? "no tool was offered"
+    ? "no client tool was offered"
     : client.cutOffMidCall
       ? "cut off in the middle of a function call"
       : client.unnamedCalls

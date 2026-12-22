@@ -177,6 +177,8 @@ function report(name: string, rows: Run[], acceptsBelow: number, showIds: boolea
   );
 }
 
+// The thresholds are the service's constants, so the line shows which values a run measured.
+console.log(`needs_text below ${NEEDS_TEXT_THRESHOLD}, accepts below ${ACCEPTS_THRESHOLD}`);
 for (const set of selectedSets)
   report(
     `${set} (${splitOf(set)})`,
