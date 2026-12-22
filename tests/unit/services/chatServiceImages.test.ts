@@ -60,7 +60,13 @@ async function run(options: Options = {}): Promise<{
     ) {
       requests.push(request);
       onResponse?.();
-      const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.001 };
+      const usage = {
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        total_tokens: 2,
+        cost: 0.001,
+        prompt_tokens_details: { cache_write_tokens: 3 },
+      };
       if (turn++ === 0 && request.tools?.length) {
         yield {
           toolCall: {
@@ -143,6 +149,8 @@ describe("ChatService image generation", () => {
     expect(result.artifacts?.map(({ filename }) => filename)).toEqual(["img_42_1.png"]);
     expect(result.warnings).toEqual([]);
     expect(result.usage?.cost).toBeCloseTo(0.022);
+    // The image adds a cost without being a turn that failed to report its cache writes.
+    expect(result.usage?.prompt_tokens_details?.cache_write_tokens).toBe(6);
     expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: true });
   });
 

@@ -18,6 +18,7 @@ import {
   type ScenarioPost,
   snapshotKey,
   toReply,
+  waitForSearchIndex,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
 import { applyMigrations } from "../../../src/db/schema";
@@ -33,6 +34,7 @@ import {
 
 const USAGE = "Tokens: 1+2=3 | Cost: $0.000001 | Model: vendor/model-x | Time: 0.0s | Provider: P";
 const STOPPED = "🛑 Stopped | 4.9s | 360字";
+const LATE_NOTE = "Bot の停止中に届いた発言への返答";
 const RESTART_STOPPED = "🛑 Stopped by restart | 4.9s | 360字";
 
 /** A page shaped the way the renderer shapes it: texts, then Separator + footer when there is one. */
@@ -546,6 +548,36 @@ describe("e2e scenarios: check", () => {
     expect(scenario?.stopBotWhileStreaming).toBe(true);
   });
 
+  test("missed-mention: runs only when named, and needs the usage footer", () => {
+    const scenario = SCENARIOS.find((item) => item.name === "missed-mention");
+    expect(scenario?.manual).toBe(true);
+    expect(scenario?.postBeforeStart).toBe(true);
+    expect(scenario?.timeoutMs).toBeUndefined();
+    expect(check("missed-mention", [page("1", ["了解"], `${LATE_NOTE} | ${USAGE}`)])).toEqual([]);
+    expect(check("missed-mention", [page("1", ["了解"], LATE_NOTE)])).not.toEqual([]);
+  });
+
+  test("missed-mention: the reply to the mention has to carry the note itself", async () => {
+    const scenario = SCENARIOS.find((item) => item.name === "missed-mention");
+    const noted = `${LATE_NOTE} | ${USAGE}`;
+    const replyTo = (reference: string | undefined, sent: DiscordMessage): DiscordMessage =>
+      Object.assign(sent, { message_reference: { message_id: reference } });
+    const verify = async (...newestFirst: DiscordMessage[]): Promise<string[] | undefined> =>
+      scenario?.verify?.("trigger", "channel", async () => Response.json(newestFirst), "bot", {
+        databasePath: ":memory:",
+        testerBotId: "tester",
+      });
+    const answer = replyTo("trigger", page("3", ["了解"], noted));
+    const toAnother = replyTo("other", page("4", ["了解"], noted));
+    expect(await verify(answer)).toEqual([]);
+    expect(await verify(toAnother, answer)).toEqual([]);
+    expect(await verify(toAnother)).not.toEqual([]);
+    expect(await verify(toAnother, replyTo("trigger", page("3", ["エラー"])))).not.toEqual([]);
+    expect(await verify(replyTo("trigger", page("3", ["了解"], USAGE)))).not.toEqual([]);
+    expect(await verify(replyTo("trigger", page("3", [LATE_NOTE], USAGE)))).not.toEqual([]);
+    expect(await verify(replyTo(undefined, page("3", ["了解"], noted)))).not.toEqual([]);
+  });
+
   test("long: 最終ページの footer が n/n で、メッセージ数と一致しなければ通らない", () => {
     const code = '```python\nprint("hello")\n```';
     const all = Array.from({ length: LONG_NUMBER_COUNT }, (_, i) => i + 1);
@@ -692,6 +724,103 @@ describe("costOf", () => {
   });
 });
 
+test("the index wait keeps asking until the message appears", async () => {
+  const answers = [
+    Response.json({ code: 110000, documents_indexed: 4, retry_after: 2 }, { status: 202 }),
+    Response.json({ messages: [], total_results: 0 }),
+    Response.json({ messages: [[{ id: "other" }], [{ id: "fixture" }]], total_results: 2 }),
+  ];
+  const search = mock(async (): Promise<Response> => answers.shift() ?? Response.error());
+  const sleep = mock(async (_ms: number) => {});
+  expect(await waitForSearchIndex(search, "fixture", sleep)).toEqual([]);
+  expect(search).toHaveBeenCalledTimes(3);
+  expect(sleep).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  [202, { documents_indexed: 4 }, "HTTP 202, documents_indexed 4"],
+  [200, { messages: [], total_results: 0 }, "HTTP 200, total_results 0"],
+])(
+  "the index wait gives up after three minutes and names the last answer (%p)",
+  async (status, body, last) => {
+    let waited = 0;
+    const problems = await waitForSearchIndex(
+      async () => Response.json(body, { status }),
+      "fixture",
+      async (ms) => {
+        waited += ms;
+      },
+    );
+    expect(problems).toEqual([expect.stringContaining(last)]);
+    expect(waited).toBeGreaterThan(170_000);
+    expect(waited).toBeLessThanOrEqual(180_000);
+  },
+);
+
+test("message-search is named-only, checks both settings, waits for the index and cleans up", async () => {
+  const scenario = SCENARIOS.find((item) => item.name === "message-search");
+  if (!scenario?.before || !scenario.cleanup) throw new Error("missing message-search scenario");
+  expect(scenario.manual).toBe(true);
+  expect(scenario.toolName).toBe("search_messages");
+  expect(scenario.setup?.fillerCount).toBeGreaterThanOrEqual(WINDOW_RAW_MESSAGE_LIMIT);
+  const directory = mkdtempSync(join(tmpdir(), "disqord-search-"));
+  const databasePath = join(directory, "settings.db");
+  const db = new Database(databasePath);
+  db.run(
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, message_search_enabled INTEGER)",
+  );
+  db.run("INSERT INTO guild_settings VALUES ('guild', 1, 0, 1, 0)");
+  const requests: Array<{ path: string; method?: string }> = [];
+  let fixtureContent = "";
+  let searchStatus = 200;
+  const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
+    requests.push({ path, method: init?.method });
+    if (init?.method === "POST") {
+      fixtureContent = (JSON.parse(init.body as string) as { content: string }).content;
+      return Response.json({ id: "fixture" });
+    }
+    if (init?.method === "DELETE") return new Response(null, { status: 204 });
+    if (path.startsWith("/guilds/guild/messages/search?"))
+      return Response.json({ messages: [[{ id: "fixture" }]] }, { status: searchStatus });
+    return Response.json({ guild_id: "guild" });
+  });
+  const searchEnv = { databasePath, testerBotId: "tester" };
+  try {
+    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([
+      expect.stringContaining("メッセージ検索 is off"),
+    ]);
+    db.run("UPDATE guild_settings SET history_enabled=0, message_search_enabled=1");
+    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([
+      expect.stringContaining("会話履歴 is off"),
+    ]);
+    expect(requests.some((call) => call.method === "POST")).toBe(false);
+    db.run("UPDATE guild_settings SET history_enabled=1");
+    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([]);
+    const secret = fixtureContent.split("合言葉: ")[1] ?? "";
+    expect(secret).not.toBe("");
+    expect(scenario.prompt).not.toContain(secret);
+    expect(scenario.check(toReply([page("reply", [fixtureContent], USAGE)]))).toEqual([]);
+    expect(scenario.check(toReply([page("reply", [scenario.prompt], USAGE)]))).toContain(
+      "the reply does not contain the secret of the searched message",
+    );
+    expect(await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now())).toEqual(
+      [],
+    );
+    expect(requests.at(-1)).toEqual({
+      path: "/channels/channel/messages/fixture",
+      method: "DELETE",
+    });
+    searchStatus = 403;
+    expect(await scenario.before("channel", request, searchEnv, "bot")).toEqual([
+      "cannot search messages: HTTP 403",
+    ]);
+    await scenario.cleanup(undefined, "channel", request, searchEnv, Date.now());
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("discord-info is named-only, checks history, pins its fixture and cleans up", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-info");
   if (!scenario?.before || !scenario.cleanup) throw new Error("missing discord-info scenario");
@@ -701,9 +830,9 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   const databasePath = join(directory, "settings.db");
   const db = new Database(databasePath);
   db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER)",
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER, message_search_enabled INTEGER)",
   );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0)");
+  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
@@ -724,12 +853,12 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   });
   const infoEnv = { databasePath, testerBotId: "tester" };
   try {
-    expect(await scenario.before("channel", request, infoEnv)).toEqual([
+    expect(await scenario.before("channel", request, infoEnv, "bot")).toEqual([
       expect.stringContaining("会話履歴 is off"),
     ]);
     expect(requests.some((call) => call.method === "POST")).toBe(false);
     db.run("UPDATE guild_settings SET history_enabled=1");
-    expect(await scenario.before("channel", request, infoEnv)).toEqual([]);
+    expect(await scenario.before("channel", request, infoEnv, "bot")).toEqual([]);
     expect(requests).toContainEqual({ path: "/channels/channel/pins/fixture", method: "PUT" });
     expect(
       scenario.check(toReply([page("reply", [fixtureContent, "channel-name"], USAGE)])),

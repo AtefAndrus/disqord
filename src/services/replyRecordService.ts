@@ -21,6 +21,7 @@ export interface IReplyRecordService {
     triggerMsgId: string,
     status: Exclude<ReplyRecordStatus, "pending">,
     pageCount: number,
+    model?: string,
   ): Promise<boolean>;
   reopenLatest(triggerMsgId: string, settledAt: number | null): Promise<boolean>;
   findLatestReply(channelId: string): ReplyRecord | null;
@@ -107,9 +108,10 @@ export class ReplyRecordService implements IReplyRecordService {
     triggerMsgId: string,
     status: Exclude<ReplyRecordStatus, "pending">,
     pageCount: number,
+    model?: string,
   ): Promise<boolean> {
     try {
-      return this.repository.finalize(triggerMsgId, status, pageCount);
+      return this.repository.finalize(triggerMsgId, status, pageCount, undefined, model);
     } catch (error) {
       console.error("[replyRecord] finalize failed", operationError(error));
       return false;

@@ -22,7 +22,9 @@ describe("buildBotSelfDescription", () => {
     expect(description).toContain(
       "OpenRouter 経由で、モデル（test-model:fixture）がこの返答を書いている。",
     );
-    expect(enabled).toContain("Web 検索（最新情報を検索します。検索ごとに費用が発生します。）");
+    expect(enabled).toContain(
+      "Web 検索（最新情報を検索し、貼られた URL や検索で見つけたページを読みます。コンテキスト長の短いモデルでは検索だけを行います。検索と読み取りごとに費用が発生します。）",
+    );
     expect(enabled).not.toContain("定期実行");
     expect(disabled).toContain("定期実行（登録したプロンプトを指定時刻に実行して投稿します。）");
     expect(disabled).not.toContain("Web 検索");
@@ -72,6 +74,25 @@ describe("buildBotSelfDescription", () => {
     );
     expect(lineWith(describe({ supportsTools: true, hidden: true }))).toBeUndefined();
   });
+
+  test.each([
+    [true, true, "このサーバーで有効な機能"],
+    [false, true, "このサーバーで無効な機能"],
+    [true, false, "今のモデルがツールに対応しないため使えない機能"],
+  ])(
+    "lists message search by what it needs (history %p, tools %p)",
+    (historyEnabled, supportsTools, heading) => {
+      const lines = buildBotSelfDescription(
+        createMockGuildSettings({ messageSearchEnabled: true, historyEnabled }),
+        { autoReply: "off", supportsTools },
+        "1.20.1",
+        commands,
+      ).split("\n");
+      const listed = lines.filter((line) => line.includes("メッセージ検索（"));
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toStartWith(heading);
+    },
+  );
 
   test.each([
     ["off", "このチャンネルでの呼び出しにはメンションが必要"],

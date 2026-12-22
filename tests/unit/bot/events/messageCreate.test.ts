@@ -364,6 +364,7 @@ describe("createMessageCreateHandler", () => {
       reasoningDisplayEnabled: false,
       twitterExpandEnabled: true,
       historyEnabled: true,
+      messageSearchEnabled: false,
       discordToolsEnabled: false,
       cronEnabled: false,
       replyGateEnabled: false,
@@ -401,6 +402,8 @@ describe("createMessageCreateHandler", () => {
       isFreeModel: mock(() => Promise.resolve(true)),
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
       getAutocompleteModels: mock(() => []),
+      getCachedModelDetails: mock(() => null),
+      refreshStaleCache: mock(() => {}),
       getFreshModelDetails: mock(async () => null),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
@@ -1155,6 +1158,43 @@ describe("createMessageCreateHandler", () => {
     });
   });
 
+  test("a ref to a message of another channel is no target for Discord operations", async () => {
+    const settings = await mockSettingsService.getGuildSettings("guild-123");
+    (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
+      ...settings,
+      discordToolsEnabled: true,
+    });
+    const describeMessageRef = (ref: string) => ({
+      messageId: `id-${ref}`,
+      channelId: ref === "m1" ? "elsewhere" : mockMessage.channelId,
+      author: "a",
+      kind: "user",
+    });
+    const build = mock(async () => ({
+      messages: [],
+      toolContext: {
+        describeMessageRef,
+        resolveMessageRef: (ref: string) => describeMessageRef(ref).messageId,
+      },
+    }));
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      { conversationWindow: { build } as unknown as ConversationWindowService },
+    );
+    await handler(mockMessage as never);
+    const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+      .calls[0]?.[1] as ChatUserInput;
+    const reasonFor = async (ref: string): Promise<unknown> =>
+      JSON.parse((await input.discord?.pinMessage(ref, new AbortController().signal)) ?? "{}")
+        .reason;
+    expect(await reasonFor("m1")).toBe("not_found");
+    // The same call for this channel gets as far as asking Discord, for the requester, whom this mock lacks.
+    expect(await reasonFor("m2")).toBe("requester_unavailable");
+  });
+
   test("history off omits discordInfo and does not build a conversation", async () => {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
@@ -1175,6 +1215,34 @@ describe("createMessageCreateHandler", () => {
     expect(input.conversation).toBeUndefined();
     expect(input.discordInfo).toBeUndefined();
     expect(build).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["both settings on", true, true, true],
+    ["message search off", true, false, false],
+    ["history off", false, true, false],
+  ])("a search context is passed only with %s", async (_label, history, search, passed) => {
+    const settings = await mockSettingsService.getGuildSettings("guild-123");
+    (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
+      ...settings,
+      historyEnabled: history,
+      messageSearchEnabled: search,
+    });
+    const build = mock(async () => ({ messages: [], toolContext: {} }));
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      {
+        conversationWindow: { build } as unknown as ConversationWindowService,
+        messageSearcher: { search: mock(async () => ({ status: "failed" as const })) },
+      },
+    );
+    await handler(mockMessage as never);
+    const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+      .calls[0]?.[1] as ChatUserInput;
+    expect(input.messageSearch !== undefined).toBe(passed);
   });
 
   test("Botからのメッセージは無視する", async () => {
@@ -1249,6 +1317,7 @@ describe("createMessageCreateHandler", () => {
             reasoningDisplayEnabled: false,
             twitterExpandEnabled: true,
             historyEnabled: false,
+            messageSearchEnabled: false,
             discordToolsEnabled: false,
             cronEnabled: false,
             replyGateEnabled: false,
@@ -2306,7 +2375,7 @@ describe("createMessageCreateHandler", () => {
         replyRecordService,
       },
     )(mockMessage as never);
-    expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1);
+    expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1, "test-model:fixture");
   });
 
   test("does not send the initial message once shutdown has begun", async () => {
@@ -2820,6 +2889,10 @@ describe("createMessageCreateHandler", () => {
           calls: [{ query: "Bun v1.4.0", sources: ["https://bun.com/blog/bun-v1.4"] }],
           results: [{ url: "https://bun.com/blog/bun-v1.4", title: "Bun 1.4" }],
         },
+        webFetches: [
+          { host: "bun.com", status: "completed", httpStatus: 200 },
+          { host: "x.com", status: "incomplete" },
+        ],
       }),
     );
     const handler = createMessageCreateHandler(
@@ -2838,6 +2911,7 @@ describe("createMessageCreateHandler", () => {
       "2026年8月20日です。\n\n-# 検索結果\n- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)",
     );
     expect(text).toContain("Searches: 1 (perplexity)");
+    expect(text).toContain("Fetches: 1");
     const logged = infoSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     expect(logged).toContain("Web search");
     expect(logged).toContain("Bun v1.4.0");

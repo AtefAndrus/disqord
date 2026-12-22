@@ -1,6 +1,7 @@
 import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
-import type { ReplyGeneration } from "../../db/repositories/replyRecord";
+import type { CreateReplyRecordInput, ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
+import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
@@ -14,11 +15,13 @@ import type { ICronService } from "../../services/cronService";
 import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
+import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
+import { MessageSearchService } from "../../services/messageSearchService";
 import type { IModelService } from "../../services/modelService";
 import {
   type IReactionGateService,
@@ -117,6 +120,7 @@ function operationError(error: unknown): string {
 const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 /** The permission checks behind a reaction take over a second; past this the message gets text instead. */
 const REACTION_TIMEOUT_MS = 10_000;
+const RECOVERED_NOTE = "Bot の停止中に届いた発言への返答";
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
 
 function messageCreatedAt(message: Message): number {
@@ -299,6 +303,7 @@ export function createMessageCreateHandler(
     e2eTesterBotId?: string;
     webSearchEngine?: WebSearchEngine;
     conversationWindow?: ConversationWindowService;
+    messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
     cronService?: ICronService;
     replyGate?: IReplyGateService;
@@ -310,12 +315,18 @@ export function createMessageCreateHandler(
   const answeredWithReaction = new Set<string>();
   const getGuildEmojis = createGuildEmojiCache();
 
+  /** `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record. */
   return async function onMessageCreate(
     message: Message,
+    claimRecovered?: (input: CreateReplyRecordInput) => boolean,
     regeneration?: ReplyRegeneration,
   ): Promise<void> {
-    const showError = async (container: ContainerBuilder): Promise<void> => {
+    const recovered = claimRecovered !== undefined;
+    // Another process can refuse the same message in its normal path, where no record is there to
+    // stop the second refusal, and a refusal that arrives late helps nobody.
+    const refuse = async (container: ContainerBuilder): Promise<void> => {
       if (regeneration) await regeneration.notify(container);
+      else if (recovered) logger.info("Missed message not answered", { messageId: message.id });
       else await message.reply(toComponentsV2ReplyPayload(container));
     };
     const refuseRegeneration = async (reason: string): Promise<void> => {
@@ -374,7 +385,7 @@ export function createMessageCreateHandler(
     } catch (error) {
       if (!(error instanceof ApiKeyUnreadableError)) throw error;
       logger.warn("OpenRouter key unreadable", { guildId: message.guild.id });
-      if (directMention || regeneration) await showError(buildErrorContainer(error.userMessage));
+      if (directMention || regeneration) await refuse(buildErrorContainer(error.userMessage));
       return;
     }
     if (!payer) {
@@ -383,7 +394,7 @@ export function createMessageCreateHandler(
           "元の発言への返答に使える OpenRouter の接続がありません。質問した人の `/account` か、サーバーの接続を確認してください。",
         );
       else if (directMention)
-        await showError(
+        await refuse(
           buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
         );
       return;
@@ -425,7 +436,7 @@ export function createMessageCreateHandler(
       return;
     }
 
-    if (gated && !inputText && message.attachments.size === 0) return;
+    if ((gated || recovered) && !inputText && message.attachments.size === 0) return;
 
     const guildId = message.guild.id;
     const prepareInput = async (): Promise<
@@ -459,13 +470,13 @@ export function createMessageCreateHandler(
           `添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n${rejectionLines}`,
           "添付ファイルエラー",
         );
-        await showError(errorContainer);
+        await refuse(errorContainer);
         return;
       }
 
       if (!inputText && attachmentResult.parts.length === 0) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
-        await showError(errorContainer);
+        await refuse(errorContainer);
         return;
       }
 
@@ -484,7 +495,7 @@ export function createMessageCreateHandler(
         modelService,
       );
       if (resolved.modelError) {
-        await showError(buildErrorContainer(resolved.modelError));
+        await refuse(buildErrorContainer(resolved.modelError));
         return;
       }
       const model = resolved.model.value;
@@ -503,7 +514,7 @@ export function createMessageCreateHandler(
             `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
           );
-          await showError(errorContainer);
+          await refuse(errorContainer);
           return;
         }
         if (capable === true && hasExpressionImages) {
@@ -513,17 +524,43 @@ export function createMessageCreateHandler(
       return { parts, modelName, color, resolved };
     };
 
-    let prepared = gated ? undefined : await prepareInput();
-    if (!gated && !prepared) return;
+    let replyRecordCreated = false;
+    // Without the record, a crash or a restart would have a recovered message judged and billed again.
+    const endWithoutReply = async (): Promise<boolean> =>
+      recovered
+        ? ((await options.replyRecordService?.finalize(message.id, "failed", 0)) ?? false)
+        : ((await options.replyRecordService?.deletePendingWithoutPages(message.id)) ?? false);
+    if (claimRecovered) {
+      // Before the attachments are read, so that a message which brings the process down is not
+      // picked up again by every start.
+      if (chatService.isClosing || answeredWithReaction.has(message.id)) return;
+      replyRecordCreated = claimRecovered({
+        triggerMsgId: message.id,
+        channelId: message.channel.id,
+        guildId,
+        createdAt: messageCreatedAt(message),
+      });
+      if (!replyRecordCreated) return;
+    }
+
+    let prepared: Awaited<ReturnType<typeof prepareInput>>;
+    if (!gated) {
+      try {
+        prepared = await prepareInput();
+      } finally {
+        if (!prepared && replyRecordCreated) await endWithoutReply();
+      }
+      if (!prepared) return;
+    }
+    if (regeneration) replyRecordCreated = true;
 
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
-    let replyRecordCreated = regeneration !== undefined;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
     // when the first one ends and deletes its record, and that can also land while this awaits, after
     // createPending saw the record and before findByTrigger looks for it.
     if (answeredWithReaction.has(message.id)) return;
-    if (options.replyRecordService && !regeneration) {
+    if (options.replyRecordService && !recovered && !regeneration) {
       replyRecordCreated = await options.replyRecordService.createPending({
         triggerMsgId: message.id,
         channelId: message.channel.id,
@@ -558,6 +595,7 @@ export function createMessageCreateHandler(
           reauthorize: (budget, signal) =>
             reauthorizeConversationAccess(message as Message<true>, budget, signal),
           historyEnabled: true,
+          ...(recovered && { detached: true }),
           e2eTesterBotId: options.e2eTesterBotId,
           nodeEnv: process.env.NODE_ENV,
         });
@@ -601,6 +639,8 @@ export function createMessageCreateHandler(
         // A bot reply's exchange is the message it answered.
         isAutoReply: (reply) => options.replyGate?.wasAnswered(reply.exchangeId) ?? false,
       });
+    // As below, a pending record without a page is failed by the next start.
+    if (chatService.isClosing) return;
     if (gated && options.replyGate) {
       const decision = await options.replyGate.judge(
         {
@@ -614,8 +654,7 @@ export function createMessageCreateHandler(
         payer.source,
       );
       if (decision === "silent") {
-        if (replyRecordCreated)
-          await options.replyRecordService?.deletePendingWithoutPages(message.id);
+        if (replyRecordCreated) await endWithoutReply();
         return;
       }
       // The record exists from here on, unlike on the ungated path where these checks run
@@ -623,8 +662,7 @@ export function createMessageCreateHandler(
       try {
         prepared = await prepareInput();
       } finally {
-        if (!prepared && replyRecordCreated)
-          await options.replyRecordService?.deletePendingWithoutPages(message.id);
+        if (!prepared && replyRecordCreated) await endWithoutReply();
       }
       if (!prepared) return;
     }
@@ -708,10 +746,7 @@ export function createMessageCreateHandler(
           ).unref();
           // `completed` with no pages would read as a reply the window cannot confirm, and list_pins
           // would skip the message; without a record, or `failed`, it reads as an unanswered message.
-          if (
-            replyRecordCreated &&
-            !(await options.replyRecordService?.deletePendingWithoutPages(message.id))
-          ) {
+          if (replyRecordCreated && !(await endWithoutReply())) {
             await options.replyRecordService?.finalize(message.id, "failed", 0);
           }
           logger.info("Reaction-only reply", {
@@ -789,7 +824,9 @@ export function createMessageCreateHandler(
         triggerMessageId: message.id,
       });
       const initialPages = regeneration?.pages ?? [
-        await message.channel.send(toComponentsV2Payload(initialContainer)),
+        recovered
+          ? await message.reply(toComponentsV2ReplyPayload(initialContainer))
+          : await message.channel.send(toComponentsV2Payload(initialContainer)),
       ];
       destination = new ChannelReplyDestination(
         message,
@@ -822,6 +859,7 @@ export function createMessageCreateHandler(
           authorLabel: authorNames(rawMessage.author).label,
           // Also when the judgment failed and fell back to replying: the message still did not call the bot.
           ...(autoReply && { autoReply: true }),
+          ...(recovered && { missedAt: messageCreatedAt(message) }),
           ...(conversation && { conversation }),
           ...(conversation && {
             discordInfo: new DiscordInfoService(
@@ -830,10 +868,22 @@ export function createMessageCreateHandler(
               toRawDiscordMessage,
             ),
           }),
+          ...(conversation &&
+            settings.messageSearchEnabled &&
+            options.messageSearcher && {
+              messageSearch: new MessageSearchService(
+                message as Message<true>,
+                conversation,
+                options.messageSearcher,
+                () => settingsService.getGuildSettings(guildId),
+              ),
+            }),
           ...(settings.discordToolsEnabled && {
-            discord: new DiscordActionService(message as Message<true>, (ref) =>
-              conversation?.toolContext.resolveMessageRef(ref),
-            ),
+            discord: new DiscordActionService(message as Message<true>, (ref) => {
+              // The actions work on this channel only, and a search result can be from another.
+              const target = conversation?.toolContext.describeMessageRef(ref);
+              return target?.channelId === message.channelId ? target.messageId : undefined;
+            }),
           }),
           ...(settings.cronEnabled &&
             options.cronService && {
@@ -878,9 +928,15 @@ export function createMessageCreateHandler(
           elapsedSeconds,
           receivedChars,
           reason,
+          recovered ? RECOVERED_NOTE : undefined,
         );
         if (replyRecordCreated) {
-          await options.replyRecordService?.finalize(message.id, "stopped", renderedPageCount);
+          await options.replyRecordService?.finalize(
+            message.id,
+            "stopped",
+            renderedPageCount,
+            selectedModel,
+          );
           if (generations?.length)
             await options.replyRecordService?.saveGenerations(message.id, generations);
         }
@@ -910,9 +966,11 @@ export function createMessageCreateHandler(
         latency,
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
+        fetchCount: countFetchedPages(result.webFetches),
         imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
         note:
           [
+            recovered ? RECOVERED_NOTE : undefined,
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
             buildFinishReasonNote(result.finishReason),
           ]
@@ -958,7 +1016,12 @@ export function createMessageCreateHandler(
         { artifacts: result.artifacts, warnings: result.warnings },
       );
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "completed", renderedPageCount);
+        await options.replyRecordService?.finalize(
+          message.id,
+          "completed",
+          renderedPageCount,
+          result.model ?? selectedModel,
+        );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
@@ -996,7 +1059,12 @@ export function createMessageCreateHandler(
             )
           : 0;
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "failed", renderedPageCount);
+        await options.replyRecordService?.finalize(
+          message.id,
+          "failed",
+          renderedPageCount,
+          selectedModel,
+        );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
@@ -1008,7 +1076,7 @@ export function createMessageCreateHandler(
 
       try {
         const errorContainer = buildErrorContainer(`${userMessage}\n\nエラーID: \`${errorId}\``);
-        await showError(errorContainer);
+        await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {
           error: operationError(replyError),

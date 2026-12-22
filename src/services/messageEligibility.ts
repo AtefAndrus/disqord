@@ -58,6 +58,8 @@ export interface MessageEligibilityInput {
   e2eTesterBotId?: string;
   nodeEnv?: string;
   channelId: string;
+  /** The message comes from Discord's search index, which can still hold a deleted one. */
+  fromSearchIndex?: boolean;
 }
 
 export type MessageEligibilityVerification =
@@ -250,7 +252,7 @@ export class MessageEligibilityService {
       }
       const checked = await this.checkReplyWithCache(
         record,
-        message,
+        input.fromSearchIndex ? undefined : message,
         input,
         budget,
         knownMessages,
@@ -554,6 +556,9 @@ export class MessageEligibilityService {
   ): Promise<DiscordMessageFetchResult> {
     const resolved = known ?? fetchedMessages.get(messageId);
     if (resolved) return Promise.resolve({ status: "found", message: resolved });
+    if (signal?.aborted) {
+      return Promise.resolve({ status: "failed", error: new Error("aborted") });
+    }
     return this.reader.fetch(channelId, messageId, budget, signal).then((result) => {
       if (result.status === "found") fetchedMessages.set(messageId, result.message);
       if (result.status === "not-found" && !signal?.aborted) {

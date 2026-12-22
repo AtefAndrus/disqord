@@ -174,7 +174,7 @@ describe("a message the reaction gate answers with an emoji", () => {
 
   test("a regeneration of the same message is answered in text without asking the gate", async () => {
     const fixture = setup();
-    await fixture.handler(fixture.message, {
+    await fixture.handler(fixture.message, undefined, {
       pages: [fixture.page as unknown as Message],
       begin: async () => true,
       notify: async () => {},
@@ -306,7 +306,12 @@ describe("falling back to a text reply", () => {
     await fixture.handler(fixture.message);
     expect(fixture.send).toHaveBeenCalledTimes(1);
     expect(fixture.generateChatResponse).toHaveBeenCalledTimes(1);
-    expect(fixture.replyRecordService.finalize).toHaveBeenCalledWith("trigger", "completed", 1);
+    expect(fixture.replyRecordService.finalize).toHaveBeenCalledWith(
+      "trigger",
+      "completed",
+      1,
+      "test-model:fixture",
+    );
     expect(fixture.replyRecordService.deletePendingWithoutPages).not.toHaveBeenCalled();
   });
 

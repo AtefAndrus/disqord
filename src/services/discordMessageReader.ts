@@ -1,11 +1,28 @@
-import { Routes } from "discord.js";
+import {
+  type APIMessageSearchIndexNotReadyResponse,
+  type APIMessageSearchResult,
+  Routes,
+} from "discord.js";
 import type { RawDiscordMessage } from "../utils/discordMessageNormalizer";
+
+const INDEX_NOT_READY_CODE = 110000;
 
 export interface DiscordRestClient {
   get(
     route: string,
-    options?: { query?: Record<string, string | number>; signal?: AbortSignal },
+    options?: { query?: DiscordRestQuery; signal?: AbortSignal },
   ): Promise<unknown>;
+}
+
+export type DiscordRestQuery = Record<string, string | number | boolean | readonly string[]>;
+
+/** Discord takes an array as repeated keys (`id=1&id=2`), which URLSearchParams would join by commas. */
+export function toSearchParams(query: DiscordRestQuery): URLSearchParams {
+  return new URLSearchParams(
+    Object.entries(query).flatMap(([key, value]) =>
+      (Array.isArray(value) ? value : [value]).map((item) => [key, String(item)]),
+    ),
+  );
 }
 
 export type DiscordMessageFetchResult =
@@ -17,6 +34,27 @@ export interface DiscordMessageListResult {
   status: "ok" | "forbidden" | "failed";
   messages: RawDiscordMessage[];
   error?: unknown;
+}
+
+export interface SearchedThread {
+  id: string;
+  type: number;
+  name: string;
+  parent_id?: string | null;
+}
+
+export type DiscordMessageSearchResult =
+  | { status: "ok"; messages: RawDiscordMessage[]; threads: SearchedThread[] }
+  | { status: "not-ready"; retryAfterSeconds: number }
+  | { status: "forbidden" | "failed" };
+
+export interface IGuildMessageSearcher {
+  search(
+    guildId: string,
+    query: DiscordRestQuery,
+    budget: DiscordRestBudget,
+    signal?: AbortSignal,
+  ): Promise<DiscordMessageSearchResult>;
 }
 
 export interface IDiscordMessageReader {
@@ -96,7 +134,7 @@ function sortOldestFirst(messages: RawDiscordMessage[]): RawDiscordMessage[] {
   });
 }
 
-export class DiscordMessageReader implements IDiscordMessageReader {
+export class DiscordMessageReader implements IDiscordMessageReader, IGuildMessageSearcher {
   constructor(private readonly rest: DiscordRestClient) {}
 
   async list(
@@ -123,6 +161,33 @@ export class DiscordMessageReader implements IDiscordMessageReader {
         messages: [],
         error,
       };
+    }
+  }
+
+  async search(
+    guildId: string,
+    query: DiscordRestQuery,
+    budget: DiscordRestBudget,
+    signal?: AbortSignal,
+  ): Promise<DiscordMessageSearchResult> {
+    if (!budget.consume()) return { status: "failed" };
+    try {
+      const response = (await this.rest.get(`/guilds/${guildId}/messages/search`, {
+        query,
+        ...(signal && { signal }),
+      })) as Partial<APIMessageSearchResult & APIMessageSearchIndexNotReadyResponse> | null;
+      // The REST client resolves a 202 like a 200, so only the body tells them apart.
+      if (response?.code === INDEX_NOT_READY_CODE) {
+        return { status: "not-ready", retryAfterSeconds: Number(response.retry_after) || 0 };
+      }
+      if (!Array.isArray(response?.messages)) return { status: "failed" };
+      return {
+        status: "ok",
+        messages: response.messages.flat().flatMap((value) => asRawMessage(value) ?? []),
+        threads: (response.threads ?? []) as SearchedThread[],
+      };
+    } catch (error) {
+      return { status: statusOf(error) === 403 ? "forbidden" : "failed" };
     }
   }
 

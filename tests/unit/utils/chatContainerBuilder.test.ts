@@ -518,6 +518,17 @@ describe("chatContainerBuilder", () => {
       expect(text).toContain("Reasoning: 20");
     });
 
+    test("Cache writeは書き込みがあった場合だけ含む", () => {
+      const details = (cache_write_tokens?: number): string | undefined =>
+        buildUsageDetailsText({
+          showDetails: true,
+          usage: { ...usage, prompt_tokens_details: { cached_tokens: 10, cache_write_tokens } },
+        });
+      expect(details(30)).toContain("Cached: 10 | Cache write: 30");
+      expect(details(0)).not.toContain("Cache write");
+      expect(details()).not.toContain("Cache write");
+    });
+
     test("Web検索を使った応答だけ検索回数を含む", () => {
       const searched: FinalMetadata = {
         showDetails: true,
@@ -530,6 +541,21 @@ describe("chatContainerBuilder", () => {
       expect(
         buildUsageDetailsText({ showDetails: true, usage, webSearchEngine: "perplexity" }),
       ).not.toContain("Searches");
+    });
+
+    test("ページを読んだ応答だけ取得回数を含む", () => {
+      expect(buildUsageDetailsText({ showDetails: true, usage, fetchCount: 2 })).toContain(
+        "Fetches: 2",
+      );
+      expect(buildUsageDetailsText({ showDetails: true, usage, fetchCount: 0 })).not.toContain(
+        "Fetches",
+      );
+    });
+
+    test("usage が無くても、ページを読んだ回数は表示する", () => {
+      expect(buildUsageDetailsText({ showDetails: true, fetchCount: 1 })).toBe("Fetches: 1");
+      expect(buildUsageDetailsText({ showDetails: true, fetchCount: 0 })).toBeUndefined();
+      expect(buildUsageDetailsText({ showDetails: false, fetchCount: 1 })).toBeUndefined();
     });
 
     test("pageInfo.total>1のときページ番号をprefixする", () => {
@@ -570,6 +596,9 @@ describe("chatContainerBuilder", () => {
 
     test("受信文字数がある場合は末尾に「NNN字」を追加する", () => {
       expect(buildStoppedFooterText(12.34, 840)).toBe("🛑 Stopped | 12.3s | 840字");
+      expect(buildStoppedFooterText(12.34, 840, "user", "注記")).toBe(
+        "🛑 Stopped | 12.3s | 840字 | 注記",
+      );
     });
   });
 

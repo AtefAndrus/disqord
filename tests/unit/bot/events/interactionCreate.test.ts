@@ -263,6 +263,7 @@ describe("interactionCreate: 停止ボタン", () => {
       { track, drain: async () => 0 },
       undefined,
       undefined,
+      undefined,
       regenerate,
     );
     const interaction = buttonInteraction("regenerate_response_1234567890");

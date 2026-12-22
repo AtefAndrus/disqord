@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { BadRequestError, WebSearchFailedError } from "../../../src/errors";
+import { BadRequestError, ModerationError, WebSearchFailedError } from "../../../src/errors";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { createAddReactionTool } from "../../../src/llm/tools/discord/addReaction";
 import { createCreateEventTool } from "../../../src/llm/tools/discord/createEvent";
@@ -11,6 +11,7 @@ import { createListPinsTool } from "../../../src/llm/tools/discord/listPins";
 import { createPinMessageTool } from "../../../src/llm/tools/discord/pinMessage";
 import { createReadEarlierMessagesTool } from "../../../src/llm/tools/readEarlierMessages";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
+import { createSearchMessagesTool } from "../../../src/llm/tools/searchMessages";
 import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
 import { buildChatRequest, ChatService } from "../../../src/services/chatService";
 import { ModelService } from "../../../src/services/modelService";
@@ -82,6 +83,8 @@ function createUpdater(): IToolLoopUpdater {
 function createRetryFixture(
   webSearchEnabled = false,
   discordToolsEnabled = false,
+  contextLength = 128_000,
+  model = "test-model:fixture",
 ): {
   chatService: ChatService;
   llmClient: ReturnType<typeof createMockLLMClient>;
@@ -93,10 +96,10 @@ function createRetryFixture(
   const llmClient = createMockLLMClient();
   llmClient.listModelsWithPricing = mock(async () => [
     {
-      id: "test-model:fixture",
+      id: model,
       name: "Fixture",
       created: 0,
-      contextLength: 128_000,
+      contextLength,
       pricing: { prompt: "0", completion: "0" },
       inputModalities: ["text", "image"],
       outputModalities: ["text"],
@@ -107,6 +110,7 @@ function createRetryFixture(
   settingsService.getGuildSettings = mock(async (guildId: string) =>
     createMockGuildSettings({
       guildId,
+      defaultModel: model,
       historyEnabled: true,
       webSearchEnabled,
       discordToolsEnabled,
@@ -236,6 +240,37 @@ describe("conversation-context request construction", () => {
     const system = (fixture.requests[0]?.messages ?? []).filter((m) => m.role === "system");
     expect(system.some((m) => String(m.content).includes("自動応答の判定"))).toBe(sent);
   });
+
+  test.each([true, false])(
+    "a missed message carries its posting time next to the current time (history %s)",
+    async (withHistory) => {
+      const fixture = createRetryFixture(false, false);
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        return finalTurn("answer");
+      });
+      const input = retryInput(fixture.readEarlier);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        {
+          ...input,
+          text: "question",
+          ...(!withHistory && { conversation: undefined }),
+          missedAt: Date.UTC(2026, 11, 22, 3, 4, 0),
+        },
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+      const system = (fixture.requests[0]?.messages ?? [])
+        .filter((m) => m.role === "system")
+        .map((m) => String(m.content));
+      expect(system.filter((text) => text.startsWith("現在日時"))).toHaveLength(1);
+      const missed = system.find((text) => text.includes("Bot の停止中に届いた"));
+      expect(missed).toContain("2026/12/22");
+      expect(missed).toContain("12:04");
+    },
+  );
 
   test("without history, an auto-reply still gets the instruction", async () => {
     const llmClient = createMockLLMClient();
@@ -468,10 +503,93 @@ describe("conversation-context request construction", () => {
   });
 
   test.each([
-    [false, ["read_earlier_messages", "openrouter:datetime"]],
-    [true, ["read_earlier_messages", "openrouter:web_search"]],
-  ])("sends one server tool with the client tools (web search %p)", async (webSearch, expected) => {
-    const fixture = createRetryFixture(webSearch);
+    [20_480, 5_120, ["read_earlier_messages", "openrouter:web_search"]],
+    [32_768, 8_192, ["read_earlier_messages", "openrouter:web_search"]],
+    [199_999, 16_384, ["read_earlier_messages", "openrouter:web_search"]],
+    [200_000, 16_384, ["read_earlier_messages", "openrouter:web_search", "openrouter:web_fetch"]],
+  ])(
+    "at context length %d a history reply sends max_output_tokens %d and offers %p",
+    async (contextLength, maxOutputTokens, expected) => {
+      const fixture = createRetryFixture(true, false, contextLength);
+      fixture.llmClient.chatStream = mock((request) => {
+        fixture.requests.push(request);
+        return finalTurn("answer");
+      });
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        retryInput(fixture.readEarlier),
+        "request",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+      const [request] = fixture.requests;
+      expect(
+        request?.tools?.map((tool) =>
+          tool.type === "function" ? (tool as FunctionTool).function.name : tool.type,
+        ),
+      ).toEqual(expected);
+      expect(request?.max_output_tokens).toBe(maxOutputTokens);
+    },
+  );
+
+  test("does not retry a 403 after a client tool was invoked", async () => {
+    const fixture = createRetryFixture(true, false, 200_000);
+    fixture.llmClient.chatStream = mock((request) => {
+      fixture.requests.push(request);
+      if (fixture.requests.length === 1) return toolCallTurn();
+      throw new ModerationError("forbidden");
+    });
+    const result = await fixture.chatService.generateChatResponse(
+      "guild",
+      retryInput(fixture.readEarlier),
+      "request",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    expect(fixture.requests).toHaveLength(2);
+    expect(result.status === "error" && result.error).toBeInstanceOf(ModerationError);
+  });
+
+  test("a tweet image rejected after a page was read is retried without the image and the fetch tool", async () => {
+    const fixture = createRetryFixture(true, false, 200_000);
+    fixture.llmClient.chatStream = mock(async function* (request: ChatCompletionRequest) {
+      fixture.requests.push(request);
+      if (fixture.requests.length === 1) {
+        const type = "openrouter:web_fetch";
+        const item = { type, status: "completed", url: "https://a.test/" };
+        yield {
+          serverTool: { phase: "finished" as const, index: 0, type, item },
+          done: false as const,
+        };
+        throw new BadRequestError("tweet image rejected");
+      }
+      yield* finalTurn("answer");
+    });
+    const result = await fixture.chatService.generateChatResponse(
+      "guild",
+      retryInput(fixture.readEarlier),
+      "request",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const offered = fixture.requests.map(
+      (request) => request.tools?.some(({ type }) => type === "openrouter:web_fetch") ?? false,
+    );
+    expect(offered).toEqual([true, false]);
+    expect(JSON.stringify(fixture.requests[1]?.messages)).not.toContain("images.example.invalid");
+    expect(result).toMatchObject({
+      status: "final",
+      webFetches: [{ host: "a.test", status: "completed" }],
+    });
+  });
+
+  test.each([
+    ["test-model:fixture", false, ["read_earlier_messages", "openrouter:datetime"]],
+    ["test-model:fixture", true, ["read_earlier_messages", "openrouter:web_search"]],
+    ["anthropic/claude-haiku-5.5", false, ["read_earlier_messages"]],
+    ["anthropic/claude-haiku-5.5", true, ["read_earlier_messages", "openrouter:web_search"]],
+  ])("sends the server tools of %s (web search %p)", async (model, webSearch, expected) => {
+    const fixture = createRetryFixture(webSearch, false, 128_000, model);
     fixture.llmClient.chatStream = mock((request) => {
       fixture.requests.push(request);
       return finalTurn("answer");
@@ -687,3 +805,97 @@ test.each(["history-off", "tools-unsupported", "voice"])(
       expect(names).not.toContain(name);
   },
 );
+
+test.each([
+  ["history and search on", true, true, ["tools"], true],
+  ["search off", true, false, ["tools"], false],
+  ["history off", false, true, ["tools"], false],
+  ["a model without tools", true, true, [], false],
+])(
+  "search_messages with %s",
+  async (_label, historyEnabled, messageSearchEnabled, supportedParameters, offered) => {
+    const fixture = createRetryFixture();
+    fixture.registry.register(createSearchMessagesTool());
+    fixture.settingsService.getGuildSettings = mock(async (guildId: string) =>
+      createMockGuildSettings({
+        guildId,
+        historyEnabled,
+        messageSearchEnabled,
+        discordToolsEnabled: true,
+      }),
+    );
+    fixture.llmClient.listModelsWithPricing = mock(async () => [
+      {
+        id: "test-model:fixture",
+        name: "Fixture",
+        created: 0,
+        contextLength: 128_000,
+        pricing: { prompt: "0", completion: "0" },
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportedParameters,
+      },
+    ]);
+    fixture.llmClient.chatStream = mock((request) => {
+      fixture.requests.push(request);
+      return finalTurn("answer");
+    });
+    const result = await fixture.chatService.generateChatResponse(
+      "guild",
+      {
+        ...retryInput(fixture.readEarlier),
+        messageSearch: { search: async () => '{"messages":[]}' },
+      },
+      "search-offer",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    expect(result.status).toBe("final");
+    expect(fixture.requests).toHaveLength(1);
+    expect(JSON.stringify(fixture.requests[0]?.tools ?? []).includes('"search_messages"')).toBe(
+      offered,
+    );
+  },
+);
+
+test("a response that searched is not started over after a web search failure", async () => {
+  const fixture = createRetryFixture(true);
+  fixture.registry.register(createSearchMessagesTool());
+  fixture.settingsService.getGuildSettings = mock(async (guildId: string) =>
+    createMockGuildSettings({
+      guildId,
+      historyEnabled: true,
+      messageSearchEnabled: true,
+      webSearchEnabled: true,
+    }),
+  );
+  const search = mock(async () => '{"messages":[{"ref":"m1"}]}');
+  let calls = 0;
+  fixture.llmClient.chatStream = mock(() => {
+    calls += 1;
+    if (calls === 1)
+      return (async function* () {
+        yield {
+          toolCall: {
+            index: 0,
+            id: "call-search",
+            name: "search_messages",
+            argumentsDelta: '{"content":"plan"}',
+          },
+          done: false as const,
+        };
+        yield { done: true as const, fullText: "", finishReason: "tool_calls" as const };
+      })();
+    return webSearchFailedTurn();
+  });
+  const result = await fixture.chatService.generateChatResponse(
+    "guild",
+    { ...retryInput(fixture.readEarlier), messageSearch: { search } },
+    "search-retry",
+    createUpdater(),
+    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+  );
+  expect(result.status).toBe("error");
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(fixture.llmClient.chatStream).toHaveBeenCalledTimes(2);
+});

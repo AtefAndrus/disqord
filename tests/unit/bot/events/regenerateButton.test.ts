@@ -14,7 +14,10 @@ import {
   PermissionsBitField,
   RESTJSONErrorCodes,
 } from "discord.js";
-import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
+import {
+  createMessageCreateHandler,
+  type ReplyRegeneration,
+} from "../../../../src/bot/events/messageCreate";
 import {
   clearRegenerateButton,
   createRegenerateHandler,
@@ -249,7 +252,9 @@ describe("regenerate button", () => {
         } as unknown as IReplyGateService,
       },
     );
-    onPress = createRegenerateHandler(records, chatService, onMessage);
+    const respond = (message: Message, regeneration: ReplyRegeneration): Promise<void> =>
+      onMessage(message, undefined, regeneration);
+    onPress = createRegenerateHandler(records, chatService, respond);
   });
 
   afterEach(() => database.close());
@@ -633,7 +638,7 @@ describe("regenerate button", () => {
   test("refuses while the bot is shutting down", async () => {
     const trigger = await reply();
     const { interaction, notices } = press(trigger.id);
-    await createRegenerateHandler(records, { isClosing: true }, onMessage)(interaction);
+    await createRegenerateHandler(records, { isClosing: true }, async () => {})(interaction);
     expect(notices.join()).toContain("再起動中");
     expect(shown()[0]).toContain("最初の回答");
   });

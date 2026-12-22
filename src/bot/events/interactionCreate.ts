@@ -26,11 +26,13 @@ import { metrics } from "../../utils/metrics";
 import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
+import { REPORT_REPLY_COMMAND_NAME } from "../commands/reportReply";
 import { createConfigPanelHandler } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
+import { REPORT_REPLY_PREFIX, type ReportReplyInteraction } from "./reportReplyCommand";
 
 /**
  * A rejected settings change carries text meant for the user (a conflict
@@ -65,6 +67,7 @@ export function createInteractionCreateHandler(
   apiKeyService?: IApiKeyService,
   tracker?: IInFlightTracker,
   explainConversation?: IExplainConversation,
+  reportReply?: (interaction: ReportReplyInteraction) => Promise<void>,
   hiddenSwitches?: HiddenSwitches,
   regenerate?: (interaction: ButtonInteraction) => Promise<void>,
 ): (interaction: Interaction) => Promise<void> {
@@ -130,6 +133,24 @@ export function createInteractionCreateHandler(
       const regeneration = regenerate(interaction);
       tracker?.track(regeneration);
       await regeneration;
+      return;
+    }
+
+    if (
+      reportReply &&
+      (((interaction.isButton() || interaction.isStringSelectMenu()) &&
+        interaction.customId.startsWith(REPORT_REPLY_PREFIX)) ||
+        (interaction.isMessageContextMenuCommand() &&
+          interaction.commandName === REPORT_REPLY_COMMAND_NAME))
+    ) {
+      if (interaction.isMessageContextMenuCommand())
+        metrics.increment(`command.${interaction.commandName}`);
+      try {
+        await reportReply(interaction);
+      } catch (error) {
+        // The handler turns its own failures into a notice; what reaches here is sending the notice.
+        logger.error("Failed to answer a reply report", { error });
+      }
       return;
     }
 

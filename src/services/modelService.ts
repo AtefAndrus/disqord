@@ -9,6 +9,7 @@ export interface ModelDetails {
   pricing: {
     prompt: string;
     completion: string;
+    input_cache_write?: string;
   };
   isFree: boolean;
   inputModalities: string[];
@@ -25,6 +26,10 @@ export type Modality = "image" | "file";
 export interface IModelService {
   getAutocompleteModels(freeOnly: boolean): readonly OpenRouterModel[];
   getFreshModelDetails(modelId: string): Promise<ModelDetails | null>;
+  /** What the cache holds, however old, without a request; null when it lacks the model. */
+  getCachedModelDetails(modelId: string): ModelDetails | null;
+  /** Starts a refresh without waiting for it when the cache is empty or expired. */
+  refreshStaleCache(): void;
   getAllModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]>;
   getFreeModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]>;
   isModelAvailable(modelId: string): Promise<boolean>;
@@ -61,12 +66,19 @@ export class ModelService implements IModelService {
 
   getAutocompleteModels(freeOnly: boolean): readonly OpenRouterModel[] {
     const models = this.modelsCache?.data ?? [];
-    if ((!this.modelsCache || this.modelsCache.expiresAt <= this.now()) && !this.refresh) {
-      void this.getAllModels().catch((error: unknown) => {
-        logger.warn("Failed to refresh model suggestions", { error });
-      });
-    }
+    this.refreshStaleCache();
     return freeOnly ? models.filter(isFree) : models;
+  }
+
+  refreshStaleCache(): void {
+    if ((this.modelsCache && this.modelsCache.expiresAt > this.now()) || this.refresh) return;
+    void this.getAllModels().catch((error: unknown) => {
+      logger.warn("Failed to refresh the model cache", { error });
+    });
+  }
+
+  getCachedModelDetails(modelId: string): ModelDetails | null {
+    return this.findModelDetails(this.modelsCache?.data ?? [], modelId);
   }
 
   async getFreshModelDetails(modelId: string): Promise<ModelDetails | null> {
@@ -146,6 +158,9 @@ export class ModelService implements IModelService {
       pricing: {
         prompt: model.pricing.prompt,
         completion: model.pricing.completion,
+        ...(model.pricing.input_cache_write !== undefined && {
+          input_cache_write: model.pricing.input_cache_write,
+        }),
       },
       isFree: isFree(model),
       inputModalities: model.inputModalities,

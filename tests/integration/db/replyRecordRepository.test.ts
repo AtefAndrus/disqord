@@ -188,6 +188,41 @@ describe("ReplyRecordRepository", () => {
     expect(repository.listPages("completed-old")).toHaveLength(1);
   });
 
+  test("recovers a message once: unrecorded, or failed before any page by a dead process", () => {
+    const input = (triggerMsgId: string) => ({
+      triggerMsgId,
+      channelId: "channel",
+      guildId: "guild",
+      createdAt: 1,
+    });
+    for (const triggerMsgId of ["pending", "died", "paged", "answered", "errored"])
+      repository.createPending(input(triggerMsgId));
+    repository.appendPage("paged", "page");
+    repository.finalize("answered", "completed", 1);
+    repository.finalize("errored", "failed", 0);
+    for (const taken of ["pending", "died", "paged", "answered", "errored"]) {
+      expect(repository.isRecoverable(taken)).toBe(false);
+      expect(repository.claimRecovered(input(taken))).toBe(false);
+    }
+
+    repository.markPendingFailed();
+    for (const triggerMsgId of ["died", "unrecorded"]) {
+      expect(repository.isRecoverable(triggerMsgId)).toBe(true);
+      expect(repository.claimRecovered(input(triggerMsgId))).toBe(true);
+      expect(repository.findByTrigger(triggerMsgId)?.status).toBe("pending");
+      expect(repository.claimRecovered(input(triggerMsgId))).toBe(false);
+      expect(repository.createPending(input(triggerMsgId))).toBe(false);
+    }
+    for (const taken of ["paged", "answered", "errored"])
+      expect(repository.claimRecovered(input(taken))).toBe(false);
+
+    repository.markPendingFailed();
+    for (const triggerMsgId of ["died", "unrecorded"]) {
+      expect(repository.isRecoverable(triggerMsgId)).toBe(false);
+      expect(repository.claimRecovered(input(triggerMsgId))).toBe(false);
+    }
+  });
+
   test("reports a late page for deletion only when this process finalized the record", async () => {
     const service = new ReplyRecordService(repository);
     const finalStatuses = { completed: "completed", stopped: "stopped", failed: "failed" } as const;

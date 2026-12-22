@@ -82,6 +82,8 @@ export interface FinalMetadata {
   usage?: UsageMetadata;
   /** Shown next to the search count; only replies that searched show it. */
   webSearchEngine?: string;
+  /** Pages `openrouter:web_fetch` returned; `usage` counts only searches. */
+  fetchCount?: number;
   /** Generated images attached to the reply. */
   imageCount?: number;
   /**
@@ -438,15 +440,15 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Images/TPS）の " | " 区切り文字列。
- * showDetails=false または usage 未取得の場合は undefined。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Fetches/Images/TPS）の " | " 区切り文字列。
+ * showDetails=false の場合と、usage 未取得で取得したページも無い場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
-  if (!metadata.showDetails || !metadata.usage) {
-    return undefined;
-  }
-
+  if (!metadata.showDetails) return undefined;
   const { usage } = metadata;
+  const fetches = metadata.fetchCount ? `Fetches: ${metadata.fetchCount}` : undefined;
+  if (!usage) return fetches;
+
   const details: string[] = [
     `Tokens: ${usage.prompt_tokens}+${usage.completion_tokens}=${usage.total_tokens}`,
   ];
@@ -467,6 +469,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   if (usage.prompt_tokens_details?.cached_tokens) {
     details.push(`Cached: ${usage.prompt_tokens_details.cached_tokens}`);
   }
+  if (usage.prompt_tokens_details?.cache_write_tokens) {
+    details.push(`Cache write: ${usage.prompt_tokens_details.cache_write_tokens}`);
+  }
   if (usage.completion_tokens_details?.reasoning_tokens) {
     details.push(`Reasoning: ${usage.completion_tokens_details.reasoning_tokens}`);
   }
@@ -476,6 +481,7 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
     const engine = metadata.webSearchEngine ? ` (${metadata.webSearchEngine})` : "";
     details.push(`Searches: ${usage.server_tool_use_details.web_search_requests}${engine}`);
   }
+  if (fetches) details.push(fetches);
   if (metadata.imageCount) {
     details.push(`Images: ${metadata.imageCount}`);
   }
@@ -527,6 +533,7 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
+  note?: string,
 ): string {
   const label = {
     user: "Stopped",
@@ -534,7 +541,8 @@ export function buildStoppedFooterText(
     deadline: "Stopped (time limit)",
   }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
-  return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  const stopped = receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  return note ? `${stopped} | ${note}` : stopped;
 }
 
 /**
@@ -950,6 +958,7 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   receivedChars: number;
   /** As in `FinalContainerParams`. */
   regenerateMessageId?: MessageId;
+  note?: string;
 }
 
 /**
@@ -967,7 +976,12 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
     );
     container.addTextDisplayComponents((td) =>
       td.setContent(
-        buildStoppedFooterText(params.elapsedSeconds, params.receivedChars, params.reason),
+        buildStoppedFooterText(
+          params.elapsedSeconds,
+          params.receivedChars,
+          params.reason,
+          params.note,
+        ),
       ),
     );
   }
