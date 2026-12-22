@@ -94,7 +94,7 @@ Gateway の接続が切れた場合、Discord が取りこぼしたイベント�
 - 修正: `src/utils/buttonBuilder.ts` — 停止ボタンの `customId` を作る関数の切り出し
 - 新規: `scripts/e2e/missedMention.ts` — シナリオ `missed-mention` の準備と後始末
 - 修正: `scripts/e2e/index.ts`、`scripts/e2e/scenarios.ts` — bot を起動する前に投稿するシナリオ `missed-mention`
-- 修正: `AGENTS.md`、`README.md` — シナリオの説明と、起動後の動作の説明
+- 修正: `docs/e2e.md`、`AGENTS.md`、`README.md` — シナリオの説明と、起動後の動作の説明
 
 ### DBスキーマ変更
 
