@@ -101,7 +101,7 @@ describe("generated images in a bot reply", () => {
 });
 
 describe("Discord message normalization", () => {
-  test("names audio and voice messages with their length", () => {
+  test("names audio and voice messages with their length, and videos", () => {
     const voice = {
       id: "1",
       filename: "voice-message.ogg",
@@ -120,12 +120,14 @@ describe("Discord message normalization", () => {
       attachments: [
         { ...voice, waveform: "AAAA" },
         { ...voice, filename: "talk.mp3", content_type: "audio/mpeg", duration_secs: undefined },
+        { ...voice, filename: "clip.mp4", content_type: "video/mp4" },
       ],
     });
-    expect(normalized.attachments.map(({ kind }) => kind)).toEqual(["audio", "audio"]);
+    expect(normalized.attachments.map(({ kind }) => kind)).toEqual(["audio", "audio", "video"]);
     const text = formatMessageForModel(normalized);
     expect(text).toContain('音声メッセージ "voice-message.ogg" 13 秒');
     expect(text).toContain('音声 "talk.mp3"');
+    expect(text).toContain('動画 "clip.mp4"');
   });
 
   test("numbers expressions after attachments and uses only Discord GIF thumbnail proxies", () => {

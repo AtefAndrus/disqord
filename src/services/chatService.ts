@@ -160,10 +160,10 @@ export interface IChatService {
 }
 
 function pickDefaultPrompt(parts: ChatMessageContent[]): string {
-  const hasImage = parts.some((part) => part.type === "image_url");
-  const hasFile = parts.some((part) => part.type === "file");
-  if (hasImage && hasFile) return "添付ファイルについて説明してください。";
-  if (hasImage) return "添付された画像について説明してください。";
+  const kinds = new Set(parts.map(({ type }) => type).filter((type) => type !== "text"));
+  if (kinds.size > 1) return "添付ファイルについて説明してください。";
+  if (kinds.has("image_url")) return "添付された画像について説明してください。";
+  if (kinds.has("video_url")) return "添付された動画について説明してください。";
   return "添付された文書を要約してください。";
 }
 

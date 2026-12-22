@@ -195,7 +195,7 @@ async function bootstrap(): Promise<void> {
     messageReader,
     replyRecordRepository,
     () => Date.now(),
-    async (model) => (await modelService.isMultimodalCapable(model, "image")) === true,
+    async (model, kind) => (await modelService.isMultimodalCapable(model, kind)) === true,
   );
   const replyReportService = new ReplyReportService(
     new ReplyReportRepository(db),

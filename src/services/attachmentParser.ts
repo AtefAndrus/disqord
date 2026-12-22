@@ -22,6 +22,7 @@ export interface AttachmentParseResult {
   parts: ChatMessageContent[];
   hasImage: boolean;
   hasPdf: boolean;
+  hasVideo: boolean;
   /** Attachments to transcribe. Nothing has been downloaded or billed for them yet. */
   audio: IAttachmentInput[];
   rejected: RejectedAttachment[];
@@ -84,6 +85,22 @@ export function audioFormat(contentType: string | null | undefined): string | un
   return contentType ? AUDIO_FORMATS.get(baseMime(contentType)) : undefined;
 }
 
+/**
+ * The type each video is sent as. OpenRouter's guide names a .mov file `video/mov`, while its
+ * registered type is `video/quicktime`.
+ */
+const VIDEO_MIME: ReadonlyMap<string, string> = new Map([
+  ["video/mp4", "video/mp4"],
+  ["video/mpeg", "video/mpeg"],
+  ["video/mov", "video/mov"],
+  ["video/quicktime", "video/mov"],
+  ["video/webm", "video/webm"],
+]);
+
+export function isSupportedVideo(contentType: string | null | undefined): boolean {
+  return !!contentType && VIDEO_MIME.has(baseMime(contentType));
+}
+
 export const PDF_PARSER_PLUGIN: ChatPlugin = {
   id: "file-parser",
   pdf: { engine: "cloudflare-ai" },
@@ -93,13 +110,16 @@ export const PDF_PARSER_PLUGIN: ChatPlugin = {
 // 安全側に 20MB で頭打ちにし、メモリ/payload を抑える。
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
 
-// 1 メッセージあたりの PDF 合計サイズ上限。Discord は 1 メッセージに最大 10 attachments を
-// 許可するため、最悪 10 × MAX_PDF_BYTES = 200MB を base64 化 (約 267MB) で抱える DoS リスクがある。
-// PDF 用途は通常 1〜2 個で十分なので 40MB に制限する。超過した PDF は FILE_TOO_LARGE で reject。
-export const MAX_TOTAL_PDF_BYTES = 40 * 1024 * 1024;
+/** In base64 it still fits in `MAX_TOOL_RESULT_PART_BYTES`, for a video `view_attachment` opens. */
+export const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+
+// 1 メッセージあたりの PDF と動画の合計サイズ上限。Discord は 1 メッセージに最大 10 attachments を
+// 許可するため、最悪 10 × 20MB = 200MB を base64 化 (約 267MB) で抱える DoS リスクがある。
+// 通常は 1〜2 個で十分なので 40MB に制限する。超過した添付は FILE_TOO_LARGE で reject。
+export const MAX_TOTAL_FILE_BYTES = 40 * 1024 * 1024;
 
 // fetch のタイムアウト。Discord CDN がハングしてもユーザを長く待たせない。
-const PDF_FETCH_TIMEOUT_MS = 30_000;
+const FILE_FETCH_TIMEOUT_MS = 30_000;
 const EXPRESSION_FETCH_TIMEOUT_MS = 5_000;
 export const MAX_DISCORD_IMAGE_BYTES = 8 * 1024 * 1024;
 
@@ -115,6 +135,7 @@ const DOWNLOADS = {
   image: { maxBytes: MAX_DISCORD_IMAGE_BYTES, accepted: SUPPORTED_IMAGE_MIME },
   pdf: { maxBytes: MAX_PDF_BYTES, accepted: SUPPORTED_FILE_MIME },
   audio: { maxBytes: MAX_AUDIO_BYTES, accepted: AUDIO_FORMATS },
+  video: { maxBytes: MAX_VIDEO_BYTES, accepted: VIDEO_MIME },
 } as const;
 
 export async function downloadDiscordAttachment(
@@ -122,9 +143,10 @@ export async function downloadDiscordAttachment(
   kind: keyof typeof DOWNLOADS,
   signal: AbortSignal,
   allowMediaProxy = false,
-): Promise<{ dataUrl: string } | "too-large" | null> {
+  maxBytes: number = DOWNLOADS[kind].maxBytes,
+): Promise<{ dataUrl: string; byteLength: number } | "too-large" | null> {
   let url = URL.parse(attachment.url);
-  const { maxBytes, accepted } = DOWNLOADS[kind];
+  const { accepted } = DOWNLOADS[kind];
   try {
     for (let redirects = 0; url && redirects <= 5; redirects++) {
       if (signal.aborted || !isDiscordMediaUrl(url, allowMediaProxy)) return null;
@@ -153,7 +175,10 @@ export async function downloadDiscordAttachment(
       }
       const bytes = await readDiscordAttachmentBody(response, maxBytes, signal);
       if (!bytes || bytes === "too-large") return bytes;
-      return { dataUrl: `data:${expected};base64,${Buffer.from(bytes).toString("base64")}` };
+      return {
+        dataUrl: `data:${VIDEO_MIME.get(expected) ?? expected};base64,${Buffer.from(bytes).toString("base64")}`,
+        byteLength: bytes.byteLength,
+      };
     }
   } catch {
     return null;
@@ -225,7 +250,7 @@ export async function parseExpressionImages(
 
 async function readPdf(attachment: IAttachmentInput, limit: number): Promise<Buffer | undefined> {
   const response = await fetch(attachment.url, {
-    signal: AbortSignal.timeout(PDF_FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(FILE_FETCH_TIMEOUT_MS),
   });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
@@ -265,6 +290,8 @@ export function metadataRejection(
   if (SUPPORTED_IMAGE_MIME.has(contentType)) return undefined;
   if (SUPPORTED_FILE_MIME.has(contentType))
     return (size ?? 0) > MAX_PDF_BYTES ? "FILE_TOO_LARGE" : undefined;
+  if (isSupportedVideo(contentType))
+    return (size ?? 0) > MAX_VIDEO_BYTES ? "FILE_TOO_LARGE" : undefined;
   if (!audioFormat(contentType)) return "UNSUPPORTED_MIME";
   if (availability === "disabled") return "TRANSCRIPTION_DISABLED";
   if (availability === "free-only") return "TRANSCRIPTION_FREE_ONLY";
@@ -281,10 +308,14 @@ export function transcribableAudio(
   availability: AudioAvailability,
 ): IAttachmentInput[] {
   const all = [...attachments.values()];
-  const pdfBytes = all
-    .filter(({ contentType }) => contentType !== null && SUPPORTED_FILE_MIME.has(contentType))
+  const fileBytes = all
+    .filter(
+      ({ contentType }) =>
+        contentType !== null &&
+        (SUPPORTED_FILE_MIME.has(contentType) || isSupportedVideo(contentType)),
+    )
     .reduce((total, { size }) => total + (size ?? 0), 0);
-  return pdfBytes > MAX_TOTAL_PDF_BYTES ||
+  return fileBytes > MAX_TOTAL_FILE_BYTES ||
     all.some((attachment) => metadataRejection(attachment, availability))
     ? []
     : all.filter(({ contentType }) => audioFormat(contentType));
@@ -293,7 +324,7 @@ export function transcribableAudio(
 const REJECTION_TEXT: Record<AttachmentRejectReason, string> = {
   MISSING_MIME: "MIME を判定できませんでした",
   FETCH_FAILED: "ファイルの取得に失敗しました",
-  FILE_TOO_LARGE: "PDF のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています",
+  FILE_TOO_LARGE: "PDF と動画のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています",
   UNSUPPORTED_MIME: "サポート外の形式です",
   TRANSCRIPTION_DISABLED:
     "サポート外の形式です。管理者が `/config` の「機能」で「音声の文字起こし」を有効にすると、音声にも答えられます",
@@ -307,12 +338,18 @@ export function describeRejectedAttachments(
   rejected: readonly RejectedAttachment[],
   availability: AudioAvailability,
 ): string {
-  const formats =
-    availability === "on"
-      ? "画像 (PNG / JPEG / GIF / WebP)、PDF (application/pdf)、音声 (OGG / MP3 / WAV / FLAC / M4A / WebM / AAC)"
-      : "画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)";
+  const formats = [
+    "画像 (PNG / JPEG / GIF / WebP)",
+    "PDF (application/pdf)",
+    "動画 (MP4 / MPEG / MOV / WebM、対応するモデルのみ)",
+    ...(availability === "on" ? ["音声 (OGG / MP3 / WAV / FLAC / M4A / WebM / AAC)"] : []),
+  ].join("、");
   const lines = rejected.map(({ filename, reason }) => `- ${filename}: ${REJECTION_TEXT[reason]}`);
   return `添付ファイルを処理できませんでした。\n対応形式: ${formats}\n\n${lines.join("\n")}`;
+}
+
+export function describeUnsupportedInput(model: string, input: "画像" | "動画"): string {
+  return `現在のモデル \`${model}\` は${input}入力に対応していません。\n管理者は \`/model\` で${input}対応モデルに変更できます。変更できない場合は管理者に頼んでください。`;
 }
 
 export async function parseAttachments(
@@ -324,7 +361,8 @@ export async function parseAttachments(
   const rejected: RejectedAttachment[] = [];
   let hasImage = false;
   let hasPdf = false;
-  let totalPdfBytes = 0;
+  let hasVideo = false;
+  let totalFileBytes = 0;
 
   for (const attachment of attachments.values()) {
     const contentType = attachment.contentType;
@@ -341,7 +379,7 @@ export async function parseAttachments(
     }
 
     if (SUPPORTED_FILE_MIME.has(contentType)) {
-      const limit = Math.min(MAX_PDF_BYTES, MAX_TOTAL_PDF_BYTES - totalPdfBytes);
+      const limit = Math.min(MAX_PDF_BYTES, MAX_TOTAL_FILE_BYTES - totalFileBytes);
       if (attachment.size !== undefined && attachment.size > limit) {
         rejected.push({ filename: attachment.name, reason: "FILE_TOO_LARGE" });
         continue;
@@ -360,7 +398,7 @@ export async function parseAttachments(
           },
         });
         hasPdf = true;
-        totalPdfBytes += Math.max(attachment.size ?? 0, buffer.byteLength);
+        totalFileBytes += Math.max(attachment.size ?? 0, buffer.byteLength);
       } catch (err) {
         logger.error("Failed to fetch PDF attachment for base64 encoding", {
           filename: attachment.name,
@@ -372,8 +410,38 @@ export async function parseAttachments(
       continue;
     }
 
+    if (isSupportedVideo(contentType)) {
+      const limit = Math.min(MAX_VIDEO_BYTES, MAX_TOTAL_FILE_BYTES - totalFileBytes);
+      const video =
+        (attachment.size ?? 0) > limit
+          ? "too-large"
+          : await downloadDiscordAttachment(
+              { url: attachment.url, mimeType: contentType },
+              "video",
+              AbortSignal.timeout(FILE_FETCH_TIMEOUT_MS),
+              false,
+              limit,
+            );
+      if (video === "too-large") {
+        rejected.push({ filename: attachment.name, reason: "FILE_TOO_LARGE" });
+        continue;
+      }
+      if (!video) {
+        logger.error("Failed to fetch video attachment", {
+          filename: attachment.name,
+          size: attachment.size,
+        });
+        rejected.push({ filename: attachment.name, reason: "FETCH_FAILED" });
+        continue;
+      }
+      parts.push({ type: "video_url", video_url: { url: video.dataUrl } });
+      hasVideo = true;
+      totalFileBytes += Math.max(attachment.size ?? 0, video.byteLength);
+      continue;
+    }
+
     audio.push(attachment);
   }
 
-  return { parts, hasImage, hasPdf, audio, rejected };
+  return { parts, hasImage, hasPdf, hasVideo, audio, rejected };
 }
