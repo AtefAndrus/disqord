@@ -145,7 +145,7 @@ Bot 自身の発言のうち、窓に入るのは返答のページ（記録の�
 - 修正: `src/bot/events/interactionCreate.ts` — `clarify:` の振り分け
 - 修正: `src/services/messageEligibility.ts`、`src/utils/discordMessageNormalizer.ts`、`src/services/conversationWindow.ts` — カードを窓に入れる規則と本文
 - 修正: `scripts/preview/fixtures.ts` — 選ばれる前と後のカード
-- 修正: `scripts/e2e/scenarios.ts` と `AGENTS.md` の End-to-end 節 — `clarify` のシナリオ
+- 修正: `scripts/e2e/scenarios.ts` と `docs/e2e.md` — `clarify` のシナリオ
 - 修正: `tests/unit/` — 上の各ファイルのテスト。二度押し、期限、ほかの人の押下、起動し直した後の押下（DB に質問が無くても処理できること）を含める
 
 ## Tasks
@@ -158,7 +158,7 @@ Bot 自身の発言のうち、窓に入るのは返答のページ（記録の�
 - [ ] [回答の再生成](../conversation-regeneration/design.md) の design に、カードを trigger とする返答を対象にしない（ボタンを付けない）ことを書き足し、ボタンを付けない条件をコードにも足す
 - [ ] 窓の規則と本文を実装し、テストする
 - [ ] プレビューを足す
-- [ ] e2e の `clarify` のシナリオを足す（実行は名前を指定したときだけ。会話履歴を有効にし、曖昧な依頼に対して、元の発言への返信としてボタンの付いたカードが届くことを確認する。ボタンは Bot から押せないので、押した後は検査しない）。カードの送信を変える PR は、このシナリオと、窓の規則を変えるときは `AGENTS.md` の履歴のシナリオを実行する
+- [ ] e2e の `clarify` のシナリオを足す（実行は名前を指定したときだけ。会話履歴を有効にし、曖昧な依頼に対して、元の発言への返信としてボタンの付いたカードが届くことを確認する。ボタンは Bot から押せないので、押した後は検査しない）。カードの送信を変える PR は、このシナリオと、窓の規則を変えるときは `docs/e2e.md` の履歴のシナリオを実行する
 - [ ] 手動確認: カードのボタンを押し、カードが選択の表示に変わり、選択を受けた返答が届くこと、ほかの人が押すと断られること、二度押しても返答が 1 つであることを確認する
 - [ ] `docs/changes/clarify-choice-tool/` 削除（リリース完了時、git 履歴がアーカイブ）
 

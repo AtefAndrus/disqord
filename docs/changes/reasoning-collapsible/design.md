@@ -104,7 +104,7 @@ Collapsible の型は `discord-api-types` 0.38.64 に入っており、#11758 �
 - [ ] 推論を Collapsible で組み立て、切り詰めとファイルの添付を合わせる
 - [ ] 「解説する」の入力から推論を除く
 - [ ] 単体テスト、e2e の検査、プレビューを更新する
-- [ ] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e reasoning` を実行する（`reasoning` に要るほかの設定は `AGENTS.md` の End-to-end 節にある）
+- [ ] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e reasoning` を実行する（`reasoning` の条件は `docs/e2e.md` にある）
 - [ ] 手動確認: PC とスマートフォンの Discord で、推論が閉じた状態で表示され、押すと開き、長い推論では `reasoning.md` を開ける
 - [ ] `docs/changes/reasoning-collapsible/` 削除（リリース完了時、git 履歴がアーカイブ）
 

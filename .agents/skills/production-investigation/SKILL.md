@@ -90,7 +90,7 @@ With only an エラーID and no logs, this step ends once you have shown where t
 
 Without logs, what the model received is reconstructed from the conversation and the code, for example whether an earlier message was inside the history window. State that reconstruction as an inference.
 
-Reproducing posts to Discord and costs money, so offer it rather than doing it: the dev bot (`bun dev`) or an e2e scenario (`bun run e2e <name>`, see AGENTS.md for the settings each needs), run once the user agrees.
+Reproducing posts to Discord and costs money, so offer it rather than doing it: the dev bot (`bun dev`) or an e2e scenario (`bun run e2e <name>`, see docs/e2e.md for what each needs), run once the user agrees.
 
 ### 4. Report
 

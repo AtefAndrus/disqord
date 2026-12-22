@@ -140,7 +140,7 @@ updater は registry を持たないので、`dispatchCalls()` が `dispatcher` 
 - [ ] 第 2 段階の前提として、Web 検索を使う応答のストリームを記録し、`openrouter:web_search` の `added` が検索の前に届くかを調べる（[Web 検索の前後の文章の区切り](../search-text-break/design.md) の調査と同じ記録を使える）
 - [ ] 文言の一覧と上限の長さ、分割の予約を決め、`status` を `planned` にする
 - [ ] 第 1 段階を実装し、単体テストとプレビューを足す
-- [ ] `bun run e2e chat` と、`AGENTS.md` の End-to-end 節が `read_earlier_messages` と `view_attachment` に挙げる履歴のシナリオを実行する（ツールを使う応答の描画の変更を通す）
+- [ ] `bun run e2e chat` と、`docs/e2e.md` が `read_earlier_messages` と `view_attachment` に挙げる履歴のシナリオを実行する（ツールを使う応答の描画の変更を通す）
 - [ ] 第 2 段階を実装し、`bun run e2e search` を実行する
 - [ ] 手動確認: 過去の発言を読ませる質問をして、生成中に停止ボタンの横の文が替わり、確定した返答には残らないことを見る
 - [ ] `docs/changes/tool-progress-display/` 削除（リリース完了時、git 履歴がアーカイブ）
