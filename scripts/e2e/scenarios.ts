@@ -31,7 +31,6 @@ export interface DiscordMessage {
   edited_timestamp?: string | null;
   author: { id: string; username: string; bot?: boolean };
   components?: unknown[];
-  attachments?: { filename: string; url: string }[];
 }
 
 /**
@@ -489,6 +488,15 @@ function hasShellAttachments(message: DiscordMessage): boolean {
   return typeof first?.content === "string" && first.content.startsWith(ATTACHMENTS_HEADING);
 }
 
+/** Files shown by a File component, which Discord leaves out of the message's `attachments`. */
+function shownFiles(message: DiscordMessage): { name: string; url: string }[] {
+  return childrenOf(containerOf(message)).flatMap(({ type, name, file }) =>
+    type === FILE && typeof name === "string" && isComponent(file) && typeof file.url === "string"
+      ? [{ name, url: file.url }]
+      : [],
+  );
+}
+
 export async function shellResultProblems(messages: DiscordMessage[]): Promise<string[]> {
   const texts: string[] = [];
   collectText(
@@ -496,9 +504,7 @@ export async function shellResultProblems(messages: DiscordMessage[]): Promise<s
     texts,
   );
   const shown = texts.join("\n");
-  const csv = messages
-    .flatMap((message) => message.attachments ?? [])
-    .find(({ filename }) => filename.endsWith(".csv"));
+  const csv = messages.flatMap(shownFiles).find(({ name }) => name.endsWith(".csv"));
   const content = csv
     ? await fetch(csv.url, { signal: AbortSignal.timeout(10_000) }).then((response) =>
         response.ok ? response.text() : `HTTP ${response.status}`,
@@ -508,7 +514,7 @@ export async function shellResultProblems(messages: DiscordMessage[]): Promise<s
     ...(shown.includes("```sh\n") && shown.includes(CODE_INPUT)
       ? []
       : ["no message shows the command that was run"]),
-    ...(csv ? [] : ["the results carry no CSV attachment"]),
+    ...(csv ? [] : ["the results show no CSV file"]),
     ...(csv && !content.includes(CODE_ANSWER)
       ? ["the attached CSV does not hold the digest the code had to write"]
       : []),

@@ -16,9 +16,14 @@ export class ContainerFileClient implements IContainerFileClient {
 
   async size(file: ShellFileReference, signal: AbortSignal): Promise<number> {
     const response = await this.get(file, "", signal);
-    const body: unknown = JSON.parse(
-      (await readBodyBytes(response, MAX_METADATA_BYTES)).toString("utf8"),
-    );
+    const text = (await readBodyBytes(response, MAX_METADATA_BYTES)).toString("utf8");
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // The parser's own message quotes the text, and the caller logs messages.
+      throw new Error("The container file metadata is not JSON");
+    }
     if (!isPlainObject(body) || !Number.isSafeInteger(body.bytes) || (body.bytes as number) < 0)
       throw new Error("The container file metadata has no size");
     return body.bytes as number;

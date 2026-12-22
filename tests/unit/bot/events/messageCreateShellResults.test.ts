@@ -101,10 +101,14 @@ async function reply(result: Record<string, unknown>, isClosing = false): Promis
     attachments: { values: () => [] },
     reply: mock(async () => log.push("error notice")),
   } as unknown as Message;
+  const closing = new AbortController();
   const chatService = {
-    isClosing: false,
+    get isClosing() {
+      return closing.signal.aborted;
+    },
+    closingSignal: closing.signal,
     generateChatResponse: mock(async () => {
-      chatService.isClosing = isClosing;
+      if (isClosing) closing.abort();
       return { history: [], generations: [], shellRuns: SHELL, ...result };
     }),
   };
@@ -122,7 +126,7 @@ async function reply(result: Record<string, unknown>, isClosing = false): Promis
     { getModelName: mock(async () => "model") } as unknown as IModelService,
     apiKeyService,
     {
-      replyResults: { append: (_trigger, id) => void log.push(`record ${id}`), list: () => [] },
+      replyResults: { append: (_trigger, id) => log.push(`record ${id}`) > 0, list: () => [] },
     },
   )(message);
 }

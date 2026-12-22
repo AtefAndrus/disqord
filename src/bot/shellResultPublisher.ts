@@ -16,6 +16,7 @@ import {
   type ShellItem,
 } from "../llm/serverTools/shell";
 import type { ShellRunRecord } from "../llm/toolLoop";
+import { raceWithAbort } from "../services/chatService";
 import { imageExtension } from "../services/imageGenerationSession";
 import type { ResponseArtifact } from "../types";
 import { EmbedColors } from "../types/embed";
@@ -37,6 +38,7 @@ export const MAX_CONTAINER_FILE_BYTES = 9 * 1024 * 1024;
 export const MAX_ATTACHMENT_TOTAL_BYTES = 24 * 1024 * 1024;
 export const CONTAINER_FILE_DEADLINE_MS = 15_000;
 export const PUBLISH_DEADLINE_MS = 60_000;
+const LOOKUP_DEADLINE_MS = 5_000;
 
 export const RUN_HEADING = "### コード実行";
 export const ATTACHMENTS_HEADING = "### コード実行の添付ファイル";
@@ -48,7 +50,7 @@ const SHOWN_CHARS = [1_500, 500, 150] as const;
 /** An output of short lines fills the channel long before it reaches the character limit. */
 const SHOWN_LINES = 20;
 const SHORTENED_NOTE = `-# 長いため途中を省いています。全文は ${FULL_OUTPUT_FILENAME} にあります。`;
-const MAX_NAMED_FAILURES = 5;
+const MAX_NAMED_FILES = 5;
 const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
 
@@ -61,24 +63,19 @@ function codeBlock(text: string, language = ""): string {
 /** Keeps the start and the end, where a command says what it does and how it went. */
 function shorten(text: string, maxChars: number): string {
   const lines = text.split("\n");
-  const edgeLines = SHOWN_LINES / 2;
-  const fewer =
-    lines.length > SHOWN_LINES
-      ? [
-          ...lines.slice(0, edgeLines),
-          `…（${lines.length - SHOWN_LINES} 行省略）…`,
-          ...lines.slice(-edgeLines),
-        ].join("\n")
-      : text;
-  if (fewer.length <= maxChars) return fewer;
+  if (text.length <= maxChars && lines.length <= SHOWN_LINES) return text;
+  const start = lines.slice(0, SHOWN_LINES / 2).join("\n");
+  const end = lines.slice(-SHOWN_LINES / 2).join("\n");
+  if (lines.length > SHOWN_LINES && start.length + end.length <= maxChars)
+    return `${start}\n…（${lines.length - SHOWN_LINES} 行省略）…\n${end}`;
   const edge = Math.floor(maxChars / 2);
-  const head = text.slice(0, edge).toWellFormed();
-  const tail = text.slice(-edge).toWellFormed();
-  return `${head}\n…（${text.length - edge * 2} 文字省略）…\n${tail}`;
+  const head = start.slice(0, edge).toWellFormed();
+  const tail = end.slice(-edge).toWellFormed();
+  return `${head}\n…（${text.length - head.length - tail.length} 文字省略）…\n${tail}`;
 }
 
 function describeOutcome(item: ShellItem, index: number): string | undefined {
-  if (!("output" in item)) return undefined;
+  if (!("output" in item)) return "実行されませんでした";
   const outcome = item.output[index]?.outcome;
   if (!outcome) return "結果がありません";
   if (outcome.type === "timeout") return "タイムアウトしました";
@@ -135,13 +132,15 @@ export function buildShellRunContainer(
   const { status, color } = describeRun(item);
   const heading = `${RUN_HEADING} ${number}: ${status}`;
   const commands = commandsOf(item);
-  const error = "error" in item && item.error.trim() ? [codeBlock(item.error.trimEnd())] : [];
+  const errors = "error" in item && item.error.trim() ? [item.error.trimEnd()] : [];
+  const error = errors.map((text) => codeBlock(shorten(text, SHOWN_CHARS[0])));
   const texts = [
     ...commands,
     ...("output" in item ? item.output.flatMap(({ stdout, stderr }) => [stdout, stderr]) : []),
   ].map((text) => text.trimEnd());
   const cuts = (maxChars: number): boolean =>
-    texts.some((text) => shorten(text, maxChars) !== text);
+    texts.some((text) => shorten(text, maxChars) !== text) ||
+    errors.some((text) => shorten(text, SHOWN_CHARS[0]) !== text);
   const compose = (blocks: readonly string[], shortened: boolean): string => {
     const left = commands.length - blocks.length;
     return [
@@ -183,7 +182,11 @@ function fullOutput(item: ShellItem, number: number): string {
       `--- 結果: ${describeOutcome(item, index) ?? "終了コード 0"} ---`,
     ];
   });
-  return [`=== コード実行 ${number} ===`, ...sections].join("\n");
+  return [
+    `=== コード実行 ${number} ===`,
+    ...sections,
+    ...("error" in item ? [`--- サンドボックスのエラー ---\n${item.error}`] : []),
+  ].join("\n");
 }
 
 /** The messages after the runs: attachments, with the warnings on the last. */
@@ -240,16 +243,20 @@ export function selectCandidates(items: readonly ShellItem[]): ShellFileReferenc
 
 /** `attachment://` takes only a name Discord leaves unchanged, and each one once per message. */
 function attachmentName(path: string, used: Set<string>): string {
-  const { name, ext } = posix.parse(path);
-  const clean = (text: string): string => text.replace(/[^A-Za-z0-9.-]+/gu, "_");
-  const extension = clean(ext).slice(0, 16);
-  const stem =
-    clean(name)
-      .replace(/^[._]+/u, "")
-      .slice(0, MAX_FILENAME_CHARS) || "file";
-  let candidate = `${stem}${extension}`;
+  const clean = (text: string, maxChars: number): string =>
+    text
+      .replace(/[^A-Za-z0-9.-]+/gu, "_")
+      .replace(/\.{2,}/gu, ".")
+      .slice(0, maxChars)
+      .replace(/^[._]+|[._]+$/gu, "");
+  // Without its leading dots, or `..csv` would be a name of nothing but an extension.
+  const { name, ext } = posix.parse(posix.basename(path).replace(/^\.+/u, ""));
+  const stem = clean(name, MAX_FILENAME_CHARS) || "file";
+  const extension = clean(ext, 16);
+  const suffix = extension && `.${extension}`;
+  let candidate = `${stem}${suffix}`;
   for (let copy = 2; used.has(candidate.toLowerCase()); copy += 1)
-    candidate = `${stem}_${copy}${extension}`;
+    candidate = `${stem}_${copy}${suffix}`;
   used.add(candidate.toLowerCase());
   return candidate;
 }
@@ -273,66 +280,116 @@ function pathLabel(path: string): string {
 interface CollectedFiles {
   artifacts: ResponseArtifact[];
   warnings: string[];
+  /** `signal` ended the collection before every candidate was looked at. */
+  cutShort: boolean;
 }
 
-/** Downloads one file at a time until the message's attachment limits or `deadline` are reached. */
+/** One line for each of the first few names, and one for the rest. */
+function listNames(
+  names: readonly string[],
+  named: (label: string) => string,
+  rest: (count: number) => string,
+): string[] {
+  const unnamed = names.length - MAX_NAMED_FILES;
+  return [
+    ...names.slice(0, MAX_NAMED_FILES).map((path) => named(pathLabel(path))),
+    ...(unnamed > 0 ? [rest(unnamed)] : []),
+  ];
+}
+
+/** Downloads one file at a time until the message's attachment limits are reached or `signal` aborts. */
 async function collectFiles(
   candidates: readonly ShellFileReference[],
   output: ResponseArtifact | undefined,
   client: IContainerFileClient,
-  deadline: AbortSignal,
+  signal: AbortSignal,
   fileDeadlineMs: number,
 ): Promise<CollectedFiles> {
   const artifacts = output ? [output] : [];
   const used = new Set(artifacts.map(({ filename }) => filename));
   let room = MAX_ATTACHMENT_TOTAL_BYTES - (output?.bytes.byteLength ?? 0);
   let leftOut = 0;
+  let cutShort = false;
   const failed: string[] = [];
+  const empty: string[] = [];
   for (const [index, file] of candidates.entries()) {
-    if (deadline.aborted) break;
+    if (signal.aborted) {
+      cutShort = true;
+      break;
+    }
     if (artifacts.length >= MAX_FILES_PER_MESSAGE) {
       leftOut += candidates.length - index;
       break;
     }
     const limit = Math.min(room, MAX_CONTAINER_FILE_BYTES);
-    const signal = AbortSignal.any([deadline, AbortSignal.timeout(fileDeadlineMs)]);
+    const fileSignal = AbortSignal.any([signal, AbortSignal.timeout(fileDeadlineMs)]);
     try {
-      const size = await client.size(file, signal);
-      if (size === 0 || size > limit) {
+      const size = await client.size(file, fileSignal);
+      if (size > limit) {
         leftOut += 1;
         continue;
       }
-      const bytes = await client.download(file, limit, signal);
+      const bytes = size === 0 ? undefined : await client.download(file, limit, fileSignal);
+      // The file can have been emptied since its size was read.
+      if (!bytes?.byteLength) {
+        empty.push(file.filename);
+        continue;
+      }
       room -= bytes.byteLength;
       artifacts.push(toArtifact(file.filename, bytes, used));
     } catch (error) {
-      if (deadline.aborted) break;
-      failed.push(pathLabel(file.filename));
+      if (signal.aborted) {
+        cutShort = true;
+        break;
+      }
+      failed.push(file.filename);
       logger.warn("Failed to read a container file", {
         containerId: file.container_id,
         error: error instanceof Error ? error.message : typeof error,
       });
     }
   }
-  const unnamed = failed.length - MAX_NAMED_FAILURES;
   return {
     artifacts,
+    cutShort,
     warnings: [
-      ...failed.slice(0, MAX_NAMED_FAILURES).map((label) => `${label} の取得に失敗しました`),
-      ...(unnamed > 0 ? [`ほか ${unnamed} 件のファイルの取得に失敗しました`] : []),
+      ...listNames(
+        failed,
+        (label) => `${label} の取得に失敗しました`,
+        (count) => `ほか ${count} 件のファイルの取得に失敗しました`,
+      ),
+      ...listNames(
+        empty,
+        (label) => `${label} は空のファイルです`,
+        (count) => `ほか ${count} 件も空のファイルです`,
+      ),
       ...(leftOut > 0
-        ? [`空か、件数や大きさの上限を超えるファイル ${leftOut} 件は表示していません`]
+        ? [`件数や大きさの上限を超えるファイル ${leftOut} 件は表示していません`]
         : []),
     ],
   };
 }
 
-async function isDeleted(message: Message): Promise<boolean> {
+/** `unknown` covers a channel the bot can no longer read, where the message may be gone too. */
+async function lookUp(
+  message: Message,
+  signal: AbortSignal,
+): Promise<"exists" | "deleted" | "unknown"> {
   try {
-    await message.channel.messages.fetch({ message: message.id, force: true, cache: false });
-    return false;
+    const found = await raceWithAbort(
+      message.channel.messages.fetch({ message: message.id, force: true, cache: false }),
+      signal,
+    );
+    return found.ok ? "exists" : "unknown";
   } catch (error) {
-    return error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage;
+    if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage)
+      return "deleted";
+    logger.warn("Could not check the message whose shell results are being published", {
+      messageId: message.id,
+      error: error instanceof Error ? error.name : typeof error,
+      ...(error instanceof DiscordAPIError && { status: error.status, code: error.code }),
+    });
+    return "unknown";
   }
 }
 
@@ -352,11 +409,15 @@ async function deleteResult(
   }
 }
 
-/** Deletes the shell results of a message that was itself deleted. */
+/** The publications under way, by trigger ID, so that the event of its deletion ends them. */
+const publishing = new Map<string, AbortController>();
+
+/** Deletes the shell results of a message that was itself deleted, and ends their publication. */
 export async function deleteShellResults(
   trigger: Message | PartialMessage,
   results: IReplyResultRepository,
 ): Promise<void> {
+  publishing.get(trigger.id)?.abort();
   try {
     for (const id of results.list(trigger.id)) await deleteResult(trigger.channel.messages, id);
   } catch (error) {
@@ -375,7 +436,8 @@ export interface ShellPublication {
   completed: boolean;
   files: IContainerFileClient;
   results?: IReplyResultRepository;
-  isClosing: () => boolean;
+  /** Aborts when the bot starts to shut down. */
+  closing: AbortSignal;
   deadlineMs?: number;
   fileDeadlineMs?: number;
 }
@@ -390,32 +452,42 @@ export async function publishShellResults({
   completed,
   files,
   results,
-  isClosing,
+  closing,
   deadlineMs = PUBLISH_DEADLINE_MS,
   fileDeadlineMs = CONTAINER_FILE_DEADLINE_MS,
 }: ShellPublication): Promise<void> {
   const { channel } = trigger;
   if (!("send" in channel)) return;
   const deadline = AbortSignal.timeout(deadlineMs);
+  const deletion = new AbortController();
+  publishing.set(trigger.id, deletion);
+  const ended = AbortSignal.any([closing, deletion.signal]);
   const sent: string[] = [];
   const send = async (payload: MessageCreateOptions): Promise<void> => {
     const { id } = await channel.send(payload);
-    sent.push(id);
     try {
-      results?.append(trigger.id, id);
+      if (results && !results.append(trigger.id, id)) throw new Error("no reply record");
     } catch (error) {
       logger.warn("Failed to record a shell result message", {
         messageId: id,
         error: error instanceof Error ? error.name : typeof error,
       });
+      // Without the record, nothing would delete it together with the trigger.
+      await deleteResult(channel.messages, id);
+      throw error;
     }
+    sent.push(id);
   };
   /** True when nothing more may be sent. */
   const isOver = async (): Promise<boolean> => {
-    if (isClosing()) return true;
-    if (!(await isDeleted(trigger))) return false;
-    for (const id of sent.splice(0)) await deleteResult(channel.messages, id);
-    return true;
+    const state = ended.aborted
+      ? "unknown"
+      : await lookUp(trigger, AbortSignal.any([ended, AbortSignal.timeout(LOOKUP_DEADLINE_MS)]));
+    if (state === "deleted" || deletion.signal.aborted) {
+      for (const id of sent.splice(0)) await deleteResult(channel.messages, id);
+      return true;
+    }
+    return closing.aborted || state === "unknown";
   };
 
   try {
@@ -424,9 +496,13 @@ export async function publishShellResults({
       number: index + 1,
       ...buildShellRunContainer(item, index + 1),
     }));
+    let cutShort = false;
     for (const { container } of shown) {
       if (await isOver()) return;
-      if (deadline.aborted) break;
+      if (deadline.aborted) {
+        cutShort = true;
+        break;
+      }
       await send(toComponentsV2Payload(container));
     }
 
@@ -447,9 +523,10 @@ export async function publishShellResults({
       showFiles ? selectCandidates(runs.items) : [],
       output,
       files,
-      deadline,
+      AbortSignal.any([deadline, ended]),
       fileDeadlineMs,
     );
+    cutShort ||= collected.cutShort;
     const warnings = [
       ...(runs.unreadableCount > 0
         ? [
@@ -463,33 +540,32 @@ export async function publishShellResults({
         : []),
       ...collected.warnings,
     ];
-    if (deadline.aborted) {
-      if (!(await isOver()))
-        await send(
-          toComponentsV2Payload(
-            buildAttachmentMessages([], [...warnings, CUT_SHORT_WARNING])[0].container,
-          ),
-        );
-    } else {
-      for (const message of buildAttachmentMessages(collected.artifacts, warnings)) {
-        if (await isOver()) return;
-        try {
-          await send(
-            toComponentsV2Payload(
-              message.container,
-              message.files.length > 0 ? message.files : undefined,
-            ),
-          );
-        } catch (error) {
-          if (message.files.length === 0 || !isRefusedByDiscord(error)) throw error;
-          await send(
-            toComponentsV2Payload(
-              buildAttachmentMessages([], [...warnings, REFUSED_WARNING])[0].container,
-            ),
-          );
-          break;
-        }
+    let refused = false;
+    for (const { container, files: attached } of buildAttachmentMessages(
+      collected.artifacts,
+      warnings,
+    )) {
+      if (await isOver()) return;
+      if (cutShort || deadline.aborted) {
+        cutShort = true;
+        break;
       }
+      try {
+        await send(toComponentsV2Payload(container, attached.length > 0 ? attached : undefined));
+      } catch (error) {
+        if (attached.length === 0 || !isRefusedByDiscord(error)) throw error;
+        refused = true;
+        break;
+      }
+    }
+    const endings = [
+      ...(refused ? [REFUSED_WARNING] : []),
+      ...(cutShort ? [CUT_SHORT_WARNING] : []),
+    ];
+    if (endings.length > 0) {
+      if (await isOver()) return;
+      const [notice] = buildAttachmentMessages([], [...warnings, ...endings]);
+      await send(toComponentsV2Payload(notice.container));
     }
     // The message can be deleted while the last send is on its way.
     await isOver();
@@ -502,5 +578,7 @@ export async function publishShellResults({
       error: error instanceof Error ? error.name : typeof error,
       ...(error instanceof DiscordAPIError && { status: error.status, code: error.code }),
     });
+  } finally {
+    publishing.delete(trigger.id);
   }
 }

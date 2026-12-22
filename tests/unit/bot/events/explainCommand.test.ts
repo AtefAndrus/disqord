@@ -164,6 +164,7 @@ function fixture(
     get isClosing(): boolean {
       return cancelAll.mock.calls.length > 0;
     },
+    closingSignal: new AbortController().signal,
   } satisfies IChatService;
   return {
     interaction,

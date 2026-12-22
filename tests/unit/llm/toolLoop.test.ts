@@ -873,7 +873,7 @@ describe("runToolLoop: server tool budget", () => {
   const search = (engine: string) => ({ type: "openrouter:web_search", parameters: { engine } });
   const failing = (error: Error, ...before: StreamYield[]): TurnScript =>
     async function* () {
-      yield heartbeat();
+      yield { heartbeat: true, done: false, nothingRan: true };
       yield* before;
       throw error;
     };
@@ -882,7 +882,7 @@ describe("runToolLoop: server tool budget", () => {
     ["a started shell run", [serverToolStarted(0)]],
     ["a web search", [serverToolSeen("openrouter:web_search")]],
     ["a datetime call", [serverToolSeen("openrouter:datetime")]],
-    ["reasoning", [{ heartbeat: true, done: false, outputArrived: true }]],
+    ["reasoning, or a failure that does not say what ran", [{ heartbeat: true, done: false }]],
     ["a reasoning item", [reasoningItem({ type: "reasoning", id: "rs", summary: [] })]],
   ];
 
@@ -983,7 +983,11 @@ describe("runToolLoop: server tool budget", () => {
     },
   );
 
-  test("a failed response that reports a shell run is not resent with the shell", async () => {
+  test.each<[string, object, boolean]>([
+    ["reports a shell run", { output: [capturedShellItem()] }, false],
+    ["reports only a cost", { output: [], usage: { cost: 0.01 } }, false],
+    ["says that nothing ran", { output: [], usage: null }, true],
+  ])("a failed response that %s is resent with the shell: %p", async (_label, report, offered) => {
     const real = new OpenRouterClient("test-key");
     const originalFetch = globalThis.fetch;
     const failed = {
@@ -992,7 +996,7 @@ describe("runToolLoop: server tool budget", () => {
         status: "failed",
         error_type: "context_length_exceeded",
         error: { code: "invalid_prompt", message: "too long" },
-        output: [capturedShellItem()],
+        ...report,
       },
     };
     globalThis.fetch = mock(
@@ -1005,7 +1009,7 @@ describe("runToolLoop: server tool budget", () => {
         scripted(...answer()),
       ]);
       expectFinal(await runToolLoop(shellParams(client)));
-      expect(offers(requests)).toEqual([true, true, false]);
+      expect(offers(requests)).toEqual([true, true, offered]);
     } finally {
       globalThis.fetch = originalFetch;
     }

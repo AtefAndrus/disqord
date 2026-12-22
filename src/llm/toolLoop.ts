@@ -216,6 +216,7 @@ export const MAX_TOOL_CALLS_PER_TURN = 8;
 /**
  * `serverToolCallBudget` of a reply that is offered the shell. The API's
  * `max_tool_calls` limits a single request, so each turn is sent what is left.
+ * It is approximate: OpenRouter ran one call more than `max_tool_calls` allowed.
  */
 export const SERVER_TOOL_CALL_BUDGET = 8;
 /** Bounds on the shell items one loop keeps; the SSE frame limit bounds only one of them. */
@@ -751,8 +752,8 @@ type TurnOutcome =
   | {
       kind: "transport-error";
       error: unknown;
-      /** The model had started to answer, so its server tools can have run. */
-      outputArrived: boolean;
+      /** Nothing had arrived that can follow a run of a server tool. */
+      nothingRan: boolean;
       usage?: ChatCompletionResponse["usage"];
     };
 
@@ -807,7 +808,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
   // before the terminal `StreamFinalResult` — a cancel/timeout/
   // guard-violation/transport-error landing in that gap must not lose it.
   let lastHeartbeatUsage: ChatCompletionResponse["usage"] | undefined;
-  let outputArrived = false;
+  let nothingRan = true;
 
   let wallTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -896,7 +897,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         return {
           kind: "transport-error",
           error: settlement.error,
-          outputArrived,
+          nothingRan,
           usage: lastHeartbeatUsage,
         };
       }
@@ -908,7 +909,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         return {
           kind: "transport-error",
           error: new ToolProtocolError("Stream ended without a final result."),
-          outputArrived,
+          nothingRan,
           usage: lastHeartbeatUsage,
         };
       }
@@ -929,11 +930,11 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         if (chunk.usage !== undefined) {
           lastHeartbeatUsage = chunk.usage;
         }
-        if (chunk.outputArrived) outputArrived = true;
+        if (!chunk.nothingRan) nothingRan = false;
         continue;
       }
 
-      outputArrived = true;
+      nothingRan = false;
       // Not generated output: a turn that failed with nothing but such an item
       // has never been counted as one whose cost is missing from the footer.
       if (!isServerToolChunk(chunk) || chunk.serverTool.phase !== "seen") onGeneratedOutput();
@@ -1098,7 +1099,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
     // the loop otherwise always makes exactly once. Classifying it as
     // `transport-error` instead routes it through the same `decideAbort()` +
     // `status:"error"` path as a mid-stream transport rejection.
-    return { kind: "transport-error", error, outputArrived, usage: lastHeartbeatUsage };
+    return { kind: "transport-error", error, nothingRan, usage: lastHeartbeatUsage };
   } finally {
     clearTimeout(wallTimer);
     clearTimeout(idleTimer);
@@ -1604,14 +1605,13 @@ async function runTurns(
     }
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
     aggregatedUsage = addUsage(aggregatedUsage, turnUsage);
-    // The model has to answer before it can call a tool, so a request rejected
-    // before any output ran none (inferred, not verified against the API). Any
-    // other failed turn can have run its server tools, and offering them again
-    // would run the same shell commands twice.
+    // Known by what did arrive, not by the absence of a sign that a tool ran:
+    // offering the tools again after a run would repeat the same shell commands,
+    // and a failure need not say that they ran.
     const rejected =
       turnResult.kind === "transport-error" &&
       turnResult.error instanceof BadRequestError &&
-      !turnResult.outputArrived;
+      turnResult.nothingRan;
     if (callsAllowed !== undefined && !rejected) {
       const used =
         turnResult.kind === "completed" &&

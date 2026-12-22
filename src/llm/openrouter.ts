@@ -225,6 +225,8 @@ interface SseStreamState {
   // `output_index`. An item left open at the terminal event is not an error
   // here: `toolLoop.ts` reports it as aborted and the answer is kept.
   shellItems: Map<number, boolean>;
+  // `output_index` of every item that is not a shell item.
+  otherItems: Set<number>;
   webSearch: WebSearchTrace;
   // `output_index` of the item the last text delta belonged to. A server
   // tool run between two `message` items leaves their texts adjacent with no
@@ -266,16 +268,12 @@ function readUrlCitation(annotation: unknown): WebSearchResultLink | undefined {
 }
 
 /**
- * Whether a failed response shows that the model had answered or a server tool
- * had run. No item event has to precede it: the failure can be the only event
- * of the stream.
+ * Whether a failed response says that nothing ran, in the only shape observed
+ * for a refused request: an empty `output` and no `usage`. Anything else can
+ * follow a server tool that ran, whether or not it says so.
  */
-function reportsOutput({ output, usage }: Record<string, unknown>): boolean {
-  if (Array.isArray(output) && output.length > 0) return true;
-  if (!isPlainObject(usage)) return false;
-  const details = usage.server_tool_use_details;
-  const counts = [usage.output_tokens, ...(isPlainObject(details) ? Object.values(details) : [])];
-  return counts.some((count) => typeof count === "number" && count > 0);
+function reportsNothingRan({ output, usage }: Record<string, unknown>): boolean {
+  return Array.isArray(output) && output.length === 0 && (usage === null || usage === undefined);
 }
 
 function finishedWebSearch(state: SseStreamState): WebSearchTrace | undefined {
@@ -727,14 +725,18 @@ function toResponsesBody(request: ChatCompletionRequest, stream: boolean): Recor
  * and message items take indices too).
  */
 function readOutputIndex(value: unknown): number {
-  if (
-    !Number.isSafeInteger(value) ||
-    (value as number) < 0 ||
-    (value as number) > MAX_TOOL_CALL_INDEX
-  ) {
+  if (!isOutputIndex(value)) {
     throw new StreamProtocolError(`invalid output_index: ${JSON.stringify(value)}`);
   }
-  return value as number;
+  return value;
+}
+
+function isOutputIndex(value: unknown): value is number {
+  return (
+    Number.isSafeInteger(value) &&
+    (value as number) >= 0 &&
+    (value as number) <= MAX_TOOL_CALL_INDEX
+  );
 }
 
 /**
@@ -1145,6 +1147,7 @@ export class OpenRouterClient
         shellItems: new Map(),
         webSearch: { calls: [], results: [] },
         lastTextOutputIndex: undefined,
+        otherItems: new Set(),
       };
 
       try {
@@ -1321,7 +1324,7 @@ export class OpenRouterClient
       // never consulted here) — same "comments are never subject to the
       // post-terminal freeze" rule as before this chunk started being
       // yielded at all.
-      yield { heartbeat: true, done: false };
+      yield { heartbeat: true, done: false, nothingRan: true };
       return false;
     }
     if (!trimmed.startsWith("data:")) {
@@ -1333,7 +1336,7 @@ export class OpenRouterClient
       // comments) must not starve the idle-timeout liveness signal in
       // `toolLoop.ts` just because this client doesn't otherwise interpret
       // the field.
-      yield { heartbeat: true, done: false };
+      yield { heartbeat: true, done: false, nothingRan: true };
       return false;
     }
 
@@ -1392,6 +1395,8 @@ export class OpenRouterClient
     // (which would turn a real upstream failure into a silent heartbeat).
     const errorPayload = event.type === "error" ? event : event.error;
     if (errorPayload !== undefined && errorPayload !== null) {
+      // It says nothing about what ran before it.
+      yield { heartbeat: true, done: false };
       // The wire payload is untyped, so a provider sending e.g. a bare string
       // must be caught here rather than reach `throwForStreamErrorPayload()`,
       // which destructures `message`.
@@ -1484,6 +1489,9 @@ export class OpenRouterClient
           const index = readOutputIndex(event.output_index);
           const { type } = item;
           const finished = event.type === "response.output_item.done";
+          if (state.otherItems.has(index) || state.functionCalls.has(index)) {
+            throw new StreamProtocolError(`item at output_index ${index} became a shell item`);
+          }
           trackShellItem(state, index, finished);
           yield {
             serverTool: finished
@@ -1498,6 +1506,8 @@ export class OpenRouterClient
             `shell item at output_index ${event.output_index} changed its type`,
           );
         }
+        // An index no shell item could have is not an error for the other items.
+        if (isOutputIndex(event.output_index)) state.otherItems.add(event.output_index);
         // The other server tools are not held to the lifecycle above: whether
         // `openrouter:datetime` always sends `added` is unverified, and nothing
         // is lost by reading a search from its `done` alone.
@@ -1509,7 +1519,7 @@ export class OpenRouterClient
           if (event.type === "response.output_item.done") {
             yield { reasoningItem: readReasoningItem(item), done: false };
           } else {
-            yield { heartbeat: true, done: false, outputArrived: true };
+            yield { heartbeat: true, done: false };
           }
           return false;
         }
@@ -1624,9 +1634,7 @@ export class OpenRouterClient
             `response.failed carries a malformed response: ${JSON.stringify(event.response)}`,
           );
         }
-        if (reportsOutput(event.response)) {
-          yield { heartbeat: true, done: false, outputArrived: true };
-        }
+        if (!reportsNothingRan(event.response)) yield { heartbeat: true, done: false };
         this.throwForFailedResponse(event.response); // always throws
       }
     }
@@ -1645,7 +1653,9 @@ export class OpenRouterClient
     yield {
       heartbeat: true,
       done: false,
-      ...(event.type.startsWith("response.reasoning") && { outputArrived: true }),
+      ...((event.type === "response.created" || event.type === "response.in_progress") && {
+        nothingRan: true,
+      }),
     };
     return false;
   }

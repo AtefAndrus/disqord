@@ -345,6 +345,7 @@ describe("createMessageCreateHandler", () => {
       cancelRequest: mock(() => false),
       cancelAll: mock(() => {}),
       isClosing: false,
+      closingSignal: new AbortController().signal,
     };
 
     const mockGuildSettings = {

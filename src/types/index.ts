@@ -377,14 +377,14 @@ export type StreamServerToolChunk = {
  * `StreamFinalResult` — unreachable if the caller cancels or the stream
  * errors between this heartbeat and the terminal chunk — so surfacing it
  * here lets a caller keep the last-known usage even when the turn never
- * reaches completion. `outputArrived` says that the model has produced output
- * which this chunk does not carry: reasoning still being streamed, or what a
- * failed response reports to have run.
+ * reaches completion. `nothingRan` marks the chunks that a stream sends before the model
+ * or a server tool has done anything. It is absent from every other chunk, a
+ * failure of a shape this client does not know included.
  */
 export interface StreamHeartbeatChunk {
   heartbeat: true;
   done: false;
-  outputArrived?: true;
+  nothingRan?: true;
   usage?: ChatCompletionResponse["usage"];
 }
 

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   ComponentType,
   DiscordAPIError,
@@ -23,6 +23,7 @@ import type {
 } from "../../../src/llm/serverTools/shell";
 import type { ShellRunRecord } from "../../../src/llm/toolLoop";
 import { EmbedColors } from "../../../src/types/embed";
+import { logger } from "../../../src/utils/logger";
 
 const CONTAINER = "run_1_abcdef01";
 const PNG = Buffer.from("\x89PNG\r\n\x1a\n0000", "latin1");
@@ -153,7 +154,7 @@ function publish(record: ShellRunRecord, change: Partial<ShellPublication> = {})
     runs: record,
     completed: true,
     files: client,
-    isClosing: () => false,
+    closing: new AbortController().signal,
     ...change,
   });
 }
@@ -195,6 +196,7 @@ describe("one shell run as a message", () => {
     expect(failed).toContain("サンドボックスで失敗しました");
     expect(failed).toContain("container limit");
     expect(failed).toContain("ls");
+    expect(failed).toContain("実行されませんでした");
   });
 
   test("keeps output from closing its code block", () => {
@@ -243,6 +245,30 @@ describe("one shell run as a message", () => {
     expect(text.split("\n").length).toBeLessThan(35);
   });
 
+  test.each([
+    ["one character a line", Array.from({ length: 5_000 }, () => "x").join("\n")],
+    ["long lines at the end", `${"a\n".repeat(300)}${"z".repeat(3_000)}`],
+    ["long lines at the start", `${"z".repeat(3_000)}${"\na".repeat(300)}`],
+    ["few lines, one long", `${"b\n".repeat(15)}${"y".repeat(9_000)}\nend`],
+  ])("keeps to twenty lines when it also cuts by length: %s", (_name, stdout) => {
+    // Three outputs, so that the shorter limits are tried as well.
+    for (const outputs of [1, 3]) {
+      const item = run(
+        Array.from({ length: outputs }, () => "cmd"),
+        Array.from({ length: outputs }, () => output({ stdout, stderr: stdout })),
+      );
+      // Every second part is what stands between an opening and a closing fence.
+      const blocks = shownText(item)
+        .split(/^```(?:sh)?$/mu)
+        .filter((_part, index) => index % 2 === 1)
+        .map((block) => block.slice(1, -1).split("\n").length);
+      expect(blocks.length).toBeGreaterThan(1);
+      // Twenty lines and the one that says what is left out.
+      expect(Math.max(...blocks)).toBeLessThanOrEqual(21);
+      expect(Math.max(...blocks)).toBeGreaterThan(1);
+    }
+  });
+
   test("offers no file for output that is shown whole", () => {
     expect(buildShellRunContainer(run(["cmd"], [output({ stdout: "5050" })]), 1).shortened).toBe(
       false,
@@ -286,6 +312,24 @@ describe("publishing shell runs", () => {
     expect(attached).toContain("cat x");
   });
 
+  test("does not say that a command which never ran exited with 0", async () => {
+    let attached = "";
+    channel.onSend = ({ files }) => {
+      const file = files?.[0] as { attachment: Buffer } | undefined;
+      if (file) attached = file.attachment.toString("utf8");
+    };
+    const failed: ShellItem = {
+      type: "openrouter:shell",
+      status: "failed",
+      action: { commands: [`echo ${"x".repeat(3_000)}`] },
+      error: "container limit",
+    };
+    await publish(runs([failed]));
+    expect(attached).toContain("--- 結果: 実行されませんでした ---");
+    expect(attached).toContain("container limit");
+    expect(attached).not.toContain("終了コード 0");
+  });
+
   test("shows an image only when its content is what its name says", async () => {
     contents["a.png"] = JPG;
     contents["b.jpeg"] = JPG;
@@ -307,6 +351,12 @@ describe("publishing shell runs", () => {
     for (const name of channel.files) expect(name).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/u);
   });
 
+  test("makes a safe name of one that starts or ends with dots", async () => {
+    const names = ["..data.csv", "out/..csv", "a/...", "b/..plan", "report.", "../../x..y.txt"];
+    await publish(runs([run(["x"], [output()], names)]));
+    expect(channel.files).toEqual(["data.csv", "csv", "file", "plan", "report", "x.y.txt"]);
+  });
+
   test("stops at ten attachments and counts what is left out", async () => {
     const names = Array.from({ length: 13 }, (_, i) => `f${i}.csv`);
     await publish(runs([run(["x"], [output()], names)]));
@@ -320,7 +370,18 @@ describe("publishing shell runs", () => {
     sizes["empty.txt"] = 0;
     await publish(runs([run(["x"], [output()], ["big.bin", "empty.txt", "ok.csv"])]));
     expect(downloads).toEqual(["ok.csv"]);
-    expect(channel.texts.at(-1)).toContain("ファイル 2 件は表示していません");
+    expect(channel.texts.at(-1)).toContain("ファイル 1 件は表示していません");
+    expect(channel.texts.at(-1)).toContain("`empty.txt` は空のファイルです");
+  });
+
+  test("lists empty files instead of attaching them, even one emptied since its size was read", async () => {
+    const names = Array.from({ length: 7 }, (_, i) => `e${i}.txt`);
+    for (const name of names) contents[name] = new Uint8Array();
+    sizes["e0.txt"] = 5;
+    await publish(runs([run(["x"], [output()], [...names, "ok.csv"])]));
+    expect(channel.files).toEqual(["ok.csv"]);
+    expect(channel.texts.at(-1)).toContain("`e0.txt` は空のファイルです");
+    expect(channel.texts.at(-1)).toContain("ほか 2 件も空のファイルです");
   });
 
   test("counts the bytes it read against the total, not the reported size", async () => {
@@ -423,19 +484,98 @@ describe("ending a publication early", () => {
     expect(channel.deleted).toEqual(channel.posted.map(({ id }) => id));
   });
 
-  test("does not take a failed lookup for a deletion", async () => {
+  test.each([
+    ["the first message", 0],
+    ["a later one", 2],
+  ])("sends nothing more once the message cannot be read before %s", async (_name, before) => {
     channel.messages.fetch = mock(async () => {
-      throw apiError(0, 500);
+      if (channel.posted.length >= before) throw apiError(50001, 403);
+      return {};
     });
     await publish(runs(three));
-    expect(channel.posted).toHaveLength(4);
+    expect(channel.posted).toHaveLength(before);
     expect(channel.deleted).toEqual([]);
   });
 
+  const deletionEvent = (): Promise<void> =>
+    deleteShellResults({ id: "trigger", channel } as unknown as Message, {
+      append: () => true,
+      list: () => [],
+    });
+
+  test.each([1, 4])(
+    "the event of the deletion during send %d ends it, whatever a lookup says",
+    async (n) => {
+      channel.onSend = async () => {
+        if (channel.posted.length === n - 1) await deletionEvent();
+      };
+      await publish(runs(three));
+      expect(channel.posted).toHaveLength(n);
+      expect(channel.deleted).toEqual(channel.posted.map(({ id }) => id));
+    },
+  );
+
+  test("the event of the deletion during a lookup keeps the next message back", async () => {
+    channel.messages.fetch = mock(async () => {
+      await deletionEvent();
+      return {};
+    });
+    await publish(runs(three));
+    expect(channel.posted).toEqual([]);
+  });
+
+  const stuckClient = (onSize: () => void): IContainerFileClient => ({
+    ...client,
+    size: (_file, signal) => {
+      const aborted = new Promise<number>((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+      onSize();
+      return aborted;
+    },
+  });
+
   test("sends nothing more once the bot is shutting down, and deletes nothing", async () => {
-    await publish(runs(three), { isClosing: () => channel.posted.length >= 1 });
+    const closing = new AbortController();
+    channel.onSend = () => closing.abort();
+    await publish(runs(three), { closing: closing.signal });
     expect(channel.posted).toHaveLength(1);
     expect(channel.deleted).toEqual([]);
+  });
+
+  test("a shutdown ends a lookup, and nothing is sent after it", async () => {
+    const closing = new AbortController();
+    channel.messages.fetch = mock(() => {
+      closing.abort();
+      return new Promise<object>(() => {});
+    });
+    await publish(runs(three), { closing: closing.signal });
+    expect(channel.posted).toEqual([]);
+  });
+
+  test("a shutdown ends a file download without a notice", async () => {
+    const closing = new AbortController();
+    await publish(runs(three.slice(0, 1)), {
+      files: stuckClient(() => closing.abort()),
+      closing: closing.signal,
+    });
+    expect(channel.posted).toHaveLength(1);
+  });
+
+  test("attaches nothing when the deadline passes during the last lookup", async () => {
+    channel.messages.fetch = mock(async () => {
+      if (channel.posted.length === 1) await Bun.sleep(60);
+      return {};
+    });
+    await publish(runs(three.slice(0, 1)), { deadlineMs: 40 });
+    expect(channel.files).toEqual([]);
+    expect(channel.texts.at(-1)).toContain("表示を打ち切りました");
+  });
+
+  test("does not claim to be cut short when the deadline passes after everything was sent", async () => {
+    channel.onSend = () => Bun.sleep(30);
+    await publish(runs([run(["x"], [output()])]), { deadlineMs: 10 });
+    expect(channel.posted).toHaveLength(1);
   });
 
   test("says so when Discord refuses the attachments", async () => {
@@ -445,6 +585,17 @@ describe("ending a publication early", () => {
     await publish(runs(three));
     expect(channel.posted).toHaveLength(4);
     expect(channel.texts.at(-1)).toContain("ファイルを添付できませんでした");
+  });
+
+  test("a shutdown while Discord refuses the attachments keeps the notice back", async () => {
+    const closing = new AbortController();
+    channel.onSend = ({ files }) => {
+      if (!files) return;
+      closing.abort();
+      throw apiError(50013, 403);
+    };
+    await publish(runs(three), { closing: closing.signal });
+    expect(channel.posted).toHaveLength(3);
   });
 
   test("never rejects", async () => {
@@ -460,9 +611,10 @@ describe("the messages of a publication", () => {
   test("are recorded as they are sent and deleted with their trigger", async () => {
     const recorded: string[] = [];
     const results = {
-      append: (trigger: string, id: string): void => {
+      append: (trigger: string, id: string): boolean => {
         expect(trigger).toBe("trigger");
         recorded.push(id);
+        return true;
       },
       list: (): string[] => recorded,
     };
@@ -475,20 +627,40 @@ describe("the messages of a publication", () => {
     expect(channel.messages.delete).toHaveBeenCalledTimes(2);
   });
 
-  test("are still sent when they cannot be recorded", async () => {
-    const results = {
-      append: (): void => {
-        throw new Error("database is locked");
-      },
-      list: (): string[] => {
-        throw new Error("database is locked");
-      },
-    };
-    await publish(runs([run(["x"], [output()], ["a.csv"])]), { results });
-    expect(channel.posted).toHaveLength(2);
-    expect(
-      await deleteShellResults({ id: "trigger", channel } as unknown as Message, results),
-    ).toBeUndefined();
+  const locked = (): never => {
+    throw new Error("database is locked");
+  };
+
+  test.each([
+    ["the database fails", locked],
+    ["the reply has no record", (): boolean => false],
+  ])("are deleted at once and end the publication when %s", async (_name, append) => {
+    await publish(runs([run(["x"], [output()], ["a.csv"])]), {
+      results: { append, list: () => [] },
+    });
+    expect(channel.posted).toHaveLength(1);
+    expect(channel.deleted).toEqual(["result-1"]);
+  });
+
+  test("leave a warning when an unrecorded one cannot be deleted", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    channel.messages.delete.mockImplementation(async () => {
+      throw apiError(50013, 403);
+    });
+    try {
+      await publish(runs([run(["x"], [output()])]), { results: { append: locked, list: locked } });
+      expect(warn).toHaveBeenCalledWith("Failed to delete a shell result message", {
+        messageId: "result-1",
+        error: expect.any(String),
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("survive a failed look-up of what to delete", async () => {
+    const trigger = { id: "trigger", channel } as unknown as Message;
+    expect(await deleteShellResults(trigger, { append: locked, list: locked })).toBeUndefined();
   });
 });
 

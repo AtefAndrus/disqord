@@ -65,6 +65,13 @@ describe("ContainerFileClient", () => {
     await expect(client.size(FILE, signal)).rejects.toThrow();
   });
 
+  test("does not repeat a malformed metadata body, which the caller would log", async () => {
+    respond = () => new Response("secret_token {");
+    const error = await client.size(FILE, signal).catch((reason: unknown) => reason);
+    expect(String(error)).toContain("not JSON");
+    expect(String(error)).not.toContain("secret_token");
+  });
+
   test("does not repeat what an error response says", async () => {
     respond = () => Response.json({ error: { message: "secret" } }, { status: 403 });
     const error = await client.download(FILE, 10, signal).catch((reason: unknown) => reason);

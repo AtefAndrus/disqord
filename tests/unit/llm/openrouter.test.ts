@@ -1732,7 +1732,7 @@ describe("OpenRouterClient", () => {
 
         expect(results.filter(isToolCallChunk)).toEqual([]);
         expect(results.slice(0, 3)).toEqual([
-          { heartbeat: true, done: false, outputArrived: true },
+          { heartbeat: true, done: false },
           { serverTool: { phase: "seen", type: "openrouter:datetime" }, done: false },
           { heartbeat: true, done: false },
         ]);
@@ -1837,6 +1837,25 @@ describe("OpenRouterClient", () => {
             ],
           ],
         ),
+        ...["function_call", "message", "reasoning", "openrouter:datetime"].map(
+          (type): [string, string, Record<string, unknown>[]] => {
+            const item = { type, id: "i", call_id: "c", name: "f", arguments: "", summary: [] };
+            return [
+              `${type} が使った index の shell による再利用`,
+              "became a shell item",
+              [
+                { type: "response.output_item.added", output_index: 0, item },
+                { type: "response.output_item.done", output_index: 0, item },
+                shellEvent("added", 0),
+              ],
+            ];
+          },
+        ),
+        [
+          "引数の差分だけが届いた index の shell による再利用",
+          "became a shell item",
+          [argumentsDelta(0, "{}"), shellEvent("added", 0)],
+        ],
         ["範囲外の output_index", "output_index", [shellEvent("added", -1)]],
         ["output_index の欠落", "output_index", [shellEvent("added", undefined)]],
         [
@@ -1905,27 +1924,19 @@ describe("OpenRouterClient", () => {
 
       const failure = { code: 400, message: "too long" };
       test.each<[string, Record<string, unknown>, boolean]>([
-        ["shell の item", { output: [shellItemWithOutput("done")] }, true],
-        [
-          "server tool の回数",
-          { usage: { server_tool_use_details: { tool_calls_requested: 1 } } },
-          true,
-        ],
-        ["出力のトークン数", { output: [], usage: { output_tokens: 3 } }, true],
-        [
-          "空の output と 0 の usage",
-          {
-            output: [],
-            usage: { output_tokens: 0, server_tool_use_details: { tool_calls_requested: 0 } },
-          },
-          false,
-        ],
-        ["null の output と usage", { output: null, usage: null }, false],
+        ["空の output と null の usage", { output: [], usage: null }, true],
+        ["空の output だけ", { output: [] }, true],
+        ["shell の item", { output: [shellItemWithOutput("done")], usage: null }, false],
+        ["費用だけの usage", { output: [], usage: { cost: 0.01 } }, false],
+        ["0 の usage", { output: [], usage: { output_tokens: 0 } }, false],
+        ["null の output", { output: null, usage: null }, false],
         ["output も usage も無いこと", {}, false],
       ])(
-        "%s を持つ response.failed は、出力が届いたかを知らせてから失敗する",
-        async (_label, fields, arrived) => {
+        "%s を持つ response.failed は、何も動いていないと分かるときだけそう伝えて失敗する",
+        async (_label, fields, nothingRan) => {
           respondWithEvents([
+            { type: "response.created", response: {} },
+            { type: "response.in_progress", response: {} },
             { type: "response.failed", response: { status: "failed", error: failure, ...fields } },
           ]);
           const chunks: unknown[] = [];
@@ -1938,8 +1949,9 @@ describe("OpenRouterClient", () => {
           );
 
           expect(error).toBeInstanceOf(BadRequestError);
-          expect(chunks).toEqual(
-            arrived ? [{ heartbeat: true, done: false, outputArrived: true }] : [],
+          expect(chunks.length).toBeGreaterThanOrEqual(2);
+          expect(chunks.every((chunk) => (chunk as StreamHeartbeatChunk).nothingRan === true)).toBe(
+            nothingRan,
           );
         },
       );
@@ -2320,8 +2332,8 @@ describe("OpenRouterClient", () => {
         // 2 つのコメント行それぞれについて 1 つずつ heartbeat が yield される
         // （空行は heartbeat にもならず、純粋に無視される）。
         expect(results.filter(isHeartbeatChunk)).toEqual([
-          { heartbeat: true, done: false },
-          { heartbeat: true, done: false },
+          { heartbeat: true, done: false, nothingRan: true },
+          { heartbeat: true, done: false, nothingRan: true },
         ]);
       });
 
@@ -2357,8 +2369,6 @@ describe("OpenRouterClient", () => {
 
     describe("呼び出し側へ渡すものが無いイベントは heartbeat になる（idle timeout の誤発火防止）", () => {
       test.each([
-        "response.created",
-        "response.in_progress",
         "response.content_part.added",
         "response.output_text.done",
         "response.content_part.done",
@@ -2371,6 +2381,31 @@ describe("OpenRouterClient", () => {
         expect(results.filter(isHeartbeatChunk)).toEqual([{ heartbeat: true, done: false }]);
       });
 
+      test.each(["response.created", "response.in_progress"])(
+        "%s は、まだ何も動いていないことを示す heartbeat になる",
+        async (type) => {
+          respondWithEvents([{ type, response: {} }]);
+
+          const results = await drain(client.chatStream(REQUEST));
+
+          expect(results.filter(isHeartbeatChunk)).toEqual([
+            { heartbeat: true, done: false, nothingRan: true },
+          ]);
+        },
+      );
+
+      test("error イベントは、何が動いたか分からないものとして失敗する", async () => {
+        respondWithEvents([{ type: "error", code: 400, message: "too long" }]);
+        const chunks: unknown[] = [];
+
+        const reading = (async () => {
+          for await (const chunk of client.chatStream(REQUEST)) chunks.push(chunk);
+        })();
+
+        await expect(reading).rejects.toBeInstanceOf(BadRequestError);
+        expect(chunks).toEqual([{ heartbeat: true, done: false }]);
+      });
+
       test.each(["response.reasoning_text.delta", "response.reasoning_summary_text.delta"])(
         "%s は heartbeat になり、本文は content にも fullText にも入らない",
         async (type) => {
@@ -2378,9 +2413,7 @@ describe("OpenRouterClient", () => {
 
           const results = await drain(client.chatStream(REQUEST));
 
-          expect(results.filter(isHeartbeatChunk)).toEqual([
-            { heartbeat: true, done: false, outputArrived: true },
-          ]);
+          expect(results.filter(isHeartbeatChunk)).toEqual([{ heartbeat: true, done: false }]);
           expect(results.filter(isContentChunk)).toEqual([]);
           expect((results.find(isFinalResult) as StreamFinalResult).fullText).toBe("");
         },

@@ -139,6 +139,8 @@ export interface IChatService {
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
+  /** Aborts when `isClosing` turns true. */
+  readonly closingSignal: AbortSignal;
 }
 
 function pickDefaultPrompt(parts: ChatMessageContent[]): string {
@@ -149,7 +151,7 @@ function pickDefaultPrompt(parts: ChatMessageContent[]): string {
   return "添付された文書を要約してください。";
 }
 
-function raceWithAbort<T>(
+export function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
@@ -279,14 +281,18 @@ function buildHistoryMessages(
 
 export class ChatService implements IChatService {
   private readonly activeRequests = new Map<MessageId, AbortController>();
-  private closing = false;
+  private readonly closing = new AbortController();
 
   get isClosing(): boolean {
-    return this.closing;
+    return this.closing.signal.aborted;
+  }
+
+  get closingSignal(): AbortSignal {
+    return this.closing.signal;
   }
 
   cancelAll(): void {
-    this.closing = true;
+    this.closing.abort();
     for (const controller of this.activeRequests.values()) controller.abort();
     this.activeRequests.clear();
   }
@@ -517,7 +523,7 @@ export class ChatService implements IChatService {
     };
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
-    if (this.closing) return { ...cancelled, generations };
+    if (this.isClosing) return { ...cancelled, generations };
     const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
@@ -643,7 +649,12 @@ export class ChatService implements IChatService {
         settings.cronEnabled ||
         imagesEnabled ||
         settings.reasoningDisplayEnabled;
-      if (needsContextBudget || Object.keys(resolved.llmParams).length > 0) {
+      // Not offered when the caller brings its own instructions (/解説), which
+      // ask for an explanation of messages and nothing to compute.
+      const shellWanted = Boolean(
+        this.codeExecution && settings.codeExecutionEnabled && !input.systemPrompt,
+      );
+      if (needsContextBudget || shellWanted || Object.keys(resolved.llmParams).length > 0) {
         try {
           const detailsResult = await raceWithAbort(
             this.modelService.getModelDetails(selectedModel),
@@ -663,7 +674,11 @@ export class ChatService implements IChatService {
           details.maxCompletionTokens,
         );
       const supportsTools = Boolean(
-        (conversation || settings.discordToolsEnabled || settings.cronEnabled || imagesEnabled) &&
+        (conversation ||
+          settings.discordToolsEnabled ||
+          settings.cronEnabled ||
+          imagesEnabled ||
+          shellWanted) &&
           details?.supportsTools,
       );
       if (imagesEnabled && this.imageModel && supportsTools)
@@ -708,10 +723,9 @@ export class ChatService implements IChatService {
         });
       }
       if (webSearchInstruction) commonSystemMessages.push(webSearchInstruction);
-      // Not offered when the caller brings its own instructions (/解説), which
-      // ask for an explanation of messages and nothing to compute.
+      // OpenRouter answers 404 when a model without tool support is sent the shell.
       const shellNetwork =
-        this.codeExecution && settings.codeExecutionEnabled && !input.systemPrompt
+        this.codeExecution && shellWanted && supportsTools
           ? {
               enabled: settings.codeExecutionNetworkEnabled,
               allowedDomains: this.codeExecution.allowedDomains,

@@ -582,6 +582,30 @@ describe("conversation-context request construction", () => {
       expect(instructed(fixture.requests[0])).toBe(offered);
     });
 
+    test.each([
+      ["tool support and history", ["tools"], true, true],
+      ["tool support, without history", ["tools"], false, true],
+      ["no tool support", [], true, false],
+      ["no tool support, without history", [], false, false],
+    ])("on a model with %s", async (_label, supportedParameters, historyEnabled, offered) => {
+      const fixture = shellFixture({ codeExecutionEnabled: true, historyEnabled });
+      const [model] = await fixture.llmClient.listModelsWithPricing();
+      fixture.llmClient.listModelsWithPricing = mock(async () => [
+        { ...model, supportedParameters },
+      ]);
+      respond(fixture);
+      await fixture.chatService.generateChatResponse(
+        "guild",
+        retryInput(fixture.readEarlier),
+        "1",
+        createUpdater(),
+        PAYER,
+      );
+      expect(shellOf(fixture.requests[0]) !== undefined).toBe(offered);
+      expect(instructed(fixture.requests[0])).toBe(offered);
+      expect(fixture.requests[0]?.max_tool_calls).toBe(offered ? 8 : undefined);
+    });
+
     test.each([false, true])(
       "sends the allowlist only while the network switch is on: %p",
       async (codeExecutionNetworkEnabled) => {
@@ -648,10 +672,9 @@ describe("conversation-context request construction", () => {
     test.each<[string, () => Response, boolean]>(
       [true, false].flatMap((webSearchEnabled): [string, () => Response, boolean][] => [
         ["HTTP status", () => Response.json({ error }, { status: 400 }), webSearchEnabled],
-        ["error event", () => sse({ type: "error", ...error }), webSearchEnabled],
         [
           "failed response",
-          () => sse({ type: "response.failed", response: { status: "failed", error } }),
+          () => sse({ type: "response.failed", response: { status: "failed", error, output: [] } }),
           webSearchEnabled,
         ],
       ]),

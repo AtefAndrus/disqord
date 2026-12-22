@@ -870,7 +870,8 @@ export function buildFixtures(): IFixture[] {
         ],
         [
           "`out/broken.csv` の取得に失敗しました",
-          "空か、件数や大きさの上限を超えるファイル 2 件は表示していません",
+          "`out/empty.txt` は空のファイルです",
+          "件数や大きさの上限を超えるファイル 2 件は表示していません",
         ],
       ).map(({ container }) => container),
     ]),

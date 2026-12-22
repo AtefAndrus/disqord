@@ -939,7 +939,7 @@ export function createMessageCreateHandler(
         trigger: message,
         files: new ContainerFileClient(payer.key),
         results: options.replyResults,
-        isClosing: () => chatService.isClosing,
+        closing: chatService.closingSignal,
       });
   };
 }

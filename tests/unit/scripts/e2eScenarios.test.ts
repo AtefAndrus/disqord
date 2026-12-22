@@ -3,7 +3,7 @@ import { describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PermissionFlagsBits } from "discord.js";
+import { ComponentType, PermissionFlagsBits } from "discord.js";
 import { cronPreconditions, isProposalCard, type ScenarioEnv } from "../../../scripts/e2e/cron";
 import {
   CODE_ANSWER,
@@ -751,10 +751,20 @@ describe("code-execution", () => {
     [{ kind: "file", bytes: new Uint8Array(1), filename: "result.csv" }],
     [],
   );
-  const fileMessage: DiscordMessage = {
-    ...message("files", attached.container),
-    attachments: [{ filename: "result.csv", url: "https://cdn.example/result.csv" }],
-  };
+  // As Discord returns it: the file is in the component alone, with its name beside it.
+  const fileMessage: DiscordMessage = message("files", {
+    toJSON: () => {
+      const container = attached.container.toJSON();
+      return {
+        ...container,
+        components: container.components.map((component) =>
+          component.type === ComponentType.File
+            ? { ...component, name: "result.csv", file: { url: "https://cdn.example/result.csv" } }
+            : component,
+        ),
+      };
+    },
+  });
   const answer = page("answer", [CODE_ANSWER], `${USAGE} | Server tools: $0.003000`);
 
   test("asks for a digest that the prompt does not give away, and runs only when named", () => {
@@ -781,12 +791,12 @@ describe("code-execution", () => {
   test("requires the command, the CSV, and the digest inside it", async () => {
     const originalFetch = globalThis.fetch;
     let csv = `${CODE_ANSWER}\n`;
-    globalThis.fetch = mock(async () => new Response(csv)) as unknown as typeof fetch;
+    const fetched = mock(async (_url: string) => new Response(csv));
+    globalThis.fetch = fetched as unknown as typeof fetch;
     try {
       expect(await shellResultProblems([runMessage, fileMessage])).toEqual([]);
-      expect(await shellResultProblems([runMessage])).toEqual([
-        "the results carry no CSV attachment",
-      ]);
+      expect(fetched.mock.calls[0]?.[0]).toBe("https://cdn.example/result.csv");
+      expect(await shellResultProblems([runMessage])).toEqual(["the results show no CSV file"]);
       expect(await shellResultProblems([fileMessage])).toEqual([
         "no message shows the command that was run",
       ]);

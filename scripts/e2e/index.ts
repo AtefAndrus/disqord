@@ -535,7 +535,12 @@ async function main(): Promise<number> {
           for (const problem of problems) console.log(`     - ${problem}`);
           console.log(`     reply: ${reply.body.replace(/\s+/g, " ").slice(0, 300)}`);
           console.log(`     footers: ${reply.footers.join(" / ").slice(0, 300)}`);
-          console.log(`     components: ${await saveFailedReply(scenario.name, reply)}`);
+          // With what `excludeFromReply` hides, which `verify` may have failed on.
+          const shown =
+            scenario.excludeFromReply && triggerId
+              ? await repliesAfter(triggerId, deadline, undefined).catch(() => reply)
+              : reply;
+          console.log(`     components: ${await saveFailedReply(scenario.name, shown)}`);
           if (scenario.input)
             console.log(`     input: ${await saveFailedInput(scenario.name, evidence)}`);
         }

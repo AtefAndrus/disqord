@@ -21,7 +21,7 @@ describe("ReplyResultRepository", () => {
   test("keeps results of a finished reply in order and out of its pages", () => {
     records.appendPage("trigger", "page");
     records.finalize("trigger", "completed", 1);
-    results.append("trigger", "result-2");
+    expect(results.append("trigger", "result-2")).toBe(true);
     results.append("trigger", "result-1");
     expect(results.list("trigger")).toEqual(["result-2", "result-1"]);
     expect(records.listPages("trigger").map(({ pageMsgId }) => pageMsgId)).toEqual(["page"]);
@@ -29,7 +29,7 @@ describe("ReplyResultRepository", () => {
   });
 
   test("records nothing for a message without a reply record", () => {
-    results.append("unknown", "result");
+    expect(results.append("unknown", "result")).toBe(false);
     expect(results.list("unknown")).toEqual([]);
   });
 
