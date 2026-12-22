@@ -482,6 +482,7 @@ test.each([false, true])(
     ];
     expect(request.model).toBe("model-1");
     expect(request.messages[0]?.content).toContain("Markdown の表");
+    expect(request.messages[0]?.content).toContain("$$ … $$");
     expect(request.messages[1]?.content).toContain("現在日時");
     expect(request.messages.at(-1)).toEqual({ role: "user", content: "saved prompt" });
     expect(request.messages.some((message) => String(message.content).includes("[SILENT]"))).toBe(

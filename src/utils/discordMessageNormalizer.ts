@@ -119,6 +119,7 @@ export interface NormalizedMessage {
 }
 
 const TEXT_DISPLAY = 10;
+const MEDIA_GALLERY = 12;
 const SEPARATOR = 14;
 const CONTAINER = 17;
 
@@ -166,6 +167,30 @@ export function extractComponentsV2Footer(message: RawDiscordMessage): string | 
   return undefined;
 }
 
+/** The file name of a component's media, which Discord returns only inside the attachment URL. */
+function mediaAttachmentName(item: Component): string | undefined {
+  const media = isComponent(item.media) ? item.media : undefined;
+  const url = typeof media?.url === "string" ? URL.parse(media.url) : null;
+  const encoded = /^\/attachments\/\d+\/\d+\/([^/]+)$/u.exec(url?.pathname ?? "")?.[1];
+  if (encoded === undefined) return undefined;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Math drawn as images, put back as the TeX that the image description holds. */
+function mathOf(gallery: Component): string[] {
+  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
+  return items.flatMap((item) =>
+    // Generated images carry their prompt as the description, so the name tells them apart.
+    mediaAttachmentName(item)?.startsWith("math_") && typeof item.description === "string"
+      ? [`$$\n${item.description}\n$$`]
+      : [],
+  );
+}
+
 function stripModelBadge(texts: string[]): string[] {
   const first = texts[0];
   if (first?.startsWith("**Model:**")) return texts.slice(1);
@@ -181,9 +206,10 @@ export function extractComponentsV2ReplyBody(
   const separatorIndex = children.findLastIndex(isFooterSeparator);
   const bodyChildren = separatorIndex >= 0 ? children.slice(0, separatorIndex) : children;
   // A divider Separator is a thematic break in the answer; put it back as `---`.
-  const parts = bodyChildren.flatMap((child) =>
-    child.type === SEPARATOR ? ["---"] : textDisplays([child]),
-  );
+  const parts = bodyChildren.flatMap((child) => {
+    if (child.type === SEPARATOR) return ["---"];
+    return child.type === MEDIA_GALLERY ? mathOf(child) : textDisplays([child]);
+  });
   const withoutBadge = isFirstPage ? stripModelBadge(parts) : parts;
   return withoutBadge.join("\n");
 }

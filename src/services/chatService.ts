@@ -1085,11 +1085,15 @@ const DATETIME_SERVER_TOOL: ServerTool = {
  * Converting tables into lists after generation is not done, because the
  * model can choose a list shape that fits the content, and a converted table
  * would still flash as raw pipes while the reply streams.
+ *
+ * Japanese is kept out of math because the renderer has no glyphs for it and
+ * such a formula falls back to a code block.
  */
 const DISCORD_FORMAT_SYSTEM_MESSAGE: ChatMessage = {
   role: "system",
   content:
-    "回答は Discord のメッセージとして表示される。Discord は Markdown の表を表示しないので、表を使わないこと。表にしたくなる内容は、見出しと箇条書きで書くこと。",
+    "回答は Discord のメッセージとして表示される。Discord は Markdown の表を表示しないので、表を使わないこと。表にしたくなる内容は、見出しと箇条書きで書くこと。" +
+    "別行立ての数式は $$ … $$ か \\[ … \\] で囲んだ TeX で書くこと。数式の中に日本語を入れず、説明は数式の外に書くこと。",
 };
 
 /**
