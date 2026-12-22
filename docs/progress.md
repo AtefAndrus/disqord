@@ -19,7 +19,7 @@
 | [サーバー内のメッセージ検索ツール](changes/message-search-tool/design.md) | 中 | in-progress | Discord の Search Guild Messages をクライアントツールにし、全員が読めるチャンネルと依頼されたチャンネルの過去の発言を、モデルが条件を付けて探せるようにする |
 | [停止中に届いた発言に起動後に答える](changes/missed-mention-recovery/design.md) | 中 | investigating | Bot が止まっていた間や Gateway のセッションを作り直す間に届いたメンションと自動応答チャンネルの発言を、起動後に Discord の履歴から見つけ、返答の記録で二重の返答を防ぎながら答える |
 | [プロンプトキャッシュの指定](changes/prompt-caching/design.md) | 中 | investigating | 応答のリクエストにプロンプトキャッシュの指定（cache_control、prompt_cache_breakpoint など）を足すかを、リクエストのどこが変わらないかの分析と、ヒット率と書き込み費用の実測で決める |
-| [返答への不満の記録と本番の監査](changes/quality-feedback/design.md) | 中 | investigating | 利用者が返答への不満を伝える手段と、運営者が返答とその前後の会話を DisQord 自身で監査する手段を、扱う発言の範囲と保存の有無を決めてから作る |
+| [返答の報告と、報告された返答の確認](changes/quality-feedback/design.md) | 中 | in-progress | 利用者が bot の返答を右クリックのメニューから理由を選んで報告し、運営者が報告された返答とその前後 10 件ずつの発言だけを管理 API で読む |
 | [推論を折りたたみで表示する](changes/reasoning-collapsible/design.md) | 中 | planned | 返答の推論を、黒塗りの文字の代わりに Discord の折りたたみコンポーネント（Collapsible）で表示する |
 | [同じ人の続けての発言をまとめて判定する](changes/reply-message-batching/design.md) | 中 | investigating | 自動応答チャンネルで、同じ人が続けて送った発言を少し待ってから最後の発言を起点にまとめて判定し、本文の無いメンションでは次の発言を待って答える |
 | [設定階層化 + LLMパラメータ + カスタムプロンプト](changes/settings-hierarchy/design.md) | 中 | in-progress | guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト |

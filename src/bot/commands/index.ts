@@ -7,6 +7,7 @@ import { helpCommand } from "./help";
 import { inspectInputCommand } from "./inspectInput";
 import { modelCommand } from "./model";
 import { releaseNoteCommand } from "./releaseNote";
+import { reportReplyCommand } from "./reportReply";
 import { statsCommand } from "./stats";
 import { statusCommand } from "./status";
 
@@ -21,6 +22,7 @@ export const commandDefinitions = [
   statsCommand,
   inspectInputCommand,
   explainCommand,
+  reportReplyCommand,
 ];
 
 export async function registerCommands(applicationId: string, token: string): Promise<void> {
