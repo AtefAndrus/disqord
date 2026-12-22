@@ -70,6 +70,8 @@ class RecordingClient extends OpenRouterClient {
   unnamedCalls = false;
   /** Set when the response ran out of tokens or was filtered, which the tool loop still reports as final. */
   truncated: string | undefined;
+  /** Set when the tool loop sent no tool, as it does when the context leaves no room for them. */
+  noToolsOffered = false;
 
   override async *chatStream(
     request: ChatCompletionRequest,
@@ -77,6 +79,7 @@ class RecordingClient extends OpenRouterClient {
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): ReturnType<OpenRouterClient["chatStream"]> {
+    if (!request.tools?.length) this.noToolsOffered = true;
     const pending = new Map<number, string>();
     let started = false;
     for await (const chunk of super.chatStream(request, signal, onGenerationId, onResponse)) {
@@ -292,19 +295,21 @@ async function runCase(
   const calls = [...new Set(client.calls)];
   // A response that only called tools reaches the tool loop with nothing left
   // once its calls are hidden, and the loop reports that as an empty response.
-  const error = client.cutOffMidCall
-    ? "cut off in the middle of a function call"
-    : client.unnamedCalls
-      ? "every function call lacked a name"
-      : client.truncated
-        ? `ended by ${client.truncated}`
-        : calls.length > 0 || outcome.status === "final"
-          ? undefined
-          : outcome.status === "error"
-            ? outcome.error instanceof Error
-              ? outcome.error.message
-              : String(outcome.error)
-            : outcome.status;
+  const error = client.noToolsOffered
+    ? "no tool was offered"
+    : client.cutOffMidCall
+      ? "cut off in the middle of a function call"
+      : client.unnamedCalls
+        ? "every function call lacked a name"
+        : client.truncated
+          ? `ended by ${client.truncated}`
+          : calls.length > 0 || outcome.status === "final"
+            ? undefined
+            : outcome.status === "error"
+              ? outcome.error instanceof Error
+                ? outcome.error.message
+                : String(outcome.error)
+              : outcome.status;
   return {
     c,
     calls,
