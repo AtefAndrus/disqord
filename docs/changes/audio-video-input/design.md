@@ -245,8 +245,8 @@ openapi.json の `InputVideo` と Video Inputs の guide による。
 `view_attachment` は、動画をダウンロードする前に次を確認する。
 
 - 受け付ける形式か。違えば、開ける添付の枠（1 つの返答で 2 つ）を使わずに `attachment_unavailable` を返す。
-- 見積もりの 40,000 token が予算に収まるか。収まらなければ `result_budget_exhausted` を返す。予算はコンテキスト長から決まり、コンテキスト長が 65,536 token のモデルや、コンテキスト長が分からないモデルでは収まらないので、過去の動画を開けない。
-- モデルが動画に対応するか。対応しないか、判定できなければ `model_does_not_support_videos` を返す。
+- 見積もりの 40,000 token が予算に収まるか。収まらなければ `result_budget_exhausted` を返す。予算はコンテキスト長から決まり、コンテキスト長が 65,536 token 以下のモデルや、コンテキスト長が分からないモデルでは、出力の上限を小さく設定していない限り収まらず、過去の動画を開けない。
+- モデルが動画に対応するか。対応しないか、判定できなければ、画像と同じく枠を使わずに `model_does_not_support_videos` を返す。
 - Discord から読み直した添付の大きさが上限に収まるか。超えていれば `attachment_too_large` を返す。
 
 開いた動画は、`function_call_output` の中の `input_video` としてモデルに返す。

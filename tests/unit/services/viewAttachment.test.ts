@@ -439,6 +439,8 @@ describe("view_attachment", () => {
         budget?: number;
         contentType?: string;
         freshSize?: number;
+        /** Further attachments of the same message. */
+        others?: { filename: string; content_type: string }[];
       } = {},
     ) {
       const clip = {
@@ -448,14 +450,23 @@ describe("view_attachment", () => {
         content_type: options.contentType ?? "video/mp4",
         size: 3,
       };
-      const original = { ...humanWithAttachments(), attachments: [clip] };
+      const others = (options.others ?? []).map((other, index) => ({
+        ...clip,
+        ...other,
+        id: `other-${index}`,
+        url: `https://cdn.discordapp.com/attachments/1/${other.filename}`,
+      }));
+      const original = { ...humanWithAttachments(), attachments: [clip, ...others] };
       const capability = mock(async (_model: string, _kind: string) => options.capable ?? true);
       const service = new ConversationWindowService(
         {
           list: async () => ({ status: "ok", messages: [original] }),
           fetch: async () => ({
             status: "found",
-            message: { ...original, attachments: [{ ...clip, size: options.freshSize ?? 3 }] },
+            message: {
+              ...original,
+              attachments: [{ ...clip, size: options.freshSize ?? 3 }, ...others],
+            },
           }),
         },
         records(),
@@ -481,20 +492,39 @@ describe("view_attachment", () => {
         authorize: async () => true,
       });
       if (!context) throw new Error("missing context");
-      const result = await context.toolContext.viewAttachment(
-        "m1",
-        1,
-        "model",
-        new AbortController().signal,
-        options.budget,
-      );
-      return { result, capability };
+      const view = (index: number): ReturnType<typeof context.toolContext.viewAttachment> =>
+        context.toolContext.viewAttachment(
+          "m1",
+          index,
+          "model",
+          new AbortController().signal,
+          options.budget,
+        );
+      return { result: await view(1), view, capability };
     }
 
     test("comes back as an input_video part once the model is known to take video", async () => {
       const { result, capability } = await open();
       expect(result).toEqual([{ type: "input_video", video_url: "data:video/mp4;base64,AQ==" }]);
       expect(capability.mock.calls).toEqual([["model", "video"]]);
+    });
+
+    test("leaves the attachment slots to what the model can take", async () => {
+      const { result, view } = await open({
+        capable: false,
+        others: [
+          { filename: "b.mp4", content_type: "video/mp4" },
+          { filename: "a.pdf", content_type: "application/pdf" },
+        ],
+      });
+      expect([result, await view(2)]).toEqual(
+        Array(2).fill('{"error":"model_does_not_support_videos"}'),
+      );
+      globalThis.fetch = mock(
+        async () =>
+          new Response(new Uint8Array([1]), { headers: { "content-type": "application/pdf" } }),
+      ) as unknown as typeof fetch;
+      expect(await view(3)).toMatchObject([{ type: "input_file", filename: "a.pdf" }]);
     });
 
     test.each<[string, Parameters<typeof open>[0], string]>([

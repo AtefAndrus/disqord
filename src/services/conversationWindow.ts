@@ -1809,6 +1809,8 @@ export class ConversationWindowService {
             ? '{"error":"model_does_not_support_images"}'
             : '{"error":"model_does_not_support_videos"}';
         state.attachmentResults.set(cacheKey, result);
+        // The model can still open what it does take.
+        state.openedAttachments.delete(cacheKey);
         return result;
       }
     }
