@@ -574,7 +574,7 @@ describe("runToolLoop: server tool only", () => {
     expect(requests[0]?.tool_choice).toBe("auto");
   });
 
-  test("web search traces from every turn reach the final result in order; none means no field", async () => {
+  test("web search and fetch traces from every turn reach the final result in order; none means no field", async () => {
     const registry = new ToolRegistry();
     registry.register(makeEchoTool());
     const { client } = makeClient([
@@ -583,6 +583,7 @@ describe("runToolLoop: server tool only", () => {
         final({
           finishReason: "tool_calls",
           webSearch: { calls: [{ query: "q1", sources: ["https://a.test/"] }], results: [] },
+          webFetches: [{ host: "a.test", status: "completed" }],
         }),
       ),
       scripted(
@@ -594,6 +595,7 @@ describe("runToolLoop: server tool only", () => {
             calls: [{ query: "q2", sources: [] }],
             results: [{ url: "https://a.test/", title: "A" }],
           },
+          webFetches: [{ host: "b.test", status: "incomplete" }],
         }),
       ),
     ]);
@@ -613,6 +615,10 @@ describe("runToolLoop: server tool only", () => {
       ],
       results: [{ url: "https://a.test/", title: "A" }],
     });
+    expect(result.webFetches).toEqual([
+      { host: "a.test", status: "completed" },
+      { host: "b.test", status: "incomplete" },
+    ]);
 
     const { client: plain } = makeClient([
       scripted(content("hi"), final({ fullText: "hi", finishReason: "stop" })),
@@ -620,6 +626,7 @@ describe("runToolLoop: server tool only", () => {
     const plainResult = await runToolLoop(baseParams({ llmClient: plain }));
     expectFinal(plainResult);
     expect("webSearch" in plainResult).toBe(false);
+    expect("webFetches" in plainResult).toBe(false);
   });
 
   test("server-tool-only request: a function call is a hallucination and ends the loop without resending the server tool", async () => {

@@ -22,6 +22,7 @@ import type {
   StreamToolCallChunk,
   Tool,
   ToolChoice,
+  WebFetchCall,
   WebSearchTrace,
 } from "../types";
 import { logger } from "../utils/logger";
@@ -31,6 +32,7 @@ import {
   DEFAULT_CONTEXT_BUDGET_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
   estimateChatMessageTokens,
+  estimateFetchedTokens,
   estimateToolsTokens,
   FIXED_RESULT_TOKENS,
 } from "./contextBudget";
@@ -101,6 +103,7 @@ export type ToolLoopOutcome = {
       finishReason: "stop" | "length" | "content_filter";
       provider?: string;
       webSearch?: WebSearchTrace;
+      webFetches?: WebFetchCall[];
       reasoningText?: ReasoningDisplayText;
       /** Set by the chat service when it answered again without web search after the search failed. */
       webSearchSkipped?: true;
@@ -1147,7 +1150,8 @@ async function runTurns(
       : DEFAULT_MAX_OUTPUT_TOKENS;
   const firstRequestTokens =
     history.reduce((total, message) => total + estimateChatMessageTokens(message), 0) +
-    estimateToolsTokens([...clientTools, ...serverTools]);
+    estimateToolsTokens([...clientTools, ...serverTools]) +
+    estimateFetchedTokens(serverTools);
   const budget = new ContextBudget(
     params.contextLength != null && params.contextLength > 0
       ? Math.floor(
@@ -1201,6 +1205,7 @@ async function runTurns(
   // Every turn's server-side searches, in order, for the final result only:
   // a cancelled or failed reply shows no search results.
   let webSearch: WebSearchTrace | undefined;
+  const webFetches: WebFetchCall[] = [];
   const reasoningTurns: ResponsesReasoningItem[][] = [];
   let clientToolsStopped = false;
   // Where the tool results of the previous turn start in `history`, while
@@ -1431,6 +1436,7 @@ async function runTurns(
         results: [...(webSearch?.results ?? []), ...final.webSearch.results],
       };
     }
+    webFetches.push(...(final.webFetches ?? []));
     if (final.provider !== undefined) lastObservedProvider = final.provider;
     const hasToolFragments = calls.size > 0;
     const finishReason = final.finishReason;
@@ -1503,6 +1509,7 @@ async function runTurns(
               usage: aggregatedUsage,
               provider: lastObservedProvider,
               ...(webSearch && { webSearch }),
+              ...(webFetches.length > 0 && { webFetches }),
               ...(reasoningText !== undefined && { reasoningText }),
             },
           );
@@ -1613,6 +1620,7 @@ async function runTurns(
           usage: aggregatedUsage,
           provider: lastObservedProvider,
           ...(webSearch && { webSearch }),
+          ...(webFetches.length > 0 && { webFetches }),
           ...(reasoningText !== undefined && { reasoningText }),
         },
       );
@@ -1661,6 +1669,7 @@ async function runTurns(
           usage: aggregatedUsage,
           provider: lastObservedProvider,
           ...(webSearch && { webSearch }),
+          ...(webFetches.length > 0 && { webFetches }),
           ...(reasoningText !== undefined && { reasoningText }),
         },
       );

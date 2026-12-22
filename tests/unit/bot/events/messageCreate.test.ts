@@ -2798,7 +2798,7 @@ describe("createMessageCreateHandler", () => {
     },
   );
 
-  test("Web 検索した応答は本文の後ろに検索結果のリンクを付け、検索語と参照 URL をログに出す", async () => {
+  test("Web 検索した応答は本文の後ろに検索結果のリンクを付け、検索語、参照 URL、読んだページのホストをログに出す", async () => {
     const infoSpy = spyOn(console, "info").mockImplementation(() => {});
     const answer = createMockChatResponseFn("2026年8月20日です。");
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
@@ -2814,6 +2814,10 @@ describe("createMessageCreateHandler", () => {
           calls: [{ query: "Bun v1.4.0", sources: ["https://bun.com/blog/bun-v1.4"] }],
           results: [{ url: "https://bun.com/blog/bun-v1.4", title: "Bun 1.4" }],
         },
+        webFetches: [
+          { host: "bun.com", status: "completed", httpStatus: 200 },
+          { host: "x.com", status: "incomplete" },
+        ],
       }),
     );
     const handler = createMessageCreateHandler(
@@ -2832,10 +2836,13 @@ describe("createMessageCreateHandler", () => {
       "2026年8月20日です。\n\n-# 検索結果\n- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)",
     );
     expect(text).toContain("Searches: 1 (perplexity)");
+    expect(text).toContain("Fetches: 1");
     const logged = infoSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     expect(logged).toContain("Web search");
     expect(logged).toContain("Bun v1.4.0");
     expect(logged).toContain("https://bun.com/blog/bun-v1.4");
+    expect(logged).toContain("Web fetch");
+    expect(logged).toContain('{"host":"x.com","status":"incomplete"}');
   });
 
   test("code block の途中で打ち切られた回答は、閉じてから検索結果を付ける", async () => {

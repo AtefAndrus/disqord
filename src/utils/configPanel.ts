@@ -137,7 +137,8 @@ export const CONFIG_SWITCHES = {
     page: "features",
     field: "webSearchEnabled",
     label: "Web 検索",
-    description: "最新情報を検索します。検索ごとに費用が発生します。",
+    description:
+      "最新情報を検索し、貼られた URL や検索で見つけたページを読みます。検索と読み取りごとに費用が発生します。",
   },
   history: {
     page: "features",

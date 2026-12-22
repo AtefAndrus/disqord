@@ -4,15 +4,21 @@ import {
   ContextLengthExceededError,
   ToolProtocolError,
 } from "../../../src/errors";
-import { estimateToolResultTokens, MESSAGE_OVERHEAD_TOKENS } from "../../../src/llm/contextBudget";
+import {
+  CONTEXT_BUDGET_SAFETY_FACTOR,
+  estimateToolResultTokens,
+  MESSAGE_OVERHEAD_TOKENS,
+} from "../../../src/llm/contextBudget";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import type { IToolLoopParams, IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import { FINISHING_RESERVE_TOKENS, MAX_TURNS, runToolLoop } from "../../../src/llm/toolLoop";
 import type { IClientTool, IToolContext } from "../../../src/llm/tools/registry";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
+import { buildWebFetchServerTool } from "../../../src/llm/tools/webFetch";
 import type {
   ChatCompletionRequest,
   ChatMessage,
+  ServerTool,
   StreamChunk,
   StreamFinalResult,
   StreamToolCallChunk,
@@ -152,6 +158,26 @@ const toolMessages = (history: readonly { role: string }[]): ToolChatMessage[] =
   history.filter((message): message is ToolChatMessage => message.role === "tool");
 
 describe("runToolLoop context budget", () => {
+  test("keeps the room of the pages a request may fetch out of the tool result budget", async () => {
+    const budgetWith = async (serverTools: ServerTool[]): Promise<number> => {
+      let budget = Number.NaN;
+      const probe = tool("probe", async (_args, toolCtx) => {
+        budget = toolCtx.resultBudgetTokens ?? Number.NaN;
+        return { llmResult: "ok" };
+      });
+      const { client } = makeClient([callTurn("probe"), answer("done")]);
+      await runToolLoop(params(client, [probe], { contextLength: 131_072, serverTools }));
+      return budget;
+    };
+    const fetchTool = buildWebFetchServerTool(131_072);
+    const same = { ...fetchTool, type: "openrouter:other_fetch" };
+
+    const difference = (await budgetWith([same])) - (await budgetWith([fetchTool]));
+
+    // 3 pages x 6,000 content tokens x 1.6, times the safety factor.
+    expect(Math.abs(difference - 28_800 * CONTEXT_BUDGET_SAFETY_FACTOR)).toBeLessThan(5);
+  });
+
   test("does not offer client tools when the context leaves no room for the finishing reserve", async () => {
     const { client, requests } = makeClient([answer("done")]);
     const handler = mock(async () => ({ llmResult: "unused" }));

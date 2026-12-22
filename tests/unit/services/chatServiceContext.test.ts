@@ -406,7 +406,7 @@ describe("conversation-context request construction", () => {
         )
         .filter((part) => part.type === "image_url").length;
     const searches = (request: ChatCompletionRequest): boolean =>
-      request.tools?.some((tool) => tool.type === "openrouter:web_search") ?? false;
+      request.tools?.some((tool) => tool.type.startsWith("openrouter:web_")) ?? false;
     const instructed = (request: ChatCompletionRequest): boolean =>
       request.messages.some(
         (message) =>
@@ -450,7 +450,7 @@ describe("conversation-context request construction", () => {
         )
         .filter((part) => part.type === "image_url").length;
     const searches = (request: ChatCompletionRequest): boolean =>
-      request.tools?.some((tool) => tool.type === "openrouter:web_search") ?? false;
+      request.tools?.some((tool) => tool.type.startsWith("openrouter:web_")) ?? false;
     const instructed = (request: ChatCompletionRequest): boolean =>
       request.messages.some(
         (message) =>
@@ -469,8 +469,8 @@ describe("conversation-context request construction", () => {
 
   test.each([
     [false, ["read_earlier_messages", "openrouter:datetime"]],
-    [true, ["read_earlier_messages", "openrouter:web_search"]],
-  ])("sends one server tool with the client tools (web search %p)", async (webSearch, expected) => {
+    [true, ["read_earlier_messages", "openrouter:web_search", "openrouter:web_fetch"]],
+  ])("sends server tools with the client tools (web search %p)", async (webSearch, expected) => {
     const fixture = createRetryFixture(webSearch);
     fixture.llmClient.chatStream = mock((request) => {
       fixture.requests.push(request);

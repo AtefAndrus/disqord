@@ -384,6 +384,28 @@ describe("OpenRouterClient", () => {
         ],
       });
     });
+    test("non-stream page fetches are reduced to host and status, and text before the last one is not final", async () => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json({
+          output: [
+            { type: "message", content: [{ type: "output_text", text: "Reading. " }] },
+            {
+              type: "openrouter:web_fetch",
+              status: "completed",
+              url: "https://a.test/p?token=secret",
+              content: "body",
+              httpStatus: 200,
+            },
+            { type: "message", content: [{ type: "output_text", text: "Answer." }] },
+          ],
+        }),
+      );
+      const result = await client.chat(REQUEST);
+      expect(result.finalText).toBe("Answer.");
+      expect(result.webFetches).toEqual([{ host: "a.test", status: "completed", httpStatus: 200 }]);
+      expect(result.webSearch).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("secret");
+    });
     test("no message after a search leaves the final text empty", async () => {
       mockFetch.mockResolvedValueOnce(
         Response.json({
@@ -1249,6 +1271,52 @@ describe("OpenRouterClient", () => {
           },
         }),
       );
+    });
+
+    test("URL の取得は完了した item から 1 回ずつ記録し、壊れた item は読み飛ばす", async () => {
+      // Shapes from a capture of the live API (2026-12-22).
+      const fetchItem = (
+        phase: "added" | "done",
+        fields: Record<string, unknown>,
+      ): Record<string, unknown> => ({
+        type: `response.output_item.${phase}`,
+        output_index: 0,
+        item: { id: "st_tmp_1", type: "openrouter:web_fetch", ...fields },
+      });
+      mockFetch.mockResolvedValueOnce(
+        sseResponse([
+          sseData(fetchItem("added", { status: "in_progress" })),
+          sseData(
+            fetchItem("done", {
+              status: "completed",
+              url: "https://a.test/p?token=secret",
+              content: "body",
+              title: "A",
+              httpStatus: 200,
+              retrieved_at: "2026-12-22T06:28:52.753Z",
+            }),
+          ),
+          sseData(
+            fetchItem("done", {
+              status: "incomplete",
+              url: "https://x.com/a",
+              error: "URL domain is not allowed by domain filtering rules.",
+            }),
+          ),
+          sseData(fetchItem("done", { status: 3 })),
+          sseData(textDelta("ok")),
+          sseData(completed()),
+          "data: [DONE]\n\n",
+        ]),
+      );
+
+      const final = (await drain(client.chatStream(REQUEST))).find(isFinalResult);
+
+      expect(final?.fullText).toBe("ok");
+      expect(final?.webFetches).toEqual([
+        { host: "a.test", status: "completed", httpStatus: 200 },
+        { host: "x.com", status: "incomplete" },
+      ]);
     });
 
     describe("Web 検索の記録", () => {

@@ -477,6 +477,9 @@ const BOT_DECOYS: ScenarioPost[] = [
   },
 ];
 const BOT_EXCLUDED = [BOT_DECOY_TOKEN, BOT_DECOY_V2_TOKEN];
+const FETCH_URL =
+  "https://raw.githubusercontent.com/AtefAndrus/disqord/50a0d85ae1caea46593cf3d57a526f152b90b2e9/Dockerfile";
+const FETCH_ANSWER = "b780593f3e10";
 const FIRST_TWEET = { id: "20", text: "just setting up my twttr" };
 let byokFixtureInserted = false;
 
@@ -1236,6 +1239,24 @@ export const SCENARIOS: Scenario[] = [
       ...(/^公開日:\s*2026-08-20\s*$/m.test(reply.body.normalize("NFKC").replace(/[*`]/g, ""))
         ? []
         : ["the reply has no 公開日: 2026-08-20 line"]),
+      ...hasUsageFooter(reply),
+    ],
+  },
+  {
+    // Manual for the same reasons as `search`: it needs `/config → 機能 → Web 検索 enabled`
+    // and each fetch is billed. The answer is part of an image digest in this
+    // repository's Dockerfile at a fixed commit, which a model cannot know or
+    // guess, so a reply that holds it read the page.
+    name: "fetch",
+    manual: true,
+    prompt: `[e2e] ${FETCH_URL} を読んで、最初の FROM 行にある sha256: の後ろの先頭 12 文字を、「値: 」に続けて1行で答えて。`,
+    check: (reply) => [
+      ...(/(?:^|\|)\s*Fetches:\s*[1-9]\d*\s*(?=\||$)/.test(lastPageFooter(reply) ?? "")
+        ? []
+        : ["the usage footer reports no page fetch (is /config → 機能 → Web 検索 enabled?)"]),
+      ...(reply.body.includes(FETCH_ANSWER)
+        ? []
+        : [`the reply does not contain ${FETCH_ANSWER} from the fetched page`]),
       ...hasUsageFooter(reply),
     ],
   },

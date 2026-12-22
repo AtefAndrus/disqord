@@ -191,6 +191,7 @@ export interface ChatCompletionResponse {
   model?: string;
   provider?: string;
   webSearch?: WebSearchTrace;
+  webFetches?: WebFetchCall[];
   choices: {
     message: {
       role: "assistant";
@@ -365,6 +366,8 @@ export interface StreamFinalResult {
   finishReason?: string | null;
   /** Absent when no web search ran in the turn. */
   webSearch?: WebSearchTrace;
+  /** Absent when no page fetch ran in the turn. */
+  webFetches?: WebFetchCall[];
   /** Absent when the turn returned no displayable reasoning text. */
   reasoningText?: ReasoningDisplayText;
 }
@@ -390,4 +393,12 @@ export interface WebSearchResultLink {
 export interface WebSearchTrace {
   calls: WebSearchCall[];
   results: WebSearchResultLink[];
+}
+
+/** One `openrouter:web_fetch` call, reduced to what may be logged. */
+export interface WebFetchCall {
+  host: string;
+  status: string;
+  /** Absent on a fetch refused before any HTTP response. */
+  httpStatus?: number;
 }

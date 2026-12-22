@@ -35,6 +35,7 @@ import type {
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
   StreamToolCallChunk,
+  WebFetchCall,
   WebSearchCall,
   WebSearchResultLink,
   WebSearchTrace,
@@ -42,6 +43,8 @@ import type {
 import { logger } from "../utils/logger";
 import { paragraphBreakBetween } from "../utils/message";
 import { metrics } from "../utils/metrics";
+import { WEB_FETCH_TOOL_TYPE } from "./contextBudget";
+import { readWebFetchCall } from "./tools/webFetch";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const OPENROUTER_APP_URL = "https://github.com/AtefAndrus/disqord";
@@ -210,6 +213,7 @@ interface SseStreamState {
   // with a call that skipped part of that lifecycle has to fail here.
   functionCalls: Map<number, FunctionCallProgress>;
   webSearch: WebSearchTrace;
+  webFetches: WebFetchCall[];
   // `output_index` of the item the last text delta belonged to. A server
   // tool run between two `message` items leaves their texts adjacent with no
   // newline, which turns a heading at the start of the second into literal
@@ -865,13 +869,19 @@ export class OpenRouterClient
       const { model, provider, usage } = readResultMetadata(data);
       const webSearch: WebSearchTrace = { calls: [], results: [] };
       const output: unknown[] = Array.isArray(data.output) ? data.output : [];
-      let lastSearchIndex = -1;
+      const webFetches: WebFetchCall[] = [];
+      let lastServerToolIndex = -1;
       for (const [index, item] of output.entries()) {
         if (!isPlainObject(item)) continue;
         if (item.type === "openrouter:web_search") {
-          lastSearchIndex = index;
+          lastServerToolIndex = index;
           const call = readWebSearchCall(item);
           if (call) webSearch.calls.push(call);
+        }
+        if (item.type === WEB_FETCH_TOOL_TYPE) {
+          lastServerToolIndex = index;
+          const call = readWebFetchCall(item);
+          if (call) webFetches.push(call);
         }
         if (item.type === "message" && Array.isArray(item.content))
           for (const part of item.content) {
@@ -889,9 +899,10 @@ export class OpenRouterClient
         ...(provider !== undefined && { provider }),
         choices: [{ message: { role: "assistant", content: text } }],
         finalText:
-          lastSearchIndex === -1 ? text : readOutputText(output.slice(lastSearchIndex + 1)),
+          lastServerToolIndex === -1 ? text : readOutputText(output.slice(lastServerToolIndex + 1)),
         ...(usage !== undefined && { usage }),
         ...(webSearch.calls.length > 0 || webSearch.results.length > 0 ? { webSearch } : {}),
+        ...(webFetches.length > 0 && { webFetches }),
       };
     } catch (err) {
       metrics.increment("openrouter.errors");
@@ -1071,6 +1082,7 @@ export class OpenRouterClient
         finishReasonSeen: undefined,
         functionCalls: new Map(),
         webSearch: { calls: [], results: [] },
+        webFetches: [],
         lastTextOutputIndex: undefined,
       };
 
@@ -1176,6 +1188,7 @@ export class OpenRouterClient
           provider: state.lastProvider,
           finishReason: state.finishReasonSeen,
           ...(webSearch && { webSearch }),
+          ...(state.webFetches.length > 0 && { webFetches: state.webFetches }),
         };
       } finally {
         // Fire-and-forget, not awaited: `cancel()` is still always called —
@@ -1280,6 +1293,7 @@ export class OpenRouterClient
         provider: state.lastProvider,
         finishReason: state.finishReasonSeen,
         ...(webSearch && { webSearch }),
+        ...(state.webFetches.length > 0 && { webFetches: state.webFetches }),
       };
       return true;
     }
@@ -1409,6 +1423,11 @@ export class OpenRouterClient
         if (item.type === "openrouter:web_search" && event.type === "response.output_item.done") {
           const call = readWebSearchCall(item);
           if (call) state.webSearch.calls.push(call);
+          break;
+        }
+        if (item.type === WEB_FETCH_TOOL_TYPE && event.type === "response.output_item.done") {
+          const call = readWebFetchCall(item);
+          if (call) state.webFetches.push(call);
           break;
         }
         if (item.type === "reasoning" && event.type === "response.output_item.done") {

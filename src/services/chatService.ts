@@ -30,6 +30,7 @@ import type {
   ToolRegistry,
   TweetToolContext,
 } from "../llm/tools/registry";
+import { buildWebFetchServerTool } from "../llm/tools/webFetch";
 import {
   buildWebSearchServerTool,
   buildWebSearchStaticSystemMessage,
@@ -47,6 +48,7 @@ import type {
   ResponseArtifact,
   ResponsesInputContentPart,
   ServerTool,
+  WebFetchCall,
   WebSearchTrace,
 } from "../types";
 import type { ResolvedLlmParameters, ResolvedSettings } from "../types/settings";
@@ -388,6 +390,7 @@ export class ChatService implements IChatService {
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
+    webFetches?: WebFetchCall[];
     webSearchSkipped?: true;
   }> {
     const startedAt = performance.now();
@@ -398,15 +401,17 @@ export class ChatService implements IChatService {
     const client = this.apiKeyService.clientFor(payer);
     const parameters: ResolvedLlmParameters = {};
     mergeLlmParameterLayer(parameters, settings.llmParams, "guild");
-    const details = Object.keys(parameters).length
-      ? await raceWithAbort(
-          this.modelService.getModelDetails(model).catch(() => null),
-          signal,
-        )
-      : undefined;
+    const search = job.webSearch && settings.webSearchEnabled;
+    const details =
+      search || Object.keys(parameters).length
+        ? await raceWithAbort(
+            this.modelService.getModelDetails(model).catch(() => null),
+            signal,
+          )
+        : undefined;
     if (details && !details.ok) throw signal.reason;
     const requestFields = configuredRequestFields(parameters, details?.value ?? null);
-    const search = job.webSearch && settings.webSearchEnabled;
+    const contextLength = details?.value?.contextLength ?? null;
     const now = new Date();
     const request = (withSearch: boolean): ChatCompletionRequest => ({
       ...requestFields,
@@ -429,7 +434,7 @@ export class ChatService implements IChatService {
           : []),
         { role: "user", content: job.prompt },
       ],
-      ...(withSearch ? { tools: [buildWebSearchServerTool(this.webSearchEngine)] } : {}),
+      ...(withSearch ? { tools: this.buildWebTools(contextLength) } : {}),
     });
     let response: ChatResponse | undefined;
     let webSearchSkipped: true | undefined;
@@ -467,11 +472,19 @@ export class ChatService implements IChatService {
         searches: response.webSearch.calls,
       });
     }
+    if (response.webFetches) {
+      logger.info("Web fetch", {
+        guildId: job.guildId,
+        jobId: job.id,
+        fetches: response.webFetches,
+      });
+    }
     return {
       text: response.finalText ?? response.choices[0]?.message.content ?? "",
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),
+      ...(response.webFetches && { webFetches: response.webFetches }),
       ...(webSearchSkipped && { webSearchSkipped }),
     };
   }
@@ -639,6 +652,7 @@ export class ChatService implements IChatService {
         settings.discordToolsEnabled ||
         settings.cronEnabled ||
         imagesEnabled ||
+        settings.webSearchEnabled ||
         settings.reasoningDisplayEnabled;
       if (needsContextBudget || Object.keys(resolved.llmParams).length > 0) {
         try {
@@ -995,6 +1009,10 @@ export class ChatService implements IChatService {
     };
   }
 
+  private buildWebTools(contextLength: number | null): ServerTool[] {
+    return [buildWebSearchServerTool(this.webSearchEngine), buildWebFetchServerTool(contextLength)];
+  }
+
   private runChatLoop(
     request: ChatCompletionRequest,
     webSearchEnabled: boolean,
@@ -1030,7 +1048,7 @@ export class ChatService implements IChatService {
       contextLength,
       registry: this.toolRegistry,
       ...(webSearchEnabled
-        ? { serverTools: [buildWebSearchServerTool(this.webSearchEngine)] }
+        ? { serverTools: this.buildWebTools(contextLength) }
         : conversation && toolsAllowed && { serverTools: [DATETIME_SERVER_TOOL] }),
       ctx: {
         guildId,
