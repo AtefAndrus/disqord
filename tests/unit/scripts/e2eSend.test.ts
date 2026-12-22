@@ -225,6 +225,9 @@ test("input preconditions identify disabled history, tweet expansion, and reply 
     expect(
       await inputPreconditions("channel", request, env, { history: true, tweet: true }),
     ).toEqual([]);
+    // A bot of an older version has no column for a newer setting.
+    db.run("ALTER TABLE guild_settings DROP COLUMN image_generation_enabled");
+    expect(await inputPreconditions("channel", request, env, { tweet: true })).toEqual([]);
     // Missing guild settings have the production defaults: history off, tweet expansion and details on.
     db.run("DELETE FROM guild_settings");
     expect(

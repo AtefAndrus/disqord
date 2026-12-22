@@ -894,25 +894,27 @@ describe("updateFinalMessages — artifacts", () => {
   });
 
   test.each([
-    ["a server error", () => apiError(500)],
-    ["a lost connection", () => new TypeError("socket closed")],
+    ["a server error", () => apiError(500)] as const,
+    ["a lost connection", () => new TypeError("socket closed")] as const,
   ])("%s is not retried, because the page may have been written", async (_name, failure) => {
+    const error = failure();
     const { destination, edits } = replyWith(async () => {
-      throw failure();
+      throw error;
     });
     await expect(
       updateFinalMessages(destination, "本文", "model", 0, details, undefined, undefined, {
         artifacts: [image],
       }),
-    ).rejects.toThrow();
+    ).rejects.toBe(error);
     expect(edits).toHaveLength(1);
   });
 
   test("a refusal of a page without artifacts is thrown", async () => {
+    const error = apiError(400);
     const { destination, edits } = replyWith(async () => {
-      throw apiError(400);
+      throw error;
     });
-    await expect(updateFinalMessages(destination, "本文", "model", 0, details)).rejects.toThrow();
+    await expect(updateFinalMessages(destination, "本文", "model", 0, details)).rejects.toBe(error);
     expect(edits).toHaveLength(1);
   });
 });

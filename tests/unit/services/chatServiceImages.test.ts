@@ -26,6 +26,9 @@ interface Options {
   /** Web search is on, and the turn after the image fails because of it. */
   webSearchFails?: boolean;
   transcription?: { seconds?: number; cost?: number };
+  /** What the model writes after the image. */
+  answer?: string;
+  finishReason?: "stop" | "length";
 }
 
 async function run(options: Options = {}): Promise<{
@@ -73,8 +76,9 @@ async function run(options: Options = {}): Promise<{
         return;
       }
       if (options.webSearchFails) throw new WebSearchFailedError("search failed");
-      yield { content: "done", done: false as const };
-      yield { done: true as const, fullText: "done", usage, finishReason: "stop" as const };
+      const fullText = options.answer ?? "done";
+      if (fullText) yield { content: fullText, done: false as const };
+      yield { done: true as const, fullText, usage, finishReason: options.finishReason ?? "stop" };
     }),
   });
   const settingsService = createMockSettingsService();
@@ -89,8 +93,13 @@ async function run(options: Options = {}): Promise<{
   const registry = new ToolRegistry();
   registry.register(createGenerateImageTool());
   const insert = mock(() => {});
+  // The bot's own key, which must not pay for a member's or a guild's image.
+  const defaultClient = Object.assign(createMockLLMClient(), {
+    listModelsWithPricing: llmClient.listModelsWithPricing,
+    generateImage: mock(async () => ({ base64: PNG, cost: 0.02 })),
+  });
   const service = new ChatService(
-    llmClient,
+    defaultClient,
     settingsService,
     registry,
     "perplexity",
@@ -118,8 +127,9 @@ async function run(options: Options = {}): Promise<{
     },
     "42",
     updater,
-    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    { channelId: "channel", userId: "user", payer: { key: "test-user", source: "user" } },
   );
+  expect(defaultClient.generateImage).not.toHaveBeenCalled();
   return {
     result,
     offered: (requests[0]?.tools ?? []).map((tool) =>
@@ -139,6 +149,20 @@ describe("ChatService image generation", () => {
     expect(result.warnings).toEqual([]);
     expect(result.usage?.cost).toBeCloseTo(0.022);
     expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: true });
+  });
+
+  test.each(["stop", "length"] as const)(
+    "a model that ends without text (%s) still delivers its image",
+    async (finishReason) => {
+      const { result } = await run({ answer: "", finishReason });
+      expect(result).toMatchObject({ status: "final", text: "" });
+      expect(result.artifacts).toHaveLength(1);
+    },
+  );
+
+  test("an empty answer after a failed image is still an error", async () => {
+    const { result } = await run({ answer: "", image: async () => ({ cost: 0.02 }) });
+    expect(result.status).toBe("error");
   });
 
   test("a failed image is a warning, and a cost it may have caused marks the usage incomplete", async () => {

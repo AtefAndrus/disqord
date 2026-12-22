@@ -866,6 +866,7 @@ export class ChatService implements IChatService {
                 clientToolInvoked = true;
                 return imageSession.generate(...args);
               },
+              hasImages: () => imageSession.hasImages(),
             }
           : undefined;
         const tracked = createTrackingUpdater(updater);
