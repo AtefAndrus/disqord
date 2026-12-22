@@ -9,6 +9,7 @@ export interface ModelDetails {
   pricing: {
     prompt: string;
     completion: string;
+    input_cache_write?: string;
   };
   isFree: boolean;
   inputModalities: string[];
@@ -157,6 +158,9 @@ export class ModelService implements IModelService {
       pricing: {
         prompt: model.pricing.prompt,
         completion: model.pricing.completion,
+        ...(model.pricing.input_cache_write !== undefined && {
+          input_cache_write: model.pricing.input_cache_write,
+        }),
       },
       isFree: isFree(model),
       inputModalities: model.inputModalities,

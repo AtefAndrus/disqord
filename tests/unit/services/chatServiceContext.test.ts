@@ -84,6 +84,7 @@ function createRetryFixture(
   webSearchEnabled = false,
   discordToolsEnabled = false,
   contextLength = 128_000,
+  model = "test-model:fixture",
 ): {
   chatService: ChatService;
   llmClient: ReturnType<typeof createMockLLMClient>;
@@ -95,7 +96,7 @@ function createRetryFixture(
   const llmClient = createMockLLMClient();
   llmClient.listModelsWithPricing = mock(async () => [
     {
-      id: "test-model:fixture",
+      id: model,
       name: "Fixture",
       created: 0,
       contextLength,
@@ -109,6 +110,7 @@ function createRetryFixture(
   settingsService.getGuildSettings = mock(async (guildId: string) =>
     createMockGuildSettings({
       guildId,
+      defaultModel: model,
       historyEnabled: true,
       webSearchEnabled,
       discordToolsEnabled,
@@ -582,10 +584,12 @@ describe("conversation-context request construction", () => {
   });
 
   test.each([
-    [false, ["read_earlier_messages", "openrouter:datetime"]],
-    [true, ["read_earlier_messages", "openrouter:web_search"]],
-  ])("sends one server tool with the client tools (web search %p)", async (webSearch, expected) => {
-    const fixture = createRetryFixture(webSearch);
+    ["test-model:fixture", false, ["read_earlier_messages", "openrouter:datetime"]],
+    ["test-model:fixture", true, ["read_earlier_messages", "openrouter:web_search"]],
+    ["anthropic/claude-haiku-5.5", false, ["read_earlier_messages"]],
+    ["anthropic/claude-haiku-5.5", true, ["read_earlier_messages", "openrouter:web_search"]],
+  ])("sends the server tools of %s (web search %p)", async (model, webSearch, expected) => {
+    const fixture = createRetryFixture(webSearch, false, 128_000, model);
     fixture.llmClient.chatStream = mock((request) => {
       fixture.requests.push(request);
       return finalTurn("answer");

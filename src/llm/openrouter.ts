@@ -344,6 +344,7 @@ interface OpenRouterModelResponse {
       completion: string;
       image?: string;
       request?: string;
+      input_cache_write?: string;
     };
     architecture?: {
       input_modalities?: string[];
@@ -604,7 +605,13 @@ function readOutputText(output: unknown): string {
 export function toResponsesContentPart(part: ChatMessageContent): ResponsesInputContentPart {
   switch (part.type) {
     case "text":
-      return { type: "input_text", text: part.text };
+      return {
+        type: "input_text",
+        text: part.text,
+        ...(part.prompt_cache_breakpoint && {
+          prompt_cache_breakpoint: part.prompt_cache_breakpoint,
+        }),
+      };
     case "image_url":
       // A bare string here, not Chat Completions' `{ url }` object. `detail`
       // is required by the API definition even though the live API accepts

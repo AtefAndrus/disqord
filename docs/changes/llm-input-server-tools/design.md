@@ -2,7 +2,7 @@
 title: "サーバーツール付きの返答の LLM 入力を見る"
 status: investigating
 priority: low
-summary: "Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない。見られるようにする方法を決める"
+summary: "Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない（Web 検索が無効なときの Anthropic のモデルを除く）。見られるようにする方法を決める"
 ---
 
 # サーバーツール付きの返答の LLM 入力を見る
@@ -12,6 +12,7 @@ summary: "Web 検索や会話履歴を有効にしたギルドでは、OpenRoute
 「LLM 入力を見る」は、返答の generation ID で OpenRouter の `/generation/content` から入力を引く。
 OpenRouter は、サーバーツール（`openrouter:web_search` と `openrouter:datetime`）を渡したリクエストの入力を残さないので、そうした generation では入力を見られない。
 chat service はサーバーツールを渡す条件が広く、Web 検索か会話履歴を有効にしたギルドでは、ほとんどの返答がこれに当たる。
+例外は、Web 検索が無効なギルドの `anthropic/` のモデルである。
 bot の挙動を調べたい場面の多くで、このコマンドが役に立たない。
 
 ## 依存 / 関連 change
@@ -39,7 +40,7 @@ bot の挙動を調べたい場面の多くで、このコマンドが役に立�
 ### 現状
 
 - Web 検索が有効なギルドでは、chat service は毎回のリクエストに `openrouter:web_search` を渡す（`src/services/chatService.ts` の `buildWebSearchServerTool` の呼び出し）。検索しなかった返答も含む。
-- Web 検索が無効でも、会話履歴が有効で、モデルが tool に対応していれば、`openrouter:datetime` を渡す（同じファイルの `DATETIME_SERVER_TOOL`）。
+- Web 検索が無効でも、会話履歴が有効で、モデルが tool に対応していれば、`openrouter:datetime` を渡す（同じファイルの `DATETIME_SERVER_TOOL`）。`anthropic/` のモデルには渡さないので、Web 検索が無効なときのそのモデルの返答は、入力が残らない generation に当たらない。
 - `openrouter:datetime` は、`google/gemini-3.8-flash` で `view_attachment` が画像を返した後の turn が HTTP 400（"Corrupted thought signature"）になるのを避けるために渡している。2026-09-24 に、サーバーツールが無いと 3 回中 3 回失敗し、`openrouter:web_search` か `openrouter:datetime` があると 3 回中 3 回成功した（`DATETIME_SERVER_TOOL` の注記）。
 - サーバーツールを渡した generation は `reply_generations.server_tools` に記録され、「LLM 入力を見る」はその generation を問い合わせずに、入力が残っていないと表示する。
 

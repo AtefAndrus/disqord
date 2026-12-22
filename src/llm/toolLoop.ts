@@ -117,6 +117,8 @@ export type ToolLoopOutcome = {
 interface ToolLoopAccounting {
   turnCount: number;
   costReportedTurnCount: number;
+  /** A turn did not report `cache_write_tokens`, so the sum in `usage` is only a part. */
+  cacheWritesUnknown?: true;
   model?: string;
   webFetches?: WebFetchCall[];
 }
@@ -1325,6 +1327,16 @@ async function runTurns(
       accounting.turnCount++;
     }
     if (Number.isFinite(turnUsage?.cost)) accounting.costReportedTurnCount++;
+    // A request refused before any output is resent, not a turn of its own.
+    const refused =
+      turnResult.kind === "transport-error" &&
+      turnUsage === undefined &&
+      !generatedOutput &&
+      (turnResult.error instanceof BadRequestError ||
+        turnResult.error instanceof ModelNotServedError);
+    if (!refused && turnUsage?.prompt_tokens_details?.cache_write_tokens === undefined) {
+      accounting.cacheWritesUnknown = true;
+    }
     if (turnResult.kind === "completed" && turnResult.final.model !== undefined) {
       accounting.model = turnResult.final.model;
     }
