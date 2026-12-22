@@ -366,16 +366,32 @@ export function createMessageCreateHandler(
       !settings.freeModelsOnly &&
       options.replyGate !== undefined;
     if (gated && options.replyGate?.wasSilenced(message.id)) return;
-    if (!earlier && options.batcher?.has(message.id)) return;
+    // Before the batch is touched: an event that arrives again must not take it or join it. A
+    // recovered message has a claim of its own, which also takes a record that failed without a page.
+    if (
+      options.batcher &&
+      !earlier &&
+      (options.batcher.has(message.id) ||
+        (!recovered &&
+          (answeredWithReaction.has(message.id) ||
+            options.replyRecordService?.findByTrigger(message.id))))
+    )
+      return;
+    const answerBatch = async (batch: readonly MessageFragment[]): Promise<void> => {
+      const last = batch.at(-1);
+      if (last) await onMessageCreate(last.message, undefined, batch.slice(0, -1));
+    };
 
     // メンションの場合のみメンション部分を除去
     const rawMessage = toRawDiscordMessage(message);
     let fragments = earlier ?? [];
     // Not after the GIF wait below, during which the batch could settle and get a reply of its own.
     // A mention with nothing else is only refused, so the batch keeps waiting for its own judgment.
+    // With `earlier`, an edit made this a mention, and what waits now was sent after it.
     if (
       isMention &&
       !recovered &&
+      !earlier &&
       (message.content.replace(/<@!?\d+>/g, "").trim() ||
         message.attachments.size > 0 ||
         rawMessage.sticker_items?.length ||
@@ -408,6 +424,9 @@ export function createMessageCreateHandler(
       return;
     }
 
+    // An edit during the wait can leave the last message empty; the ones before it still want a reply.
+    if (earlier?.length && !isMention && !inputText && message.attachments.size === 0)
+      return answerBatch(earlier);
     if ((gated || recovered) && !inputText && message.attachments.size === 0) return;
 
     const plain =
@@ -415,11 +434,12 @@ export function createMessageCreateHandler(
     if (options.batcher && !isMention && !recovered && !earlier) {
       const settled = await options.batcher.add(
         { message, text: inputText, plain },
-        // Without the conversation window, only the attachments of the last message reach the model.
+        // Without the conversation window, a later reply would not see these attachments, so what
+        // they belong to is answered at once.
         !settings.historyEnabled && message.attachments.size > 0,
       );
       // From the start again, because the settings and the paying key can change during the wait.
-      if (settled) await onMessageCreate(message, undefined, settled);
+      if (settled) await answerBatch(settled);
       return;
     }
 
@@ -440,7 +460,14 @@ export function createMessageCreateHandler(
       | undefined
     > => {
       // 添付ファイルをパース（画像はそのまま、PDF は data URL 化）
-      const attachmentResult = await parseAttachments(message.attachments);
+      const attachmentResult = await parseAttachments(
+        // History can be turned off during the wait, and then no tool opens the earlier ones'.
+        settings.historyEnabled
+          ? message.attachments
+          : [...fragments.map((fragment) => fragment.message), message].flatMap(
+              ({ attachments }) => [...attachments.values()],
+            ),
+      );
 
       if (attachmentResult.rejected.length > 0) {
         const rejectionLines = attachmentResult.rejected
@@ -799,6 +826,7 @@ export function createMessageCreateHandler(
     // image") in place of the one its author wrote just before.
     const requestText = joinTexts(
       fragments.flatMap((fragment) => {
+        if (!settings.historyEnabled) return [fragment];
         if (!shownIds.has(fragment.message.id)) return [describeUnseenFragment(fragment)];
         return inputText ? [] : [fragment];
       }),

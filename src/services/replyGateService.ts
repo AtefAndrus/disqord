@@ -89,7 +89,8 @@ function joinBatch(fragments: readonly string[], last: string): { text: string; 
   let length = lastChars.length;
   let whole = 0;
   for (const fragment of fragments.toReversed()) {
-    length += 1 + Array.from(fragment).length;
+    // As in the join above, a text without characters takes no separator.
+    if (fragment) length += (length > 0 ? 1 : 0) + Array.from(fragment).length;
     if (length > MAX_MESSAGE_CHARS) break;
     whole += 1;
   }

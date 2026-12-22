@@ -258,6 +258,7 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     replyReportService,
     (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
+    batcher,
   );
   client.once(Events.ClientReady, () => {
     onReady(client);

@@ -19,8 +19,7 @@ interface Batch {
   fragments: MessageFragment[];
   lastAt: number;
   timer: ReturnType<typeof setTimeout>;
-  /** Ends the wait of the last message: the earlier fragments, or null when it is not answered by itself. */
-  resolve: (earlier: MessageFragment[] | null) => void;
+  resolve: (batch: MessageFragment[] | null) => void;
 }
 
 /** Holds one person's consecutive messages in a channel until they stop, so that they get one reply. */
@@ -32,20 +31,23 @@ export class MessageBatcher {
   constructor(private readonly now: () => number = Date.now) {}
 
   /**
-   * Resolves with the earlier fragments once this message turns out to be the last one, and with
-   * null when a later message takes over or the batcher closes.
+   * Resolves with the whole batch once no message follows this one, and with null when a later
+   * message takes over, everything in the batch is deleted, or the batcher closes. The batch ends
+   * with this message unless it was deleted during the wait.
    */
   add(fragment: MessageFragment, endsBatch = false): Promise<MessageFragment[] | null> {
     if (this.closed) return Promise.resolve(null);
     const { message } = fragment;
     this.prune();
+    // Setting a key again keeps its old place, and `prune` relies on the order of expiry.
+    this.seen.delete(message.id);
     this.seen.set(message.id, this.now() + REMEMBER_MS);
     const key = this.key(message.channelId, message.author.id);
-    const earlier = this.take(message.channelId, message.author.id);
-    if (endsBatch) return Promise.resolve(earlier);
+    const fragments = [...this.take(message.channelId, message.author.id), fragment];
+    if (endsBatch) return Promise.resolve(fragments);
     return new Promise((resolve) => {
       this.batches.set(key, {
-        fragments: [...earlier, fragment],
+        fragments,
         lastAt: this.now(),
         timer: setTimeout(() => this.settle(key), BATCH_WAIT_MS),
         resolve,
@@ -77,6 +79,14 @@ export class MessageBatcher {
     );
   }
 
+  /** Takes deleted messages out of what waits, so that a model never gets them. */
+  delete(messageIds: readonly string[]): void {
+    for (const [key, batch] of this.batches) {
+      batch.fragments = batch.fragments.filter(({ message }) => !messageIds.includes(message.id));
+      if (batch.fragments.length === 0) this.end(key, batch, null);
+    }
+  }
+
   /** Whether this message is waiting, or was taken into a batch within the past hour. */
   has(messageId: string): boolean {
     this.prune();
@@ -91,13 +101,13 @@ export class MessageBatcher {
 
   private settle(key: string): void {
     const batch = this.batches.get(key);
-    if (batch) this.end(key, batch, batch.fragments.slice(0, -1));
+    if (batch) this.end(key, batch, batch.fragments);
   }
 
-  private end(key: string, batch: Batch, earlier: MessageFragment[] | null): void {
+  private end(key: string, batch: Batch, result: MessageFragment[] | null): void {
     clearTimeout(batch.timer);
     this.batches.delete(key);
-    batch.resolve(earlier);
+    batch.resolve(result);
   }
 
   private key(channelId: string, authorId: string): string {
@@ -107,7 +117,8 @@ export class MessageBatcher {
   private prune(): void {
     const now = this.now();
     for (const [id, expiry] of this.seen) {
-      if (expiry <= now) this.seen.delete(id);
+      if (expiry > now) break;
+      this.seen.delete(id);
     }
   }
 }

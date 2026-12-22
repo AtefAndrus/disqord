@@ -123,9 +123,17 @@ describe("reply record cleanup handlers", () => {
     }
   });
 
-  test("passes only the deleted message IDs to the reports, single and bulk", async () => {
+  test("passes only the deleted message IDs to the reports and to what waits, single and bulk", async () => {
     const reports = { deleteByPages: mock((_ids: readonly string[]) => 1) };
-    const handlers = createReplyRecordCleanupHandlers(service(), undefined, undefined, reports);
+    const waiting = { delete: mock((_ids: readonly string[]) => {}) };
+    const handlers = createReplyRecordCleanupHandlers(
+      service(),
+      undefined,
+      undefined,
+      reports,
+      undefined,
+      waiting,
+    );
 
     await handlers.rawPacket({ t: "MESSAGE_DELETE", d: { id: "one", channel_id: "channel" } }, 0);
     await handlers.rawPacket({ t: "MESSAGE_DELETE_BULK", d: { ids: ["two", "three"] } }, 0);
@@ -133,6 +141,7 @@ describe("reply record cleanup handlers", () => {
     await handlers.rawPacket({ t: null, d: null }, 0);
 
     expect(reports.deleteByPages.mock.calls).toEqual([[["one"]], [["two", "three"]]]);
+    expect(waiting.delete.mock.calls).toEqual([[["one"]], [["two", "three"]]]);
   });
 
   test("deletes the records of a thread from the packet, which names uncached threads too", async () => {

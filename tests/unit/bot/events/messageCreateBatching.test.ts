@@ -9,6 +9,7 @@ import type {
   BuildConversationWindowInput,
   ConversationWindowService,
 } from "../../../../src/services/conversationWindow";
+import { DiscordActionService } from "../../../../src/services/discordActionService";
 import {
   BATCH_TYPING_LIMIT_MS,
   BATCH_WAIT_MS,
@@ -314,13 +315,20 @@ describe("consecutive messages of one person", () => {
   });
 
   test("a mention with a GIF link takes over before it waits for the embed", async () => {
-    const sleep = spyOn(Bun, "sleep").mockImplementation(() => new Promise(() => {}));
-    const bot = setup();
+    const embed = Promise.withResolvers<void>();
+    const sleep = spyOn(Bun, "sleep").mockImplementation(() => embed.promise);
+    const bot = setup({ settings: { historyEnabled: false } });
     await bot.post("10", "これ見て");
     await bot.post("11", "https://tenor.com/view/x", { mentioned: true });
     expect(sleep).toHaveBeenCalledTimes(1);
     await bot.wait();
+    expect(bot.generate).not.toHaveBeenCalled();
+    embed.resolve();
+    await bot.wait();
     expect(bot.judge).not.toHaveBeenCalled();
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.generate.mock.calls[0]?.[2]).toBe("11");
+    expect(bot.input().text).toBe("これ見て\nhttps://tenor.com/view/x");
   });
 
   test("a mention with nothing else is refused at once and leaves the batch waiting", async () => {
@@ -365,6 +373,101 @@ describe("consecutive messages of one person", () => {
     expect(bot.judge).not.toHaveBeenCalled();
     await bot.wait();
     expect(bot.judge).toHaveBeenCalledTimes(1);
+  });
+
+  test("stay together when a mention that was already answered arrives again", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    const mention = await bot.post("10", "おすすめの本は？", { mentioned: true });
+    await bot.post("11", "Python で CSV を読むには？");
+    await bot.receive(mention);
+    await bot.wait();
+    expect(bot.generate.mock.calls.map(([, , requestId]) => requestId)).toEqual(["10", "11"]);
+    expect(bot.input().text).toBe("Python で CSV を読むには？");
+  });
+
+  test("are not joined by a recovered message whose own event arrives late", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    const recovered = bot.message("10", "おすすめの本は？");
+    await bot.handler(recovered, (input) => records.claimRecovered(input));
+    await bot.post("11", "Python で CSV を読むには？");
+    await bot.receive(recovered);
+    await bot.wait();
+    expect(bot.judge.mock.calls.map(([{ messageId }]) => messageId)).toEqual(["10", "11"]);
+    expect(bot.input().text).toBe("Python で CSV を読むには？");
+  });
+
+  test("keep the earlier ones when an edit makes the last one a mention", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    await bot.post("10", "Python で CSV を読むには？");
+    const last = await bot.post("11", "急ぎ");
+    Object.assign(last, bot.message("11", "急ぎです", { mentioned: true }));
+    await bot.wait();
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.input().text).toBe("Python で CSV を読むには？\n急ぎです");
+  });
+
+  test("keep the earlier ones when an edit leaves the last one with only a mention", async () => {
+    const bot = setup({ settings: { historyEnabled: false } });
+    await bot.post("10", "Python で CSV を読むには？");
+    const last = await bot.post("11", "急ぎ");
+    Object.assign(last, bot.message("11", "", { mentioned: true }));
+    await bot.wait();
+    expect(bot.reply).not.toHaveBeenCalled();
+    expect(bot.judge).not.toHaveBeenCalled();
+    expect(bot.input().text).toBe("Python で CSV を読むには？");
+  });
+
+  test.each([true, false])(
+    "are answered from the one before when an edit empties the last one (reply gate %p)",
+    async (replyGateEnabled) => {
+      const bot = setup({ settings: { replyGateEnabled } });
+      await bot.post("10", "Python で CSV を読むには？");
+      const last = await bot.post("11", "", { attachments: ["cat.png"] });
+      last.attachments.clear();
+      await bot.wait();
+      expect(bot.generate.mock.calls.map(([, , requestId]) => requestId)).toEqual(["10"]);
+      expect(bot.input().text).toBe("Python で CSV を読むには？");
+    },
+  );
+
+  test("are answered without a deleted one, from the one before when it was the last", async () => {
+    for (const [deleted, requestId, text] of [
+      ["10", "12", "二\n三"],
+      ["12", "11", "一\n二"],
+    ] as const) {
+      const bot = setup({ settings: { historyEnabled: false } });
+      await bot.post("10", "一");
+      await bot.post("11", "二");
+      await bot.post("12", "三");
+      bot.batcher.delete([deleted]);
+      await bot.wait();
+      expect(bot.state().new_message).toBe(`user (@user): ${text}`);
+      expect(bot.generate).toHaveBeenCalledTimes(1);
+      expect(bot.generate.mock.calls[0]?.[2]).toBe(requestId);
+      expect(bot.input().text).toBe(text);
+    }
+  });
+
+  test("get no reply when all of them are deleted", async () => {
+    const bot = setup();
+    await bot.post("10", "前半");
+    await bot.post("11", "後半");
+    bot.batcher.delete(["10", "11"]);
+    await bot.wait();
+    expect(bot.judge).not.toHaveBeenCalled();
+    expect(bot.generate).not.toHaveBeenCalled();
+  });
+
+  test("send the attachments of the earlier ones when history is turned off during the wait", async () => {
+    const bot = setup();
+    await bot.post("10", "これ", { attachments: ["cat.png"] });
+    await bot.post("11", "何の種類？");
+    bot.settings.historyEnabled = false;
+    await bot.wait();
+    expect(bot.input().text).toBe("これ\n何の種類？");
+    expect(bot.input().parts).toEqual([
+      { type: "image_url", image_url: { url: "https://cdn.test/cat.png" } },
+    ]);
   });
 
   test("a recovered message is not held back", async () => {
@@ -437,6 +540,21 @@ describe("consecutive messages of one person", () => {
       await bot.wait();
       expect(bot.generate).toHaveBeenCalledTimes(1);
       expect(bot.judgeReaction).not.toHaveBeenCalled();
+    });
+
+    test("leaves what waits alone when a mention it answered arrives again", async () => {
+      spyOn(DiscordActionService.prototype, "addReaction").mockImplementation(
+        async () => '{"ok":true}',
+      );
+      const bot = setup({ settings });
+      bot.judgeReaction.mockImplementationOnce(async () => "👍");
+      const mention = await bot.post("10", "ありがとう", { mentioned: true });
+      expect(bot.generate).not.toHaveBeenCalled();
+      expect(records.findByTrigger("10")).toBeNull();
+      await bot.post("11", "Python で CSV を読むには？");
+      await bot.receive(mention);
+      await bot.wait();
+      expect(bot.generate.mock.calls.map(([, , requestId]) => requestId)).toEqual(["11"]);
     });
   });
 });

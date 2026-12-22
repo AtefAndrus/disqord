@@ -143,6 +143,18 @@ describe("buildReplyGateState", () => {
       });
     });
 
+    test("counts no separator for a last message without text", () => {
+      const fits = "あ".repeat(400);
+      expect(batch(["前", fits], "")).toEqual({
+        recent: ["author0: text 0", "author1: 前"],
+        newMessage: `new author: …${fits}`,
+      });
+      expect(batch(["前", "あ".repeat(199), "", "い".repeat(200)], "").recent).toEqual([
+        "author0: text 0",
+        "author1: 前",
+      ]);
+    });
+
     test("whose last message alone is too long keeps the start of that message", () => {
       expect(batch(["前"], `頭${"あ".repeat(400)}`)).toEqual({
         recent: ["author0: text 0", "author1: 前"],
