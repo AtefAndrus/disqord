@@ -191,6 +191,7 @@ export interface ChatCompletionResponse {
   model?: string;
   provider?: string;
   webSearch?: WebSearchTrace;
+  webFetches?: WebFetchCall[];
   choices: {
     message: {
       role: "assistant";
@@ -335,6 +336,19 @@ export interface StreamReasoningItemChunk {
 }
 
 /**
+ * A server tool's output item, yielded as it arrives so that a run that
+ * finished is known even when the stream fails afterwards. `index` is its
+ * `output_index`. The client checks only the item's envelope; `item` is
+ * unvalidated beyond its `type`.
+ */
+export type StreamServerToolChunk = {
+  serverTool:
+    | { phase: "started"; index: number; type: string }
+    | { phase: "finished"; index: number; type: string; item: Record<string, unknown> };
+  done: false;
+};
+
+/**
  * Yielded for an SSE comment line (e.g. OpenRouter's `: OPENROUTER PROCESSING`
  * keep-alive), a non-`data:` field line, or an accepted event that carries
  * no content/tool_call for the caller (lifecycle events, reasoning deltas,
@@ -390,4 +404,12 @@ export interface WebSearchResultLink {
 export interface WebSearchTrace {
   calls: WebSearchCall[];
   results: WebSearchResultLink[];
+}
+
+/** One `openrouter:web_fetch` call, reduced to what may be logged. */
+export interface WebFetchCall {
+  host: string;
+  status: string;
+  /** Absent on a fetch refused before any HTTP response. */
+  httpStatus?: number;
 }

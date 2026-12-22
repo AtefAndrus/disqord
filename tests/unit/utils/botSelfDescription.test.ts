@@ -22,7 +22,9 @@ describe("buildBotSelfDescription", () => {
     expect(description).toContain(
       "OpenRouter 経由で、モデル（test-model:fixture）がこの返答を書いている。",
     );
-    expect(enabled).toContain("Web 検索（最新情報を検索します。検索ごとに費用が発生します。）");
+    expect(enabled).toContain(
+      "Web 検索（最新情報を検索し、貼られた URL や検索で見つけたページを読みます。コンテキスト長の短いモデルでは検索だけを行います。検索と読み取りごとに費用が発生します。）",
+    );
     expect(enabled).not.toContain("定期実行");
     expect(disabled).toContain("定期実行（登録したプロンプトを指定時刻に実行して投稿します。）");
     expect(disabled).not.toContain("Web 検索");
