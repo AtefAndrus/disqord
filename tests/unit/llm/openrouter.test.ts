@@ -1923,36 +1923,25 @@ describe("OpenRouterClient", () => {
       );
 
       const failure = { code: 400, message: "too long" };
-      test.each<[string, Record<string, unknown>, boolean]>([
-        ["空の output と null の usage", { output: [], usage: null }, true],
-        ["空の output だけ", { output: [] }, true],
-        ["shell の item", { output: [shellItemWithOutput("done")], usage: null }, false],
-        ["費用だけの usage", { output: [], usage: { cost: 0.01 } }, false],
-        ["0 の usage", { output: [], usage: { output_tokens: 0 } }, false],
-        ["null の output", { output: null, usage: null }, false],
-        ["output も usage も無いこと", {}, false],
+      const failed = { type: "response.failed", response: { status: "failed", error: failure } };
+      test.each<[string, Record<string, unknown>[]]>([
+        ["最初の response.failed", [failed]],
+        ["最初の error イベント", [{ type: "error", ...failure }]],
+        [
+          "開始のイベントの後の response.failed",
+          [{ type: "response.created", response: {} }, failed],
+        ],
       ])(
-        "%s を持つ response.failed は、何も動いていないと分かるときだけそう伝えて失敗する",
-        async (_label, fields, nothingRan) => {
-          respondWithEvents([
-            { type: "response.created", response: {} },
-            { type: "response.in_progress", response: {} },
-            { type: "response.failed", response: { status: "failed", error: failure, ...fields } },
-          ]);
+        "%s による失敗は、ストリームが始まる前の拒否と区別できるよう、先に chunk を 1 つ以上渡す",
+        async (_label, events) => {
+          respondWithEvents(events);
           const chunks: unknown[] = [];
-
-          const error = await (async () => {
+          const reading = (async () => {
             for await (const chunk of client.chatStream(REQUEST)) chunks.push(chunk);
-          })().then(
-            () => undefined,
-            (thrown: unknown) => thrown,
-          );
+          })();
 
-          expect(error).toBeInstanceOf(BadRequestError);
-          expect(chunks.length).toBeGreaterThanOrEqual(2);
-          expect(chunks.every((chunk) => (chunk as StreamHeartbeatChunk).nothingRan === true)).toBe(
-            nothingRan,
-          );
+          await expect(reading).rejects.toBeInstanceOf(BadRequestError);
+          expect(chunks.length).toBeGreaterThanOrEqual(events.length);
         },
       );
 
@@ -2332,8 +2321,8 @@ describe("OpenRouterClient", () => {
         // 2 つのコメント行それぞれについて 1 つずつ heartbeat が yield される
         // （空行は heartbeat にもならず、純粋に無視される）。
         expect(results.filter(isHeartbeatChunk)).toEqual([
-          { heartbeat: true, done: false, nothingRan: true },
-          { heartbeat: true, done: false, nothingRan: true },
+          { heartbeat: true, done: false },
+          { heartbeat: true, done: false },
         ]);
       });
 
@@ -2388,9 +2377,7 @@ describe("OpenRouterClient", () => {
 
           const results = await drain(client.chatStream(REQUEST));
 
-          expect(results.filter(isHeartbeatChunk)).toEqual([
-            { heartbeat: true, done: false, nothingRan: true },
-          ]);
+          expect(results.filter(isHeartbeatChunk)).toEqual([{ heartbeat: true, done: false }]);
         },
       );
 

@@ -135,7 +135,7 @@ export interface ShellRunRecord {
   unreadableCount: number;
   /** Finished runs left out by `MAX_SHELL_ITEMS` or `MAX_SHELL_ITEMS_BYTES`. */
   omittedCount: number;
-  /** A run had not finished when its turn ended, so its commands may still be running. */
+  /** A turn failed or ended with a run unfinished, so commands may have run unreported or still be running. */
   aborted: boolean;
 }
 
@@ -752,8 +752,8 @@ type TurnOutcome =
   | {
       kind: "transport-error";
       error: unknown;
-      /** Nothing had arrived that can follow a run of a server tool. */
-      nothingRan: boolean;
+      /** The response had begun, so a server tool can have run. */
+      streamed: boolean;
       usage?: ChatCompletionResponse["usage"];
     };
 
@@ -808,7 +808,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
   // before the terminal `StreamFinalResult` — a cancel/timeout/
   // guard-violation/transport-error landing in that gap must not lose it.
   let lastHeartbeatUsage: ChatCompletionResponse["usage"] | undefined;
-  let nothingRan = true;
+  let streamed = false;
 
   let wallTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -897,7 +897,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         return {
           kind: "transport-error",
           error: settlement.error,
-          nothingRan,
+          streamed,
           usage: lastHeartbeatUsage,
         };
       }
@@ -909,12 +909,13 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         return {
           kind: "transport-error",
           error: new ToolProtocolError("Stream ended without a final result."),
-          nothingRan,
+          streamed,
           usage: lastHeartbeatUsage,
         };
       }
 
       const chunk = step.value;
+      streamed = true;
       if (isFinalResult(chunk)) {
         return { kind: "completed", final: chunk, content, calls, reasoningItems };
       }
@@ -930,11 +931,9 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         if (chunk.usage !== undefined) {
           lastHeartbeatUsage = chunk.usage;
         }
-        if (!chunk.nothingRan) nothingRan = false;
         continue;
       }
 
-      nothingRan = false;
       // Not generated output: a turn that failed with nothing but such an item
       // has never been counted as one whose cost is missing from the footer.
       if (!isServerToolChunk(chunk) || chunk.serverTool.phase !== "seen") onGeneratedOutput();
@@ -1099,7 +1098,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
     // the loop otherwise always makes exactly once. Classifying it as
     // `transport-error` instead routes it through the same `decideAbort()` +
     // `status:"error"` path as a mid-stream transport rejection.
-    return { kind: "transport-error", error, nothingRan, usage: lastHeartbeatUsage };
+    return { kind: "transport-error", error, streamed, usage: lastHeartbeatUsage };
   } finally {
     clearTimeout(wallTimer);
     clearTimeout(idleTimer);
@@ -1605,19 +1604,23 @@ async function runTurns(
     }
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
     aggregatedUsage = addUsage(aggregatedUsage, turnUsage);
-    // Known by what did arrive, not by the absence of a sign that a tool ran:
-    // offering the tools again after a run would repeat the same shell commands,
-    // and a failure need not say that they ran.
+    // Offering the tools again after a run would repeat the same shell commands,
+    // and what a stream says before it fails need not tell that they ran. Only a
+    // request refused before its stream began is known to have run nothing.
     const rejected =
       turnResult.kind === "transport-error" &&
       turnResult.error instanceof BadRequestError &&
-      turnResult.nothingRan;
+      !turnResult.streamed;
     if (callsAllowed !== undefined && !rejected) {
       const used =
         turnResult.kind === "completed" &&
         countServerToolCalls(turnResult.final, serverToolsSeen, searchesCountApart);
       accounting.serverToolCallsLeft =
         typeof used === "number" ? Math.max(0, callsAllowed - used) : 0;
+      // A run this turn never reported can have changed the files of the earlier ones.
+      if (turnResult.kind !== "completed" && accounting.shellRuns) {
+        accounting.shellRuns.aborted = true;
+      }
     }
     // A failed server tool can incur charges before returning any usage or generated output.
     if (

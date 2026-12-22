@@ -267,15 +267,6 @@ function readUrlCitation(annotation: unknown): WebSearchResultLink | undefined {
   };
 }
 
-/**
- * Whether a failed response says that nothing ran, in the only shape observed
- * for a refused request: an empty `output` and no `usage`. Anything else can
- * follow a server tool that ran, whether or not it says so.
- */
-function reportsNothingRan({ output, usage }: Record<string, unknown>): boolean {
-  return Array.isArray(output) && output.length === 0 && (usage === null || usage === undefined);
-}
-
 function finishedWebSearch(state: SseStreamState): WebSearchTrace | undefined {
   const { calls, results } = state.webSearch;
   return calls.length > 0 || results.length > 0 ? { calls, results } : undefined;
@@ -1324,7 +1315,7 @@ export class OpenRouterClient
       // never consulted here) — same "comments are never subject to the
       // post-terminal freeze" rule as before this chunk started being
       // yielded at all.
-      yield { heartbeat: true, done: false, nothingRan: true };
+      yield { heartbeat: true, done: false };
       return false;
     }
     if (!trimmed.startsWith("data:")) {
@@ -1336,7 +1327,7 @@ export class OpenRouterClient
       // comments) must not starve the idle-timeout liveness signal in
       // `toolLoop.ts` just because this client doesn't otherwise interpret
       // the field.
-      yield { heartbeat: true, done: false, nothingRan: true };
+      yield { heartbeat: true, done: false };
       return false;
     }
 
@@ -1395,7 +1386,7 @@ export class OpenRouterClient
     // (which would turn a real upstream failure into a silent heartbeat).
     const errorPayload = event.type === "error" ? event : event.error;
     if (errorPayload !== undefined && errorPayload !== null) {
-      // It says nothing about what ran before it.
+      // So that a consumer can tell it from a request refused before the stream began.
       yield { heartbeat: true, done: false };
       // The wire payload is untyped, so a provider sending e.g. a bare string
       // must be caught here rather than reach `throwForStreamErrorPayload()`,
@@ -1634,7 +1625,8 @@ export class OpenRouterClient
             `response.failed carries a malformed response: ${JSON.stringify(event.response)}`,
           );
         }
-        if (!reportsNothingRan(event.response)) yield { heartbeat: true, done: false };
+        // As above: `runToolLoop()` takes a failure with no chunk before it for a refused request.
+        yield { heartbeat: true, done: false };
         this.throwForFailedResponse(event.response); // always throws
       }
     }
@@ -1650,13 +1642,7 @@ export class OpenRouterClient
     // OpenAPI definition lists a closed set): a new event type should not
     // fail every turn until this file learns about it. A stream that sends
     // such events forever is still bounded by the wall-clock timeout.
-    yield {
-      heartbeat: true,
-      done: false,
-      ...((event.type === "response.created" || event.type === "response.in_progress") && {
-        nothingRan: true,
-      }),
-    };
+    yield { heartbeat: true, done: false };
     return false;
   }
 

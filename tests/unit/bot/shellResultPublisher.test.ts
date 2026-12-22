@@ -598,6 +598,14 @@ describe("ending a publication early", () => {
     expect(channel.posted).toHaveLength(3);
   });
 
+  test("each message carries a nonce of its own, so that a repeated request creates no second one", async () => {
+    await publish(runs(three));
+    const nonces = channel.posted.map(({ payload }) => payload.nonce);
+    expect(channel.posted.every(({ payload }) => payload.enforceNonce)).toBe(true);
+    expect(nonces.every((nonce) => typeof nonce === "string" && nonce.length <= 25)).toBe(true);
+    expect(new Set(nonces).size).toBe(channel.posted.length);
+  });
+
   test("never rejects", async () => {
     channel.onSend = () => {
       throw new Error("network");

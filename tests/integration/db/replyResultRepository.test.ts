@@ -35,7 +35,7 @@ describe("ReplyResultRepository", () => {
 
   test("leaves no row behind when the reply record goes, even without foreign keys", () => {
     database.run("PRAGMA foreign_keys = OFF");
-    results.append("trigger", "result");
+    expect(results.append("trigger", "result")).toBe(true);
     records.deleteByChannel("channel");
     expect(results.list("trigger")).toEqual([]);
   });

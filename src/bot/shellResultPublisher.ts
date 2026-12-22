@@ -7,6 +7,7 @@ import {
   type MessageCreateOptions,
   type PartialMessage,
   RESTJSONErrorCodes,
+  SnowflakeUtil,
 } from "discord.js";
 import type { IReplyResultRepository } from "../db/repositories/replyResult";
 import type { IContainerFileClient } from "../llm/containerFileClient";
@@ -464,7 +465,12 @@ export async function publishShellResults({
   const ended = AbortSignal.any([closing, deletion.signal]);
   const sent: string[] = [];
   const send = async (payload: MessageCreateOptions): Promise<void> => {
-    const { id } = await channel.send(payload);
+    // discord.js sends a request again after a 5xx, which can follow a message that was created.
+    const { id } = await channel.send({
+      ...payload,
+      nonce: SnowflakeUtil.generate().toString(),
+      enforceNonce: true,
+    });
     try {
       if (results && !results.append(trigger.id, id)) throw new Error("no reply record");
     } catch (error) {

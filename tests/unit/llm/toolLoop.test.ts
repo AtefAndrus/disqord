@@ -873,7 +873,7 @@ describe("runToolLoop: server tool budget", () => {
   const search = (engine: string) => ({ type: "openrouter:web_search", parameters: { engine } });
   const failing = (error: Error, ...before: StreamYield[]): TurnScript =>
     async function* () {
-      yield { heartbeat: true, done: false, nothingRan: true };
+      yield { heartbeat: true, done: false };
       yield* before;
       throw error;
     };
@@ -886,16 +886,14 @@ describe("runToolLoop: server tool budget", () => {
     ["a reasoning item", [reasoningItem({ type: "reasoning", id: "rs", summary: [] })]],
   ];
 
-  test.each<[string, () => TurnScript]>([
-    [
-      "before the stream",
-      () => () => {
-        throw new BadRequestError("rejected");
-      },
-    ],
-    ["in the stream before any output", () => failing(new BadRequestError("rejected"))],
-  ])("a request rejected %s leaves the budget as it was", async (_label, script) => {
-    const { client } = makeClient([script()]);
+  const refusing = (error: Error): TurnScript =>
+    // biome-ignore lint/correctness/useYield: the request is refused before the stream begins
+    async function* () {
+      throw error;
+    };
+
+  test("a request refused before its stream leaves the budget as it was", async () => {
+    const { client } = makeClient([refusing(new BadRequestError("rejected"))]);
     const result = await runToolLoop(shellParams(client));
     expect(result.status).toBe("error");
     expect(result.serverToolCallsLeft).toBe(SERVER_TOOL_CALL_BUDGET);
@@ -907,6 +905,7 @@ describe("runToolLoop: server tool budget", () => {
       new BadRequestError("rejected"),
       before,
     ]),
+    ["before any output", new BadRequestError("rejected"), []],
     ["after text", new BadRequestError("rejected"), [content("par")]],
     ["for another reason", new Error("connection lost"), []],
   ])("a request that fails %s spends all it was allowed", async (_label, error, before) => {
@@ -914,6 +913,21 @@ describe("runToolLoop: server tool budget", () => {
     const result = await runToolLoop(shellParams(client));
     expect(result.status).toBe("error");
     expect(result.serverToolCallsLeft).toBe(0);
+  });
+
+  test.each<[string, (error: Error) => TurnScript, boolean]>([
+    ["in its stream may have changed the files of an earlier run", failing, true],
+    ["before its stream leaves the earlier runs as they were", refusing, false],
+  ])("a turn that fails %s", async (_label, script, aborted) => {
+    const { client } = makeClient([
+      scripted(...shellRun(0), ...callsEcho("call_1", usageWithCalls(1))),
+      script(new ContextLengthExceededError("too long")),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client));
+    expectFinal(result);
+    expect(result.shellRuns).toMatchObject({ aborted });
+    expect(result.shellRuns?.items).toHaveLength(1);
   });
 
   // The turn whose request each kind of resend repeats, after the turns that lead to it.
@@ -968,13 +982,13 @@ describe("runToolLoop: server tool budget", () => {
     ['a rejected tool_choice "none"', SERVER_TOOL_CALL_BUDGET],
     ["a turn no endpoint can serve", undefined],
   ])(
-    "with nothing received, the resend for %s offers the shell with a limit of %p",
+    "after a refusal before the stream, the resend for %s offers the shell with a limit of %p",
     async (resend, limit) => {
       const [, turns, error] = RESENDS.find(([label]) => label === resend) ?? [];
       if (!turns || !error) throw new Error(`no resend case named ${resend}`);
       const { client, requests } = makeClient([
         ...turns.map((chunks) => scripted(...chunks)),
-        failing(error),
+        refusing(error),
         scripted(...answer()),
       ]);
       expectFinal(await runToolLoop(shellParams(client)));
@@ -983,11 +997,7 @@ describe("runToolLoop: server tool budget", () => {
     },
   );
 
-  test.each<[string, object, boolean]>([
-    ["reports a shell run", { output: [capturedShellItem()] }, false],
-    ["reports only a cost", { output: [], usage: { cost: 0.01 } }, false],
-    ["says that nothing ran", { output: [], usage: null }, true],
-  ])("a failed response that %s is resent with the shell: %p", async (_label, report, offered) => {
+  test("a failed response is resent without the shell, also when it reports no output", async () => {
     const real = new OpenRouterClient("test-key");
     const originalFetch = globalThis.fetch;
     const failed = {
@@ -996,7 +1006,8 @@ describe("runToolLoop: server tool budget", () => {
         status: "failed",
         error_type: "context_length_exceeded",
         error: { code: "invalid_prompt", message: "too long" },
-        ...report,
+        output: [],
+        usage: null,
       },
     };
     globalThis.fetch = mock(
@@ -1009,7 +1020,7 @@ describe("runToolLoop: server tool budget", () => {
         scripted(...answer()),
       ]);
       expectFinal(await runToolLoop(shellParams(client)));
-      expect(offers(requests)).toEqual([true, true, offered]);
+      expect(offers(requests)).toEqual([true, true, false]);
     } finally {
       globalThis.fetch = originalFetch;
     }

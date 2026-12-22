@@ -661,31 +661,18 @@ describe("conversation-context request construction", () => {
     const toolTypes = (requests: ChatCompletionRequest[]): (string[] | undefined)[] =>
       requests.map((request) => request.tools?.map((tool) => tool.type));
 
-    // The real client over a scripted HTTP response, since where the rejection
-    // arrives is what decides whether the retry keeps its server tools.
-    const sse = (event: Record<string, unknown>): Response =>
-      new Response(`: OPENROUTER PROCESSING\n\ndata: ${JSON.stringify(event)}\n\n`, {
-        headers: { "content-type": "text/event-stream" },
-      });
-    const error = { code: 400, message: "Unable to download the image" };
-
-    test.each<[string, () => Response, boolean]>(
-      [true, false].flatMap((webSearchEnabled): [string, () => Response, boolean][] => [
-        ["HTTP status", () => Response.json({ error }, { status: 400 }), webSearchEnabled],
-        [
-          "failed response",
-          () => sse({ type: "response.failed", response: { status: "failed", error, output: [] } }),
-          webSearchEnabled,
-        ],
-      ]),
-    )(
-      "a tweet image rejected through an %s leaves the retry its server tools (case %#)",
-      async (_label, rejection, webSearchEnabled) => {
+    test.each([true, false])(
+      "a tweet image refused with an HTTP status leaves the retry its server tools (search: %p)",
+      async (webSearchEnabled) => {
+        // The real client, since a refusal has to reach the loop without a chunk before it.
+        const error = { code: 400, message: "Unable to download the image" };
         const fixture = shellFixture({ codeExecutionEnabled: true, webSearchEnabled });
         const rejecting = new OpenRouterClient("test-key");
         respond(fixture, (request) => rejecting.chatStream(request));
         const originalFetch = globalThis.fetch;
-        globalThis.fetch = mock(async () => rejection()) as unknown as typeof fetch;
+        globalThis.fetch = mock(async () =>
+          Response.json({ error }, { status: 400 }),
+        ) as unknown as typeof fetch;
         try {
           const result = await fixture.chatService.generateChatResponse(
             "guild",
