@@ -1816,6 +1816,9 @@ describe("ChatService", () => {
 
     test.each<[string, (StreamFinalResult["usage"] | Error)[], number | null, number]>([
       ["both turns report", [usage(3), usage(4)], 7, 4],
+      ["a reported zero counts as a report", [usage(0), usage(5)], 5, 4],
+      ["every turn reports zero", [usage(0), usage(0)], 0, 4],
+      ["the only turn reports zero", [usage(0)], 0, 2],
       ["the last turn leaves it out", [usage(0), usage()], null, 4],
       ["the first turn leaves it out", [usage(), usage(5)], null, 4],
       ["a turn has no usage", [usage(3), undefined], null, 2],

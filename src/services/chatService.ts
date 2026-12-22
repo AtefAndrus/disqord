@@ -232,7 +232,7 @@ export function buildChatRequest(
 
 /**
  * Gemini also gets cheaper with the breakpoint, but its complete, unstreamed
- * responses took about two seconds longer, even when nothing was cached
+ * responses took about two seconds longer, even with no caching recorded
  * (google/gemini-3.5-flash-lite, 2026-12-22). The write price leaves out the
  * OpenAI models from before explicit breakpoints; "0" marks a free feature.
  */
