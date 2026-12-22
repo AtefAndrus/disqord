@@ -911,7 +911,12 @@ export function createMessageCreateHandler(
           recovered ? RECOVERED_NOTE : undefined,
         );
         if (replyRecordCreated) {
-          await options.replyRecordService?.finalize(message.id, "stopped", renderedPageCount);
+          await options.replyRecordService?.finalize(
+            message.id,
+            "stopped",
+            renderedPageCount,
+            selectedModel,
+          );
           if (generations?.length)
             await options.replyRecordService?.saveGenerations(message.id, generations);
         }
@@ -991,7 +996,12 @@ export function createMessageCreateHandler(
         { artifacts: result.artifacts, warnings: result.warnings },
       );
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "completed", renderedPageCount);
+        await options.replyRecordService?.finalize(
+          message.id,
+          "completed",
+          renderedPageCount,
+          result.model ?? selectedModel,
+        );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
@@ -1023,7 +1033,12 @@ export function createMessageCreateHandler(
             )
           : 0;
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "failed", renderedPageCount);
+        await options.replyRecordService?.finalize(
+          message.id,
+          "failed",
+          renderedPageCount,
+          selectedModel,
+        );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
