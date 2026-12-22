@@ -11,6 +11,7 @@ import { createListPinsTool } from "../../../src/llm/tools/discord/listPins";
 import { createPinMessageTool } from "../../../src/llm/tools/discord/pinMessage";
 import { createReadEarlierMessagesTool } from "../../../src/llm/tools/readEarlierMessages";
 import { ToolRegistry } from "../../../src/llm/tools/registry";
+import { createSearchMessagesTool } from "../../../src/llm/tools/searchMessages";
 import { PDF_PARSER_PLUGIN } from "../../../src/services/attachmentParser";
 import { buildChatRequest, ChatService } from "../../../src/services/chatService";
 import { ModelService } from "../../../src/services/modelService";
@@ -800,3 +801,97 @@ test.each(["history-off", "tools-unsupported", "voice"])(
       expect(names).not.toContain(name);
   },
 );
+
+test.each([
+  ["history and search on", true, true, ["tools"], true],
+  ["search off", true, false, ["tools"], false],
+  ["history off", false, true, ["tools"], false],
+  ["a model without tools", true, true, [], false],
+])(
+  "search_messages with %s",
+  async (_label, historyEnabled, messageSearchEnabled, supportedParameters, offered) => {
+    const fixture = createRetryFixture();
+    fixture.registry.register(createSearchMessagesTool());
+    fixture.settingsService.getGuildSettings = mock(async (guildId: string) =>
+      createMockGuildSettings({
+        guildId,
+        historyEnabled,
+        messageSearchEnabled,
+        discordToolsEnabled: true,
+      }),
+    );
+    fixture.llmClient.listModelsWithPricing = mock(async () => [
+      {
+        id: "test-model:fixture",
+        name: "Fixture",
+        created: 0,
+        contextLength: 128_000,
+        pricing: { prompt: "0", completion: "0" },
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportedParameters,
+      },
+    ]);
+    fixture.llmClient.chatStream = mock((request) => {
+      fixture.requests.push(request);
+      return finalTurn("answer");
+    });
+    const result = await fixture.chatService.generateChatResponse(
+      "guild",
+      {
+        ...retryInput(fixture.readEarlier),
+        messageSearch: { search: async () => '{"messages":[]}' },
+      },
+      "search-offer",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    expect(result.status).toBe("final");
+    expect(fixture.requests).toHaveLength(1);
+    expect(JSON.stringify(fixture.requests[0]?.tools ?? []).includes('"search_messages"')).toBe(
+      offered,
+    );
+  },
+);
+
+test("a response that searched is not started over after a web search failure", async () => {
+  const fixture = createRetryFixture(true);
+  fixture.registry.register(createSearchMessagesTool());
+  fixture.settingsService.getGuildSettings = mock(async (guildId: string) =>
+    createMockGuildSettings({
+      guildId,
+      historyEnabled: true,
+      messageSearchEnabled: true,
+      webSearchEnabled: true,
+    }),
+  );
+  const search = mock(async () => '{"messages":[{"ref":"m1"}]}');
+  let calls = 0;
+  fixture.llmClient.chatStream = mock(() => {
+    calls += 1;
+    if (calls === 1)
+      return (async function* () {
+        yield {
+          toolCall: {
+            index: 0,
+            id: "call-search",
+            name: "search_messages",
+            argumentsDelta: '{"content":"plan"}',
+          },
+          done: false as const,
+        };
+        yield { done: true as const, fullText: "", finishReason: "tool_calls" as const };
+      })();
+    return webSearchFailedTurn();
+  });
+  const result = await fixture.chatService.generateChatResponse(
+    "guild",
+    { ...retryInput(fixture.readEarlier), messageSearch: { search } },
+    "search-retry",
+    createUpdater(),
+    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+  );
+  expect(result.status).toBe("error");
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(fixture.llmClient.chatStream).toHaveBeenCalledTimes(2);
+});

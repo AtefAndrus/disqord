@@ -34,13 +34,18 @@ import { createProposeCronJobTool } from "./llm/tools/proposeCronJob";
 import { createReadEarlierMessagesTool } from "./llm/tools/readEarlierMessages";
 import { createReadXPostTool } from "./llm/tools/readXPost";
 import { ToolRegistry } from "./llm/tools/registry";
+import { createSearchMessagesTool } from "./llm/tools/searchMessages";
 import { createViewAttachmentTool } from "./llm/tools/viewAttachment";
 import { ApiKeyService } from "./services/apiKeyService";
 import { ChatService } from "./services/chatService";
 import { ConversationWindowService, WINDOW_REBUILD_AFTER_MS } from "./services/conversationWindow";
 import { CronService, startCronService } from "./services/cronService";
 import { CryptoService } from "./services/cryptoService";
-import { DiscordMessageReader, type DiscordRestClient } from "./services/discordMessageReader";
+import {
+  DiscordMessageReader,
+  type DiscordRestClient,
+  toSearchParams,
+} from "./services/discordMessageReader";
 import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
 import { ModelService } from "./services/modelService";
 import { ReactionGateService } from "./services/reactionGateService";
@@ -108,6 +113,7 @@ async function bootstrap(): Promise<void> {
   const tweetService = new TweetService(config.fxtwitterApiBase, packageJson.version);
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(createReadEarlierMessagesTool());
+  toolRegistry.register(createSearchMessagesTool());
   toolRegistry.register(createViewAttachmentTool());
   toolRegistry.register(createReadXPostTool());
   toolRegistry.register(createAddReactionTool());
@@ -173,11 +179,7 @@ async function bootstrap(): Promise<void> {
   });
   const messageReader = new DiscordMessageReader({
     get: (route, options) => {
-      const query = options?.query
-        ? new URLSearchParams(
-            Object.entries(options.query).map(([key, value]) => [key, String(value)]),
-          )
-        : undefined;
+      const query = options?.query ? toSearchParams(options.query) : undefined;
       return client.rest.get(route as `/${string}`, {
         ...(query && { query }),
         ...(options?.signal && { signal: options.signal }),
@@ -200,6 +202,7 @@ async function bootstrap(): Promise<void> {
       e2eTesterBotId: config.e2eTesterBotId,
       webSearchEngine: config.webSearchEngine,
       conversationWindow,
+      messageSearcher: messageReader,
       replyRecordService,
       cronService,
       replyGate: new ReplyGateService(llmClient, config.replyGateThreshold),

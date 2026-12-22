@@ -81,7 +81,8 @@ export interface Scenario extends ScenarioPost {
     | "view_attachment"
     | "propose_cron_job"
     | "list_pins"
-    | "read_x_post";
+    | "read_x_post"
+    | "search_messages";
   timeoutMs?: number;
   /** Bot messages that are not part of the reply, such as a separate card; the reply is read without them. */
   excludeFromReply?: (message: DiscordMessage) => boolean;
@@ -371,6 +372,12 @@ const DISCORD_INFO_SECRET = crypto.randomUUID();
 let discordInfoFixtureId: string | undefined;
 let discordInfoPinNoticeId: string | undefined;
 let discordInfoChannelName = "";
+// No separators: Discord does not document how search splits a word at them.
+const SEARCH_TOKEN = `SEARCH${crypto.randomUUID().slice(0, 8)}`;
+const SEARCH_SECRET = crypto.randomUUID();
+const SEARCH_INDEX_ATTEMPTS = 36;
+const SEARCH_INDEX_INTERVAL_MS = 5_000;
+let searchFixtureId: string | undefined;
 const DISCORD_EVENT_NAME = `e2e-${crypto.randomUUID()}`;
 // Whole minutes: a model rewriting the time in JST tends to drop seconds and milliseconds.
 const DISCORD_EVENT_BASE = Math.ceil((Date.now() + 86_400_000) / 60_000) * 60_000;
@@ -413,12 +420,41 @@ export async function requireGuildSettings(
   }
 }
 
+/**
+ * Discord indexes a new message some time after it is posted. The reason names
+ * the last answer: 202 means the index is still being built, 200 that the
+ * search ran without finding the message.
+ */
+export async function waitForSearchIndex(
+  search: () => Promise<Response>,
+  messageId: string,
+  sleep: (ms: number) => Promise<void> = Bun.sleep,
+): Promise<string[]> {
+  let last = "";
+  for (let attempt = 0; attempt < SEARCH_INDEX_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(SEARCH_INDEX_INTERVAL_MS);
+    const response = await search();
+    if (!response.ok) return [`cannot search messages: HTTP ${response.status}`];
+    const body = (await response.json()) as {
+      messages?: { id: string }[][];
+      total_results?: number;
+      documents_indexed?: number;
+    };
+    if (body.messages?.flat().some((message) => message.id === messageId)) return [];
+    last =
+      response.status === 202
+        ? `HTTP 202, documents_indexed ${body.documents_indexed}`
+        : `HTTP ${response.status}, total_results ${body.total_results}`;
+  }
+  return [`the search fixture did not appear in Discord's search index: last answer ${last}`];
+}
+
 /** Read the settings the running bot reads; never silently skip a disabled path. */
 export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean; images?: boolean },
+  requirements: { history?: boolean; tweet?: boolean; images?: boolean; search?: boolean },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -439,6 +475,11 @@ export async function inputPreconditions(
     ...(requirements.history && !settings?.history_enabled
       ? [
           `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
+        ]
+      : []),
+    ...(requirements.search && !settings?.message_search_enabled
+      ? [
+          `メッセージ検索 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → メッセージ検索`,
         ]
       : []),
     ...(requirements.tweet && settings?.twitter_expand_enabled === 0
@@ -710,6 +751,62 @@ export const SCENARIOS: Scenario[] = [
         }
       }
       return problems;
+    },
+  },
+  {
+    name: "message-search",
+    manual: true,
+    setup: {
+      prompt: "[e2e] メッセージ検索を会話窓の外から確認する。",
+      mention: false,
+      fillerCount: WINDOW_RAW_MESSAGE_LIMIT,
+    },
+    prompt: `[e2e] search_messages を必ず使い、${SEARCH_TOKEN} と書かれた過去の発言を探して、そこに書かれた合言葉を教えて。`,
+    toolName: "search_messages",
+    // The wait for the index, the filler posts, then the reply.
+    timeoutMs: 420_000,
+    before: async (channelId, request, env) => {
+      const problems = await inputPreconditions(channelId, request, env, {
+        history: true,
+        search: true,
+      });
+      if (problems.length) return problems;
+      const channel = await request(`/channels/${channelId}`);
+      if (!channel.ok) return [`cannot read channel: HTTP ${channel.status}`];
+      const { guild_id: guildId } = (await channel.json()) as { guild_id: string };
+      const fixture = await request(`/channels/${channelId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: `Search fixture ${SEARCH_TOKEN}\n合言葉: ${SEARCH_SECRET}`,
+          allowed_mentions: { parse: [] },
+        }),
+      });
+      if (!fixture.ok) return [`cannot post search fixture: HTTP ${fixture.status}`];
+      searchFixtureId = ((await fixture.json()) as { id: string }).id;
+      return waitForSearchIndex(
+        () =>
+          request(
+            `/guilds/${guildId}/messages/search?content=${SEARCH_TOKEN}&channel_id=${channelId}`,
+          ),
+        searchFixtureId,
+      );
+    },
+    check: (reply) => [
+      ...hasUsageFooter(reply),
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...(!reply.body.includes(SEARCH_SECRET)
+        ? ["the reply does not contain the secret of the searched message"]
+        : []),
+    ],
+    cleanup: async (_triggerId, channelId, request) => {
+      if (!searchFixtureId) return [];
+      const path = `/channels/${channelId}/messages/${searchFixtureId}`;
+      searchFixtureId = undefined;
+      const response = await request(path, { method: "DELETE" });
+      return response.ok || response.status === 404
+        ? []
+        : [`cannot clean up ${path}: HTTP ${response.status}`];
     },
   },
   {
