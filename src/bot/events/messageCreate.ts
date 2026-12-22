@@ -1,6 +1,7 @@
 import { type Message, MessageType, type Poll } from "discord.js";
 import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
+import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
@@ -820,6 +821,7 @@ export function createMessageCreateHandler(
         latency,
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
+        fetchCount: countFetchedPages(result.webFetches),
         imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
         note:
           [
