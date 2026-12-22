@@ -1,4 +1,5 @@
 import {
+  ChannelType,
   type Client,
   Events,
   type Guild,
@@ -7,8 +8,6 @@ import {
   type Message,
   MessageType,
   PermissionFlagsBits,
-  type RESTGetAPIGuildMessagesSearchResult,
-  Routes,
   SnowflakeUtil,
 } from "discord.js";
 import type { BotStateRepository } from "../db/repositories/botState";
@@ -34,10 +33,11 @@ export const HEARTBEAT_ACK_LIMIT_MS = 60_000;
 /** Longer than `HEARTBEAT_ACK_LIMIT_MS`: a connection that died silently is written as receiving for that long. */
 export const RECEIPT_MARGIN_MS = 2 * 60 * 1000;
 
-const MAX_PAGES = 8;
+/** Keeps one busy channel from using up the pages of its guild. */
+const MAX_PAGES_PER_CHANNEL = 8;
+/** One second's worth of the 50 requests per second that Discord allows a bot over all routes. */
+const MAX_PAGES_PER_GUILD = 50;
 const HISTORY_PAGE_SIZE = 100;
-const MAX_ROLES_PER_SEARCH = 100;
-const MAX_INDEX_WAIT_MS = 30_000;
 
 interface Candidate {
   id: string;
@@ -78,6 +78,16 @@ function canRead(channel: GuildTextBasedChannel, member: GuildMember): boolean {
     permissions?.has(PermissionFlagsBits.ViewChannel) === true &&
     permissions.has(PermissionFlagsBits.ReadMessageHistory) &&
     (!channel.isVoiceBased() || permissions.has(PermissionFlagsBits.Connect))
+  );
+}
+
+/** Thread permissions come from the parent channel, so membership of a private thread is checked apart. */
+function canBotRead(channel: GuildTextBasedChannel, me: GuildMember): boolean {
+  return (
+    canRead(channel, me) &&
+    (channel.type !== ChannelType.PrivateThread ||
+      channel.joined ||
+      channel.permissionsFor(me)?.has(PermissionFlagsBits.ManageThreads) === true)
   );
 }
 
@@ -156,16 +166,11 @@ export class MissedMessageRecovery {
   ): Promise<void> {
     // Both ends come from READY: counted from now, the replies of earlier shards would shorten the period.
     const before = snowflakeAt(readyAt);
-    const mentions = { after: snowflakeAt(readyAt - MENTION_PERIOD_MS), before };
-    const autoReplies =
+    const period = { after: snowflakeAt(readyAt - MENTION_PERIOD_MS), before };
+    const autoReplyAfter =
       lastReceivedAt === null
         ? null
-        : {
-            after: snowflakeAt(
-              Math.max(lastReceivedAt - RECEIPT_MARGIN_MS, readyAt - AUTO_REPLY_PERIOD_MS),
-            ),
-            before,
-          };
+        : snowflakeAt(Math.max(lastReceivedAt - RECEIPT_MARGIN_MS, readyAt - AUTO_REPLY_PERIOD_MS));
     const answerBy = readyAt + ANSWER_LIMIT_MS;
     for (const guild of [...this.client.guilds.cache.values()]) {
       if (this.isClosing()) return;
@@ -175,7 +180,7 @@ export class MissedMessageRecovery {
       }
       if (guild.shardId !== shardId || !guild.available) continue;
       try {
-        await this.recoverGuild(guild, mentions, autoReplies, answerBy);
+        await this.recoverGuild(guild, period, autoReplyAfter, answerBy);
       } catch (error) {
         logger.warn("Missed message recovery failed in a guild", { guildId: guild.id, error });
       }
@@ -184,16 +189,15 @@ export class MissedMessageRecovery {
 
   private async recoverGuild(
     guild: Guild,
-    mentions: Period,
-    autoReplies: Period | null,
+    period: Period,
+    autoReplyAfter: string | null,
     answerBy: number,
   ): Promise<void> {
     const settings = await this.settingsService.getGuildSettings(guild.id);
     const me = guild.members.me ?? (await guild.members.fetchMe());
-    const found = [
-      ...(await this.findMentions(guild, me, mentions)),
-      ...(autoReplies ? await this.findAutoReplyMessages(guild, me, settings, autoReplies) : []),
-    ].sort(byId);
+    const found = (await this.findCandidates(guild, me, settings, period, autoReplyAfter)).sort(
+      byId,
+    );
     // Answered messages take part here: with them filtered out first, an earlier message of the
     // same author would become the last one and get an answer of its own.
     const last = new Map(found.map((item) => [`${item.channelId}:${item.authorId}`, item]));
@@ -214,7 +218,7 @@ export class MissedMessageRecovery {
         return;
       }
       try {
-        await this.recoverMessage(guild, me, target);
+        await this.recoverMessage(guild, me, target, answerBy);
       } catch (error) {
         logger.warn("Failed to recover a missed message", {
           guildId: guild.id,
@@ -226,27 +230,44 @@ export class MissedMessageRecovery {
     }
   }
 
-  private async recoverMessage(guild: Guild, me: GuildMember, target: Candidate): Promise<void> {
+  /** The loop's own check is not enough: the requests of `recoverMessage` can outlast both. */
+  private mustStop(target: Candidate, answerBy: number): boolean {
+    if (this.isClosing()) return true;
+    if (this.now() <= answerBy) return false;
+    logger.warn("Missed message recovery ran out of time", { messageId: target.id });
+    return true;
+  }
+
+  private async recoverMessage(
+    guild: Guild,
+    me: GuildMember,
+    target: Candidate,
+    answerBy: number,
+  ): Promise<void> {
     const channel = await this.client.channels.fetch(target.channelId);
-    if (!channel?.isTextBased() || channel.isDMBased() || !canRead(channel, me)) return;
-    // The history rather than another search: it carries reactions and has no index to lag behind.
+    if (!channel?.isTextBased() || channel.isDMBased() || !canBotRead(channel, me)) return;
+    // Not the messages already read: those end at READY, and a stopping process can reply after it.
     const following = await channel.messages.fetch({
       after: String(BigInt(target.id) - 1n),
       limit: HISTORY_PAGE_SIZE,
       cache: false,
     });
     const message = following.get(target.id);
-    if (!message || message.reactions.cache.some((reaction) => reaction.me)) return;
+    if (!message) return;
     const stopButton = JSON.stringify(stopButtonCustomId(target.id));
     if (
+      message.reactions.cache.some((reaction) => reaction.me) ||
       following.some(
         (other) =>
           other.author.id === this.client.user?.id &&
           (other.reference?.messageId === target.id ||
             JSON.stringify(other.components).includes(stopButton)),
       )
-    )
+    ) {
+      logger.info("Missed message already answered", { messageId: target.id });
       return;
+    }
+    if (this.mustStop(target, answerBy)) return;
     // Forced: role changes are among the events missed while the bot was down. Cached: a message
     // read over REST takes its member from the cache.
     const author = await guild.members.fetch({ user: target.authorId, force: true });
@@ -266,153 +287,95 @@ export class MissedMessageRecovery {
       logger.info("Missed message not answered", { messageId: target.id, access });
       return;
     }
-    if (this.isClosing()) return;
+    if (this.mustStop(target, answerBy)) return;
     logger.info("Recovering a missed message", { guildId: guild.id, messageId: target.id });
     await this.handle(message, (input) => this.records.claimRecovered(input));
   }
 
-  private async findMentions(guild: Guild, me: GuildMember, period: Period): Promise<Candidate[]> {
-    const roleIds = [...me.roles.cache.keys()].filter((id) => id !== guild.id);
-    // Two searches, because Discord does not document whether both filters in one mean "either".
-    const users = await this.search(guild.id, "mentions", [me.id], period);
-    const roles = await this.search(
-      guild.id,
-      "mentions_role_id",
-      roleIds.slice(0, MAX_ROLES_PER_SEARCH),
-      period,
-    );
-    return [...users, ...roles];
-  }
-
-  private async search(
-    guildId: string,
-    filter: "mentions" | "mentions_role_id",
-    ids: readonly string[],
-    { after, before }: Period,
-  ): Promise<Candidate[]> {
-    const found: Candidate[] = [];
-    if (ids.length === 0) return found;
-    let minId = after;
-    try {
-      for (let page = 0; page < MAX_PAGES; page++) {
-        if (this.isClosing()) return found;
-        const query = new URLSearchParams([
-          ...ids.map((id) => [filter, id]),
-          ["min_id", minId],
-          ["max_id", before],
-          ["include_nsfw", "true"],
-          ["sort_by", "timestamp"],
-          ["sort_order", "asc"],
-        ]);
-        const messages = (await this.searchPage(guildId, query)).sort(byId);
-        // Not a short page: Discord documents that a page can hold fewer results than there are.
-        const lastId = messages.at(-1)?.id;
-        if (lastId === undefined) return found;
-        for (const message of messages) {
-          if (this.isAnswerable(message.author, message.webhook_id, message.type))
-            found.push({
-              id: message.id,
-              channelId: message.channel_id,
-              authorId: message.author.id,
-            });
-        }
-        minId = lastId;
-      }
-      logger.warn("Missed mention search stopped at the page limit", { guildId, filter });
-    } catch (error) {
-      logger.warn("Missed mention search failed", { guildId, filter, error });
-    }
-    return found;
-  }
-
-  private async searchPage(
-    guildId: string,
-    query: URLSearchParams,
-  ): Promise<
-    Extract<RESTGetAPIGuildMessagesSearchResult, { messages: unknown }>["messages"][number]
-  > {
-    const get = async (): Promise<RESTGetAPIGuildMessagesSearchResult> =>
-      (await this.client.rest.get(Routes.guildMessagesSearch(guildId), {
-        query,
-      })) as RESTGetAPIGuildMessagesSearchResult;
-    let result = await get();
-    if (!("messages" in result)) {
-      await this.sleep(Math.min(Math.max(result.retry_after, 1) * 1000, MAX_INDEX_WAIT_MS));
-      if (this.isClosing()) return [];
-      result = await get();
-    }
-    if (!("messages" in result)) throw new Error("The message search index is not ready");
-    return result.messages.flat();
-  }
-
-  private async findAutoReplyMessages(
+  /** Reads the channels posted in since the period began, and keeps what the normal path would answer. */
+  private async findCandidates(
     guild: Guild,
     me: GuildMember,
     settings: GuildSettings,
-    { after, before }: Period,
+    period: Period,
+    autoReplyAfter: string | null,
   ): Promise<Candidate[]> {
-    const found: Candidate[] = [];
-    for (const channel of [...guild.channels.cache.values()]) {
-      if (this.isClosing()) return found;
-      const parentId = channel.isThread() ? channel.parentId : null;
-      if (
-        !channel.isTextBased() ||
-        getChannelResponseMode(settings, channel.id, parentId) !== "automatic" ||
-        !channel.lastMessageId ||
-        compareIds(channel.lastMessageId, after) <= 0 ||
-        !canRead(channel, me)
+    const modeOf = (channel: GuildTextBasedChannel): ReturnType<typeof getChannelResponseMode> =>
+      getChannelResponseMode(settings, channel.id, channel.isThread() ? channel.parentId : null);
+    const channels = [...guild.channels.cache.values()]
+      .filter(
+        (channel): channel is GuildTextBasedChannel =>
+          channel.isTextBased() &&
+          !!channel.lastMessageId &&
+          compareIds(channel.lastMessageId, period.after) > 0 &&
+          modeOf(channel) !== "blocked" &&
+          canBotRead(channel, me),
       )
-        continue;
+      .sort((left, right) => compareIds(right.lastMessageId ?? "", left.lastMessageId ?? ""));
+    const found: Candidate[] = [];
+    const pages = new DiscordRestBudget(MAX_PAGES_PER_GUILD);
+    for (const [index, channel] of channels.entries()) {
+      const automaticAfter = modeOf(channel) === "automatic" ? autoReplyAfter : null;
       try {
-        for (const message of await this.readHistory(channel, after, before)) {
-          if (this.isAnswerable(message.author, message.webhookId, message.type))
+        for await (const message of this.readHistory(channel, period, pages)) {
+          if (
+            this.isAnswerable(message) &&
+            (message.mentions.has(me.id, { ignoreEveryone: true }) ||
+              (automaticAfter !== null && compareIds(message.id, automaticAfter) > 0))
+          )
             found.push({ id: message.id, channelId: channel.id, authorId: message.author.id });
         }
       } catch (error) {
-        logger.warn("Failed to read an auto-reply channel for missed messages", {
+        logger.warn("Failed to read a channel for missed messages", {
           guildId: guild.id,
           channelId: channel.id,
           error,
         });
       }
+      if (pages.refused) {
+        logger.warn("Missed message history stopped at the page limit of a guild", {
+          guildId: guild.id,
+          unfinishedChannels: channels.length - index,
+        });
+        break;
+      }
     }
+    if (pages.used > 0)
+      logger.info("Read the history for missed messages", {
+        guildId: guild.id,
+        pages: pages.used,
+        found: found.length,
+      });
     return found;
   }
 
-  private async readHistory(
+  /** Newest first: a limit then cuts off the oldest messages, never the last one of an author. */
+  private async *readHistory(
     channel: GuildTextBasedChannel,
-    after: string,
-    before: string,
-  ): Promise<Message[]> {
-    const found: Message[] = [];
-    let cursor = after;
-    for (let page = 0; page < MAX_PAGES; page++) {
+    { after, before }: Period,
+    pages: DiscordRestBudget,
+  ): AsyncGenerator<Message> {
+    let cursor = before;
+    for (let page = 0; page < MAX_PAGES_PER_CHANNEL; page++) {
+      if (this.isClosing() || !pages.consume()) return;
       const messages = [
         ...(
-          await channel.messages.fetch({ after: cursor, limit: HISTORY_PAGE_SIZE, cache: false })
+          await channel.messages.fetch({ before: cursor, limit: HISTORY_PAGE_SIZE, cache: false })
         ).values(),
       ].sort(byId);
       // Get Channel Messages takes only one of `before` and `after`.
-      found.push(...messages.filter(({ id }) => compareIds(id, before) < 0));
-      const last = messages.at(-1);
-      if (
-        !last ||
-        messages.length < HISTORY_PAGE_SIZE ||
-        compareIds(last.id, before) >= 0 ||
-        this.isClosing()
-      )
-        return found;
-      cursor = last.id;
+      yield* messages.filter(({ id }) => compareIds(id, after) > 0);
+      const oldest = messages[0];
+      if (!oldest || messages.length < HISTORY_PAGE_SIZE || compareIds(oldest.id, after) <= 0)
+        return;
+      cursor = oldest.id;
     }
-    logger.warn("Missed message history stopped at the page limit", { channelId: channel.id });
-    return found;
+    logger.warn("Missed message history stopped at the page limit of a channel", {
+      channelId: channel.id,
+    });
   }
 
-  private isAnswerable(
-    author: { id: string; bot?: boolean },
-    webhookId: string | null | undefined,
-    type: MessageType,
-  ): boolean {
+  private isAnswerable({ author, webhookId, type }: Message): boolean {
     return (
       !webhookId &&
       (!author.bot || author.id === this.e2eTesterBotId) &&

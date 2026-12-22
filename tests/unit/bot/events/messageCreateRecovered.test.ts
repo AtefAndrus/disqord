@@ -1,10 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { type Message, MessageType } from "discord.js";
-import {
-  createMessageCreateHandler,
-  RECOVERED_NOTE,
-} from "../../../../src/bot/events/messageCreate";
+import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
 import { applyMigrations } from "../../../../src/db/schema";
 import type { ChatUserInput, IChatService } from "../../../../src/services/chatService";
@@ -24,6 +21,7 @@ import {
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
+const LATE_NOTE = "Bot の停止中に届いた発言への返答";
 const POSTED_AT = Date.UTC(2026, 11, 22, 3, 0, 0);
 
 describe("a message recovered after the bot was down", () => {
@@ -169,7 +167,7 @@ describe("a message recovered after the bot was down", () => {
     expect(fixture.reply.mock.calls[0]?.[0]).toMatchObject({
       allowedMentions: { parse: [], repliedUser: false },
     });
-    expect(fixture.edits.at(-1)).toContain(RECOVERED_NOTE);
+    expect(fixture.edits.at(-1)).toContain(LATE_NOTE);
     expect(fixture.build.mock.calls[0]?.[0].detached).toBe(true);
     expect(fixture.generate.mock.calls[0]?.[1].missedAt).toBe(POSTED_AT);
     expect(records.findByTrigger("trigger")?.status).toBe("completed");
@@ -181,7 +179,7 @@ describe("a message recovered after the bot was down", () => {
     await fixture.handler(fixture.message);
     expect(fixture.send).toHaveBeenCalledTimes(1);
     expect(fixture.reply).not.toHaveBeenCalled();
-    expect(fixture.edits.at(-1)).not.toContain(RECOVERED_NOTE);
+    expect(fixture.edits.at(-1)).not.toContain(LATE_NOTE);
     expect(fixture.build.mock.calls[0]?.[0].detached).toBeUndefined();
     expect(fixture.generate.mock.calls[0]?.[1].missedAt).toBeUndefined();
   });
@@ -203,13 +201,13 @@ describe("a message recovered after the bot was down", () => {
     const recovered = setup({ stopped: true });
     await recovered.recover();
     expect(recovered.edits.at(-1)).toContain("🛑 Stopped");
-    expect(recovered.edits.at(-1)).toContain(RECOVERED_NOTE);
+    expect(recovered.edits.at(-1)).toContain(LATE_NOTE);
 
     records.deleteByGuild("guild");
     const normal = setup({ stopped: true });
     await normal.handler(normal.message);
     expect(normal.edits.at(-1)).toContain("🛑 Stopped");
-    expect(normal.edits.at(-1)).not.toContain(RECOVERED_NOTE);
+    expect(normal.edits.at(-1)).not.toContain(LATE_NOTE);
   });
 
   test("the paid gate is not asked once shutdown has begun", async () => {

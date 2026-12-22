@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
-import { RECOVERED_NOTE } from "../../src/bot/events/messageCreate";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
@@ -23,6 +22,7 @@ import {
 } from "./cron";
 import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
 import type { InputExpectation } from "./input";
+import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
 
 export interface DiscordMessage {
   id: string;
@@ -90,6 +90,7 @@ export interface Scenario extends ScenarioPost {
     channelId: string,
     request: (path: string, init?: RequestInit) => Promise<Response>,
     env: ScenarioEnv,
+    botId: string,
   ) => Promise<string[]>;
   /** Returns the reasons the reply is wrong; empty means it passed. */
   check: (reply: Reply) => string[];
@@ -1409,12 +1410,13 @@ export const SCENARIOS: Scenario[] = [
   {
     name: "missed-mention",
     manual: true,
+    before: recordEarlierMentions,
     postBeforeStart: true,
     prompt: "[e2e] 「了解」とだけ答えて。",
     check: (reply) => [
-      ...((lastPageFooter(reply) ?? "").startsWith(RECOVERED_NOTE)
+      ...((lastPageFooter(reply) ?? "").startsWith("Bot の停止中に届いた発言への返答")
         ? []
-        : [`the last page footer does not start with ${RECOVERED_NOTE}`]),
+        : ["the last page footer does not start with the late-reply note"]),
       ...hasUsageFooter(reply),
     ],
     verify: async (triggerId, channelId, request, botId) => {
@@ -1428,5 +1430,6 @@ export const SCENARIOS: Scenario[] = [
         ? []
         : ["the first page is not a reply to the missed mention"];
     },
+    cleanup: deleteUnansweredMention,
   },
 ];

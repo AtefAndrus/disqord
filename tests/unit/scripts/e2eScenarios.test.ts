@@ -20,7 +20,6 @@ import {
   toReply,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
-import { RECOVERED_NOTE } from "../../../src/bot/events/messageCreate";
 import { applyMigrations } from "../../../src/db/schema";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../../src/services/conversationWindow";
 import { EmbedColors } from "../../../src/types/embed";
@@ -34,6 +33,7 @@ import {
 
 const USAGE = "Tokens: 1+2=3 | Cost: $0.000001 | Model: vendor/model-x | Time: 0.0s | Provider: P";
 const STOPPED = "🛑 Stopped | 4.9s | 360字";
+const LATE_NOTE = "Bot の停止中に届いた発言への返答";
 const RESTART_STOPPED = "🛑 Stopped by restart | 4.9s | 360字";
 
 /** A page shaped the way the renderer shapes it: texts, then Separator + footer when there is one. */
@@ -548,17 +548,18 @@ describe("e2e scenarios: check", () => {
   });
 
   test("missed-mention: the note is required in the last page's footer, next to the usage", () => {
-    const noted = `${RECOVERED_NOTE} | ${USAGE}`;
+    const noted = `${LATE_NOTE} | ${USAGE}`;
     expect(check("missed-mention", [page("1", ["了解"], noted)])).toEqual([]);
     expect(check("missed-mention", [page("1", ["了解"], USAGE)])).not.toEqual([]);
-    expect(check("missed-mention", [page("1", [RECOVERED_NOTE], USAGE)])).not.toEqual([]);
-    expect(check("missed-mention", [page("1", ["了解"], RECOVERED_NOTE)])).not.toEqual([]);
+    expect(check("missed-mention", [page("1", [LATE_NOTE], USAGE)])).not.toEqual([]);
+    expect(check("missed-mention", [page("1", ["了解"], LATE_NOTE)])).not.toEqual([]);
   });
 
   test("missed-mention: runs only when named, and the first page has to reply to the mention", async () => {
     const scenario = SCENARIOS.find((item) => item.name === "missed-mention");
     expect(scenario?.manual).toBe(true);
     expect(scenario?.postBeforeStart).toBe(true);
+    expect(scenario?.timeoutMs).toBeUndefined();
     const verify = async (reference: string | undefined): Promise<string[] | undefined> =>
       scenario?.verify?.(
         "trigger",
@@ -690,12 +691,12 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   });
   const infoEnv = { databasePath, testerBotId: "tester" };
   try {
-    expect(await scenario.before("channel", request, infoEnv)).toEqual([
+    expect(await scenario.before("channel", request, infoEnv, "bot")).toEqual([
       expect.stringContaining("会話履歴 is off"),
     ]);
     expect(requests.some((call) => call.method === "POST")).toBe(false);
     db.run("UPDATE guild_settings SET history_enabled=1");
-    expect(await scenario.before("channel", request, infoEnv)).toEqual([]);
+    expect(await scenario.before("channel", request, infoEnv, "bot")).toEqual([]);
     expect(requests).toContainEqual({ path: "/channels/channel/pins/fixture", method: "PUT" });
     expect(
       scenario.check(toReply([page("reply", [fixtureContent, "channel-name"], USAGE)])),

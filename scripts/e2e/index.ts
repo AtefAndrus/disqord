@@ -40,6 +40,7 @@ import {
   parseToolCallLine,
   selectInput,
 } from "./input";
+import { printRecoveryLog } from "./missedMention";
 import {
   createStopper,
   DeadlineError,
@@ -423,6 +424,7 @@ async function main(): Promise<number> {
               channelId,
               (path, init) => discord(path, deadline, init),
               env,
+              botId,
             );
           } catch (error) {
             await cleanup();
@@ -537,6 +539,7 @@ async function main(): Promise<number> {
           console.log(`     reply: ${reply.body.replace(/\s+/g, " ").slice(0, 300)}`);
           console.log(`     footers: ${reply.footers.join(" / ").slice(0, 300)}`);
           console.log(`     components: ${await saveFailedReply(scenario.name, reply)}`);
+          if (scenario.postBeforeStart) printRecoveryLog(bot?.lines);
           if (scenario.input)
             console.log(`     input: ${await saveFailedInput(scenario.name, evidence)}`);
         }
@@ -544,6 +547,7 @@ async function main(): Promise<number> {
         failures++;
         costs.push({ name: scenario.name, cost: undefined });
         console.log(`FAIL ${scenario.name}: ${error instanceof Error ? error.message : error}`);
+        if (scenario.postBeforeStart) printRecoveryLog(bot?.lines);
         if (scenario.input)
           console.log(`     input: ${await saveFailedInput(scenario.name, evidence)}`);
         // Whatever went wrong, the state of this scenario's reply is unknown

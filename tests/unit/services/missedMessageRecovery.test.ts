@@ -72,25 +72,46 @@ function mention(at: number, author: string, overrides: Partial<FakeMessage> = {
   };
 }
 
+/** Messages of the general channel that nobody has to answer, one a second back from `latest`. */
+const chatter = (count: number, latest: number): FakeMessage[] =>
+  Array.from({ length: count }, (_, index) =>
+    mention(latest - index * 1000, "chatter", { mentions: [] }),
+  );
+
 const oldestFirst = (left: FakeMessage, right: FakeMessage): number =>
   Number(BigInt(left.id) - BigInt(right.id));
 
+/** As discord.js does: true for the bot, for a role it holds, and for @everyone unless that is ignored. */
+const hasIn =
+  ({ mentions }: FakeMessage) =>
+  (id: string, { ignoreEveryone = false }: { ignoreEveryone?: boolean } = {}): boolean =>
+    mentions.includes(id) ||
+    (id === BOT && mentions.includes(BOT_ROLE)) ||
+    (!ignoreEveryone && mentions.includes("everyone"));
+
 class FakeDiscord {
   readonly guilds = new Map<string, { messages: FakeMessage[]; threads: Map<string, string> }>();
-  readonly searches: URLSearchParams[] = [];
+  /** Channels whose history was read for missed messages, one entry per page. */
   readonly historyReads: string[] = [];
-  readonly brokenGuilds = new Set<string>();
+  /** Channels read once more from a chosen message on, to see whether it was answered. */
+  readonly checks: string[] = [];
+  readonly memberReads: string[] = [];
+  /** Channels whose reads fail, by the page from which they do. */
+  readonly brokenFrom = new Map<string, number>();
+  /** `lastMessageId` where it is not the newest message of the channel. */
+  readonly lastMessageIds = new Map<string, string | null>();
   readonly unavailable = new Set<string>();
   readonly shardOf = new Map<string, number>();
   readonly voiceChannels = new Set<string>();
   /** Private threads by ID, with the users who are in them. */
   readonly privateThreads = new Map<string, string[]>();
+  /** Users with ManageThreads, who read private threads without being in them. */
+  readonly moderators = new Set<string>();
   /** Permissions taken away, by `<channel>:<user>`. */
   readonly denied = new Map<string, bigint>();
-  onSearch: () => void = () => {};
   onHistoryRead: () => void = () => {};
-  indexNotReady = 0;
-  pageSize = 25;
+  onCheck: () => void = () => {};
+  onMemberRead: () => void = () => {};
 
   add(guildId: string, messages: FakeMessage[], threads: Record<string, string> = {}): void {
     this.guilds.set(guildId, { messages, threads: new Map(Object.entries(threads)) });
@@ -114,23 +135,41 @@ class FakeDiscord {
           PermissionFlagsBits.ViewChannel,
           PermissionFlagsBits.ReadMessageHistory,
           PermissionFlagsBits.Connect,
+          ...(this.moderators.has(member.id) ? [PermissionFlagsBits.ManageThreads] : []),
         ]).remove(this.denied.get(`${id}:${member.id}`) ?? 0n),
+      joined: this.privateThreads.get(id)?.includes(BOT) === true,
       members: {
         fetch: async ({ member }: { member: string }) => {
           if (!this.privateThreads.get(id)?.includes(member))
             throw Object.assign(new Error("Unknown Member"), { status: 404 });
         },
       },
-      lastMessageId: inChannel().at(-1)?.id ?? null,
+      lastMessageId: this.lastMessageIds.has(id)
+        ? this.lastMessageIds.get(id)
+        : (inChannel().at(-1)?.id ?? null),
       messages: {
-        fetch: async ({ after, limit }: { after: string; limit: number }) => {
-          this.historyReads.push(id);
-          this.onHistoryRead();
-          const page = inChannel()
-            .filter((item) => BigInt(item.id) > BigInt(after))
-            .slice(0, limit)
-            .reverse();
-          return new Collection(page.map((item) => [item.id, item]));
+        fetch: async (query: { after?: string; before?: string; limit: number }) => {
+          const { after, before, limit } = query;
+          let page: FakeMessage[];
+          if (before !== undefined) {
+            this.historyReads.push(id);
+            this.onHistoryRead();
+            const pageNumber = this.historyReads.filter((channelId) => channelId === id).length;
+            if (pageNumber >= (this.brokenFrom.get(id) ?? Number.POSITIVE_INFINITY))
+              throw new Error("history failed");
+            page = inChannel()
+              .filter((item) => BigInt(item.id) < BigInt(before))
+              .slice(-limit);
+          } else {
+            this.checks.push(id);
+            this.onCheck();
+            page = inChannel()
+              .filter((item) => BigInt(item.id) > BigInt(after ?? 0))
+              .slice(0, limit);
+          }
+          return new Collection(
+            page.reverse().map((item) => [item.id, { ...item, mentions: { has: hasIn(item) } }]),
+          );
         },
       },
     };
@@ -139,54 +178,23 @@ class FakeDiscord {
   private guild(id: string): unknown {
     const { messages, threads } = this.guilds.get(id) ?? { messages: [], threads: new Map() };
     const channelIds = new Set([...messages.map((item) => item.channelId), ...threads.keys()]);
-    const roles = new Map([
-      [id, {}],
-      [BOT_ROLE, {}],
-    ]);
     return {
       id,
       shardId: this.shardOf.get(id) ?? 0,
       available: !this.unavailable.has(id),
       members: {
-        me: { id: BOT, roles: { cache: roles } },
-        fetch: async ({ user }: { user: string }) => ({ id: user }),
+        me: { id: BOT },
+        fetch: async ({ user }: { user: string }) => {
+          this.memberReads.push(user);
+          this.onMemberRead();
+          return { id: user };
+        },
       },
       channels: {
         cache: new Map(
           [...channelIds].map((channelId) => [channelId, this.channel(id, channelId)]),
         ),
       },
-    };
-  }
-
-  private search(guildId: string, query: URLSearchParams): unknown {
-    this.searches.push(query);
-    this.onSearch();
-    if (this.brokenGuilds.has(guildId)) throw new Error("search failed");
-    if (this.indexNotReady > 0) {
-      this.indexNotReady--;
-      return { message: "Index not yet available", code: 110000, retry_after: 2 };
-    }
-    const wanted = [...query.getAll("mentions"), ...query.getAll("mentions_role_id")];
-    const hits = (this.guilds.get(guildId)?.messages ?? [])
-      .filter(
-        (item) =>
-          BigInt(item.id) > BigInt(query.get("min_id") ?? 0) &&
-          BigInt(item.id) < BigInt(query.get("max_id") ?? 0) &&
-          item.mentions.some((id) => wanted.includes(id)),
-      )
-      .sort(oldestFirst)
-      .slice(0, this.pageSize);
-    return {
-      messages: hits.map((item) => [
-        {
-          id: item.id,
-          channel_id: item.channelId,
-          author: item.author,
-          type: item.type,
-          ...(item.webhookId && { webhook_id: item.webhookId }),
-        },
-      ]),
     };
   }
 
@@ -202,10 +210,6 @@ class FakeDiscord {
               return this.channel(id, channelId);
           return null;
         },
-      },
-      rest: {
-        get: async (route: string, { query }: { query: URLSearchParams }) =>
-          this.search(route.split("/")[2] ?? "", query),
       },
     }) as unknown as Client;
   }
@@ -334,7 +338,7 @@ describe("MissedMessageRecovery", () => {
       client.emit(Events.Raw, { t: "RESUMED" }, 0);
       client.emit(Events.ShardReady, 0, new Set(["g1"]));
       await settle();
-      expect(discord.searches).toEqual([]);
+      expect(discord.historyReads).toEqual([]);
     });
 
     test("reads only the guilds of the shard, and skips unavailable ones", async () => {
@@ -343,7 +347,7 @@ describe("MissedMessageRecovery", () => {
       discord.unavailable.add("g1");
       const { client } = start(() => {});
       await ready(client, 1);
-      expect(discord.searches).toEqual([]);
+      expect(discord.historyReads).toEqual([]);
       await ready(client);
       expect(discord.historyReads).toEqual(["g2-general"]);
     });
@@ -360,14 +364,11 @@ describe("MissedMessageRecovery", () => {
         early,
         mention(NOW - 61 * MINUTE, "dave"),
         mention(NOW + 1000, "erin"),
-        mention(NOW - MINUTE, "frank", { mentions: ["someone"] }),
+        mention(NOW - 2 * MINUTE, "frank", { mentions: ["someone"] }),
+        mention(NOW - MINUTE, "grace", { mentions: ["everyone"] }),
       ]);
       expect(await run()).toEqual([early.id, byRole.id, both.id]);
       expect(MENTION_PERIOD_MS).toBe(60 * MINUTE);
-      for (const query of discord.searches) {
-        expect(query.get("max_id")).toBe(idAt(NOW));
-        expect(query.get("include_nsfw")).toBe("true");
-      }
     });
 
     test("a message sent after READY does not push out the missed one", async () => {
@@ -376,13 +377,6 @@ describe("MissedMessageRecovery", () => {
       const missed = mention(NOW - MINUTE, "alice", { channelId: "auto" });
       discord.add("g1", [missed, mention(NOW + 1000, "alice", { channelId: "auto" })]);
       expect(await run()).toEqual([missed.id]);
-    });
-
-    test("keeps paging past a short page and stops at an empty one", async () => {
-      discord.pageSize = 2;
-      const messages = [5, 4, 3].map((ago) => mention(NOW - ago * MINUTE, `user-${ago}`));
-      discord.add("g1", messages);
-      expect(await run()).toEqual(messages.map(({ id }) => id));
     });
 
     test("ignores bots, webhooks, and system messages", async () => {
@@ -461,6 +455,86 @@ describe("MissedMessageRecovery", () => {
     });
   });
 
+  describe("which history it reads", () => {
+    const channelIds = (count: number): string[] =>
+      Array.from({ length: count }, (_, index) => `channel-${index}`);
+
+    test("only the channels and threads posted in within the hour, the latest first", async () => {
+      settings = { allowedChannels: ["general", "random", "quiet", "empty", "deleted"] };
+      discord.add(
+        "g1",
+        [
+          mention(NOW - 3 * MINUTE, "alice"),
+          mention(NOW - 2 * MINUTE, "bob", { channelId: "thread" }),
+          mention(NOW - 4 * MINUTE, "carol", { channelId: "random" }),
+          mention(NOW - 61 * MINUTE, "dave", { channelId: "quiet" }),
+          mention(NOW - MINUTE, "erin", { channelId: "empty" }),
+          mention(NOW - 5 * MINUTE, "frank", { channelId: "deleted" }),
+          mention(NOW - MINUTE, "grace", { channelId: "not-allowed" }),
+        ],
+        { thread: "general" },
+      );
+      discord.lastMessageIds.set("empty", null);
+      // The newest post of this channel is gone, and `lastMessageId` still names it.
+      discord.lastMessageIds.set("deleted", idAt(NOW - 30_000));
+      expect(await run()).toHaveLength(4);
+      expect(discord.historyReads).toEqual(["deleted", "thread", "general", "random"]);
+    });
+
+    test("goes back page by page to the start of the hour, and no further", async () => {
+      const early = mention(NOW - 59 * MINUTE, "alice");
+      discord.add("g1", [early, ...chatter(150, NOW - MINUTE), ...chatter(300, NOW - 61 * MINUTE)]);
+      expect(await run()).toEqual([early.id]);
+      expect(discord.historyReads).toEqual(["general", "general"]);
+      expect(warnings).toEqual([]);
+    });
+
+    test("a busy channel stops at its own limit, with the last message of each author known", async () => {
+      const answeredLast = mention(NOW - MINUTE, "alice");
+      const recent = mention(NOW - 2 * MINUTE, "bob");
+      const elsewhere = mention(NOW - 50 * MINUTE, "carol", { channelId: "random" });
+      discord.add("g1", [
+        answeredLast,
+        recent,
+        ...chatter(900, NOW - 3 * MINUTE),
+        mention(NOW - 40 * MINUTE, "alice"),
+        mention(NOW - 39 * MINUTE, "dave"),
+        elsewhere,
+      ]);
+      records.createPending({ triggerMsgId: answeredLast.id, channelId: "general", guildId: "g1" });
+      records.finalize(answeredLast.id, "completed", 1);
+      expect(await run()).toEqual([elsewhere.id, recent.id]);
+      expect(discord.historyReads.filter((id) => id === "general")).toHaveLength(8);
+      expect(warnings.join("\n")).toContain("page limit of a channel");
+    });
+
+    test.each([
+      [50, []],
+      [51, ['"unfinishedChannels":1']],
+    ])("a guild with %i active channels", async (count, logged) => {
+      const mentions = channelIds(count).map((channelId, index) =>
+        mention(NOW - (index + 1) * 1000, `user-${index}`, {
+          channelId,
+          mentions: index === 0 || index >= 49 ? [BOT] : [],
+        }),
+      );
+      discord.add("g1", mentions);
+      expect(await run()).toEqual([mentions[49]?.id, mentions[0]?.id] as string[]);
+      expect(discord.historyReads).toEqual(channelIds(50));
+      expect(warnings).toHaveLength(logged.length);
+      for (const text of logged) expect(warnings[0]).toContain(text);
+    });
+
+    test("a channel that fails keeps the pages it gave, and the others are still read", async () => {
+      const read = mention(NOW - MINUTE, "alice");
+      const elsewhere = mention(NOW - 50 * MINUTE, "bob", { channelId: "random" });
+      discord.add("g1", [read, ...chatter(150, NOW - 2 * MINUTE), elsewhere]);
+      discord.brokenFrom.set("general", 2);
+      expect(await run()).toEqual([elsewhere.id, read.id]);
+      expect(warnings.join("\n")).toContain("Failed to read a channel");
+    });
+  });
+
   describe("who can read the channel", () => {
     const { ViewChannel, ReadMessageHistory, Connect } = PermissionFlagsBits;
 
@@ -478,7 +552,7 @@ describe("MissedMessageRecovery", () => {
 
     test("in a private thread, only the messages of its members are answered", async () => {
       const inside = mention(NOW - MINUTE, "bob", { channelId: "thread" });
-      discord.privateThreads.set("thread", ["bob"]);
+      discord.privateThreads.set("thread", ["bob", BOT]);
       discord.add("g1", [mention(NOW - 2 * MINUTE, "alice", { channelId: "thread" }), inside], {
         thread: "general",
       });
@@ -502,6 +576,24 @@ describe("MissedMessageRecovery", () => {
       ]);
       expect(await run()).toEqual([]);
       expect(discord.historyReads).toEqual([]);
+    });
+
+    test.each([
+      ["is not in", [], false],
+      ["moderates", [], true],
+      ["is in", [BOT], false],
+    ])("a private thread that the bot %s", async (_name, botInThread, moderator) => {
+      settings = { autoReplyChannels: ["auto"] };
+      botState.writeLastReceivedAt(NOW - 3 * MINUTE);
+      const mentioned = mention(NOW - 2 * MINUTE, "alice", { channelId: "asked" });
+      const posted = mention(NOW - MINUTE, "alice", { channelId: "posted", mentions: [] });
+      for (const thread of ["asked", "posted"])
+        discord.privateThreads.set(thread, ["alice", ...botInThread]);
+      if (moderator) discord.moderators.add(BOT);
+      discord.add("g1", [mentioned, posted], { asked: "general", posted: "auto" });
+      const readable = moderator || botInThread.length > 0;
+      expect(await run()).toEqual(readable ? [mentioned.id, posted.id] : []);
+      expect(discord.historyReads.length > 0).toBe(readable);
     });
 
     test("a text channel does not need Connect", async () => {
@@ -534,7 +626,7 @@ describe("MissedMessageRecovery", () => {
       await settle();
       client.emit(Events.ShardReady, 1, undefined);
       await settle();
-      expect(discord.searches).toHaveLength(3);
+      expect(discord.historyReads).toEqual(["general"]);
       clock += replyMs;
       reply.resolve();
       await settle();
@@ -544,14 +636,12 @@ describe("MissedMessageRecovery", () => {
     test("a slow reply on one does not shorten the period of the next", async () => {
       const { ids, answered } = await twoShards(30 * MINUTE);
       expect(answered).toEqual(ids);
-      for (const query of discord.searches)
-        expect(BigInt(query.get("min_id") ?? 0)).toBeLessThan(BigInt(query.get("max_id") ?? 0));
     });
 
-    test("nothing more is searched or answered an hour after READY", async () => {
+    test("nothing more is read or answered an hour after READY", async () => {
       const { ids, answered } = await twoShards(ANSWER_LIMIT_MS);
       expect(answered).toEqual(ids.slice(0, 1));
-      expect(discord.searches).toHaveLength(3);
+      expect(discord.historyReads).toEqual(["general"]);
       expect(warnings.join("\n")).toContain("ran out of time");
     });
 
@@ -584,7 +674,7 @@ describe("MissedMessageRecovery", () => {
       const inThread = post(NOW - MINUTE, "bob", "thread");
       discord.add(
         "g1",
-        [post(start - 1000, "carol"), inside, inThread, post(NOW - MINUTE, "dave", "general")],
+        [post(start - 1000, "carol"), inside, inThread, post(NOW - 2 * MINUTE, "dave", "general")],
         { thread: "auto" },
       );
       expect(await run()).toEqual([inside.id, inThread.id]);
@@ -598,17 +688,27 @@ describe("MissedMessageRecovery", () => {
       expect(await run()).toEqual([recent.id]);
     });
 
-    test("are not read when no earlier process stored a receipt time", async () => {
-      discord.add("g1", [post(NOW - MINUTE, "alice")]);
-      expect(await run()).toEqual([]);
-      expect(discord.historyReads).toEqual([]);
+    test("count only mentions when no earlier process stored a receipt time", async () => {
+      const mentioned = mention(NOW - 2 * MINUTE, "bob", { channelId: "auto" });
+      discord.add("g1", [post(NOW - MINUTE, "alice"), mentioned]);
+      expect(await run()).toEqual([mentioned.id]);
+    });
+
+    test("are read once for mentions of the hour and posts of the last minutes", async () => {
+      botState.writeLastReceivedAt(NOW - 30 * MINUTE);
+      const mentioned = mention(NOW - 50 * MINUTE, "alice", { channelId: "auto" });
+      const recent = post(NOW - 5 * MINUTE, "carol");
+      discord.add("g1", [mentioned, post(NOW - 40 * MINUTE, "bob"), recent]);
+      expect(await run()).toEqual([mentioned.id, recent.id]);
+      expect(discord.historyReads).toEqual(["auto"]);
     });
 
     test("are not read outside the allowed channels", async () => {
       settings = { autoReplyChannels: ["auto"], allowedChannels: ["general"] };
       botState.writeLastReceivedAt(NOW - 3 * MINUTE);
-      discord.add("g1", [post(NOW - MINUTE, "alice")]);
+      discord.add("g1", [mention(NOW - MINUTE, "alice", { channelId: "auto" })]);
       expect(await run()).toEqual([]);
+      expect(discord.historyReads).toEqual([]);
     });
 
     test("a write between READY and the guilds' arrival does not move the start", async () => {
@@ -686,7 +786,7 @@ describe("MissedMessageRecovery", () => {
       discord.add("g2", [mention(NOW - MINUTE, "dave", { channelId: "g2-general" })]);
       discord.add("g3", [mention(NOW - MINUTE, "erin", { channelId: "g3-general" })]);
       discord.add("g4", [other]);
-      discord.brokenGuilds.add("g2");
+      discord.brokenFrom.set("g2-general", 1);
       settingsError = "g3";
       const answered: string[] = [];
       const { client } = start((id, claim) => {
@@ -697,24 +797,11 @@ describe("MissedMessageRecovery", () => {
       expect(answered).toEqual([good.id, other.id]);
     });
 
-    test("an index that is not ready is asked once more, then given up", async () => {
-      const missed = mention(NOW - MINUTE, "alice");
-      discord.add("g1", [missed]);
-      discord.indexNotReady = 1;
-      expect(await run()).toEqual([missed.id]);
-      expect(sleeps).toEqual([STARTUP_DELAY_MS, 2000]);
-
-      discord.searches.length = 0;
-      discord.indexNotReady = Number.POSITIVE_INFINITY;
-      await run();
-      expect(discord.searches).toHaveLength(4);
-    });
-
     test("shutdown during the wait starts nothing", async () => {
       discord.add("g1", [mention(NOW - MINUTE, "alice")]);
       closing = true;
       expect(await run()).toEqual([]);
-      expect(discord.searches).toEqual([]);
+      expect(discord.historyReads).toEqual([]);
     });
 
     test("shutdown during an answer starts neither the next message nor the next guild", async () => {
@@ -727,19 +814,22 @@ describe("MissedMessageRecovery", () => {
         return answer(answered)(id, claim);
       });
       await ready(client);
-      const searchesOfFirstGuild = 3;
       expect(answered).toEqual([first.id]);
-      expect(discord.searches).toHaveLength(searchesOfFirstGuild);
       expect(discord.historyReads).toEqual(["general"]);
+      expect(discord.checks).toEqual(["general"]);
     });
 
-    test("shutdown during a search starts no other search", async () => {
-      discord.add("g1", [mention(NOW - MINUTE, "alice")]);
-      discord.onSearch = () => {
+    test("shutdown while the history is read starts neither its next page nor another channel", async () => {
+      discord.add("g1", [
+        ...chatter(150, NOW - MINUTE),
+        mention(NOW - 2 * MINUTE, "alice", { channelId: "random" }),
+      ]);
+      discord.onHistoryRead = () => {
         closing = true;
       };
       expect(await run()).toEqual([]);
-      expect(discord.searches).toHaveLength(1);
+      expect(discord.historyReads).toEqual(["general"]);
+      expect(discord.checks).toEqual([]);
     });
 
     test("shutdown while a message is being checked leaves it for the next start", async () => {
@@ -747,11 +837,39 @@ describe("MissedMessageRecovery", () => {
       discord.add("g1", [missed]);
       const answered: string[] = [];
       const { client } = start(answer(answered));
-      discord.onHistoryRead = () => {
+      discord.onCheck = () => {
         closing = true;
       };
       await ready(client);
       expect(answered).toEqual([]);
+      expect(discord.memberReads).toEqual([]);
+      expect(records.isRecoverable(missed.id)).toBe(true);
+    });
+
+    test.each(["check", "member"])(
+      "a message whose %s ends after the time limit is not answered",
+      async (late) => {
+        const missed = mention(NOW - MINUTE, "alice");
+        discord.add("g1", [missed]);
+        const expire = (): void => {
+          clock += ANSWER_LIMIT_MS;
+        };
+        if (late === "check") discord.onCheck = expire;
+        else discord.onMemberRead = expire;
+        expect(await run()).toEqual([]);
+        expect(discord.memberReads).toEqual(late === "check" ? [] : ["alice"]);
+        expect(records.isRecoverable(missed.id)).toBe(true);
+        expect(warnings.join("\n")).toContain("ran out of time");
+      },
+    );
+
+    test("shutdown while the author is being read leaves the message for the next start", async () => {
+      const missed = mention(NOW - MINUTE, "alice");
+      discord.add("g1", [missed]);
+      discord.onMemberRead = () => {
+        closing = true;
+      };
+      expect(await run()).toEqual([]);
       expect(records.isRecoverable(missed.id)).toBe(true);
     });
   });

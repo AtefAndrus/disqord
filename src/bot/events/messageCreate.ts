@@ -111,7 +111,7 @@ function operationError(error: unknown): string {
 const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 /** The permission checks behind a reaction take over a second; past this the message gets text instead. */
 const REACTION_TIMEOUT_MS = 10_000;
-export const RECOVERED_NOTE = "Bot の停止中に届いた発言への返答";
+const RECOVERED_NOTE = "Bot の停止中に届いた発言への返答";
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
 
 function messageCreatedAt(message: Message): number {
