@@ -61,6 +61,25 @@ describe("linkMessageRefs", () => {
     );
   });
 
+  test.each([
+    ["[m10]\n\n一番長い川は信濃川です。", "一番長い川は信濃川です。"],
+    ["[m10] assistant: 信濃川です。", "信濃川です。"],
+    ["[m10] の依頼への返信です。", "発言 の依頼への返信です。"],
+    ["答えは\n[m10]\n信濃川です。", "答えは\n発言\n信濃川です。"],
+    ["```\n[m10]\n```", "```\n[m10]\n```"],
+    ["`[m10]` と [m12]", `\`[m10]\` と ${linked}`],
+  ])("a number that no message has is not shown: %j", (text, shown) => {
+    const known = (ref: string): MessageRefLink | null => resolve(ref) ?? null;
+    expect(linkMessageRefs(text, known)).toBe(shown);
+    const { text: positioned, replacements } = linkMessageRefsWithPositions(text, known);
+    expect(positioned).toBe(shown);
+    const grown = replacements.reduce(
+      (sum, { start, end, outputLength }) => sum + outputLength - (end - start),
+      0,
+    );
+    expect(shown.length).toBe(text.length + grown);
+  });
+
   test("links known bracketed refs, leaving bare, unknown, and incomplete refs alone", () => {
     expect(linkMessageRefs("[m12] m12 m3.medium [m13] [m1", resolve)).toBe(
       `${linked} m12 m3.medium [m13] [m1`,
@@ -241,7 +260,7 @@ test("resolver reads current targets, uses each message's channel, and escapes a
     viewAttachment: async () => "",
   };
   const resolver = createMessageRefResolver("guild", context, "Dis*Qord");
-  expect(linkMessageRefs("[m12]", resolver)).toBe("[m12]");
+  expect(resolver("m12")).toBeNull();
   expect(linkMessageRefs("[current]", resolver)).toBe("[current]");
   const noCurrentId = createMessageRefResolver("guild", context, "Dis*Qord", {
     messageId: "",
