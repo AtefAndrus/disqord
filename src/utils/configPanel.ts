@@ -137,13 +137,21 @@ export const CONFIG_SWITCHES = {
     page: "features",
     field: "webSearchEnabled",
     label: "Web 検索",
-    description: "最新情報を検索します。検索ごとに費用が発生します。",
+    description:
+      "最新情報を検索し、貼られた URL や検索で見つけたページを読みます。コンテキスト長の短いモデルでは検索だけを行います。検索と読み取りごとに費用が発生します。",
   },
   history: {
     page: "features",
     field: "historyEnabled",
     label: "会話履歴",
     description: "チャンネルの会話履歴をモデルに渡します。",
+  },
+  message_search: {
+    page: "features",
+    field: "messageSearchEnabled",
+    label: "メッセージ検索",
+    description:
+      "全員が読めるチャンネルと呼び出されたチャンネルの過去の発言を検索します。会話履歴が有効なときだけ使えます。",
   },
   discord_tools: {
     page: "features",
@@ -175,6 +183,13 @@ export const CONFIG_SWITCHES = {
     field: "codeExecutionNetworkEnabled",
     label: "コード実行からの通信",
     description: "コード実行のサンドボックスから、一覧のホストへの通信を許可します。",
+  },
+  transcription: {
+    page: "features",
+    field: "transcriptionEnabled",
+    label: "音声の文字起こし",
+    description:
+      "音声メッセージと音声ファイルを外部の文字起こしサービスへ送り、文字にしてモデルに渡します。自動応答チャンネルでは、返答しない発言の音声も送ります。音声の長さに応じて費用が発生します。無料モデル限定が有効なときは使えません。",
   },
 } as const;
 export type ConfigSwitch = keyof typeof CONFIG_SWITCHES;

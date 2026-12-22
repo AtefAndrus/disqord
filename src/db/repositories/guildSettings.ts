@@ -16,12 +16,14 @@ export type GuildSettingsChanges = Partial<
     | "reasoningDisplayEnabled"
     | "twitterExpandEnabled"
     | "historyEnabled"
+    | "messageSearchEnabled"
     | "discordToolsEnabled"
     | "cronEnabled"
     | "replyGateEnabled"
     | "imageGenerationEnabled"
     | "codeExecutionEnabled"
     | "codeExecutionNetworkEnabled"
+    | "transcriptionEnabled"
     | "allowedChannels"
     | "adminRoleId"
     | "releaseAnnounceChannelId"
@@ -63,12 +65,14 @@ interface RawGuildSettings {
   reasoningDisplayEnabled: number;
   twitterExpandEnabled: number;
   historyEnabled: number;
+  messageSearchEnabled: number;
   discordToolsEnabled: number;
   cronEnabled: number;
   replyGateEnabled: number;
   imageGenerationEnabled: number;
   codeExecutionEnabled: number;
   codeExecutionNetworkEnabled: number;
+  transcriptionEnabled: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -102,12 +106,14 @@ function rawToGuildSettings(raw: RawGuildSettings): GuildSettings {
     reasoningDisplayEnabled: Boolean(raw.reasoningDisplayEnabled),
     twitterExpandEnabled: Boolean(raw.twitterExpandEnabled ?? 1),
     historyEnabled: Boolean(raw.historyEnabled),
+    messageSearchEnabled: Boolean(raw.messageSearchEnabled),
     discordToolsEnabled: Boolean(raw.discordToolsEnabled),
     cronEnabled: Boolean(raw.cronEnabled),
     replyGateEnabled: Boolean(raw.replyGateEnabled),
     imageGenerationEnabled: Boolean(raw.imageGenerationEnabled),
     codeExecutionEnabled: Boolean(raw.codeExecutionEnabled),
     codeExecutionNetworkEnabled: Boolean(raw.codeExecutionNetworkEnabled),
+    transcriptionEnabled: Boolean(raw.transcriptionEnabled),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -117,11 +123,11 @@ const SELECT_ROW = `SELECT guild_id as guildId, admin_role_id as adminRoleId, de
   show_llm_details as showLlmDetails, auto_reply_channels as autoReplyChannels,
   web_search_enabled as webSearchEnabled, reasoning_display_enabled as reasoningDisplayEnabled,
   twitter_expand_enabled as twitterExpandEnabled,
-  history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, image_generation_enabled as imageGenerationEnabled, allowed_channels as allowedChannels,
+  history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, image_generation_enabled as imageGenerationEnabled, transcription_enabled as transcriptionEnabled, allowed_channels as allowedChannels,
   code_execution_enabled as codeExecutionEnabled, code_execution_network_enabled as codeExecutionNetworkEnabled,
   settings_version as settingsVersion, updated_by as updatedBy,
   release_announce_channel_id as releaseAnnounceChannelId,
-  llm_params as llmParams, system_prompt as systemPrompt,
+  llm_params as llmParams, system_prompt as systemPrompt, message_search_enabled as messageSearchEnabled,
   created_at as createdAt, updated_at as updatedAt
   FROM guild_settings WHERE guild_id = ?`;
 
@@ -237,10 +243,11 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         `UPDATE guild_settings
          SET default_model = ?, free_models_only = ?, show_llm_details = ?,
              auto_reply_channels = ?, web_search_enabled = ?, reasoning_display_enabled = ?,
-             twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, image_generation_enabled = ?, updated_at = ?,
+             twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, image_generation_enabled = ?, transcription_enabled = ?, updated_at = ?,
              allowed_channels = ?, admin_role_id = ?, settings_version = ?, updated_by = ?,
              release_announce_channel_id = ?, llm_params = ?, system_prompt = ?,
-             code_execution_enabled = ?, code_execution_network_enabled = ?
+             message_search_enabled = ?, code_execution_enabled = ?,
+             code_execution_network_enabled = ?
          WHERE guild_id = ?`,
       )
       .run(
@@ -256,6 +263,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.cronEnabled ? 1 : 0,
         settings.replyGateEnabled ? 1 : 0,
         settings.imageGenerationEnabled ? 1 : 0,
+        settings.transcriptionEnabled ? 1 : 0,
         settings.updatedAt,
         settings.allowedChannels === null ? null : JSON.stringify(settings.allowedChannels),
         settings.adminRoleId,
@@ -264,6 +272,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.releaseAnnounceChannelId,
         settings.llmParams,
         settings.systemPrompt,
+        settings.messageSearchEnabled ? 1 : 0,
         settings.codeExecutionEnabled ? 1 : 0,
         settings.codeExecutionNetworkEnabled ? 1 : 0,
         settings.guildId,

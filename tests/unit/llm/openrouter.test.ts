@@ -239,6 +239,59 @@ describe("OpenRouterClient", () => {
     });
   });
 
+  describe("transcribe", () => {
+    const request = { model: "demo/stt", audio: "AQID", format: "ogg" };
+
+    test("asks only providers that keep nothing, and returns the text with its cost", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: " hello ", usage: { seconds: 12.5, cost: 0.001 } })),
+      );
+      expect(await client.transcribe(request)).toEqual({
+        text: "hello",
+        seconds: 12.5,
+        cost: 0.001,
+      });
+      const [url, init] = mockFetch.mock.calls[0] ?? [];
+      expect(url).toBe("https://openrouter.ai/api/v1/audio/transcriptions");
+      expect(JSON.parse(init.body)).toEqual({
+        model: "demo/stt",
+        input_audio: { data: "AQID", format: "ogg" },
+        provider: { zdr: true },
+      });
+    });
+
+    test.each([[{ text: "" }], [{ text: "", usage: { seconds: null, cost: -1 } }]])(
+      "leaves out usage the response does not carry: %j",
+      async (body) => {
+        mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(body)));
+        expect(await client.transcribe(request)).toEqual({ text: "" });
+      },
+    );
+
+    test("a rate limit on a recording leaves the client free to answer", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("{}", {
+          status: 429,
+          headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) },
+        }),
+      );
+      await expect(client.transcribe(request)).rejects.toBeInstanceOf(RateLimitError);
+      expect(client.isRateLimited()).toBe(false);
+    });
+
+    test("a refusal is an AppError whose text is not logged, and a body without text is an error", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "bad SECRET-SPEECH" } }), { status: 400 }),
+      );
+      await expect(client.transcribe(request)).rejects.toBeInstanceOf(AppError);
+      const logged = JSON.stringify((console.error as ReturnType<typeof mock>).mock.calls);
+      expect(logged).toContain("OpenRouter API error");
+      expect(logged).not.toContain("SECRET-SPEECH");
+      mockFetch.mockResolvedValueOnce(new Response("{}"));
+      await expect(client.transcribe(request)).rejects.toThrow("has no text");
+    });
+  });
+
   describe("generation IDs", () => {
     test("chat reports the header before reading the body and only once", async () => {
       const onGenerationId = mock(() => {});
@@ -425,6 +478,28 @@ describe("OpenRouterClient", () => {
           { url: "https://example.com", title: "Source" },
         ],
       });
+    });
+    test("non-stream page fetches are reduced to host and status, and text before the last one is not final", async () => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json({
+          output: [
+            { type: "message", content: [{ type: "output_text", text: "Reading. " }] },
+            {
+              type: "openrouter:web_fetch",
+              status: "completed",
+              url: "https://a.test/p?token=secret",
+              content: "body",
+              httpStatus: 200,
+            },
+            { type: "message", content: [{ type: "output_text", text: "Answer." }] },
+          ],
+        }),
+      );
+      const result = await client.chat(REQUEST);
+      expect(result.finalText).toBe("Answer.");
+      expect(result.webFetches).toEqual([{ host: "a.test", status: "completed", httpStatus: 200 }]);
+      expect(result.webSearch).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("secret");
     });
     test("no message after a search leaves the final text empty", async () => {
       mockFetch.mockResolvedValueOnce(
@@ -797,6 +872,39 @@ describe("OpenRouterClient", () => {
         },
       ]);
       expect(body.plugins).toEqual([{ id: "file-parser", pdf: { engine: "cloudflare-ai" } }]);
+    });
+
+    test("区切りの目印は、付けたテキストの input_text にだけ prompt_cache_breakpoint として載る", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve({}),
+      });
+
+      await client.chat({
+        model: "test-model",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "window", prompt_cache_breakpoint: { mode: "explicit" } },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "now" }] },
+        ],
+      });
+
+      const body = JSON.parse((mockFetch.mock.calls[0][1] as RequestInit).body as string) as {
+        input: unknown;
+      };
+      expect(body.input).toEqual([
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "window", prompt_cache_breakpoint: { mode: "explicit" } },
+          ],
+        },
+        { role: "user", content: [{ type: "input_text", text: "now" }] },
+      ]);
     });
 
     test("tools が未指定の場合は body の JSON に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
@@ -1291,6 +1399,65 @@ describe("OpenRouterClient", () => {
           },
         }),
       );
+    });
+
+    test("URL の取得は item が届いた時点で開始と完了を渡し、その後に stream が失敗しても失わない", async () => {
+      // Shapes from a capture of the live API (2026-12-22).
+      const fetchItem = (
+        phase: "added" | "done",
+        fields: Record<string, unknown>,
+      ): Record<string, unknown> => ({
+        type: `response.output_item.${phase}`,
+        output_index: 0,
+        item: { id: "st_tmp_1", type: "openrouter:web_fetch", ...fields },
+      });
+      mockFetch.mockResolvedValueOnce(
+        sseResponse([
+          sseData(fetchItem("added", { status: "in_progress" })),
+          sseData(
+            fetchItem("done", {
+              status: "completed",
+              url: "https://a.test/p?token=secret",
+              content: "body",
+              title: "A",
+              httpStatus: 200,
+              retrieved_at: "2026-12-22T06:28:52.753Z",
+            }),
+          ),
+          sseData(
+            fetchItem("done", {
+              status: "incomplete",
+              url: "https://x.com/a",
+              error: "URL domain is not allowed by domain filtering rules.",
+            }),
+          ),
+          "data: {broken\n\n",
+        ]),
+      );
+
+      const received: StreamYield[] = [];
+      const consume = async (): Promise<void> => {
+        for await (const chunk of client.chatStream(REQUEST)) received.push(chunk);
+      };
+      await expect(consume()).rejects.toBeInstanceOf(AppError);
+
+      const events = received.flatMap((chunk) => ("serverTool" in chunk ? [chunk.serverTool] : []));
+      const type = "openrouter:web_fetch";
+      expect(events).toEqual([
+        { phase: "started", index: 0, type },
+        {
+          phase: "finished",
+          index: 0,
+          type,
+          item: expect.objectContaining({ status: "completed", httpStatus: 200 }),
+        },
+        {
+          phase: "finished",
+          index: 0,
+          type,
+          item: expect.objectContaining({ status: "incomplete" }),
+        },
+      ]);
     });
 
     describe("Web 検索の記録", () => {
@@ -2259,6 +2426,27 @@ describe("OpenRouterClient", () => {
     });
 
     describe("malformed SSE フレーム", () => {
+      test("取得の item の途中で途切れた stream のエラーは、URL と本文を含まず長さだけを書く", async () => {
+        const frame = JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "openrouter:web_fetch",
+            status: "completed",
+            url: "https://a.test/p?token=secret",
+            content: "page body",
+          },
+        }).slice(0, -5);
+        mockFetch.mockResolvedValueOnce(sseResponse([`data: ${frame}`]));
+
+        const error = await drain(client.chatStream(REQUEST)).catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(StreamProtocolError);
+        expect((error as Error).message).toBe(
+          `Malformed SSE data frame (${frame.length} characters)`,
+        );
+      });
+
       test("不正な JSON の data: 行は protocol error になる（silent skip しない）", async () => {
         mockFetch.mockResolvedValueOnce(sseResponse(["data: {not valid json\n\n"]));
 

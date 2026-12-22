@@ -8,10 +8,12 @@ import type {
 } from "../llm/tools/registry";
 import type { NormalizedMessage, RawDiscordMessage } from "../utils/discordMessageNormalizer";
 import {
+  authorNames,
   buildConversationUntrustedDataSystemMessage,
   estimateNormalizedMessageTokens,
   extractComponentsV2ReplyBody,
   formatMessageForTool,
+  formatTranscript,
   normalizeBotPoll,
   normalizeBotReply,
   normalizeExpressions,
@@ -21,9 +23,14 @@ import {
 } from "../utils/discordMessageNormalizer";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
+  type AttachmentRejectReason,
+  audioFormat,
   downloadDiscordAttachment,
+  type IAttachmentInput,
+  MAX_AUDIO_SECONDS,
   MAX_DISCORD_IMAGE_BYTES,
   MAX_PDF_BYTES,
+  metadataRejection,
 } from "./attachmentParser";
 import type {
   DiscordMessageFetchResult,
@@ -46,6 +53,16 @@ import {
   type MessageEligibilityResult,
   MessageEligibilityService,
 } from "./messageEligibility";
+import type { TranscriptionSession } from "./transcriptionSession";
+
+const ATTACHMENT_FETCH_TIMEOUT_MS = 30_000;
+/** Above fast Japanese speech, about eight characters a second at one estimated token each. */
+const TRANSCRIPT_TOKENS_PER_SECOND = 10;
+const AUDIO_ERRORS: Partial<Record<AttachmentRejectReason, string>> = {
+  AUDIO_TOO_LONG: "audio_too_long",
+  AUDIO_TOO_LARGE: "attachment_too_large",
+  TRANSCRIPTION_FAILED: "transcription_failed",
+};
 
 export const WINDOW_RAW_TOKEN_LIMIT = 8_000;
 export const WINDOW_RAW_MESSAGE_LIMIT = 40;
@@ -73,6 +90,8 @@ export const TOOL_REST_LIMIT = 40;
  * call count alone cannot bound it.
  */
 export const READ_EARLIER_DEADLINE_MS = 20_000;
+/** The part of that deadline a search may spend on reading pages. */
+const SEARCH_PAGES_TIME_SHARE = 0.75;
 /** Below this many tokens beyond the empty result, not even one truncated message fits. */
 const READ_EARLIER_MIN_MESSAGE_TOKENS = 64;
 
@@ -132,6 +151,7 @@ interface ResponseState {
   stickyStop?: StickyStopReason;
   openedAttachments: Set<string>;
   attachmentResults: Map<string, ToolLlmResult>;
+  transcription?: TranscriptionSession;
   verificationCache: MessageEligibilityCache;
   externalDeletions: MessageEligibilityExternalDeletionSet;
   fetchedMessages: MessageEligibilityFetchedMessages;
@@ -150,6 +170,27 @@ export interface ConversationWindowContext {
     signal: AbortSignal,
     budgetTokens?: number,
   ) => Promise<string>;
+  readSearchHits?: (
+    source: ISearchHitsSource,
+    count: number,
+    signal: AbortSignal,
+    budgetTokens?: number,
+  ) => Promise<string>;
+  /** The ID behind an author label or username the model was shown; `assistant` is the bot. */
+  resolveAuthorId?: (author: string) => string | undefined;
+}
+
+export interface ISearchHitsSource {
+  /** Reads what may be searched now and answers the name of a channel in it, undefined outside it. */
+  confirmScope(
+    signal: AbortSignal,
+  ): Promise<{ channelName: (channelId: string) => string | undefined } | { error: string }>;
+  /** Hits newest first, limited to the scope confirmed last. */
+  nextPage(
+    signal: AbortSignal,
+  ): Promise<{ messages: RawDiscordMessage[]; last: boolean } | { error: string }>;
+  /** `hitId` is the message the search matched, which can be a later page of the shown reply. */
+  onShown(ref: string, hitId: string): void;
 }
 
 export interface IPinsPage {
@@ -169,6 +210,8 @@ export interface BuildConversationWindowInput {
   authorize?: () => Promise<boolean>;
   reauthorize?: (budget: DiscordRestBudget, signal: AbortSignal) => Promise<ConversationAccess>;
   historyEnabled: boolean;
+  /** Lets `view_attachment` open audio; absent where the guild's audio is not transcribed. */
+  transcription?: TranscriptionSession;
   /**
    * Reads the conversation as it stood when `current` was posted, however old it is, and neither
    * uses nor changes the channel's stored window, which belongs to replies to new messages.
@@ -381,6 +424,18 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
+function resolveAuthorId(state: ResponseState, author: string): string | undefined {
+  if (author === "assistant") return state.botUserId;
+  const usernameOf = (label: string): string =>
+    /\(@([^()]*)\)$/u.exec(label)?.[1] ?? label.replace(/^@/u, "");
+  const wanted = usernameOf(author.trim());
+  return [
+    { author: authorNames(state.current.author).label, authorId: state.current.author.id },
+    ...state.shown.values(),
+    ...state.pinShown.values(),
+  ].find((message) => message.authorId && usernameOf(message.author) === wanted)?.authorId;
+}
+
 export class ConversationWindowService {
   private readonly states = new Map<string, WindowState>();
   private generationCounter = 0;
@@ -520,6 +575,7 @@ export class ConversationWindowService {
         reachedReplyTarget: false,
         openedAttachments: new Set(),
         attachmentResults: new Map(),
+        transcription: input.transcription,
         verificationCache,
         externalDeletions,
         fetchedMessages,
@@ -565,6 +621,15 @@ export class ConversationWindowService {
         toolRestBudget: toolBudget,
         readPins: (fetch, signal, budgetTokens) =>
           this.readPins(responseState, fetch, signal, budgetTokens ?? Number.POSITIVE_INFINITY),
+        readSearchHits: (source, count, signal, budgetTokens) =>
+          this.readSearchHits(
+            responseState,
+            source,
+            count,
+            signal,
+            budgetTokens ?? Number.POSITIVE_INFINITY,
+          ),
+        resolveAuthorId: (author) => resolveAuthorId(responseState, author),
         toolContext: {
           describeMessageRef,
           resolveMessageRef: (ref) => describeMessageRef(ref)?.messageId,
@@ -823,9 +888,12 @@ export class ConversationWindowService {
     signal?: AbortSignal,
     fetchedMessages: MessageEligibilityFetchedMessages = new Map(),
     minTimestampMs?: number,
+    fromSearchIndex = false,
   ): Promise<NormalizedMessage[]> {
     const sorted = sortedMessages(rawMessages);
-    const known = new Map(sorted.map((message) => [message.id, message]));
+    const known = new Map(
+      fromSearchIndex ? [] : sorted.map((message) => [message.id, message] as const),
+    );
     const entries: NormalizedMessage[] = [];
     const seenReplies = new Set<string>();
     for (const message of sorted) {
@@ -838,7 +906,8 @@ export class ConversationWindowService {
           botUserId: input.botUserId,
           e2eTesterBotId: input.e2eTesterBotId,
           nodeEnv: input.nodeEnv,
-          channelId: input.current.channel_id,
+          channelId: message.channel_id,
+          fromSearchIndex,
         },
         budget,
         known,
@@ -1150,6 +1219,177 @@ export class ConversationWindowService {
     }
   }
 
+  /**
+   * Shows the newest `count` eligible hits. `has_more` is true only when a
+   * further eligible hit was seen and "unknown" otherwise, however the paging
+   * ended: telling the ends apart would let messages the model must not learn
+   * about change the result.
+   */
+  private async readSearchHits(
+    state: ResponseState,
+    source: ISearchHitsSource,
+    count: number,
+    signal: AbortSignal,
+    budgetTokens: number,
+  ): Promise<string> {
+    const deadline = new AbortController();
+    const pagesDeadline = new AbortController();
+    const timers = [
+      setTimeout(() => deadline.abort(), this.readEarlierDeadlineMs),
+      // Leaves time to confirm the scope once more, without which nothing found can be returned.
+      setTimeout(() => pagesDeadline.abort(), this.readEarlierDeadlineMs * SEARCH_PAGES_TIME_SHARE),
+    ];
+    const confirmSignal = AbortSignal.any([signal, deadline.signal]);
+    const pagesSignal = AbortSignal.any([confirmSignal, pagesDeadline.signal]);
+    const stopped = (reason: ConversationStopReason): string =>
+      JSON.stringify({ messages: [], has_more: true, stop_reason: reason });
+    const interrupted = (): string => stopped(signal.aborted ? "fetch_failed" : "fetch_deadline");
+    const hits = new Map<string, { message: NormalizedMessage; hitId: string }>();
+    try {
+      let scope = await untilAborted(source.confirmScope(confirmSignal), confirmSignal);
+      if (!scope) return interrupted();
+      if ("error" in scope) return JSON.stringify({ error: scope.error });
+      if (pagesSignal.aborted) return interrupted();
+      let { channelName } = scope;
+      for (let reading = true, first = true; reading && !pagesSignal.aborted; first = false) {
+        const page = await untilAborted(source.nextPage(pagesSignal), pagesSignal);
+        const entries =
+          page && !("error" in page)
+            ? await untilAborted(this.eligibleHits(state, page.messages, pagesSignal), pagesSignal)
+            : undefined;
+        // As in readEarlierPages, a check cut short is no verdict, so its page is dropped.
+        if (
+          !page ||
+          "error" in page ||
+          !entries ||
+          pagesSignal.aborted ||
+          state.toolBudget.refused
+        ) {
+          if (first) {
+            if (page && "error" in page) return JSON.stringify({ error: page.error });
+            return state.toolBudget.refused ? stopped("rest_budget_exhausted") : interrupted();
+          }
+          reading = false;
+        } else {
+          for (const message of entries) {
+            const hit = page.messages.find(
+              ({ id }) => id === message.id || message.pageIds?.includes(id),
+            );
+            if (hit && !hits.has(message.id)) hits.set(message.id, { message, hitId: hit.id });
+          }
+          reading = !page.last && hits.size <= count;
+        }
+        scope = await untilAborted(source.confirmScope(confirmSignal), confirmSignal);
+        if (!scope || confirmSignal.aborted) return interrupted();
+        if ("error" in scope) return JSON.stringify({ error: scope.error });
+        ({ channelName } = scope);
+        for (const [id, { message }] of hits) {
+          if (channelName(message.channelId) === undefined) hits.delete(id);
+        }
+      }
+      // Nothing may be awaited from here on: the scope just confirmed is what the result relies on.
+      return this.showHits(state, [...hits.values()], channelName, source, count, budgetTokens);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+    }
+  }
+
+  private eligibleHits(
+    state: ResponseState,
+    messages: readonly RawDiscordMessage[],
+    signal: AbortSignal,
+  ): Promise<NormalizedMessage[]> {
+    return this.eligibleEntries(
+      messages,
+      {
+        current: state.current,
+        guildId: state.current.guild_id ?? "",
+        userId: state.userId,
+        botUserId: state.botUserId,
+        botUser: undefined,
+        channel: state.channel,
+        historyEnabled: true,
+        e2eTesterBotId: state.e2eTesterBotId,
+        nodeEnv: state.nodeEnv,
+      },
+      messageTime(state.current),
+      state.toolBudget,
+      false,
+      state.verificationCache,
+      state.externalDeletions,
+      signal,
+      state.fetchedMessages,
+      undefined,
+      true,
+    );
+  }
+
+  private showHits(
+    state: ResponseState,
+    hits: { message: NormalizedMessage; hitId: string }[],
+    channelName: (channelId: string) => string | undefined,
+    source: ISearchHitsSource,
+    count: number,
+    budgetTokens: number,
+  ): string {
+    // By the matched message, as Discord pages: a reply sorted by its first page could be left
+    // out here and then lie before the point the next search continues from.
+    const found = hits
+      .filter(({ message }) => !state.externalDeletions.has(message.exchangeId))
+      .sort((left, right) => compareMessageIds(right.hitId, left.hitId));
+    const messages: Array<
+      (ReturnType<typeof formatMessageForTool> | { ref: string }) & { channel: string }
+    > = [];
+    const size = (entry: (typeof messages)[number]): number =>
+      estimateToolResultTokens(
+        JSON.stringify({
+          messages: [...messages, entry],
+          has_more: "unknown",
+          stop_reason: LONGEST_STOP_REASON,
+        }),
+      );
+    let outOfSpace = false;
+    for (const { message, hitId } of found.slice(0, count)) {
+      const channel = channelName(message.channelId) ?? "";
+      const shown = state.shown.get(message.id);
+      if (shown?.ref) {
+        const entry = { ref: shown.ref, channel };
+        if (size(entry) > budgetTokens) {
+          outOfSpace = true;
+          break;
+        }
+        messages.push(entry);
+        source.onShown(shown.ref, hitId);
+        continue;
+      }
+      const ref = state.pinShown.get(message.id)?.ref ?? `m${state.refCounter + 1}`;
+      const entryOf = (value: NormalizedMessage): (typeof messages)[number] => ({
+        ...formatMessageForTool({ ...value, ref }),
+        channel,
+      });
+      const whole = size(entryOf(message)) <= budgetTokens;
+      const fitted = whole
+        ? message
+        : messages.length === 0
+          ? this.truncateToFit(message, ref, budgetTokens, (value) => size(entryOf(value)))
+          : undefined;
+      if (fitted) {
+        messages.push(entryOf(fitted));
+        this.addShown(state, fitted);
+        source.onShown(ref, hitId);
+      }
+      if (!whole) {
+        outOfSpace = true;
+        break;
+      }
+    }
+    return JSON.stringify({
+      messages,
+      has_more: outOfSpace || found.length > messages.length ? true : "unknown",
+      stop_reason: outOfSpace ? "result_budget_exhausted" : null,
+    });
+  }
+
   private async readEarlier(
     state: ResponseState,
     requestedCount: number,
@@ -1326,6 +1566,8 @@ export class ConversationWindowService {
 
     draft.buffer = draft.buffer.filter(
       (message) =>
+        // A search can have shown a message after it was buffered.
+        !draft.shown.has(message.id) &&
         compareMessageIds(entryPositionId(message), draft.current.id) < 0 &&
         !draft.externalDeletions.has(message.exchangeId),
     );
@@ -1336,9 +1578,7 @@ export class ConversationWindowService {
       : draft.buffer.filter(
           (message) => compareMessageIds(entryPositionId(message), draft.cursor) >= 0,
         );
-    const candidates = selectable
-      .slice(Math.max(0, selectable.length - count))
-      .filter((message) => !draft.shown.has(message.id));
+    const candidates = selectable.slice(Math.max(0, selectable.length - count));
     const safeReferences =
       draft.replyTarget && draft.externalDeletions.has(draft.replyTarget.exchangeId)
         ? []
@@ -1485,8 +1725,10 @@ export class ConversationWindowService {
     attachmentIndex: number,
     model: string,
     budgetTokens: number,
-    signal: AbortSignal,
+    toolSignal: AbortSignal,
   ): Promise<ToolLlmResult> {
+    // The tool's own timeout leaves room for a transcription, which nothing else here should use.
+    const signal = AbortSignal.any([toolSignal, AbortSignal.timeout(ATTACHMENT_FETCH_TIMEOUT_MS)]);
     if (signal.aborted) return '{"error":"attachment_unavailable"}';
     const access = await untilAborted(state.checkAttachmentAccess(signal), signal);
     if (access === undefined || signal.aborted) return '{"error":"attachment_unavailable"}';
@@ -1507,6 +1749,24 @@ export class ConversationWindowService {
       : `${state.current.id}:${attachment.id}`;
     const cached = state.attachmentResults.get(cacheKey);
     if (cached) return Array.isArray(cached) ? '{"status":"already_loaded"}' : cached;
+    // The access check above covers only this channel, and fetching a search hit from the wrong
+    // channel answers 404, which would mark the message as deleted.
+    if (message.channelId !== state.current.channel_id) {
+      return '{"error":"attachment_in_other_channel"}';
+    }
+    const transcription = attachment.kind === "audio" ? state.transcription : undefined;
+    if (attachment.kind === "audio") {
+      if (!audioFormat(attachment.mimeType)) return '{"error":"attachment_unavailable"}';
+      if (!transcription) return '{"error":"transcription_disabled"}';
+    }
+    // The transcript's size is unknown until it has been paid for, so its duration stands in for it.
+    if (
+      transcription &&
+      (attachment.durationSeconds ?? MAX_AUDIO_SECONDS) * TRANSCRIPT_TOKENS_PER_SECOND >
+        budgetTokens
+    ) {
+      return '{"error":"result_budget_exhausted"}';
+    }
     // Checked before anything is marked, so a later call with more room could
     // still open it; the budget never grows within a response, though.
     if (
@@ -1525,27 +1785,32 @@ export class ConversationWindowService {
       return result;
     }
     state.openedAttachments.add(cacheKey);
-    if (attachment.kind !== "image" && attachment.kind !== "pdf") {
+    if (attachment.kind === "other") {
       const result = '{"error":"attachment_unavailable"}';
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
     if (attachment.kind === "image") {
-      const capable = await this.imageCapability(model);
+      const capable = await untilAborted(this.imageCapability(model), signal);
+      if (signal.aborted) return '{"error":"attachment_unavailable"}';
       if (!capable) {
         const result = '{"error":"model_does_not_support_images"}';
         state.attachmentResults.set(cacheKey, result);
         return result;
       }
     }
-    const fetched = await this.fetchMessage(
-      state.current.channel_id,
-      expression?.messageId ?? message.id,
-      state.toolBudget,
-      state.externalDeletions,
+    // Raced, because discord.js does not look at the signal while it waits out a rate limit.
+    const fetched = await untilAborted(
+      this.fetchMessage(
+        state.current.channel_id,
+        expression?.messageId ?? message.id,
+        state.toolBudget,
+        state.externalDeletions,
+        signal,
+      ),
       signal,
     );
-    if (fetched.status !== "found") {
+    if (fetched?.status !== "found") {
       if (state.toolBudget.refused) return '{"error":"rest_budget_exhausted"}';
       const result = '{"error":"attachment_unavailable"}';
       state.attachmentResults.set(cacheKey, result);
@@ -1569,15 +1834,37 @@ export class ConversationWindowService {
         (candidate) =>
           candidate.expression?.label === expression.label && candidate.id === attachment.id,
       );
+    const uploaded = fetched.message.attachments?.find(
+      (candidate) => candidate.id === attachment.id,
+    );
     const fresh = expression
       ? freshExpression && {
           url: freshExpression.url,
           size: freshExpression.sizeBytes,
           filename: freshExpression.filename,
         }
-      : fetched.message.attachments?.find((candidate) => candidate.id === attachment.id);
+      : uploaded;
     if (!fresh) {
       const result = '{"error":"attachment_unavailable"}';
+      state.attachmentResults.set(cacheKey, result);
+      return result;
+    }
+    if (transcription && uploaded) {
+      const result = await this.transcribeAttachment(
+        transcription,
+        message.id,
+        {
+          id: uploaded.id,
+          name: uploaded.filename,
+          url: uploaded.url,
+          contentType: attachment.mimeType,
+          size: uploaded.size,
+          duration: uploaded.duration_secs,
+          waveform: uploaded.waveform,
+        },
+        budgetTokens,
+        toolSignal,
+      );
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
@@ -1615,6 +1902,26 @@ export class ConversationWindowService {
               ];
     state.attachmentResults.set(cacheKey, result);
     return result;
+  }
+
+  private async transcribeAttachment(
+    session: TranscriptionSession,
+    messageId: string,
+    audio: IAttachmentInput,
+    budgetTokens: number,
+    signal: AbortSignal,
+  ): Promise<ToolLlmResult> {
+    const rejection = metadataRejection(audio, "on");
+    const result = rejection
+      ? { error: rejection }
+      : await session.transcribe(messageId, audio, signal);
+    if ("error" in result) {
+      return JSON.stringify({ error: AUDIO_ERRORS[result.error] ?? "attachment_unavailable" });
+    }
+    const parts = [{ type: "input_text" as const, text: formatTranscript(audio, result.text) }];
+    return estimateToolResultTokens(parts) > budgetTokens
+      ? '{"error":"result_budget_exhausted"}'
+      : parts;
   }
 
   private async withTimeout<T>(

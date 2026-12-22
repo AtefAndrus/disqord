@@ -23,6 +23,7 @@ import type {
   StreamToolCallChunk,
   Tool,
   ToolChoice,
+  WebFetchCall,
   WebSearchTrace,
 } from "../types";
 import { logger } from "../utils/logger";
@@ -50,6 +51,7 @@ import {
 import type { IToolContext, ToolRegistry, ToolRenderPayload } from "./tools/registry";
 import type { INormalizedToolCall } from "./tools/toolHandler";
 import { ToolDispatcher } from "./tools/toolHandler";
+import { countFetchedPages, readWebFetchCall, WEB_FETCH_TOOL_TYPE } from "./tools/webFetch";
 
 /** How one server tool run ended. `aborted` means its turn ended first. */
 export type ServerToolOutcome =
@@ -145,6 +147,8 @@ export type ToolLoopOutcome = {
   model?: string;
   /** Absent when no shell command was requested. */
   shellRuns?: ShellRunRecord;
+  /** Page fetches of every turn, a failed one's included. */
+  webFetches?: WebFetchCall[];
 } & (
   | {
       status: "final";
@@ -163,10 +167,13 @@ export type ToolLoopOutcome = {
 interface ToolLoopAccounting {
   turnCount: number;
   costReportedTurnCount: number;
+  /** A turn did not report `cache_write_tokens`, so the sum in `usage` is only a part. */
+  cacheWritesUnknown?: true;
   model?: string;
   shellRuns?: ShellRunRecord;
   /** What is left of `IToolLoopParams.serverToolCallBudget`. */
   serverToolCallsLeft?: number;
+  webFetches?: WebFetchCall[];
 }
 
 export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
@@ -661,7 +668,8 @@ function recordShellItem(
 /** Which server tools' items a turn has received. */
 interface ServerToolsSeen {
   any: boolean;
-  shell: boolean;
+  /** The shell or a page fetch, which only `tool_calls_requested` counts. */
+  requested: boolean;
   search: boolean;
 }
 
@@ -684,7 +692,7 @@ function countServerToolCalls(
   if (!details) return seen.any || searched ? undefined : 0;
   const { tool_calls_requested: requested, web_search_requests: searches } = details;
   if (!searchesCountApart) return requested;
-  if (requested === undefined && (seen.shell || searches === undefined)) return undefined;
+  if (requested === undefined && (seen.requested || searches === undefined)) return undefined;
   if (searches === undefined && searched) return undefined;
   return (requested ?? 0) + (searches ?? 0);
 }
@@ -1327,7 +1335,8 @@ async function dispatchCalls(
  * provider rejects that turn, it is resent once with `tool_choice:"auto"`
  * and `ANSWER_NOW_MESSAGE`; a client tool call there is not run either. If no
  * endpoint can serve a turn whose history holds encrypted reasoning, that
- * turn is resent once without the reasoning items. See
+ * turn is resent once without the reasoning items. Any of these resends leaves
+ * out the page fetch tool once a page was read. See
  * `docs/changes/tool-calling-foundation/design.md` for the full protocol
  * this implements.
  */
@@ -1421,7 +1430,8 @@ async function runTurns(
   // each tool's `parameters` object by reference, and a tool handler (or any
   // other code) mutating that object during turn 1's dispatch must not change
   // what gets resent on turn 2+ — the "毎ターン同一の凍結 tools を再送する"
-  // contract requires the snapshot taken here to never change again. A clone
+  // contract requires the snapshot taken here to never change again, except
+  // for `dropFetchToolOnceUsed()` below. A clone
   // failure (a non-structured-cloneable value somewhere in a tool's
   // parameters, e.g. a function) is reported the same way as a
   // `buildTools()` throw above: no turn has been opened yet, so there is
@@ -1438,6 +1448,13 @@ async function runTurns(
   const unbudgetedTools = tools.filter(
     ({ type }) => type === "function" || type === "openrouter:datetime",
   );
+  // A failed turn's pages are lost, so a resend that still offered the tool
+  // could fetch, and bill, them again.
+  const dropFetchToolOnceUsed = (): void => {
+    if (countFetchedPages(accounting.webFetches) > 0) {
+      tools = tools.filter(({ type }) => type !== WEB_FETCH_TOOL_TYPE);
+    }
+  };
 
   // The type already excludes the loop-owned fields, but an object with extra
   // keys still satisfies it structurally. Spreading alone would not be enough:
@@ -1535,7 +1552,7 @@ async function runTurns(
 
     let textReceived = false;
     let generatedOutput = false;
-    const serverToolsSeen: ServerToolsSeen = { any: false, shell: false, search: false };
+    const serverToolsSeen: ServerToolsSeen = { any: false, requested: false, search: false };
     const openServerTools = new Map<number, string>();
     const turnShellItems: ShellItem[] = [];
     const shellRecord = (type: string): ShellRunRecord | undefined => {
@@ -1574,13 +1591,23 @@ async function runTurns(
       },
       onServerTool: async (event) => {
         serverToolsSeen.any = true;
-        if (event.type === SHELL_TOOL_TYPE) serverToolsSeen.shell = true;
+        if (event.type === SHELL_TOOL_TYPE || event.type === WEB_FETCH_TOOL_TYPE) {
+          serverToolsSeen.requested = true;
+        }
         // The second is a provider's own search (openapi.json, `OutputItems`).
         if (event.type === "openrouter:web_search" || event.type === "web_search_call") {
           serverToolsSeen.search = true;
         }
         if (event.phase === "seen") return;
         const { index, type } = event;
+        // Kept from the updater, which shows nothing for it: a begun block
+        // counts as shown, and `chatService.ts` would then not answer again
+        // after a failure that leaves the fetch tool out.
+        if (type === WEB_FETCH_TOOL_TYPE) {
+          const call = event.phase === "finished" ? readWebFetchCall(event.item) : undefined;
+          if (call) accounting.webFetches = [...(accounting.webFetches ?? []), call];
+          return;
+        }
         const record = shellRecord(type);
         if (event.phase === "started") {
           openServerTools.set(index, type);
@@ -1632,6 +1659,16 @@ async function runTurns(
       accounting.turnCount++;
     }
     if (Number.isFinite(turnUsage?.cost)) accounting.costReportedTurnCount++;
+    // A request refused before any output is resent, not a turn of its own.
+    const refused =
+      turnResult.kind === "transport-error" &&
+      turnUsage === undefined &&
+      !generatedOutput &&
+      (turnResult.error instanceof BadRequestError ||
+        turnResult.error instanceof ModelNotServedError);
+    if (!refused && turnUsage?.prompt_tokens_details?.cache_write_tokens === undefined) {
+      accounting.cacheWritesUnknown = true;
+    }
     if (turnResult.kind === "completed" && turnResult.final.model !== undefined) {
       accounting.model = turnResult.final.model;
     }
@@ -1708,6 +1745,7 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         recovering = true;
+        dropFetchToolOnceUsed();
         continue;
       }
       // Any other 400 on a `tool_choice:"none"` turn is resent once, whatever
@@ -1726,6 +1764,7 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         noneRejected = true;
+        dropFetchToolOnceUsed();
         continue;
       }
       // OpenRouter routes a request that carries encrypted reasoning only to
@@ -1755,6 +1794,7 @@ async function runTurns(
           return { status: "cancelled", history, usage: aggregatedUsage };
         }
         reasoningDropped = true;
+        dropFetchToolOnceUsed();
         continue;
       }
       return await abortToErrorOrCancelled(
@@ -1783,7 +1823,7 @@ async function runTurns(
 
     // No tools were offered in this turn's request (frozen combined `tools`
     // is empty, so `tools`/`tool_choice` were omitted entirely — see
-    // `hasTools` above). A model that still emits tool_call fragments or a
+    // `tools.length` above). A model that still emits tool_call fragments or a
     // terminal `finish_reason:"tool_calls"` here is hallucinating a call
     // against an empty registry; letting it through would either dispatch a
     // "not offered" result and start another model request (breaking the

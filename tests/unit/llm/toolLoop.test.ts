@@ -100,6 +100,14 @@ function heartbeat(): StreamHeartbeatChunk {
   return { heartbeat: true, done: false };
 }
 
+function webFetch(url: string, status = "completed"): StreamServerToolChunk {
+  const type = "openrouter:web_fetch";
+  return {
+    serverTool: { phase: "finished", index: 0, type, item: { type, url, status } },
+    done: false,
+  };
+}
+
 function reasoningItem(item: ResponsesReasoningItem): StreamReasoningItemChunk {
   return { reasoningItem: item, done: false };
 }
@@ -606,11 +614,12 @@ describe("runToolLoop: server tool only", () => {
     expect(requests[0]?.tool_choice).toBe("auto");
   });
 
-  test("web search traces from every turn reach the final result in order; none means no field", async () => {
+  test("web search and fetch traces from every turn reach the final result in order; none means no field", async () => {
     const registry = new ToolRegistry();
     registry.register(makeEchoTool());
     const { client } = makeClient([
       scripted(
+        webFetch("https://a.test/p"),
         toolCall({ index: 0, id: "call_1", name: "echo_tool", argumentsDelta: "{}" }),
         final({
           finishReason: "tool_calls",
@@ -618,6 +627,7 @@ describe("runToolLoop: server tool only", () => {
         }),
       ),
       scripted(
+        webFetch("https://b.test/p", "incomplete"),
         content("done"),
         final({
           fullText: "done",
@@ -645,6 +655,10 @@ describe("runToolLoop: server tool only", () => {
       ],
       results: [{ url: "https://a.test/", title: "A" }],
     });
+    expect(result.webFetches).toEqual([
+      { host: "a.test", status: "completed" },
+      { host: "b.test", status: "incomplete" },
+    ]);
 
     const { client: plain } = makeClient([
       scripted(content("hi"), final({ fullText: "hi", finishReason: "stop" })),
@@ -652,7 +666,29 @@ describe("runToolLoop: server tool only", () => {
     const plainResult = await runToolLoop(baseParams({ llmClient: plain }));
     expectFinal(plainResult);
     expect("webSearch" in plainResult).toBe(false);
+    expect("webFetches" in plainResult).toBe(false);
   });
+
+  test.each(["error", "cancelled"] as const)(
+    "a page read before the turn ended as %s stays in the result, and its cost counts as missing",
+    async (status) => {
+      const controller = new AbortController();
+      const { client } = makeClient([
+        async function* () {
+          yield webFetch("https://a.test/p");
+          if (status === "cancelled") controller.abort();
+          throw new StreamProtocolError("broken");
+        },
+      ]);
+      const result = await runToolLoop(
+        baseParams({ llmClient: client, signal: controller.signal }),
+      );
+      expect(result.status).toBe(status);
+      expect(result.webFetches).toEqual([{ host: "a.test", status: "completed" }]);
+      expect(result.turnCount).toBe(1);
+      expect(result.costReportedTurnCount).toBe(0);
+    },
+  );
 
   test("server-tool-only request: a function call is a hallucination and ends the loop without resending the server tool", async () => {
     const { client, callCount } = makeClient([
@@ -1043,6 +1079,30 @@ describe("runToolLoop: server tool budget", () => {
     expect(result.serverToolCallsLeft).toBe(0);
   });
 
+  test("page fetches spend the budget, leave the requests with it, and are not shown as progress", async () => {
+    const updater = new RecordedUpdater();
+    const { client, requests } = makeClient([
+      scripted(webFetch("https://a.test/"), ...callsEcho("call_1", usageWithCalls(1))),
+      scripted(webFetch("https://b.test/"), ...callsEcho("call_2", usageWithCalls(7))),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(
+      shellParams(client, {
+        updater,
+        serverTools: [{ type: "openrouter:web_fetch" }, { type: "openrouter:shell" }],
+      }),
+    );
+    expectFinal(result);
+    expect(limits(requests)).toEqual([8, 7, undefined]);
+    expect(requests.map((request) => request.tools?.map(({ type }) => type))).toEqual([
+      ["function", "openrouter:web_fetch", "openrouter:shell"],
+      ["function", "openrouter:web_fetch", "openrouter:shell"],
+      ["function"],
+    ]);
+    expect(result.webFetches?.map(({ host }) => host)).toEqual(["a.test", "b.test"]);
+    expect(updater.events.filter((event) => event.includes("ServerToolBlock"))).toEqual([]);
+  });
+
   test("another server tool's item alone does not count a failed turn as one of unknown cost", async () => {
     const { client } = makeClient([
       failing(new BadRequestError("rejected"), serverToolSeen("openrouter:datetime")),
@@ -1116,10 +1176,13 @@ describe("runToolLoop: server tool budget", () => {
     },
   );
 
-  test("a native search count says nothing about a shell run that goes uncounted", async () => {
+  test.each([
+    ["shell run", shellRun(0)],
+    ["page fetch", [webFetch("https://a.test/")]],
+  ])("a native search count says nothing about a %s that goes uncounted", async (_name, run) => {
     const usage = { ...usage1(1), server_tool_use_details: { web_search_requests: 1 } };
     const { client, requests } = makeClient([
-      scripted(...shellRun(0), ...callsEcho("call_1", usage)),
+      scripted(...run, ...callsEcho("call_1", usage)),
       scripted(...answer()),
     ]);
     expectFinal(

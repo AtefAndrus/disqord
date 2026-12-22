@@ -2,7 +2,7 @@ import { StickerFormatType } from "discord.js";
 import type { ReplyPage } from "../db/repositories/replyRecord";
 import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "./chatContainerBuilder";
 import { CUSTOM_EMOJI_MARKUP } from "./customEmoji";
-import { GENERATED_IMAGE_PREFIX } from "./generatedImage";
+import { GENERATED_IMAGE_PREFIX, MATH_IMAGE_PREFIX } from "./generatedImage";
 import { estimateTextTokens } from "./tokenEstimate";
 
 export interface RawDiscordAttachment {
@@ -11,6 +11,9 @@ export interface RawDiscordAttachment {
   url: string;
   content_type?: string | null;
   size: number;
+  duration_secs?: number | null;
+  /** Only a voice message's recording carries one. */
+  waveform?: string | null;
 }
 
 export interface RawDiscordPollMedia {
@@ -83,7 +86,7 @@ export interface RawDiscordReaction {
 }
 
 export type NormalizedMessageKind = "user" | "assistant";
-export type NormalizedAttachmentKind = "image" | "pdf" | "other";
+export type NormalizedAttachmentKind = "image" | "pdf" | "audio" | "other";
 
 export interface NormalizedAttachment {
   index: number;
@@ -93,6 +96,8 @@ export interface NormalizedAttachment {
   sizeBytes: number;
   mimeType: string | null;
   url: string;
+  durationSeconds?: number;
+  voiceMessage?: boolean;
   expression?: { label: "スタンプ" | "GIF" | "絵文字"; messageId: string };
 }
 
@@ -104,6 +109,8 @@ export interface NormalizedMessage {
   author: string;
   /** The name a link to the message shows; absent for the bot's own messages. */
   displayName?: string;
+  /** Absent for the bot's own messages. */
+  authorId?: string;
   time: string;
   timestampMs: number;
   text: string;
@@ -150,18 +157,6 @@ function textDisplays(nodes: readonly Component[]): string[] {
   });
 }
 
-/** One line for each image the bot generated, so that a later request can refer to what it shows. */
-function generatedImageLines(gallery: Component): string[] {
-  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
-  return items.flatMap(({ media, description }) => {
-    const url = isComponent(media) && typeof media.url === "string" ? URL.parse(media.url) : null;
-    const filename = url?.pathname.split("/").at(-1);
-    if (!filename?.startsWith(GENERATED_IMAGE_PREFIX)) return [];
-    const text = typeof description === "string" ? description.replace(/\s+/gu, " ").trim() : "";
-    return [`[生成した画像${text && `: ${text}`}]`];
-  });
-}
-
 /** Extracts the Components V2 footer using the same structural rule as the e2e reader. */
 /**
  * The footer's Separator draws no divider; a Separator with a divider comes
@@ -181,6 +176,37 @@ export function extractComponentsV2Footer(message: RawDiscordMessage): string | 
   return undefined;
 }
 
+/** The file name of a component's media, which Discord returns only inside the attachment URL. */
+function mediaAttachmentName(item: Component): string | undefined {
+  const media = isComponent(item.media) ? item.media : undefined;
+  const url = typeof media?.url === "string" ? URL.parse(media.url) : null;
+  const encoded = /^\/attachments\/\d+\/\d+\/([^/]+)$/u.exec(url?.pathname ?? "")?.[1];
+  if (encoded === undefined) return undefined;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the bot's own images say in the text of its answer: math as its TeX, a generated
+ * image as one line with its prompt, so that a later request can refer to either.
+ */
+function galleryLines(gallery: Component): string[] {
+  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
+  return items.flatMap((item) => {
+    const filename = mediaAttachmentName(item);
+    const description = typeof item.description === "string" ? item.description : "";
+    if (filename?.startsWith(MATH_IMAGE_PREFIX)) {
+      return description ? [`$$\n${description}\n$$`] : [];
+    }
+    if (!filename?.startsWith(GENERATED_IMAGE_PREFIX)) return [];
+    const prompt = description.replace(/\s+/gu, " ").trim();
+    return [`[生成した画像${prompt && `: ${prompt}`}]`];
+  });
+}
+
 function stripModelBadge(texts: string[]): string[] {
   const first = texts[0];
   if (first?.startsWith("**Model:**")) return texts.slice(1);
@@ -198,7 +224,7 @@ export function extractComponentsV2ReplyBody(
   // A divider Separator is a thematic break in the answer; put it back as `---`.
   const parts = bodyChildren.flatMap((child) => {
     if (child.type === SEPARATOR) return ["---"];
-    return child.type === MEDIA_GALLERY ? generatedImageLines(child) : textDisplays([child]);
+    return child.type === MEDIA_GALLERY ? galleryLines(child) : textDisplays([child]);
   });
   const withoutBadge = isFirstPage ? stripModelBadge(parts) : parts;
   return withoutBadge.join("\n");
@@ -250,15 +276,26 @@ export function authorNames(author: {
 
 function authorFields(
   message: RawDiscordMessage,
-): Pick<NormalizedMessage, "author" | "displayName"> {
+): Pick<NormalizedMessage, "author" | "displayName" | "authorId"> {
   const names = authorNames(message.author);
-  return { author: names.label, displayName: names.displayName };
+  return { author: names.label, displayName: names.displayName, authorId: message.author.id };
 }
 
 function attachmentKind(contentType: string | null | undefined): NormalizedAttachmentKind {
   if (contentType?.startsWith("image/")) return "image";
   if (contentType === "application/pdf") return "pdf";
+  if (contentType?.startsWith("audio/")) return "audio";
   return "other";
+}
+
+/** An audio attachment's transcript as the model reads it, marked as heard rather than written. */
+export function formatTranscript(
+  audio: { name: string; duration?: number | null; waveform?: string | null },
+  text: string,
+): string {
+  const label = audio.waveform ? "音声メッセージ" : `音声 "${normalizedFilename(audio.name)}"`;
+  const duration = audio.duration == null ? "" : ` ${Math.ceil(audio.duration)} 秒`;
+  return `[${label}${duration}の文字起こし]\n${text || "（話し声を聞き取れなかった）"}`;
 }
 
 function attachmentsOf(message: RawDiscordMessage): NormalizedAttachment[] {
@@ -270,6 +307,8 @@ function attachmentsOf(message: RawDiscordMessage): NormalizedAttachment[] {
     sizeBytes: attachment.size,
     mimeType: attachment.content_type ?? null,
     url: attachment.url,
+    ...(attachment.duration_secs != null && { durationSeconds: attachment.duration_secs }),
+    ...(attachment.waveform && { voiceMessage: true }),
   }));
 }
 
@@ -630,8 +669,14 @@ export function normalizeBotReply(
 
 function formatAttachment(attachment: NormalizedAttachment, ref: string): string {
   if (attachment.expression) return formatExpression(attachment, ref);
-  const kind = attachment.kind === "image" ? "画像" : attachment.kind === "pdf" ? "PDF" : "その他";
-  return `[添付 ${ref}/${attachment.index}: ${kind} "${attachment.filename}" ${attachment.sizeBytes} bytes]`;
+  const kind = attachment.voiceMessage
+    ? "音声メッセージ"
+    : { image: "画像", pdf: "PDF", audio: "音声", other: "その他" }[attachment.kind];
+  const duration =
+    attachment.kind === "audio" && attachment.durationSeconds !== undefined
+      ? ` ${Math.ceil(attachment.durationSeconds)} 秒`
+      : "";
+  return `[添付 ${ref}/${attachment.index}: ${kind} "${attachment.filename}"${duration} ${attachment.sizeBytes} bytes]`;
 }
 
 /** The text and the poll, or a placeholder when the message has neither, then the reactions. */

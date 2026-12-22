@@ -97,6 +97,11 @@ export interface ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings>;
   setHistoryEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
+  setMessageSearchEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings>;
   setDiscordToolsEnabled(
     guildId: string,
     enabled: boolean,
@@ -115,6 +120,11 @@ export interface ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings>;
   setImageGenerationEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings>;
+  setTranscriptionEnabled(
     guildId: string,
     enabled: boolean,
     actorId?: string,
@@ -321,6 +331,14 @@ export class SettingsService implements ISettingsService {
     return this.repo.update(guildId, () => ({ imageGenerationEnabled: enabled }), actorId);
   }
 
+  async setTranscriptionEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings> {
+    return this.repo.update(guildId, () => ({ transcriptionEnabled: enabled }), actorId);
+  }
+
   async setCronEnabled(
     guildId: string,
     enabled: boolean,
@@ -343,6 +361,14 @@ export class SettingsService implements ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings> {
     return this.repo.update(guildId, () => ({ codeExecutionNetworkEnabled: enabled }), actorId);
+  }
+
+  async setMessageSearchEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings> {
+    return this.repo.update(guildId, () => ({ messageSearchEnabled: enabled }), actorId);
   }
 
   async setDiscordToolsEnabled(

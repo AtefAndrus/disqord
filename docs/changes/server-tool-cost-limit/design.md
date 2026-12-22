@@ -13,12 +13,12 @@ Web 検索などの server tool は OpenRouter の側で実行され、その費
 今の Bot が server tool に掛けている上限は、Web 検索の `max_uses`（1 リクエストあたり 4 回）と、OpenRouter が既定で掛ける 1 リクエスト 30 step だけであり、費用そのものの上限は無い。
 `max_uses` は Anthropic 以外のモデルの native 検索には効かず、1 回の応答は複数のリクエストを送るので、1 回の応答の検索の回数も費用も、今の Bot からは上限を言えない。
 OpenRouter の `stop_server_tools_when` は、server tool の実行を費用や step の数で止める条件をリクエストに載せる仕組みである。
-これを使って 1 回の応答の server tool の費用に上限を掛けられるか、[コード実行](../code-execution/design.md) が計画する実行回数の予算とどう合わせるかを決める。
+これを使って 1 回の応答の server tool の費用に上限を掛けられるか、[コード実行](../code-execution/design.md) の実行回数の予算とどう合わせるかを決める。
 
 ## 依存 / 関連 change
 
-- 連携: [コード実行](../code-execution/design.md) — `runToolLoop()` に server tool の実行回数の予算を持たせ、残りを毎ターン `max_tool_calls` として送り、`stop_server_tools_when` は呼び出し側から指定させない設計である。本 change は同じ予算を `stop_server_tools_when` の `step_count_is` として送り、費用の条件 `max_cost` を加えることを検討する。`step_count_is` が `max_tool_calls` と同じ回数の上限になるかは未確認である。どちらが先に実装されても予算は 1 つにする（Design の「コード実行の予算との関係」）
-- 連携: [URL の先のページと PDF を読む](../web-fetch-tool/design.md) — `openrouter:web_fetch`（以下、Web 取得）を server tool に足す change であり、本 change の上限を共有する。同 change は Web 検索を外す再試行でも Web 取得を残すとしており、予算が尽きた場合は本 change の規則が優先する（Decisions の「予算が尽きた後と、Web 取得の再試行の規則」）
+- 連携: [コード実行](../code-execution/design.md) — `runToolLoop()` に server tool の実行回数の予算を持たせ、残りを毎ターン `max_tool_calls` として送り、`stop_server_tools_when` は呼び出し側から指定させない設計である。本 change は同じ予算を `stop_server_tools_when` の `step_count_is` として送り、費用の条件 `max_cost` を加えることを検討する。`step_count_is` が `max_tool_calls` と同じ回数の上限になるかは未確認である。予算は 1 つにする（Design の「コード実行の予算との関係」）
+- 連携: [URL の先のページと PDF を読む](../web-fetch-tool/design.md) — `openrouter:web_fetch`（以下、Web 取得）を server tool に足す change であり、本 change の上限を共有する。同 change は Web 検索を外す再試行で Web 取得も外す（Decisions の「予算が尽きた後と、Web 取得の再試行の規則」）
 - 連携: [プロンプトキャッシュの指定](../prompt-caching/design.md) — 予算が尽きたターンから server tool を `tools` から外すと、Anthropic ではツール定義の変更としてキャッシュ全体が無効になる
 - 連携: [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) — 同 change の tier の再送で、Web 検索を載せた試行が 1 回の実行で 2 回になりうる。実行ごとの予算は本 change が持ち、再送に Web 検索を残すかは本 change の規則で決まる（Decisions の「定期実行」の行）
 - 関連: [サーバーツール付きの返答の LLM 入力を見る](../llm-input-server-tools/design.md) — `openrouter:datetime` を渡す理由（Gemini の HTTP 400 の回避）を扱う。本 change は予算が尽きてもこの tool を残す（Decisions の「予算が尽きた後のターン」）
@@ -50,22 +50,24 @@ OpenRouter の `stop_server_tools_when` は、server tool の実行を費用や 
 | 使った分の数え方 | ターンの usage が報告した費用を引く。引く値（`usage.cost` か `usage.cost_details.server_tool_cost`）は、Phase 0 で確認した `max_cost` の数える範囲に合わせる。費用が報告されないターンは、そのターンに送った残りの全額を使ったものとして扱う | 報告の無いターンを 0 と見なすと、実行したのに予算が減らない。コード実行の予算と同じく安全側に倒す |
 | 上限を超えた分 | 費用は超えることを受け入れる。1 リクエストあたり、上限を超えさせた step の費用に加えて、条件が成り立った時点でモデルが出していたすべての呼び出しの費用と、ツールを使わない最後の 1 回の推論の分だけ超えうる。回数も、その時点で出ていた呼び出しの数だけ超えうる | `max_cost` は、累計が上限を超えた後に止まる。止まるときにモデルが出していた呼び出しは実行され、ツールを使えない最後の 1 回で答えを書かせる（OpenAPI 定義の `StopServerToolsWhen`）。この規則は `step_count_is` にも同じく掛かる。モデルが 1 回の応答で並列に出す呼び出しの数に上限は文書に無く、残った呼び出しが有料の検索や取得であれば、その数だけ費用が超える。`max_uses` が 1 リクエストあたりの検索の回数を止めるのは OpenRouter のエンジンと Anthropic の native 検索だけで、Anthropic 以外の native 検索とほかの有料の server tool には同じ上限が無いので、1 リクエストで超える額の上限は言えない。超える分は、上限を超えた後のターンで有料の server tool を外すことで、1 回の応答の中で 1 リクエスト分に抑える。超える額と回数を受け入れるかは「step の上限の値」の行の**要判断**に含める |
 | 予算が尽きた後のターン | 有料の server tool（Web 検索、Web 取得、コード実行など）を `tools` から外す。`openrouter:datetime` は残し、それだけが残るリクエストには `stop_server_tools_when` を載せない | 残りを 0 にした条件（`step_count: 0` や `max_cost_in_dollars: 0`）の扱いは文書に無い。外す方法は、コード実行の予算と同じである。外したターンでは Anthropic のキャッシュ全体が無効になる。`openrouter:datetime` はトークンの分のほかに費用が掛からない（OpenRouter の Datetime のガイドの Pricing）。Bot は Web 検索が無効なとき、`view_attachment` が画像を返した次のターンで `google/gemini-3.8-flash` が HTTP 400 を返すのを避けるために、この tool を載せている（`chatService.ts` の `DATETIME_SERVER_TOOL` の注記と [サーバーツール付きの返答の LLM 入力を見る](../llm-input-server-tools/design.md)）。外すと、予算が尽きた後に画像の結果を送るターンでこの回避策が消える |
-| Web 検索が有効な guild で予算が尽きたとき | **要判断**。Web 検索を外したターンに `openrouter:datetime` を足すかを決める | Web 検索が有効な guild のリクエストには `openrouter:datetime` が載っていない（`runChatLoop` は Web 検索か `openrouter:datetime` のどちらか一方を渡す）。予算が尽きて Web 検索を外すと server tool が 1 つも無いリクエストになり、上の HTTP 400 の条件に当たる。今の Web 検索を外す再試行では `runChatLoop` が `openrouter:datetime` を渡すので、この条件に当たらない。loop の途中で `openrouter:datetime` を足すと、ツール定義がもう一度変わる |
+| Web 検索が有効な guild で予算が尽きたとき | **要判断**。Web 検索を外したターンに `openrouter:datetime` を足すかを決める | コード実行を渡さない返答では、Web 検索が有効な guild のリクエストに `openrouter:datetime` が載っていない。コード実行の予算を持つ返答では、`runChatLoop` が最初から Web 検索と並べて載せている（`anthropic/` のモデルを除く）。予算が尽きて Web 検索を外すと server tool が 1 つも無いリクエストになり、上の HTTP 400 の条件に当たる。今の Web 検索を外す再試行では、`anthropic/` 以外のモデルに `runChatLoop` が `openrouter:datetime` を渡すので、この条件に当たらない。loop の途中で `openrouter:datetime` を足すと、ツール定義がもう一度変わる |
 | Web 検索の `max_uses` | 残す | `max_uses` は、OpenRouter のエンジンと Anthropic の native 検索で検索の回数を確実に止め、超えた呼び出しは課金されない。費用の上限は超えた後に効くので、回数の上限の代わりにならない |
-| 再送と再試行の数え方 | loop の中の再送（文脈の溢れからの回復、`tool_choice: "none"` が拒否されたときの再送、推論の item を除いた再送）と、`generateChatResponse` の再試行（ツイートの画像を外す、Web 検索を外す）を区別しない。送ったリクエストごとに、報告された費用を引き、報告が無ければそのリクエストに送った残りの全額を引く | どの再送も server tool を載せたリクエストを OpenRouter へもう一度送るので、費用が掛かりうる点は通常のターンと同じである。失敗したリクエストの usage は得られないことがあり、失敗した検索に課金があるかも分からないので、安全側に倒す |
-| 予算が尽きた後と、Web 取得の再試行の規則 | 予算が尽きたら、Web 取得を含むすべての有料の server tool を外す。[URL の先のページと PDF を読む](../web-fetch-tool/design.md) の「Web 検索を外す再試行（`dropWebSearch`）では取得を外さない」という規則は予算が残っている間に限って成り立ち、2 つが食い違うときは本 change の規則が優先する | 予算は払う側を守るための上限で、どの有料の server tool にも同じく効かなければ上限にならない。この規則では、費用が報告されないまま Web 検索で失敗した試行が残りの全額を使うので、検索を外した再試行は取得も載せずに送られる。再試行のために予算の一部を残しておくかは**要判断** |
+| 再送と再試行の数え方 | loop の中の再送（文脈の溢れからの回復、`tool_choice: "none"` が拒否されたときの再送、推論の item を除いた再送）と、`generateChatResponse` の再試行（ツイートの画像を外す、Web 検索を外す）を区別しない。送ったリクエストごとに、報告された費用を引き、報告が無ければそのリクエストに送った残りの全額を引く | 再送も、server tool を載せていれば費用が掛かりうる点は通常のターンと同じである（Web 検索を外す再試行の `anthropic/` のモデルのように、server tool が残らないリクエストもある）。失敗したリクエストの usage は得られないことがあり、失敗した検索に課金があるかも分からないので、安全側に倒す |
+| 予算が尽きた後と、Web 取得の再試行の規則 | 予算が尽きたら、Web 取得を含むすべての有料の server tool を外す。[URL の先のページと PDF を読む](../web-fetch-tool/design.md) は、Web 検索を外す再試行（`dropWebSearch`）で予算の残りによらず取得も外すので、2 つの規則は食い違わない | 予算は払う側を守るための上限で、どの有料の server tool にも同じく効かなければ上限にならない。この規則では、費用が報告されないまま Web 検索で失敗した試行が残りの全額を使うので、検索を外した再試行は取得も載せずに送られる。再試行のために予算の一部を残しておくかは**要判断** |
 | 定期実行 | `generateScheduledResponse` が 1 回の実行につき 1 つの予算を持ち、Web 検索を載せる試行ごとに残りを載せ、上と同じ規則で引く | [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) は、flex の試行が 429 か 403 で拒否されたとき、Web 検索を残したまま tier だけを外して送り直す。そのため Web 検索を載せた試行は 1 回の実行で 2 回になりうる。拒否された試行は usage を返さないので、この規則では残りの全額を使ったと見なし、tier の再送は Web 検索を外して送ることになる。応答が始まる前に HTTP のエラーで拒否された試行を、費用を使わなかったものとして扱ってよいかは**要判断**であり、同 change の Phase 0 で拒否された試行の課金を確認してから決める。扱ってよければ、tier の再送は Web 検索を残したまま残りの予算で送る |
 
 ## Design
 
 ### 今の動作
 
-`chatService.ts` の `runChatLoop` は、Web 検索が有効なら `buildWebSearchServerTool(engine)` を、Web 検索が無効で会話履歴を読み、モデルが tool に対応するなら `openrouter:datetime` を、`runToolLoop` の `serverTools` に渡す。
+`chatService.ts` の `runChatLoop` は、Web 検索が有効なら `buildWebTools()` の検索と取得を、Web 検索が無効で会話履歴を読み、モデルが tool に対応し、`anthropic/` のモデルでないなら `openrouter:datetime` を、`runToolLoop` の `serverTools` に渡す。
+コード実行を使う返答では、これに `openrouter:shell` を加え、Web 検索が有効でも同じ条件で `openrouter:datetime` を並べる。
 `runToolLoop`（`src/llm/toolLoop.ts`）は、client tool と server tool を合わせた `tools` を最初に一度だけ作り、全ターンへ同じものを送る。
 1 回の応答のリクエストは、`tool_choice: "auto"` のターンが最大 4 回と `tool_choice: "none"` の最後のターンで最大 5 回（`MAX_TURNS`）であり、文脈の溢れからの回復などの再送がこれに加わる。
 
 Web 検索の tool（`src/llm/tools/webSearch.ts`）は、`max_uses` に `MAX_SEARCHES`（4）を、`max_total_results` に 20 を指定する。
-リクエストには `max_tool_calls` も `stop_server_tools_when` も載せていないので、OpenRouter の既定の 30 step が 1 リクエストごとに効く。
+コード実行を渡さない返答のリクエストには `max_tool_calls` も `stop_server_tools_when` も載せていないので、OpenRouter の既定の 30 step が 1 リクエストごとに効く。
+コード実行を渡す返答では、server tool の実行回数の予算の残りが `max_tool_calls` として載る（「コード実行の予算との関係」）。
 `max_uses` は 1 リクエストの上限なので、1 回の応答の検索は、server tool が実行されるリクエストの数だけ増えうる。
 設定パネルで Web 検索を有効にするときの説明（`describeSearchBilling`）も、上限を「モデルへのリクエスト1回あたり」と書いている。
 `tool_choice: "none"` の最後のターンで server tool が実行されるかは文書に無く、未確認である。
@@ -93,7 +95,7 @@ native の検索の費用と回数を `max_cost` や `step_count_is` が止め�
 
 ### コード実行の予算との関係
 
-[コード実行](../code-execution/design.md) は、`runToolLoop()` に server tool の実行回数の予算（既定 8）を持たせ、残りを毎ターン `max_tool_calls` として送り、ターンの `tool_calls_requested` を予算から引く。
+[コード実行](../code-execution/design.md) は、`runToolLoop()` に server tool の実行回数の予算（既定 8）を、shell を渡す返答にだけ持たせ、残りを毎ターン `max_tool_calls` として送り、ターンの `tool_calls_requested` を予算から引く。
 同 change は、`stop_server_tools_when` を送ると `max_tool_calls` が無視されるので、`stop_server_tools_when` を呼び出し側から指定させないと決めている。
 
 本 change は、その予算を置き換えずに広げる。
@@ -112,9 +114,7 @@ native の検索の費用と回数を `max_cost` や `step_count_is` が止め�
 どちらかが成り立たなければ、`stop_server_tools_when` と `max_tool_calls` は同時に効かない（前者があると後者は無視される）ので、回数の上限を `max_tool_calls` で保つか、回数を超えうることを受け入れて費用の上限を足すかを選ぶことになる。
 この選択は**要判断**であり、Phase 0 で 2 つの条件を確認してから決め、`status` を進める。
 
-先に実装される change が loop の予算を作り、後の change がそれを広げる。
-本 change が先なら、回数の予算も本 change で作る。
-同 change が先なら、本 change は送り方の変更と費用の予算の追加だけを行い、同 change の Decisions の「1 発言あたりの実行回数」の行を、送るフィールドに合わせて書き換える。
+回数の予算は同 change が実装しているので、本 change は、予算を持つ返答の範囲をすべての返答へ広げることと、送り方の変更と、費用の予算の追加を行い、同 change の Decisions の「1 発言あたりの実行回数」の行を、送るフィールドに合わせて書き換える。
 
 ### 変更対象ファイル
 

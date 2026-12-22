@@ -434,6 +434,7 @@ describe("config panel interactions", () => {
         undefined,
         undefined,
         undefined,
+        undefined,
         new Set([key]),
       );
       const before = await service.getGuildSettings("guild");
@@ -527,6 +528,9 @@ describe("config panel interactions", () => {
     expect(flags(press.followUp.mock.calls[0][0]) & MessageFlags.Ephemeral).toBeTruthy();
     expect(JSON.stringify(press.followUp.mock.calls[0][0])).toContain(
       describeSearchBilling("native"),
+    );
+    expect(JSON.stringify(press.followUp.mock.calls[0][0])).toContain(
+      "読む URL は OpenRouter を通して取得サービスの Exa に送られる",
     );
     const off = interaction("cfg:features:set:web_search:off");
     await handler(off as unknown as Interaction);

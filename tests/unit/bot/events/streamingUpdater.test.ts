@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, type Mock, mock, setSystemTime, spyOn, test } from "bun:test";
 import {
   type APIContainerComponent,
   ComponentType,
@@ -10,10 +10,12 @@ import {
 } from "discord.js";
 import {
   ChannelReplyDestination,
+  cleanupBotMessagesOnFatalError,
   type DeleteOwnMessage,
   DiscordStreamingUpdater,
   type OnBotMessageSent,
   updateFinalMessages,
+  updateStoppedMessages,
 } from "../../../../src/bot/events/streamingUpdater";
 import type { ServerToolOutcome } from "../../../../src/llm/toolLoop";
 import {
@@ -994,6 +996,7 @@ describe("updateFinalMessages — artifacts", () => {
   function replyWith(edit: (payload: MessageEditOptions) => Promise<Message>): {
     destination: ChannelReplyDestination;
     edits: MessageEditOptions[];
+    send: Mock<() => Promise<Message>>;
   } {
     const edits: MessageEditOptions[] = [];
     const page = {
@@ -1003,8 +1006,9 @@ describe("updateFinalMessages — artifacts", () => {
         return edit(payload);
       }),
     } as unknown as Message;
-    const original = { id: "1", channel: { send: mock(async () => page) } } as unknown as Message;
-    return { destination: new ChannelReplyDestination(original, page), edits };
+    const send = mock(async () => page);
+    const original = { id: "1", channel: { send } } as unknown as Message;
+    return { destination: new ChannelReplyDestination(original, page), edits, send };
   }
 
   test("a page Discord refuses is written again without the image and with a warning", async () => {
@@ -1023,7 +1027,7 @@ describe("updateFinalMessages — artifacts", () => {
     expect(rebuilt).toContain("画像を表示できませんでした");
     expect(rebuilt).not.toContain("attachment://");
     const logged = JSON.stringify(warn.mock.calls);
-    expect(logged).toContain("Discord refused a page with artifacts");
+    expect(logged).toContain("Discord refused a page with files");
     expect(logged).not.toContain("REQUEST-BODY");
     warn.mockRestore();
   });
@@ -1051,5 +1055,123 @@ describe("updateFinalMessages — artifacts", () => {
     });
     await expect(updateFinalMessages(destination, "本文", "model", 0, details)).rejects.toBe(error);
     expect(edits).toHaveLength(1);
+  });
+
+  const mathAnswer = "上\n$$a+b$$\n下 $c$";
+
+  test("the first final edit carries the math images", async () => {
+    const { destination, edits } = replyWith(async () => ({}) as Message);
+    await updateFinalMessages(destination, mathAnswer, "model", 0, details);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.files).toMatchObject([{ name: "math_1_1.png" }]);
+    expect(componentsOf(edits[0] ?? {})).toMatchObject([
+      { type: ComponentType.TextDisplay, content: "**Model:** model" },
+      { type: ComponentType.TextDisplay, content: "上" },
+      {
+        type: ComponentType.MediaGallery,
+        items: [{ media: { url: "attachment://math_1_1.png" }, description: "a+b" }],
+      },
+      { type: ComponentType.TextDisplay, content: "下 `c`" },
+    ]);
+  });
+
+  test("a refused page shows its math as code in place, and only the generated image as a loss", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { destination, edits } = replyWith(async (payload) => {
+      if (payload.files?.length) throw apiError(403);
+      return {} as Message;
+    });
+    await updateFinalMessages(destination, mathAnswer, "model", 0, details, undefined, undefined, {
+      artifacts: [image],
+    });
+    expect(edits).toHaveLength(2);
+    expect(edits[1]?.attachments).toEqual([]);
+    expect(componentsOf(edits[1] ?? {})).toMatchObject([
+      { content: "**Model:** model" },
+      { content: "上\n```tex\na+b\n```\n下 `c`" },
+      { content: "-# ⚠️ 画像を表示できませんでした" },
+    ]);
+    warn.mockRestore();
+  });
+
+  test("where files are refused, a long reasoning does not fail the reply", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { destination, edits } = replyWith(async (payload) => {
+      if (payload.files?.length) throw apiError(403);
+      return {} as Message;
+    });
+    await updateFinalMessages(destination, "本文", "model", 0, details, "考える。".repeat(3000));
+    expect(edits).toHaveLength(2);
+    expect(edits[0]?.files).toMatchObject([{ name: "reasoning.md" }]);
+    const rebuilt = JSON.stringify(componentsOf(edits[1] ?? {}));
+    expect(rebuilt).toContain("本文");
+    expect(rebuilt).toContain("推論の全文（reasoning.md）を添付できませんでした");
+    expect(rebuilt).not.toContain("attachment://");
+    warn.mockRestore();
+  });
+
+  test("math that cannot be drawn, or not in time, is code in the final reply", async () => {
+    const { destination, edits } = replyWith(async () => ({}) as Message);
+    const undrawable = "$$\\text{速さ}$$";
+    await updateFinalMessages(destination, `${undrawable}\n$$x$$`, "model", 0, details);
+    expect(JSON.stringify(componentsOf(edits[0] ?? {}))).toContain("```tex\\n\\\\text{速さ}\\n```");
+    expect(edits[0]?.files).toHaveLength(1);
+
+    let time = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => (time += 10_000));
+    await updateFinalMessages(destination, "$$x$$", "model", 0, details);
+    clock.mockRestore();
+    expect(componentsOf(edits[1] ?? {})).toMatchObject([
+      { content: "**Model:** model" },
+      { content: "```tex\nx\n```" },
+    ]);
+    expect(edits[1]?.files ?? []).toHaveLength(0);
+  });
+
+  test.each([
+    [
+      "stopped",
+      (destination: ChannelReplyDestination, text: string) =>
+        updateStoppedMessages(destination, text, "model", 0, 1, 10, "user"),
+    ] as const,
+    [
+      "failed",
+      (destination: ChannelReplyDestination, text: string) =>
+        cleanupBotMessagesOnFatalError(destination, text, "model", 0),
+    ] as const,
+  ])("a %s reply shows its math as code and keeps no image", async (_name, rewrite) => {
+    const { destination, edits } = replyWith(async () => ({}) as Message);
+    await rewrite(destination, `${mathAnswer}\n$$未完`);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.attachments).toEqual([]);
+    expect(edits[0]?.files).toBeUndefined();
+    expect(componentsOf(edits[0] ?? {})[1]).toMatchObject({
+      content: "上\n```tex\na+b\n```\n下 `c`\n$$未完",
+    });
+  });
+
+  // The TeX fits one page as written, and only its code blocks overflow it.
+  const overflowing = `${"w".repeat(3550)}${"\n$$x$$".repeat(20)}`;
+
+  test.each([
+    ["one page overflows", overflowing],
+    ["several pages overflow", "w".repeat(12_000)],
+  ])(
+    "the cleanup counts only the pages that exist when every send is refused: %s",
+    async (_name, text) => {
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      const { destination, edits, send } = replyWith(async () => ({}) as Message);
+      send.mockRejectedValue(apiError(403));
+      expect(await cleanupBotMessagesOnFatalError(destination, text, "model", 0)).toBe(1);
+      expect(send).toHaveBeenCalled();
+      expect(edits).toHaveLength(1);
+      expect(destination.messages).toHaveLength(1);
+      warn.mockRestore();
+    },
+  );
+
+  test("the cleanup counts a page it sent", async () => {
+    const { destination } = replyWith(async () => ({}) as Message);
+    expect(await cleanupBotMessagesOnFatalError(destination, overflowing, "model", 0)).toBe(2);
   });
 });

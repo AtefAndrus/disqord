@@ -15,7 +15,7 @@ summary: "返答の生成中に、停止ボタンの横の「生成中...」を�
 
 ## 依存 / 関連 change
 
-- 連携: [コード実行](../code-execution/design.md) — OpenRouter のサーバーツールの開始と終了を、ストリームの `response.output_item.added` と `done` から `StreamServerToolChunk` として取り出し、updater の `beginServerToolBlock` / `endServerToolBlock` で進捗を出す設計がある。本 change のサーバーツールの表示（Design の第 2 段階）はこの仕組みに載せる。どちらが先に実装されても、チャンクと hook は一つにする。あちらは `done` で「完了（n コマンド、うち失敗 m）」に変える設計だが、本 change の Section の文は実行中のツールだけを表すので、完了の件数は Section に出さない（Decisions の「完了したツールの表示」）。完了の件数をどこに出すかは、あちらで決め直す
+- 連携: [コード実行](../code-execution/design.md) — OpenRouter のサーバーツールの開始と終了を、ストリームの `response.output_item.added` と `done` から `StreamServerToolChunk` として取り出し、updater の `beginServerToolBlock` / `endServerToolBlock` でコード実行の進捗を出している。本 change のサーバーツールの表示（Design の第 2 段階）はこの仕組みに載せ、チャンクと hook を増やさない。あちらは `done` で「完了（n コマンド、うち失敗 m）」に変えるが、本 change の Section の文は実行中のツールだけを表すので、完了の件数は Section に出さない（Decisions の「完了したツールの表示」）。完了の件数をどこに出すかは、あちらで決め直す
 - 連携: [画像生成](../image-generation/design.md) — 画像はクライアントツール `generate_image` で作り、生成中に「画像を生成中」の進捗だけを出す設計がある。その文言は、本 change の第 1 段階で `generate_image` の `progressLabel` になる
 - 連携: [openrouter:web_fetch サーバーツール](../web-fetch-tool/design.md) — 加わるサーバーツールに表示の文言が要る
 - 連携: [Web 検索の前後の文章の区切り](../search-text-break/design.md) — 検索の前後でストリームに何が届くかを調べる点が重なる
@@ -74,7 +74,10 @@ Discord の updater（`DiscordStreamingUpdater`、`src/bot/events/streamingUpdat
 この updater は、通常の返答（`src/bot/events/messageCreate.ts`）と「解説する」（`src/bot/events/explainCommand.ts`）が使う。
 「解説する」はクライアントツールを渡さないので、そこで出るのはサーバーツールの文言だけである。
 
-サーバーツールについて、`src/llm/openrouter.ts` の `chatStream()` は、完了した `openrouter:web_search` の item（`response.output_item.done`）から検索語と結果だけを読み、ほかのサーバーツールの item と、`added` のイベントは heartbeat として扱う。
+サーバーツールについて、`src/llm/openrouter.ts` の `chatStream()` は、完了した `openrouter:web_search` の item（`response.output_item.done`）から検索語と結果を読む。
+`openrouter:shell` と `openrouter:web_fetch` の item は `StreamServerToolChunk` の `started` と `finished` として、ほかのサーバーツールの item は届いたことだけを `seen` として渡す。
+`runToolLoop()` は、このうち shell だけを updater へ渡す。
+`chatService` は updater に渡った時点で「表示した」と見なして再試行をやめるので、ほかのサーバーツールを渡すときは、その扱いを決める必要がある。
 OpenAPI の定義では、`openrouter:web_search` の item の `status` は `in_progress` を取りうる。
 [コード実行](../code-execution/design.md) の design は、`openrouter:shell` では実行の前に `status: "in_progress"` の `added` が届き、完了時に `done` が届くことを実際のリクエストで確認している。
 `openrouter:web_search` でも検索の前に `added` が届くかは確認していない（**未確認**）。
@@ -128,7 +131,7 @@ updater は registry を持たないので、`dispatchCalls()` が `dispatcher` 
 - 修正: `src/services/chatService.ts` — `createTrackingUpdater` の受け渡し
 - 修正: `src/bot/events/streamingUpdater.ts` — 実行中のツールの状態、更新の予約、分割の予約
 - 修正: `src/utils/chatContainerBuilder.ts` — `buildStreamingContainer` の Section の文
-- 修正: `src/llm/openrouter.ts` — 第 2 段階で `StreamServerToolChunk`（[コード実行](../code-execution/design.md) が先に入れていれば変更なし）
+- 修正: `src/llm/openrouter.ts` — 第 2 段階で、`openrouter:web_search` の item も `StreamServerToolChunk` の `started` と `finished` にする
 - 修正: `scripts/preview/fixtures.ts` — ツールの実行中の表示の例
 - 修正: `tests/unit/` の `bot/events/streamingUpdater.test.ts`、`llm/toolLoop.test.ts`、`utils/chatContainerBuilder.test.ts`、`llm/registry.test.ts`
 

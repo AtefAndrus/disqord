@@ -379,6 +379,7 @@ describe("SettingsService", () => {
       await service.setWebSearchEnabled("g-ws", true);
       await service.setReasoningDisplayEnabled("g-reasoning", true);
       await service.setImageGenerationEnabled("g-image", true);
+      await service.setTranscriptionEnabled("g-audio", true);
       await service.setTwitterExpandEnabled("g-twitter", false);
       await service.setGuildModel("g-model", PAID);
       await service.addAutoReplyChannel("g-ch", "c1");
@@ -389,6 +390,8 @@ describe("SettingsService", () => {
       expect((await repo.findByGuildId("g-ws"))?.webSearchEnabled).toBe(true);
       expect((await repo.findByGuildId("g-reasoning"))?.reasoningDisplayEnabled).toBe(true);
       expect((await repo.findByGuildId("g-image"))?.imageGenerationEnabled).toBe(true);
+      expect((await repo.findByGuildId("g-image"))?.transcriptionEnabled).toBe(false);
+      expect((await repo.findByGuildId("g-audio"))?.transcriptionEnabled).toBe(true);
       expect((await repo.findByGuildId("g-twitter"))?.twitterExpandEnabled).toBe(false);
       expect((await repo.findByGuildId("g-model"))?.defaultModel).toBe(PAID.model);
       expect((await repo.findByGuildId("g-ch"))?.autoReplyChannels).toEqual(["c1"]);

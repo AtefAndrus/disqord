@@ -8,6 +8,7 @@ import { createInteractionCreateHandler } from "./bot/events/interactionCreate";
 import { createMessageCreateHandler } from "./bot/events/messageCreate";
 import { onReady } from "./bot/events/ready";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
+import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
 import { deleteShellResults } from "./bot/shellResultPublisher";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
@@ -16,6 +17,7 @@ import { BotStateRepository } from "./db/repositories/botState";
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
+import { ReplyReportRepository } from "./db/repositories/replyReport";
 import { ReplyResultRepository } from "./db/repositories/replyResult";
 import { UsageRepository } from "./db/repositories/usageRepository";
 import { assertEncryptionKeyConfigured } from "./db/schema";
@@ -36,13 +38,19 @@ import { createProposeCronJobTool } from "./llm/tools/proposeCronJob";
 import { createReadEarlierMessagesTool } from "./llm/tools/readEarlierMessages";
 import { createReadXPostTool } from "./llm/tools/readXPost";
 import { ToolRegistry } from "./llm/tools/registry";
+import { createSearchMessagesTool } from "./llm/tools/searchMessages";
 import { createViewAttachmentTool } from "./llm/tools/viewAttachment";
 import { ApiKeyService } from "./services/apiKeyService";
 import { ChatService } from "./services/chatService";
 import { ConversationWindowService, WINDOW_REBUILD_AFTER_MS } from "./services/conversationWindow";
 import { CronService, startCronService } from "./services/cronService";
 import { CryptoService } from "./services/cryptoService";
-import { DiscordMessageReader, type DiscordRestClient } from "./services/discordMessageReader";
+import {
+  DiscordMessageReader,
+  type DiscordRestClient,
+  toSearchParams,
+} from "./services/discordMessageReader";
+import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
 import { ModelService } from "./services/modelService";
 import { ReactionGateService } from "./services/reactionGateService";
 import {
@@ -53,6 +61,7 @@ import {
 import { loadReleaseNotes } from "./services/releaseNotes";
 import { ReplyGateService } from "./services/replyGateService";
 import { ReplyRecordService } from "./services/replyRecordService";
+import { hasLeftGuildSince, ReplyReportService } from "./services/replyReportService";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
@@ -64,6 +73,7 @@ import { metrics } from "./utils/metrics";
 
 // Fit below Kubernetes' default 30s termination grace period and docker stop's default 10s.
 const CHAT_SHUTDOWN_TIMEOUT_MS = 8_000;
+const REPORT_EXPIRY_INTERVAL_MS = 24 * 60 * 60_000;
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
@@ -110,6 +120,7 @@ async function bootstrap(): Promise<void> {
   const tweetService = new TweetService(config.fxtwitterApiBase, packageJson.version);
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(createReadEarlierMessagesTool());
+  toolRegistry.register(createSearchMessagesTool());
   toolRegistry.register(createViewAttachmentTool());
   toolRegistry.register(createReadXPostTool());
   toolRegistry.register(createAddReactionTool());
@@ -180,11 +191,7 @@ async function bootstrap(): Promise<void> {
   });
   const messageReader = new DiscordMessageReader({
     get: (route, options) => {
-      const query = options?.query
-        ? new URLSearchParams(
-            Object.entries(options.query).map(([key, value]) => [key, String(value)]),
-          )
-        : undefined;
+      const query = options?.query ? toSearchParams(options.query) : undefined;
       return client.rest.get(route as `/${string}`, {
         ...(query && { query }),
         ...(options?.signal && { signal: options.signal }),
@@ -197,6 +204,13 @@ async function bootstrap(): Promise<void> {
     () => Date.now(),
     async (model) => (await modelService.isMultimodalCapable(model, "image")) === true,
   );
+  const replyReportService = new ReplyReportService(
+    new ReplyReportRepository(db),
+    replyRecordRepository,
+    messageReader,
+    (guildId, since) => hasLeftGuildSince(client, isGatewayConnected, guildId, since),
+  );
+  replyReportService.deleteExpired();
 
   const messageCreateHandler = createMessageCreateHandler(
     chatService,
@@ -207,6 +221,7 @@ async function bootstrap(): Promise<void> {
       e2eTesterBotId: config.e2eTesterBotId,
       webSearchEngine: config.webSearchEngine,
       conversationWindow,
+      messageSearcher: messageReader,
       replyRecordService,
       replyResults,
       cronService,
@@ -232,12 +247,14 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     tracker,
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
+    createReportReplyHandler(replyRecordService, replyReportService),
     hiddenSwitches,
     config.codeExecutionAllowedDomains,
   );
 
+  const botState = new BotStateRepository(db);
   const releaseAnnouncer = new ReleaseAnnouncer(
-    new BotStateRepository(db),
+    botState,
     settingsService,
     () => client.guilds.cache.keys(),
     createReleaseSender(client),
@@ -246,6 +263,8 @@ async function bootstrap(): Promise<void> {
     replyRecordService,
     cronRepository,
     apiKeyService,
+    replyReportService,
+    (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
@@ -260,7 +279,7 @@ async function bootstrap(): Promise<void> {
   });
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
-  client.on(Events.ThreadDelete, (thread) => void replyRecordCleanup.threadDelete(thread));
+  client.on(Events.Raw, (packet, shardId) => void replyRecordCleanup.rawPacket(packet, shardId));
   let shuttingDown = false;
   client.on("messageCreate", (message): void => {
     if (shuttingDown) return;
@@ -279,6 +298,20 @@ async function bootstrap(): Promise<void> {
   logger.info("Slash commands registered");
 
   const isGatewayConnected = trackGatewayConnection(client);
+  const missedMessages = new MissedMessageRecovery(
+    client,
+    settingsService,
+    replyRecordRepository,
+    botState,
+    isGatewayConnected,
+    (message, claim) => {
+      const work = messageCreateHandler(message, claim);
+      tracker.track(work);
+      return work;
+    },
+    () => shuttingDown,
+    config.e2eTesterBotId,
+  );
   await client.login(config.discordToken);
   logger.info("Bot logged in");
 
@@ -288,6 +321,7 @@ async function bootstrap(): Promise<void> {
     port: config.healthPort,
     adminApiSecret: config.adminApiSecret,
     logFileWriter,
+    replyReports: replyReportService,
     ...(config.oauthCallbackUrl && { oauthCallback: createOAuthCallbackHandler(apiKeyService) }),
   });
   const windowSweepTimer = setInterval(
@@ -295,12 +329,22 @@ async function bootstrap(): Promise<void> {
     WINDOW_REBUILD_AFTER_MS,
   );
   windowSweepTimer.unref();
+  const receiptTimer = setInterval(() => missedMessages.recordReceipt(), RECEIPT_INTERVAL_MS);
+  receiptTimer.unref();
+  const reportExpiryTimer = setInterval(
+    () => replyReportService.deleteExpired(),
+    REPORT_EXPIRY_INTERVAL_MS,
+  );
+  reportExpiryTimer.unref();
 
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Received ${signal}, shutting down gracefully...`);
     clearInterval(windowSweepTimer);
+    clearInterval(receiptTimer);
+    missedMessages.recordReceipt();
+    clearInterval(reportExpiryTimer);
     httpServer.stop();
     chatService.cancelAll();
     const [unsettled] = await Promise.all([

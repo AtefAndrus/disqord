@@ -365,12 +365,14 @@ describe("createMessageCreateHandler", () => {
       reasoningDisplayEnabled: false,
       twitterExpandEnabled: true,
       historyEnabled: true,
+      messageSearchEnabled: false,
       discordToolsEnabled: false,
       cronEnabled: false,
       replyGateEnabled: false,
       imageGenerationEnabled: false,
       codeExecutionEnabled: false,
       codeExecutionNetworkEnabled: false,
+      transcriptionEnabled: false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -404,6 +406,8 @@ describe("createMessageCreateHandler", () => {
       isFreeModel: mock(() => Promise.resolve(true)),
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
       getAutocompleteModels: mock(() => []),
+      getCachedModelDetails: mock(() => null),
+      refreshStaleCache: mock(() => {}),
       getFreshModelDetails: mock(async () => null),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
@@ -1154,6 +1158,43 @@ describe("createMessageCreateHandler", () => {
     });
   });
 
+  test("a ref to a message of another channel is no target for Discord operations", async () => {
+    const settings = await mockSettingsService.getGuildSettings("guild-123");
+    (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
+      ...settings,
+      discordToolsEnabled: true,
+    });
+    const describeMessageRef = (ref: string) => ({
+      messageId: `id-${ref}`,
+      channelId: ref === "m1" ? "elsewhere" : mockMessage.channelId,
+      author: "a",
+      kind: "user",
+    });
+    const build = mock(async () => ({
+      messages: [],
+      toolContext: {
+        describeMessageRef,
+        resolveMessageRef: (ref: string) => describeMessageRef(ref).messageId,
+      },
+    }));
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      { conversationWindow: { build } as unknown as ConversationWindowService },
+    );
+    await handler(mockMessage as never);
+    const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+      .calls[0]?.[1] as ChatUserInput;
+    const reasonFor = async (ref: string): Promise<unknown> =>
+      JSON.parse((await input.discord?.pinMessage(ref, new AbortController().signal)) ?? "{}")
+        .reason;
+    expect(await reasonFor("m1")).toBe("not_found");
+    // The same call for this channel gets as far as asking Discord, for the requester, whom this mock lacks.
+    expect(await reasonFor("m2")).toBe("requester_unavailable");
+  });
+
   test("history off omits discordInfo and does not build a conversation", async () => {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
@@ -1174,6 +1215,34 @@ describe("createMessageCreateHandler", () => {
     expect(input.conversation).toBeUndefined();
     expect(input.discordInfo).toBeUndefined();
     expect(build).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["both settings on", true, true, true],
+    ["message search off", true, false, false],
+    ["history off", false, true, false],
+  ])("a search context is passed only with %s", async (_label, history, search, passed) => {
+    const settings = await mockSettingsService.getGuildSettings("guild-123");
+    (mockSettingsService.getGuildSettings as ReturnType<typeof mock>).mockResolvedValue({
+      ...settings,
+      historyEnabled: history,
+      messageSearchEnabled: search,
+    });
+    const build = mock(async () => ({ messages: [], toolContext: {} }));
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      {
+        conversationWindow: { build } as unknown as ConversationWindowService,
+        messageSearcher: { search: mock(async () => ({ status: "failed" as const })) },
+      },
+    );
+    await handler(mockMessage as never);
+    const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
+      .calls[0]?.[1] as ChatUserInput;
+    expect(input.messageSearch !== undefined).toBe(passed);
   });
 
   test("Botからのメッセージは無視する", async () => {
@@ -1248,12 +1317,14 @@ describe("createMessageCreateHandler", () => {
             reasoningDisplayEnabled: false,
             twitterExpandEnabled: true,
             historyEnabled: false,
+            messageSearchEnabled: false,
             discordToolsEnabled: false,
             cronEnabled: false,
             replyGateEnabled: false,
             imageGenerationEnabled: false,
             codeExecutionEnabled: false,
             codeExecutionNetworkEnabled: false,
+            transcriptionEnabled: false,
             createdAt: "",
             updatedAt: "",
           }),
@@ -2305,7 +2376,7 @@ describe("createMessageCreateHandler", () => {
         replyRecordService,
       },
     )(mockMessage as never);
-    expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1);
+    expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1, "test-model:fixture");
   });
 
   test("does not send the initial message once shutdown has begun", async () => {
@@ -2531,6 +2602,27 @@ describe("createMessageCreateHandler", () => {
     expect(
       extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n"),
     ).toContain("Great <:okay:101>");
+  });
+
+  test("a shortcode inside TeX stays TeX, and the prose around it is still converted", async () => {
+    if (!mockMessage.guild?.members?.me) throw new Error("guild member missing");
+    mockMessage.guild.members.me.roles = { cache: new Set() };
+    mockMessage.guild.emojis = {
+      fetch: mock(async () => [{ id: "101", name: "okay", _roles: [] }]),
+    };
+    (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+      createMockChatResponseFn("Great :okay:\n$$a :okay: b$$"),
+    );
+    await createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+    )(mockMessage as never);
+    const final = JSON.stringify(toContainerJSON(lastCallArg(mockBotMessage.edit)));
+    expect(final).toContain("Great <:okay:101>");
+    expect(final).toContain('"description":"a :okay: b"');
+    expect(final).toContain("attachment://math_msg-123_1.png");
   });
 
   test("history disabled leaves refs as written even when a window service is available", async () => {
@@ -2819,6 +2911,10 @@ describe("createMessageCreateHandler", () => {
           calls: [{ query: "Bun v1.4.0", sources: ["https://bun.com/blog/bun-v1.4"] }],
           results: [{ url: "https://bun.com/blog/bun-v1.4", title: "Bun 1.4" }],
         },
+        webFetches: [
+          { host: "bun.com", status: "completed", httpStatus: 200 },
+          { host: "x.com", status: "incomplete" },
+        ],
       }),
     );
     const handler = createMessageCreateHandler(
@@ -2837,6 +2933,7 @@ describe("createMessageCreateHandler", () => {
       "2026年8月20日です。\n\n-# 検索結果\n- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)",
     );
     expect(text).toContain("Searches: 1 (perplexity)");
+    expect(text).toContain("Fetches: 1");
     const logged = infoSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     expect(logged).toContain("Web search");
     expect(logged).toContain("Bun v1.4.0");
@@ -3319,6 +3416,69 @@ describe("createMessageCreateHandler", () => {
       expect(extraBotMessages[0].edit).toHaveBeenCalled();
 
       expect(mockReply).toHaveBeenCalled();
+    });
+
+    test("2 ページ目の送信が失敗した後始末で、1 ページ目の数式をコードに書き直し、画像の添付を残さない", async () => {
+      (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+        createMockChatResponseFn(`$$a+b$$\n${"w".repeat(5000)}`),
+      );
+      let sendCount = 0;
+      (mockSend as ReturnType<typeof mock>).mockImplementation(() =>
+        ++sendCount === 1
+          ? Promise.resolve(mockBotMessage)
+          : Promise.reject(new Error("simulated send failure")),
+      );
+
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+      )(mockMessage as never);
+
+      const edits = (mockBotMessage.edit as ReturnType<typeof mock>).mock.calls.map(
+        ([payload]) =>
+          payload as ComponentsV2CallArg & { files?: unknown[]; attachments?: unknown[] },
+      );
+      expect(edits.some(({ files }) => files?.length === 1)).toBe(true);
+      const last = edits.at(-1);
+      if (!last) throw new Error("no edit");
+      expect(last.files).toBeUndefined();
+      expect(last.attachments).toEqual([]);
+      expect(bodyOf(last)).toContain("```tex\na+b\n```");
+      expect(JSON.stringify(toContainerJSON(last))).not.toContain("attachment://");
+      expect(mockReply).toHaveBeenCalled();
+    });
+
+    test("コードブロックにした数式が 2 ページ目へあふれ、その送信がすべて拒否されたら、実在する 1 ページだけを記録する", async () => {
+      (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+        createMockChatResponseFn(`${"w".repeat(3550)}${"\n$$x$$".repeat(20)}`),
+      );
+      let sendCount = 0;
+      (mockSend as ReturnType<typeof mock>).mockImplementation(() =>
+        ++sendCount === 1
+          ? Promise.resolve(mockBotMessage)
+          : Promise.reject(new Error("simulated send failure")),
+      );
+      const replyRecordService = gateRecords();
+
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+        { replyRecordService },
+      )(mockMessage as never);
+
+      // The final render and the cleanup each tried the second page.
+      expect(sendCount).toBe(3);
+      expect(replyRecordService.finalize).toHaveBeenCalledTimes(1);
+      expect(replyRecordService.finalize).toHaveBeenCalledWith(
+        "msg-123",
+        "failed",
+        1,
+        "test-model:fixture",
+      );
     });
 
     test("フォールバック cleanup 経路で delete が失敗した場合、中立プレースホルダーへのeditにフォールバックする", async () => {

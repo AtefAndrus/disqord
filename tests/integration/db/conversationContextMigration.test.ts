@@ -84,6 +84,21 @@ describe("conversation-context migration", () => {
     });
   });
 
+  test("marks the records of an older version as not recovered", () => {
+    const database = new Database(":memory:");
+    databases.push(database);
+    applyMigrations(database);
+    database.run("ALTER TABLE reply_records DROP COLUMN recovered");
+    database.run(
+      `INSERT INTO reply_records (trigger_msg_id, channel_id, guild_id, status, created_at)
+       VALUES ('trigger', 'channel', 'guild', 'failed', 1)`,
+    );
+
+    applyMigrations(database);
+
+    expect(database.query("SELECT recovered FROM reply_records").get()).toEqual({ recovered: 0 });
+  });
+
   test("leaves a fresh database unchanged by the old-store migration and is a no-op on the second startup", () => {
     const database = new Database(":memory:");
     databases.push(database);

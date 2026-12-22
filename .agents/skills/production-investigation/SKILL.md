@@ -43,6 +43,7 @@ It prints the message's UTC time and the surrounding messages oldest first, with
 - `--around N` splits N between messages before and after the link. When the question is what the model could see, widen it (Discord caps it at 100) until the output reaches back past the history window, whose age and count limits are the `WINDOW_RAW_*` constants in `src/services/conversationWindow.ts`.
 - `no bot token could read the channel` means neither `DISCORD_TOKEN` nor `E2E_TESTER_BOT_TOKEN` in `.env` belongs to a bot in that guild. Ask the user to paste the messages.
 - Without a link, for example an audit of a channel since the last release, `bun scripts/admin.ts channel <channel id> --since <ISO 8601>` prints every message since then and the log lines since then (all channels, up to 10,000). Pick a bot reply from it and run `message` on that reply's link for the steps below.
+- For replies users reported, `bun scripts/admin.ts reports` lists them with the reason, the model, and a link, and `bun scripts/admin.ts report <id>` prints the reply and ten messages on each side. The deployed bot reads those messages, so it also works in a server no local token is in; read the logs around the reply's time with `logs --since`.
 
 ### 2. Read the logs
 
@@ -66,6 +67,7 @@ Every command first prints `admin API: <host>` on stderr, taken from `ADMIN_API_
   Lines written by v1.19.0 and earlier lack the channel, `messageId`, and `model`, so they lack the information needed to build the link.
 - When the logs cannot answer the question, end the report with what to get next, in this order: the sentence shown above the エラーID (it maps to an error class in `src/errors/index.ts`), a link to the reply or its approximate time, then the stdout log.
 - `Web search` lines list the queries and sources the model used. A query naming something the model could not read (for example an account name taken from a URL) shows what it was guessing at.
+- `Web fetch` lines list the pages the model tried to read, as host, `status` (`completed` or a failure), and `httpStatus` when there was one. The full URL is left out on purpose, because a pasted URL can hold a token.
 - Metrics counters accumulate since the process started (`uptime` seconds) and are not tied to any one request or エラーID, so use them only as circumstantial evidence. An event before that start (now minus `uptime`) is in neither the counters nor, possibly, the current container's stdout; say so when the event's time is earlier or unknown.
 
 ### 3. Trace the behavior to code

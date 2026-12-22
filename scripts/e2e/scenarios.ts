@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
+import { MessageFlags } from "discord.js";
 import { ATTACHMENTS_HEADING, RUN_HEADING } from "../../src/bot/shellResultPublisher";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
@@ -21,8 +22,9 @@ import {
   verifyCron,
   verifyCronSearch,
 } from "./cron";
-import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
+import { buildDigitsPng, buildPdfData, DINNER_OGG, PDF_DATA, SPEECH_OGG } from "./fixtures";
 import type { InputExpectation } from "./input";
+import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
 
 export interface DiscordMessage {
   id: string;
@@ -30,6 +32,7 @@ export interface DiscordMessage {
   flags?: number;
   edited_timestamp?: string | null;
   author: { id: string; username: string; bot?: boolean };
+  attachments?: { id: string }[];
   components?: unknown[];
 }
 
@@ -51,7 +54,13 @@ export interface Reply {
 export interface ScenarioPost {
   prompt: string;
   mention?: boolean;
-  files?: { name: string; type: string; data: Uint8Array<ArrayBuffer> }[];
+  files?: {
+    name: string;
+    type: string;
+    data: Uint8Array<ArrayBuffer>;
+    /** Discord requires both on the one file of a message sent with the voice message flag. */
+    voice?: { duration_secs: number; waveform: string };
+  }[];
   embeds?: { title?: string; description?: string; fields?: { name: string; value: string }[] }[];
   components?: unknown[];
   flags?: number;
@@ -63,6 +72,8 @@ export interface Scenario extends ScenarioPost {
   /** Run only when named on the command line. */
   manual?: boolean;
   stopBotWhileStreaming?: boolean;
+  /** The bot is started only after the prompt is posted, so the scenario runs alone. */
+  postBeforeStart?: boolean;
   /** The reply may post nothing, so the scenario ends at this line of the bot's log (or at a finished page). */
   finishedByLog?: string;
   /** What the person running the script has to do in Discord, printed once the prompt is sent. */
@@ -79,7 +90,10 @@ export interface Scenario extends ScenarioPost {
     | "view_attachment"
     | "propose_cron_job"
     | "list_pins"
-    | "read_x_post";
+    | "read_x_post"
+    | "search_messages";
+  /** The bot must download the files of this run's setup post, which its log shows. */
+  opensFixture?: boolean;
   timeoutMs?: number;
   /** Bot messages that are not part of the reply, such as a separate card; the reply is read without them. */
   excludeFromReply?: (message: DiscordMessage) => boolean;
@@ -88,6 +102,7 @@ export interface Scenario extends ScenarioPost {
     channelId: string,
     request: (path: string, init?: RequestInit) => Promise<Response>,
     env: ScenarioEnv,
+    botId: string,
   ) => Promise<string[]>;
   /** Returns the reasons the reply is wrong; empty means it passed. */
   check: (reply: Reply) => string[];
@@ -268,6 +283,8 @@ export function snapshotKey(reply: Reply): string {
 }
 
 const USAGE_FOOTER = /Tokens: \d+\+\d+=\d+/;
+/** The bot leaves `Tokens:` out when only generated images reported a usage. */
+const DETAILS_FOOTER = /(?:^|\| )(?:Tokens: \d+\+\d+=\d+|Cost: \$\d+\.\d+)(?= \||$)/u;
 const STOPPED_FOOTER = /^🛑 Stopped \| \d+(\.\d+)?s/u;
 const RESTART_STOPPED_FOOTER = /^🛑 Stopped by restart \| \d+(\.\d+)?s/u;
 
@@ -292,7 +309,7 @@ export function isFinished(reply: Reply): boolean {
   const footer = lastPageFooter(reply);
   return (
     footer !== undefined &&
-    (USAGE_FOOTER.test(footer) ||
+    (DETAILS_FOOTER.test(footer) ||
       STOPPED_FOOTER.test(footer) ||
       RESTART_STOPPED_FOOTER.test(footer))
   );
@@ -334,6 +351,24 @@ function checkNumbers(reply: Reply): string[] {
   return [];
 }
 
+interface GalleryItem {
+  media?: { url?: string; width?: number };
+  description?: string;
+}
+
+function galleryItems(reply: Reply): GalleryItem[] {
+  return reply.messages.flatMap((message) =>
+    childrenOf(containerOf(message)).flatMap((c) =>
+      c.type === MEDIA_GALLERY && Array.isArray(c.items) ? (c.items as GalleryItem[]) : [],
+    ),
+  );
+}
+
+/** Whether `text` holds `number` as a number of its own, with or without thousands separators. */
+function hasNumber(text: string, number: string): boolean {
+  return new RegExp(`(?<!\\d)${number}(?!\\d)`, "u").test(text.replace(/(?<=\d),(?=\d{3})/gu, ""));
+}
+
 function checkPages(reply: Reply): string[] {
   const last = (lastPageFooter(reply) ?? "").match(/ページ (\d+)\/(\d+)/);
   if (!last) return ["the last page has no page footer (ページ n/m)"];
@@ -363,11 +398,20 @@ function randomSixDigits(): string {
 /** Exported so that the unit tests can build a reply that reads the image correctly. */
 export const IMAGE_TOKEN = randomSixDigits();
 const VIEW_IMAGE_TOKEN = randomSixDigits();
+/** What math-set read from its image, for math-recall to ask back and to find in the LLM input. */
+let mathFactors: string[] = [];
+let mathTex: string | undefined;
 const DISCORD_INFO_TOKEN = `PIN-${crypto.randomUUID()}`;
 const DISCORD_INFO_SECRET = crypto.randomUUID();
 let discordInfoFixtureId: string | undefined;
 let discordInfoPinNoticeId: string | undefined;
 let discordInfoChannelName = "";
+// No separators: Discord does not document how search splits a word at them.
+const SEARCH_TOKEN = `SEARCH${crypto.randomUUID().slice(0, 8)}`;
+const SEARCH_SECRET = crypto.randomUUID();
+const SEARCH_INDEX_ATTEMPTS = 36;
+const SEARCH_INDEX_INTERVAL_MS = 5_000;
+let searchFixtureId: string | undefined;
 const DISCORD_EVENT_NAME = `e2e-${crypto.randomUUID()}`;
 // Whole minutes: a model rewriting the time in JST tends to drop seconds and milliseconds.
 const DISCORD_EVENT_BASE = Math.ceil((Date.now() + 86_400_000) / 60_000) * 60_000;
@@ -410,12 +454,48 @@ export async function requireGuildSettings(
   }
 }
 
+/**
+ * Discord indexes a new message some time after it is posted. The reason names
+ * the last answer: 202 means the index is still being built, 200 that the
+ * search ran without finding the message.
+ */
+export async function waitForSearchIndex(
+  search: () => Promise<Response>,
+  messageId: string,
+  sleep: (ms: number) => Promise<void> = Bun.sleep,
+): Promise<string[]> {
+  let last = "";
+  for (let attempt = 0; attempt < SEARCH_INDEX_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(SEARCH_INDEX_INTERVAL_MS);
+    const response = await search();
+    if (!response.ok) return [`cannot search messages: HTTP ${response.status}`];
+    const body = (await response.json()) as {
+      messages?: { id: string }[][];
+      total_results?: number;
+      documents_indexed?: number;
+    };
+    if (body.messages?.flat().some((message) => message.id === messageId)) return [];
+    last =
+      response.status === 202
+        ? `HTTP 202, documents_indexed ${body.documents_indexed}`
+        : `HTTP ${response.status}, total_results ${body.total_results}`;
+  }
+  return [`the search fixture did not appear in Discord's search index: last answer ${last}`];
+}
+
 /** Read the settings the running bot reads; never silently skip a disabled path. */
 export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean; images?: boolean; code?: boolean },
+  requirements: {
+    history?: boolean;
+    tweet?: boolean;
+    images?: boolean;
+    search?: boolean;
+    audio?: boolean;
+    code?: boolean;
+  },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -438,6 +518,11 @@ export async function inputPreconditions(
           `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
         ]
       : []),
+    ...(requirements.search && !settings?.message_search_enabled
+      ? [
+          `メッセージ検索 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → メッセージ検索`,
+        ]
+      : []),
     ...(requirements.tweet && settings?.twitter_expand_enabled === 0
       ? [
           `ツイート展開 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → ツイート展開`,
@@ -457,6 +542,16 @@ export async function inputPreconditions(
     ...(requirements.code && !settings?.code_execution_enabled
       ? [
           `コード実行 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → コード実行`,
+        ]
+      : []),
+    ...(requirements.audio && !settings?.transcription_enabled
+      ? [
+          `音声の文字起こし is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 音声の文字起こし`,
+        ]
+      : []),
+    ...(requirements.audio && settings?.free_models_only
+      ? [
+          `無料モデル限定 is on for guild ${guildId} in ${env.databasePath}, which turns transcription off`,
         ]
       : []),
     ...(settings?.show_llm_details === 0
@@ -541,6 +636,52 @@ async function verifyShellResults(
   }
 }
 
+const RECORDING = { name: "voice-message.ogg", type: "audio/ogg", data: SPEECH_OGG };
+
+/**
+ * The recording asks, in Japanese, what a 3500-yen item costs at 20% off plus 10% tax, and whether
+ * a shop is open on December 24. None of the numbers is in the prompts.
+ */
+function checkRecording(reply: Reply): string[] {
+  return [
+    ...(/(?<![\d,，])3[,，]?500(?!\d)/u.test(reply.body)
+      ? []
+      : ["the reply does not name the price in the audio"]),
+    ...(/(?<!\d)12\s*月\s*24\s*日/u.test(reply.body)
+      ? []
+      : ["the reply does not name the date in the audio"]),
+    ...(/(?<![\d,，])3[,，]?080(?!\d)/u.test(reply.body)
+      ? []
+      : ["the reply does not answer the question in the audio with 3080"]),
+    ...hasAudioFooter(reply),
+  ];
+}
+
+/**
+ * The recording asks, in Japanese, whether a dinner starts at half past seven at the place in front
+ * of the station, and whether to bring an umbrella. It differs from the one `audio` leaves in the
+ * channel, so opening that one instead fails.
+ */
+function checkVoiceMessage(reply: Reply): string[] {
+  return [
+    ...(/(?<![\d十])(?:7|七|19)\s*[時:：]\s*(?:半|30)/u.test(reply.body)
+      ? []
+      : ["the reply does not name the time in the voice message"]),
+    ...(/駅前/u.test(reply.body) ? [] : ["the reply does not name the place in the voice message"]),
+    ...(/傘/u.test(reply.body) ? [] : ["the reply does not name the item in the voice message"]),
+    ...hasAudioFooter(reply),
+  ];
+}
+
+function hasAudioFooter(reply: Reply): string[] {
+  return [
+    ...(/Audio: 1\ds/u.test(lastPageFooter(reply) ?? "")
+      ? []
+      : ["the footer does not show the transcribed seconds"]),
+    ...hasUsageFooter(reply),
+  ];
+}
+
 const BOT_TEXT_TOKEN = `bot-text-${crypto.randomUUID()}`;
 const BOT_EMBED_TITLE_TOKEN = `bot-embed-title-${crypto.randomUUID()}`;
 const BOT_EMBED_BODY_TOKEN = `bot-embed-body-${crypto.randomUUID()}`;
@@ -559,6 +700,9 @@ const BOT_DECOYS: ScenarioPost[] = [
   },
 ];
 const BOT_EXCLUDED = [BOT_DECOY_TOKEN, BOT_DECOY_V2_TOKEN];
+const FETCH_URL =
+  "https://raw.githubusercontent.com/AtefAndrus/disqord/50a0d85ae1caea46593cf3d57a526f152b90b2e9/Dockerfile";
+const FETCH_ANSWER = "b780593f3e10";
 const FIRST_TWEET = { id: "20", text: "just setting up my twttr" };
 let byokFixtureInserted = false;
 
@@ -786,6 +930,62 @@ export const SCENARIOS: Scenario[] = [
         }
       }
       return problems;
+    },
+  },
+  {
+    name: "message-search",
+    manual: true,
+    setup: {
+      prompt: "[e2e] メッセージ検索を会話窓の外から確認する。",
+      mention: false,
+      fillerCount: WINDOW_RAW_MESSAGE_LIMIT,
+    },
+    prompt: `[e2e] search_messages を必ず使い、${SEARCH_TOKEN} と書かれた過去の発言を探して、そこに書かれた合言葉を教えて。`,
+    toolName: "search_messages",
+    // The wait for the index, the filler posts, then the reply.
+    timeoutMs: 420_000,
+    before: async (channelId, request, env) => {
+      const problems = await inputPreconditions(channelId, request, env, {
+        history: true,
+        search: true,
+      });
+      if (problems.length) return problems;
+      const channel = await request(`/channels/${channelId}`);
+      if (!channel.ok) return [`cannot read channel: HTTP ${channel.status}`];
+      const { guild_id: guildId } = (await channel.json()) as { guild_id: string };
+      const fixture = await request(`/channels/${channelId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: `Search fixture ${SEARCH_TOKEN}\n合言葉: ${SEARCH_SECRET}`,
+          allowed_mentions: { parse: [] },
+        }),
+      });
+      if (!fixture.ok) return [`cannot post search fixture: HTTP ${fixture.status}`];
+      searchFixtureId = ((await fixture.json()) as { id: string }).id;
+      return waitForSearchIndex(
+        () =>
+          request(
+            `/guilds/${guildId}/messages/search?content=${SEARCH_TOKEN}&channel_id=${channelId}`,
+          ),
+        searchFixtureId,
+      );
+    },
+    check: (reply) => [
+      ...hasUsageFooter(reply),
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...(!reply.body.includes(SEARCH_SECRET)
+        ? ["the reply does not contain the secret of the searched message"]
+        : []),
+    ],
+    cleanup: async (_triggerId, channelId, request) => {
+      if (!searchFixtureId) return [];
+      const path = `/channels/${channelId}/messages/${searchFixtureId}`;
+      searchFixtureId = undefined;
+      const response = await request(path, { method: "DELETE" });
+      return response.ok || response.status === 404
+        ? []
+        : [`cannot clean up ${path}: HTTP ${response.status}`];
     },
   },
   {
@@ -1215,12 +1415,8 @@ export const SCENARIOS: Scenario[] = [
     before: (channelId, request, env) =>
       inputPreconditions(channelId, request, env, { images: true }),
     check: (reply) => {
-      const images = reply.messages.flatMap((message) =>
-        childrenOf(containerOf(message)).flatMap((c) =>
-          c.type === MEDIA_GALLERY && Array.isArray(c.items) ? c.items : [],
-        ),
-      );
-      const [image] = images as { media?: { url?: string; width?: number } }[];
+      const images = galleryItems(reply);
+      const [image] = images;
       return [
         ...(images.length === 1 ? [] : [`the reply shows ${images.length} images, not 1`]),
         // Discord reports a width only for a file it could read as an image.
@@ -1230,7 +1426,9 @@ export const SCENARIOS: Scenario[] = [
         ...(reply.footers.at(-1)?.includes("Images: 1")
           ? []
           : ["the footer does not say Images: 1"]),
-        ...hasUsageFooter(reply),
+        ...(DETAILS_FOOTER.test(lastPageFooter(reply) ?? "")
+          ? []
+          : ["the last page has no usage footer with Tokens or Cost"]),
       ];
     },
   },
@@ -1340,6 +1538,24 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    // Manual for the same reasons as `search`: it needs `/config → 機能 → Web 検索 enabled`
+    // and each fetch is billed. The answer is part of an image digest in this
+    // repository's Dockerfile at a fixed commit, which a model cannot know or
+    // guess, so a reply that holds it read the page.
+    name: "fetch",
+    manual: true,
+    prompt: `[e2e] ${FETCH_URL} を読んで、最初の FROM 行にある sha256: の後ろの先頭 12 文字を、「値: 」に続けて1行で答えて。`,
+    check: (reply) => [
+      ...(/(?:^|\|)\s*Fetches:\s*[1-9]\d*\s*(?=\||$)/.test(lastPageFooter(reply) ?? "")
+        ? []
+        : ["the usage footer reports no page fetch (is /config → 機能 → Web 検索 enabled?)"]),
+      ...(reply.body.includes(FETCH_ANSWER)
+        ? []
+        : [`the reply does not contain ${FETCH_ANSWER} from the fetched page`]),
+      ...hasUsageFooter(reply),
+    ],
+  },
+  {
     // Requires `/config → 応答 → 推論表示 enabled`, `/config → 機能 → 会話履歴 enabled`, and a
     // model/provider that returns displayable reasoning. The tool call makes
     // the loop send the first turn's reasoning items back to OpenRouter, so
@@ -1384,6 +1600,67 @@ export const SCENARIOS: Scenario[] = [
           ]),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    // Paired with math-recall, which must run right after it. The model picks
+    // the integers and writes them only in the formula, which reaches Discord
+    // as an image, so math-recall can learn them only from the description
+    // read back into the conversation window. Needs `/config → 機能 → 会話履歴`
+    // enabled in the guild under test.
+    name: "math-set",
+    manual: true,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true }),
+    prompt:
+      "[e2e] 3 桁の整数を 2 つ自分で選び、その積を `a \\times b = c` の形の別行立ての式だけで書いて。式の外に数字を書かないで。",
+    check: (reply) => {
+      mathFactors = [];
+      mathTex = undefined;
+      const image = galleryItems(reply).find(({ media }) =>
+        /\/math_[^/?]+(?:\?|$)/u.test(media?.url ?? ""),
+      );
+      if (!image) {
+        return ["the reply shows no math image (did the model write a display formula?)"];
+      }
+      const factors = /(?<!\d)(\d{3})\s*\\times\s*(\d{3})(?!\d)/u
+        .exec(image.description ?? "")
+        ?.slice(1);
+      if (!factors) {
+        return [`the image description ${image.description} is not a product of two integers`];
+      }
+      const product = String(Number(factors[0]) * Number(factors[1]));
+      const leaked = [...factors, product].filter((number) => hasNumber(reply.body, number));
+      if (leaked.length > 0) {
+        return [`the text holds ${leaked.join(", ")}, so math-recall would prove nothing`];
+      }
+      mathFactors = factors;
+      mathTex = image.description;
+      return [
+        ...(image.media?.width ? [] : ["Discord could not read the math image"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
+  },
+  {
+    name: "math-recall",
+    manual: true,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true }),
+    prompt: "[e2e] さっきの式の左辺の 2 つの整数を答えて。",
+    // The answer alone would pass on numbers an earlier run left in the window.
+    input: { previousReply: () => mathTex && `$$\n${mathTex}\n$$` },
+    check: (reply) => {
+      if (mathFactors.length === 0) return ["no integers to check (math-set must pass first)"];
+      // The model may answer with another display formula, whose text is in the description.
+      const answer = [reply.body, ...galleryItems(reply).map((item) => item.description)].join(
+        "\n",
+      );
+      const missing = mathFactors.filter((number) => !hasNumber(answer, number));
+      return [
+        ...(missing.length === 0 ? [] : [`the reply lacks the integers ${missing.join(", ")}`]),
+        ...hasUsageFooter(reply),
+      ];
+    },
   },
   {
     name: "history-window",
@@ -1520,6 +1797,39 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    name: "audio",
+    manual: true,
+    prompt:
+      "[e2e] 添付した音声の 2 つの質問を、出てくる金額と日付を省かずに書き出して。続けて、1 つ目の質問の答えを「合計: N円」の形の1行で書いて。",
+    files: [RECORDING],
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { audio: true }),
+    check: checkRecording,
+  },
+  {
+    name: "voice-history",
+    manual: true,
+    toolName: "view_attachment",
+    opensFixture: true,
+    setup: {
+      prompt: "",
+      mention: false,
+      flags: MessageFlags.IsVoiceMessage,
+      files: [
+        {
+          ...RECORDING,
+          data: DINNER_OGG,
+          voice: { duration_secs: 14.3, waveform: Buffer.alloc(64, 128).toString("base64") },
+        },
+      ],
+    },
+    prompt:
+      "[e2e] 必ず view_attachment で直前の音声メッセージを開いて、その中の質問を、出てくる時刻と場所と持ち物を省かずに書き出して。",
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true, audio: true }),
+    check: checkVoiceMessage,
+  },
+  {
     name: "stop",
     manual: true,
     userAction: "press 停止 on the reply",
@@ -1540,5 +1850,30 @@ export const SCENARIOS: Scenario[] = [
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []
         : ["the reply did not end with the restart-stopped footer"],
+  },
+  {
+    name: "missed-mention",
+    manual: true,
+    before: recordEarlierMentions,
+    postBeforeStart: true,
+    prompt: "[e2e] 「了解」とだけ答えて。",
+    check: hasUsageFooter,
+    verify: async (triggerId, channelId, request, botId) => {
+      const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+      if (!response.ok) return [`cannot read the reply's reference: HTTP ${response.status}`];
+      const messages = (await response.json()) as Array<
+        DiscordMessage & { message_reference?: { message_id?: string } }
+      >;
+      // On one page: the bot can also answer other missed mentions during the run, with the same note.
+      return messages.some(
+        (message) =>
+          message.author.id === botId &&
+          message.message_reference?.message_id === triggerId &&
+          footerOf(message)?.startsWith("Bot の停止中に届いた発言への返答"),
+      )
+        ? []
+        : ["no reply to the missed mention has the late-reply note in its footer"];
+    },
+    cleanup: deleteUnansweredMention,
   },
 ];

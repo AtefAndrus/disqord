@@ -21,6 +21,7 @@ const AUTO_REPLY_INSTRUCTIONS: Record<AutoReplyAvailability, string> = {
 const NEEDS_TOOL_SUPPORT: ReadonlySet<ConfigSwitch> = new Set([
   "discord_tools",
   "image_generation",
+  "message_search",
   "code_execution",
   "code_execution_network",
 ] as const);
@@ -46,8 +47,13 @@ export function buildBotSelfDescription(
   const unavailable: string[] = [];
   for (const [key, { label, description }] of visibleSwitches(hiddenSwitches)) {
     const feature = `${label}（${description}）`;
-    if (!isSwitchEffective(key, settings)) {
+    if (
+      !isSwitchEffective(key, settings) ||
+      (key === "message_search" && !settings.historyEnabled)
+    ) {
       disabled.push(feature);
+    } else if (key === "transcription" && settings.freeModelsOnly) {
+      disabled.push(`${label}（無料モデル限定のため停止中）`);
     } else if (!supportsTools && NEEDS_TOOL_SUPPORT.has(key)) {
       unavailable.push(feature);
     } else if (!supportsTools && key === "cron") {

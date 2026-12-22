@@ -45,7 +45,7 @@ test("preserves missing values as NULL and keeps reported zeroes", () => {
       completion_tokens: 0,
       total_tokens: 10,
       cost: 0,
-      prompt_tokens_details: { cached_tokens: 2 },
+      prompt_tokens_details: { cached_tokens: 2, cache_write_tokens: 0 },
       completion_tokens_details: { reasoning_tokens: 0 },
       cost_details: { server_tool_cost: 0 },
       server_tool_use_details: { web_search_requests: 0 },
@@ -60,6 +60,7 @@ test("preserves missing values as NULL and keeps reported zeroes", () => {
       completion_tokens: null,
       total_tokens: null,
       cached_tokens: null,
+      cache_write_tokens: null,
       reasoning_tokens: null,
       web_search_requests: null,
       cost: null,
@@ -70,11 +71,44 @@ test("preserves missing values as NULL and keeps reported zeroes", () => {
       key_source: "guild",
       usage_complete: 1,
       cached_tokens: 2,
+      cache_write_tokens: 0,
       reasoning_tokens: 0,
       web_search_requests: 0,
       cost: 0,
       server_tool_cost: 0,
     },
+  ]);
+});
+
+test("adds cache_write_tokens to an old table, leaving its rows unknown rather than zero", () => {
+  insert({
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 5 },
+    },
+  });
+  db.run("ALTER TABLE usage_logs DROP COLUMN cache_write_tokens");
+
+  applyMigrations(db);
+  applyMigrations(db);
+  insert({
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 5, cache_write_tokens: 7 },
+    },
+  });
+
+  expect(
+    db
+      .query("SELECT prompt_tokens, cached_tokens, cache_write_tokens FROM usage_logs ORDER BY id")
+      .all(),
+  ).toEqual([
+    { prompt_tokens: 100, cached_tokens: 5, cache_write_tokens: null },
+    { prompt_tokens: 100, cached_tokens: 5, cache_write_tokens: 7 },
   ]);
 });
 
@@ -104,6 +138,28 @@ test("excludes partial usage from sums and computes latency from completed respo
     cost: null,
     averageLatencyMs: null,
   });
+});
+
+test("adds the transcription's cost to the totals and keeps it in its own column", () => {
+  insert({ transcription: { seconds: 12.5, cost: 0.25 } });
+  insert({ usageComplete: false, transcription: {} });
+  insert();
+  expect(
+    db.query("SELECT cost, transcription_seconds, transcription_cost FROM usage_logs").all(),
+  ).toEqual([
+    { cost: 0.125, transcription_seconds: 12.5, transcription_cost: 0.25 },
+    { cost: 0.125, transcription_seconds: null, transcription_cost: null },
+    { cost: 0.125, transcription_seconds: null, transcription_cost: null },
+  ]);
+  expect(repository.totals({ guildId: "guild" })).toMatchObject({ cost: 0.5, unknownCost: 1 });
+});
+
+test("adds the transcription columns to a table that predates them, keeping its rows", () => {
+  insert();
+  db.run("ALTER TABLE usage_logs DROP COLUMN transcription_seconds");
+  db.run("ALTER TABLE usage_logs DROP COLUMN transcription_cost");
+  applyMigrations(db);
+  expect(repository.totals({ guildId: "guild" })).toMatchObject({ requests: 1, cost: 0.125 });
 });
 
 test("filters ranges in Japan time and ranks only matching rows from the current server", () => {

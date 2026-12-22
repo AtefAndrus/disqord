@@ -7,11 +7,17 @@ export interface InputText {
 export type InputObservation = InputText[];
 export const INPUT_PREFIX = "[e2e-input] ";
 export const BOT_CONTEXT_PREFIX = "[e2e-bot-context] ";
+export const DOWNLOAD_PREFIX = "[e2e-download] ";
 
 export interface InputExpectation {
   /** Hidden fixture tokens, never copied into the trigger. */
   quote?: { tokens: string[]; excludedTokens: string[] };
   tweet?: { id: string; text: string };
+  /**
+   * Text the bot's last reply before the trigger must hold as the model reads it. A
+   * function, because the scenario that ran before decides it; undefined fails.
+   */
+  previousReply?: () => string | undefined;
 }
 
 export interface InputEvidence {
@@ -73,6 +79,24 @@ export function parseToolCallLine(line: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The ID of the attachment a Discord CDN URL serves. */
+export function downloadedAttachmentId(url: string): string | undefined {
+  return /^https:\/\/cdn\.discordapp\.com\/(?:ephemeral-)?attachments\/\d+\/(\d+)\//u.exec(
+    url,
+  )?.[1];
+}
+
+/** Told by ID, because an earlier run leaves the same file in the channel. */
+export function checkFixtureOpened(
+  attachmentIds: readonly string[],
+  lines: readonly string[],
+): string[] {
+  return attachmentIds.length > 0 &&
+    attachmentIds.every((id) => lines.includes(`${DOWNLOAD_PREFIX}${id}`))
+    ? []
+    : ["the bot did not download the attachment this run posted"];
 }
 
 export function parseInputLine(line: string): InputObservation | undefined {
@@ -154,6 +178,13 @@ export function checkInput(expectation: InputExpectation, evidence: InputEvidenc
       if (input.some((message) => message.text.includes(token)))
         problems.push("an unrelated Bot message leaked into the normal history window");
     }
+  }
+  if (expectation.previousReply) {
+    const expected = expectation.previousReply();
+    // Only the last one: an older run's reply in the window can hold the same text.
+    const previous = input.findLast((message) => message.role === "assistant");
+    if (!expected || !previous?.text.includes(expected))
+      problems.push("the bot's previous reply in the LLM input lacks what its page showed");
   }
   if (expectation.tweet) {
     const { id, text } = expectation.tweet;

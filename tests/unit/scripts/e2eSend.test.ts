@@ -32,7 +32,7 @@ test("the sticker scenario sends a real sticker ID and asks for its name", async
     ]);
   });
   expect(
-    await selected.before?.("channel", request, { databasePath: "", testerBotId: "tester" }),
+    await selected.before?.("channel", request, { databasePath: "", testerBotId: "tester" }, "bot"),
   ).toEqual([]);
   expect(messagePayload(selected, "bot")).toMatchObject({
     content: expect.stringContaining("<@bot>"),
@@ -234,6 +234,9 @@ test("input preconditions identify disabled history, tweet expansion, and reply 
       await inputPreconditions("channel", request, env, { history: true, tweet: true }),
     ).toHaveLength(1);
     expect(await inputPreconditions("channel", request, env, { tweet: true })).toEqual([]);
+    expect((await inputPreconditions("channel", request, env, { audio: true })).join()).toContain(
+      "音声の文字起こし is off",
+    );
     expect(
       await inputPreconditions("channel", async () => new Response(null, { status: 403 }), env, {}),
     ).toEqual(["cannot read the channel for input preconditions: HTTP 403"]);
@@ -244,4 +247,41 @@ test("input preconditions identify disabled history, tweet expansion, and reply 
     db.close();
     rmSync(dir, { recursive: true });
   }
+});
+
+test("voice-history requires the attachment its own setup posted", async () => {
+  const selected = scenario("voice-history");
+  let count = 0;
+  const post = async (message: ScenarioPost): Promise<DiscordMessage> => ({
+    id: String(++count),
+    content: message.prompt,
+    author: { id: "tester", username: "tester", bot: true },
+    ...(message.files && { attachments: [{ id: "42" }] }),
+  });
+  expect(selected.opensFixture).toBe(true);
+  expect(await sendScenario(selected, post, async () => {})).toMatchObject({
+    triggerId: "2",
+    fixtureAttachmentIds: ["42"],
+  });
+});
+
+test("voice-history posts a voice message: the flag, no text, and the length and waveform Discord requires", () => {
+  const setup = scenario("voice-history").setup;
+  if (!setup || Array.isArray(setup)) throw new Error("missing voice-history setup");
+  const payload = messagePayload(setup, "bot");
+  expect(payload).toMatchObject({
+    flags: 1 << 13,
+    attachments: [
+      {
+        id: 0,
+        filename: "voice-message.ogg",
+        duration_secs: 14.3,
+        waveform: expect.stringMatching(/^[A-Za-z0-9+/]+=*$/),
+      },
+    ],
+  });
+  expect(payload).not.toHaveProperty("content");
+  expect(messagePayload(scenario("audio"), "bot").attachments).toEqual([
+    { id: 0, filename: "voice-message.ogg" },
+  ]);
 });

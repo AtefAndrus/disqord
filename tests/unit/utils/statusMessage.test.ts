@@ -18,6 +18,7 @@ describe("buildStatusMessage", () => {
       defaultModel: "paid/model",
       freeModelsOnly: true,
       replyGateEnabled: true,
+      transcriptionEnabled: true,
       showLlmDetails: true,
       webSearchEnabled: false,
       cronEnabled: true,
@@ -30,6 +31,7 @@ describe("buildStatusMessage", () => {
     expect(text).toContain("v1.3.2");
     expect(text).toContain("paid/model");
     expect(text).toContain("自動応答の取捨選択（無料モデル限定のため停止中）");
+    expect(text).toContain("音声の文字起こし（無料モデル限定のため停止中）");
     expect(text).toContain("LLM 詳細表示");
     expect(text).toContain("**定期実行**\n有効");
     expect(text).toContain("**このチャンネルでの応答**\nメンションだけ");

@@ -19,6 +19,7 @@
  * OPENROUTER_API_KEY from the environment; Bun loads `.env`. Web search and
  * `read_x_post` are not offered: a server tool's call does not come back as a
  * function call, and the X post tool needs an expanded post in the window.
+ * `search_messages` is not either: its guild setting is off by default.
  */
 
 import { envVarDefinitions } from "../src/config/envVars";
@@ -41,6 +42,7 @@ import {
   type DiscordToolContext,
   ToolRegistry,
 } from "../src/llm/tools/registry";
+import { createSearchMessagesTool } from "../src/llm/tools/searchMessages";
 import { createViewAttachmentTool } from "../src/llm/tools/viewAttachment";
 import type { IApiKeyService } from "../src/services/apiKeyService";
 import { ChatService, type ChatUserInput } from "../src/services/chatService";
@@ -225,12 +227,14 @@ function settingsFor(model: string): GuildSettings {
     reasoningDisplayEnabled: false,
     twitterExpandEnabled: false,
     historyEnabled: true,
+    messageSearchEnabled: false,
     discordToolsEnabled: true,
     cronEnabled: true,
     replyGateEnabled: false,
     imageGenerationEnabled: false,
     codeExecutionEnabled: false,
     codeExecutionNetworkEnabled: false,
+    transcriptionEnabled: false,
     llmParams: null,
     systemPrompt: null,
     createdAt: now,
@@ -272,6 +276,7 @@ async function runCase(
   const registry = new ToolRegistry();
   // The order of src/index.ts, which decides the order of the tool definitions in the request.
   registry.register(createReadEarlierMessagesTool());
+  registry.register(createSearchMessagesTool());
   registry.register(createViewAttachmentTool());
   registry.register(createReadXPostTool());
   registry.register(createAddReactionTool());

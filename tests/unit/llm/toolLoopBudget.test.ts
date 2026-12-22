@@ -2,6 +2,7 @@ import { describe, expect, mock, spyOn, test } from "bun:test";
 import {
   BadRequestError,
   ContextLengthExceededError,
+  ModelNotServedError,
   ToolProtocolError,
 } from "../../../src/errors";
 import { estimateToolResultTokens, MESSAGE_OVERHEAD_TOKENS } from "../../../src/llm/contextBudget";
@@ -13,8 +14,10 @@ import { ToolRegistry } from "../../../src/llm/tools/registry";
 import type {
   ChatCompletionRequest,
   ChatMessage,
+  ServerTool,
   StreamChunk,
   StreamFinalResult,
+  StreamReasoningItemChunk,
   StreamServerToolChunk,
   StreamToolCallChunk,
   ToolChatMessage,
@@ -22,7 +25,12 @@ import type {
 import { logger } from "../../../src/utils/logger";
 import { SHELL_CONTAINER_ID, shellItemWithOutput } from "../../helpers/shellFixtures";
 
-type StreamYield = StreamChunk | StreamToolCallChunk | StreamServerToolChunk | StreamFinalResult;
+type StreamYield =
+  | StreamChunk
+  | StreamToolCallChunk
+  | StreamReasoningItemChunk
+  | StreamServerToolChunk
+  | StreamFinalResult;
 type TurnScript = () => AsyncGenerator<StreamYield, void, void>;
 
 const ctx: IToolContext = { guildId: "g1", channelId: "c1", userId: "u1" };
@@ -156,6 +164,29 @@ const toolMessages = (history: readonly { role: string }[]): ToolChatMessage[] =
   history.filter((message): message is ToolChatMessage => message.role === "tool");
 
 describe("runToolLoop context budget", () => {
+  test.each([32_768, 200_000, null])(
+    "offering page fetches leaves the tool result budget as it is at context length %p",
+    async (contextLength) => {
+      const budgetWith = async (type: string): Promise<number> => {
+        let budget = Number.NaN;
+        const probe = tool("probe", async (_args, toolCtx) => {
+          budget = toolCtx.resultBudgetTokens ?? Number.NaN;
+          return { llmResult: "ok" };
+        });
+        const { client } = makeClient([callTurn("probe"), answer("done")]);
+        const parameters = { max_uses: 3, max_content_tokens: 6_000 };
+        const serverTools: ServerTool[] = [{ type, parameters }];
+        await runToolLoop(params(client, [probe], { contextLength, serverTools }));
+        return budget;
+      };
+
+      const budget = await budgetWith("openrouter:web_fetch");
+
+      expect(budget).toBe(await budgetWith("openrouter:web_other"));
+      expect(budget).toBeGreaterThan(0);
+    },
+  );
+
   test("does not offer client tools when the context leaves no room for the finishing reserve", async () => {
     const { client, requests } = makeClient([answer("done")]);
     const handler = mock(async () => ({ llmResult: "unused" }));
@@ -540,4 +571,59 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
       expect(lastResult?.content).toBe('{"error":"result_dropped","reason":"context_overflow"}');
     }
   });
+});
+
+describe("runToolLoop resends after a page was read", () => {
+  const page = (status: string): StreamServerToolChunk => {
+    const type = "openrouter:web_fetch";
+    const item = { type, url: "https://a.test/p", status };
+    return { serverTool: { phase: "finished", index: 0, type, item }, done: false };
+  };
+  const failingAfter = (status: string, error: Error): TurnScript =>
+    async function* () {
+      yield page(status);
+      throw error;
+    };
+  const encrypted: StreamReasoningItemChunk = {
+    reasoningItem: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "x" },
+    done: false,
+  };
+  const reasoningCallTurn = scripted(
+    encrypted,
+    { toolCall: { index: 0, id: "call-0", name: "probe", argumentsDelta: "{}" }, done: false },
+    { done: true, fullText: "", finishReason: "tool_calls" },
+  );
+  test.each([
+    ["context overflow", new ContextLengthExceededError("too long"), 1],
+    ["rejected final turn", new BadRequestError("rejected"), MAX_TURNS - 1],
+    ["unserved reasoning", new ModelNotServedError("no endpoint"), 1],
+  ] as const)(
+    "%s: the fetch tool is left out only when a page was read",
+    async (_name, error, toolTurns) => {
+      for (const status of ["completed", "incomplete"]) {
+        const { client, requests } = makeClient([
+          ...Array.from({ length: toolTurns }, () => reasoningCallTurn),
+          failingAfter(status, error),
+          answer("done"),
+        ]);
+        const probe = tool("probe", async () => ({ llmResult: "ok" }));
+        const result = await runToolLoop(
+          params(client, [probe], {
+            serverTools: [{ type: "openrouter:web_search" }, { type: "openrouter:web_fetch" }],
+          }),
+        );
+        expect(result.status).toBe("final");
+        expect(requests).toHaveLength(toolTurns + 2);
+        const offersFetch = requests.map(
+          (request) => request.tools?.some(({ type }) => type === "openrouter:web_fetch") ?? false,
+        );
+        expect(offersFetch.slice(-2)).toEqual([true, status !== "completed"]);
+        expect(requests.at(-1)?.tools?.some(({ type }) => type === "openrouter:web_search")).toBe(
+          true,
+        );
+        expect(result.webFetches).toEqual([{ host: "a.test", status }]);
+        expect(result.turnCount).toBe(toolTurns + 2);
+      }
+    },
+  );
 });

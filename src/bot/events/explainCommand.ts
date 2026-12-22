@@ -15,12 +15,16 @@ import {
 } from "discord.js";
 import { isChannelAllowed } from "../../db/repositories/cronRepository";
 import { AppError } from "../../errors";
+import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import {
-  type AttachmentParseResult,
+  audioAvailability,
+  audioFormat,
+  describeRejectedAttachments,
   type IAttachmentInput,
   parseAttachments,
+  type RejectedAttachment,
   SUPPORTED_FILE_MIME,
   SUPPORTED_IMAGE_MIME,
 } from "../../services/attachmentParser";
@@ -29,6 +33,7 @@ import { type ConversationWindowService, untilAborted } from "../../services/con
 import type { AuthorizationChannelLike } from "../../services/messageAuthorization";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
+import { TranscriptionSession } from "../../services/transcriptionSession";
 import {
   appendReplyNotes,
   buildErrorContainer,
@@ -194,11 +199,14 @@ function collectMessageText(message: MessageMaterial): string {
 function collectAttachments(
   message: MessageMaterial,
   attachments: Map<string, IAttachmentInput>,
+  includeAudio: boolean,
 ): void {
   function isSupportedMime(contentType: string | null | undefined): contentType is string {
     return (
       !!contentType &&
-      (SUPPORTED_IMAGE_MIME.has(contentType) || SUPPORTED_FILE_MIME.has(contentType))
+      (SUPPORTED_IMAGE_MIME.has(contentType) ||
+        SUPPORTED_FILE_MIME.has(contentType) ||
+        (includeAudio && audioFormat(contentType) !== undefined))
     );
   }
 
@@ -209,6 +217,7 @@ function collectAttachments(
     const cdn = url?.protocol === "attachment:" ? URL.parse(media.proxy_url ?? "") : url;
     if (cdn?.protocol !== "https:") return;
     attachments.set(media.attachment_id, {
+      id: media.attachment_id,
       name: name ?? cdn.pathname.split("/").at(-1) ?? media.attachment_id,
       url: cdn.href,
       contentType: media.content_type,
@@ -239,16 +248,22 @@ function collectAttachments(
   for (const attachment of message.attachments ?? []) {
     if (!isSupportedMime(attachment.content_type)) continue;
     attachments.set(attachment.id, {
+      id: attachment.id,
       name: attachment.filename,
       url: attachment.url,
       contentType: attachment.content_type,
       size: attachment.size,
+      duration: attachment.duration_secs,
+      waveform: attachment.waveform,
     });
   }
   for (const component of message.components ?? []) collectComponent(component);
 }
 
-async function collectMaterials(interaction: MessageContextMenuCommandInteraction): Promise<{
+async function collectMaterials(
+  interaction: MessageContextMenuCommandInteraction,
+  includeAudio: boolean,
+): Promise<{
   target: APIMessage;
   text: string;
   attachments: Map<string, IAttachmentInput>;
@@ -282,13 +297,13 @@ async function collectMaterials(interaction: MessageContextMenuCommandInteractio
   };
 
   appendText("対象メッセージ", target);
-  collectAttachments(target, attachments);
+  collectAttachments(target, attachments, includeAudio);
 
   const reference = target.message_reference;
   if (reference?.type === MessageReferenceType.Forward) {
     for (const { message } of target.message_snapshots ?? []) {
       appendText("転送されたメッセージ", message);
-      collectAttachments(message, attachments);
+      collectAttachments(message, attachments, includeAudio);
     }
   }
 
@@ -380,23 +395,6 @@ async function readBackground(
   }
 }
 
-function rejectedAttachmentContainer(
-  rejected: AttachmentParseResult["rejected"],
-): ContainerBuilder {
-  const messages = {
-    MISSING_MIME: "MIME を判定できませんでした",
-    FETCH_FAILED: "ファイルの取得に失敗しました",
-    FILE_TOO_LARGE: "PDF のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています",
-    UNSUPPORTED_MIME: "サポート外の形式です",
-  };
-  const lines = rejected.map(({ filename, reason }) => `- ${filename}: ${messages[reason]}`);
-  return buildErrorContainer(
-    "添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n" +
-      lines.join("\n"),
-    "添付ファイルエラー",
-  );
-}
-
 export async function handleExplainCommand(
   interaction: MessageContextMenuCommandInteraction,
   settingsService: ISettingsService,
@@ -431,10 +429,12 @@ export async function handleExplainCommand(
   let color = getColorForModel(modelName);
   let replyUnavailable = false;
   let expired = false;
+  const transcriptionStop = new AbortController();
   const expire = (): void => {
     expired = true;
     destination.expire(
       () => {
+        transcriptionStop.abort();
         updater?.markFinalized();
         chatService.cancelRequest(requestId);
       },
@@ -486,17 +486,21 @@ export async function handleExplainCommand(
       return;
     }
 
-    const material = await collectMaterials(interaction);
+    const audioUse = audioAvailability(settings);
+    const rejectedContainer = (rejected: readonly RejectedAttachment[]): ContainerBuilder =>
+      buildErrorContainer(describeRejectedAttachments(rejected, audioUse), "添付ファイルエラー");
+    const material = await collectMaterials(interaction, audioUse === "on");
     replyUnavailable = material.replyUnavailable;
-    const attachmentResult = await parseAttachments(material.attachments);
+    const attachmentResult = await parseAttachments(material.attachments, audioUse);
     if (attachmentResult.rejected.length > 0) {
-      await destination.edit(
-        ORIGINAL_REPLY,
-        rejectedAttachmentContainer(attachmentResult.rejected),
-      );
+      await destination.edit(ORIGINAL_REPLY, rejectedContainer(attachmentResult.rejected));
       return;
     }
-    if (!material.text && attachmentResult.parts.length === 0) {
+    if (
+      !material.text &&
+      attachmentResult.parts.length === 0 &&
+      attachmentResult.audio.length === 0
+    ) {
       await destination.edit(
         ORIGINAL_REPLY,
         buildErrorContainer("解説できる内容がありません", "入力エラー"),
@@ -540,6 +544,23 @@ export async function handleExplainCommand(
           )
         : undefined;
 
+    // Billed, so it comes after every check that can end the explanation.
+    const transcription =
+      attachmentResult.audio.length > 0
+        ? new TranscriptionSession(apiKeyService.clientFor(payer), requestId)
+        : undefined;
+    const transcribed = await transcription?.transcribeAll(
+      interaction.targetId,
+      attachmentResult.audio,
+      AbortSignal.any([transcriptionStop.signal, chatService.closingSignal]),
+    );
+    if (expired) return;
+    // During shutdown the request below comes back cancelled and shows the restart, not a failure.
+    if (transcribed?.rejected.length && !chatService.isClosing) {
+      await destination.edit(ORIGINAL_REPLY, rejectedContainer(transcribed.rejected));
+      return;
+    }
+
     await destination.edit(
       ORIGINAL_REPLY,
       buildStreamingContainer({
@@ -562,8 +583,9 @@ export async function handleExplainCommand(
       // Passed as text rather than as a conversation, which would offer the client tools: with them a
       // response can take several turns and outlast the deadline.
       {
-        text: material.text,
+        text: [material.text, ...(transcribed?.texts ?? [])].filter(Boolean).join("\n\n"),
         parts: attachmentResult.parts,
+        ...(transcription && { transcription }),
         systemPrompt: EXPLAIN_SYSTEM_PROMPT,
         ...(background && {
           background: { text: background, instruction: EXPLAIN_BACKGROUND_PROMPT },
@@ -616,6 +638,8 @@ export async function handleExplainCommand(
         latency: updater.elapsedSeconds * 1_000,
         usage: result.usage,
         webSearchEngine,
+        audioSeconds: result.audioSeconds,
+        fetchCount: countFetchedPages(result.webFetches),
         note:
           [
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,

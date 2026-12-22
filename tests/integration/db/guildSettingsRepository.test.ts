@@ -100,6 +100,12 @@ describe("GuildSettingsRepository", () => {
       expect((await repo.findByGuildId("discord-guild"))?.discordToolsEnabled).toBe(true);
     });
 
+    test("メッセージ検索は既定で無効で、更新を保存する", async () => {
+      expect((await repo.update("search-guild", () => ({}))).messageSearchEnabled).toBe(false);
+      await repo.update("search-guild", () => ({ messageSearchEnabled: true }));
+      expect((await repo.findByGuildId("search-guild"))?.messageSearchEnabled).toBe(true);
+    });
+
     test("行が無ければ既定値で作ってから、返した列を書く", async () => {
       const result = await repo.update("new-guild", () => ({ defaultModel: "new-model" }));
 

@@ -19,6 +19,8 @@ export interface AuthorizationChannelLike {
   type?: ChannelType | number;
   permissionsFor?: (subject: unknown) => PermissionLike | null;
   members?: ThreadMemberLike;
+  /** Set on threads. */
+  locked?: boolean | null;
 }
 
 export interface AuthorizationMessageLike {
@@ -28,11 +30,35 @@ export interface AuthorizationMessageLike {
   client: { user?: { id: string } | null };
 }
 
-function hasReadPermissions(channel: AuthorizationChannelLike, subject: unknown): boolean {
+/** What Discord requires to read a channel's messages; voice channels need Connect as well. */
+export function readPermissions(channelType: ChannelType | number | undefined): bigint[] {
+  return [
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.ReadMessageHistory,
+    ...(channelType === ChannelType.GuildVoice || channelType === ChannelType.GuildStageVoice
+      ? [PermissionFlagsBits.Connect]
+      : []),
+  ];
+}
+
+export function hasReadPermissions(channel: AuthorizationChannelLike, subject: unknown): boolean {
   const permissions = channel.permissionsFor?.(subject);
+  return readPermissions(channel.type).every((bit) => permissions?.has(bit) === true);
+}
+
+/** Whether `subject` can post messages in the channel. */
+export function hasPostPermissions(channel: AuthorizationChannelLike, subject: unknown): boolean {
+  const permissions = channel.permissionsFor?.(subject);
+  const inThread =
+    channel.type === ChannelType.PublicThread ||
+    channel.type === ChannelType.PrivateThread ||
+    channel.type === ChannelType.AnnouncementThread;
   return (
     permissions?.has(PermissionFlagsBits.ViewChannel) === true &&
-    permissions.has(PermissionFlagsBits.ReadMessageHistory)
+    permissions.has(
+      inThread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
+    ) &&
+    (!channel.locked || permissions.has(PermissionFlagsBits.ManageThreads))
   );
 }
 
@@ -86,7 +112,7 @@ export async function checkConversationAccess(
 }
 
 export async function reauthorizeConversationAccess(
-  trigger: Message<true>,
+  trigger: Pick<Message<true>, "guild" | "author" | "channelId" | "client">,
   budget: DiscordRestBudget,
   signal: AbortSignal,
 ): Promise<ConversationAccess> {

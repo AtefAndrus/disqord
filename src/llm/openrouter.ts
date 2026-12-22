@@ -36,6 +36,7 @@ import type {
   StreamReasoningItemChunk,
   StreamServerToolChunk,
   StreamToolCallChunk,
+  WebFetchCall,
   WebSearchCall,
   WebSearchResultLink,
   WebSearchTrace,
@@ -43,6 +44,7 @@ import type {
 import { logger } from "../utils/logger";
 import { paragraphBreakBetween } from "../utils/message";
 import { metrics } from "../utils/metrics";
+import { readWebFetchCall, WEB_FETCH_TOOL_TYPE } from "./tools/webFetch";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const OPENROUTER_APP_URL = "https://github.com/AtefAndrus/disqord";
@@ -117,6 +119,26 @@ export interface IImageClient {
  */
 export const MAX_IMAGE_RESPONSE_BYTES = 32 * 1024 * 1024;
 export const MAX_IMAGE_ERROR_BYTES = 1024 * 1024;
+
+export interface TranscriptionRequest {
+  model: string;
+  /** Base64 without the data URL prefix. */
+  audio: string;
+  format: string;
+}
+
+export interface TranscriptionResponse {
+  /** Empty when the recording holds no speech. */
+  text: string;
+  seconds?: number;
+  cost?: number;
+}
+
+export interface ITranscriptionClient {
+  transcribe(request: TranscriptionRequest, signal?: AbortSignal): Promise<TranscriptionResponse>;
+}
+
+const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
 
 /** Reads a body without ever holding more than `maxBytes` of it, whatever `Content-Length` says. */
 export async function readBodyBytes(response: Response, maxBytes: number): Promise<Buffer> {
@@ -358,6 +380,7 @@ interface OpenRouterModelResponse {
       completion: string;
       image?: string;
       request?: string;
+      input_cache_write?: string;
     };
     architecture?: {
       input_modalities?: string[];
@@ -618,7 +641,13 @@ function readOutputText(output: unknown): string {
 export function toResponsesContentPart(part: ChatMessageContent): ResponsesInputContentPart {
   switch (part.type) {
     case "text":
-      return { type: "input_text", text: part.text };
+      return {
+        type: "input_text",
+        text: part.text,
+        ...(part.prompt_cache_breakpoint && {
+          prompt_cache_breakpoint: part.prompt_cache_breakpoint,
+        }),
+      };
     case "image_url":
       // A bare string here, not Chat Completions' `{ url }` object. `detail`
       // is required by the API definition even though the live API accepts
@@ -794,7 +823,12 @@ function readMaxCompletionTokens(
 }
 
 export class OpenRouterClient
-  implements ILLMClient, IDecisionsClient, IDecisionsAnswersClient, IImageClient
+  implements
+    ILLMClient,
+    IDecisionsClient,
+    IDecisionsAnswersClient,
+    IImageClient,
+    ITranscriptionClient
 {
   private rateLimitResetAt: number | null = null;
 
@@ -915,13 +949,19 @@ export class OpenRouterClient
       const { model, provider, usage } = readResultMetadata(data);
       const webSearch: WebSearchTrace = { calls: [], results: [] };
       const output: unknown[] = Array.isArray(data.output) ? data.output : [];
-      let lastSearchIndex = -1;
+      const webFetches: WebFetchCall[] = [];
+      let lastServerToolIndex = -1;
       for (const [index, item] of output.entries()) {
         if (!isPlainObject(item)) continue;
         if (item.type === "openrouter:web_search") {
-          lastSearchIndex = index;
+          lastServerToolIndex = index;
           const call = readWebSearchCall(item);
           if (call) webSearch.calls.push(call);
+        }
+        if (item.type === WEB_FETCH_TOOL_TYPE) {
+          lastServerToolIndex = index;
+          const call = readWebFetchCall(item);
+          if (call) webFetches.push(call);
         }
         if (item.type === "message" && Array.isArray(item.content))
           for (const part of item.content) {
@@ -939,9 +979,10 @@ export class OpenRouterClient
         ...(provider !== undefined && { provider }),
         choices: [{ message: { role: "assistant", content: text } }],
         finalText:
-          lastSearchIndex === -1 ? text : readOutputText(output.slice(lastSearchIndex + 1)),
+          lastServerToolIndex === -1 ? text : readOutputText(output.slice(lastServerToolIndex + 1)),
         ...(usage !== undefined && { usage }),
         ...(webSearch.calls.length > 0 || webSearch.results.length > 0 ? { webSearch } : {}),
+        ...(webFetches.length > 0 && { webFetches }),
       };
     } catch (err) {
       metrics.increment("openrouter.errors");
@@ -982,6 +1023,56 @@ export class OpenRouterClient
         ...(isPlainObject(image) &&
           typeof image.b64_json === "string" && { base64: image.b64_json }),
         ...(typeof cost === "number" && Number.isFinite(cost) && cost >= 0 && { cost }),
+      };
+    } catch (error) {
+      metrics.increment("openrouter.errors");
+      throw error;
+    }
+  }
+
+  /**
+   * Turns speech into text. Neither the recording nor the transcript reaches the log.
+   * `zdr` keeps the recording off providers that retain it, at the cost of the cheaper models.
+   */
+  async transcribe(
+    { model, audio, format }: TranscriptionRequest,
+    signal?: AbortSignal,
+  ): Promise<TranscriptionResponse> {
+    if (signal?.aborted) throw signal.reason;
+    metrics.increment("openrouter.requests");
+    try {
+      const response = await fetch(`${OPENROUTER_BASE_URL}/audio/transcriptions`, {
+        method: "POST",
+        headers: this.postHeaders(),
+        body: JSON.stringify({
+          model,
+          input_audio: { data: audio, format },
+          provider: { zdr: true },
+        }),
+        signal,
+      });
+      if (!response.ok)
+        await this.handleErrorResponse(
+          response,
+          false,
+          undefined,
+          // The conversation, and every other one on this key, still has its answers to write.
+          false,
+        );
+      const data: unknown = JSON.parse(
+        await readBodyText(response, MAX_TRANSCRIPTION_RESPONSE_BYTES),
+      );
+      if (!isPlainObject(data) || typeof data.text !== "string")
+        throw new Error("Transcription response has no text");
+      const usage = isPlainObject(data.usage) ? data.usage : {};
+      const amount = (value: unknown): number | undefined =>
+        typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+      const seconds = amount(usage.seconds);
+      const cost = amount(usage.cost);
+      return {
+        text: data.text.trim(),
+        ...(seconds !== undefined && { seconds }),
+        ...(cost !== undefined && { cost }),
       };
     } catch (error) {
       metrics.increment("openrouter.errors");
@@ -1356,7 +1447,9 @@ export class OpenRouterClient
     try {
       parsedData = JSON.parse(data);
     } catch {
-      throw new StreamProtocolError(`Malformed SSE data frame: ${data.slice(0, 200)}`);
+      // The frame stays out of the message, which is logged: one cut off inside
+      // a page fetch holds the full URL and the page.
+      throw new StreamProtocolError(`Malformed SSE data frame (${data.length} characters)`);
     }
     // A top-level frame that parses but isn't an object (e.g. `null`, a bare
     // number) must not reach the property accesses below (`event.type`,
@@ -1505,6 +1598,18 @@ export class OpenRouterClient
         if (item.type === "openrouter:web_search" && event.type === "response.output_item.done") {
           const call = readWebSearchCall(item);
           if (call) state.webSearch.calls.push(call);
+        }
+        if (item.type === WEB_FETCH_TOOL_TYPE) {
+          const index = readOutputIndex(event.output_index);
+          const { type } = item;
+          yield {
+            serverTool:
+              event.type === "response.output_item.done"
+                ? { phase: "finished", index, type, item }
+                : { phase: "started", index, type },
+            done: false,
+          };
+          return false;
         }
         if (item.type === "reasoning") {
           if (event.type === "response.output_item.done") {

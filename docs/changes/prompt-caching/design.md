@@ -1,242 +1,249 @@
 ---
 title: "プロンプトキャッシュの指定"
-status: investigating
+status: implemented
 priority: medium
-summary: "応答のリクエストにプロンプトキャッシュの指定（cache_control、prompt_cache_breakpoint など）を足すかを、リクエストのどこが変わらないかの分析と、ヒット率と書き込み費用の実測で決める"
+summary: "会話履歴を読む返答のリクエストで、Anthropic と OpenAI のモデルにだけ会話の窓の終わりへキャッシュの区切り（prompt_cache_breakpoint）を付け、書き込み量を footer と使用量の記録に残す"
 ---
 
 # プロンプトキャッシュの指定
 
 ## Why
 
-DisQord は応答のたびに、システムメッセージと会話の窓をまとめて OpenRouter へ送り直す。
+DisQord は返答のたびに、システムメッセージと会話の窓をまとめて OpenRouter へ送り直す。
 プロバイダーがプロンプトの先頭部分をキャッシュすれば、2 回目以降に同じ先頭を送ったときの入力の料金が下がる。
-今の Bot は usage に含まれるキャッシュの読み込み量を footer の `Cached:` に出すが、キャッシュを有効にする指定は何も送っていない。
-Anthropic のモデルは指定が無ければキャッシュしないので（OpenRouter のガイド）、今は読み込みが起きていないはずである（使用量の記録では確認していない）。
-一方で Anthropic はキャッシュへの書き込みを通常の入力の 1.25 倍で課金するので、読まれない書き込みは費用を増やす。
-どの指定をどのモデルに送るかを、リクエストのどこが応答をまたいで変わらないかの分析と、ヒット率と書き込み費用の実測で決める。
+しかし Anthropic のモデルは、指定が無ければキャッシュしない。
+GPT-5.6 以降の OpenAI のモデルは指定が無くても書き込みを課金するが、実測した `openai/gpt-6-luna` では、次の返答で読み込まれたのは先頭の一部だけだった。
+会話の窓の終わりに区切りを付けて、続けての返答の入力の費用を下げる。
+Anthropic では、ツールを使う返答の 2 ターン目以降の入力の費用も下げる。
 
 ## 依存 / 関連 change
 
-- 連携: [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) — 定期実行のリクエストは本 change の対象外である（理由は Non-Goals）。同じ `generateScheduledResponse` のリクエストに手を入れるので、両方を実装するときは片方の変更をもう片方の前提にしない
+- 連携: [定期実行に flex の service tier を使う](../cron-flex-tier/design.md) — 定期実行のリクエストは本 change の対象外である（理由は Non-Goals）
 - 連携: [サーバーツールの費用の上限](../server-tool-cost-limit/design.md) — 予算が尽きたターンから server tool を `tools` から外すと、Anthropic ではツール定義の変更としてキャッシュ全体が無効になる
 - 連携: [コード実行](../code-execution/design.md) — 同じく、server tool の実行回数の予算が尽きたターンから server tool を外す設計である。shell の item を同じ生成の後続ターンへ再送するのは、先頭を保ったまま末尾に足す形なのでキャッシュを妨げない
-- 関連: [回答の再生成](../conversation-regeneration/design.md) — 同じ発言に答え直すリクエストは、再生成の時点の窓の規則で組み直され、現在日時のシステムメッセージ（毎回変わるシステムメッセージの 1 つ）も作り直される。そのため読めるのは、先頭のシステムメッセージと窓が前の生成から変わらず、TTL の間であるときの、窓の終わりまでに書き込まれたキャッシュだけである。今回の発言までを書き込む自動キャッシュは、現在日時の分が変われば読めない
-- 関連: [設定階層化 + LLMパラメータ + カスタムプロンプト](../settings-hierarchy/design.md) — チャンネルや利用者ごとのカスタムプロンプトは先頭のシステムメッセージに入るので、応答どうしで共有できる先頭がその単位に分かれる
+- 関連: [回答の再生成](../conversation-regeneration/design.md) — 同じ発言に答え直すリクエストは、現在日時のシステムメッセージが作り直される。読めるのは、先頭のシステムメッセージと窓が前の生成から変わらず、TTL の間であるときの、窓の区切りまでのキャッシュである
+- 関連: [設定階層化 + LLMパラメータ + カスタムプロンプト](../settings-hierarchy/design.md) — チャンネルや利用者ごとのカスタムプロンプトは先頭のシステムメッセージに入るので、返答どうしで共有できる先頭がその単位に分かれる
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- 会話の応答（`generateChatResponse`）のリクエストのうち、応答をまたいで変わらない部分と、1 回の応答の中のターンどうしで変わらない部分を明らかにする。
-- キャッシュの書き込み量を footer と使用量の記録で見えるようにし、指定の効果を測れるようにする。
-- 実測の結果、費用が下がるモデルの系統にだけ指定を送る。
+- 会話履歴を読む返答で、費用が下がると実測で確認したモデルの系統にだけ区切りを送る。
+- キャッシュの書き込み量を footer と使用量の記録で見えるようにし、指定の効果を後から確認できるようにする。
 
 **Non-Goals:**
 
-- 定期実行（`generateScheduledResponse`）のリクエストにキャッシュを指定すること。同じジョブの実行は 5 分以上の間隔で走り（`src/services/cronSchedule.ts` の `MIN_INTERVAL_MS`）、Anthropic の既定の TTL の 5 分を過ぎるので、書き込んでも読まれる見込みが小さい。さらに現在日時のシステムメッセージがジョブの指示より前にあるので、実行どうしで共有できる先頭は数文のシステムメッセージだけである。
-- 返答判定と反応判定のリクエスト。どちらも Decisions API（`OpenRouterClient.decide`）で送り、Responses のリクエストではない。
-- OpenRouter の Response Caching（同じリクエストへの応答そのものを再利用する機能）。現在日時と会話が毎回変わるので同じリクエストにならず、同じ答えを返すことは再生成の目的にも反する。
+- 会話履歴を読まない返答に区切りを送ること。窓が無く、返答どうしで共有できる先頭はシステムメッセージだけである。
+- 定期実行（`generateScheduledResponse`）に区切りを送ること。同じジョブの実行は 5 分以上の間隔で走り（`src/services/cronSchedule.ts` の `MIN_INTERVAL_MS`）、Anthropic の既定の TTL の 5 分を過ぎるので、書き込んでも読まれる見込みが小さい。窓も無い。
+- 返答判定とリアクションの判定に区切りを送ること。どちらも Decisions API（`OpenRouterClient.decide`）で送り、Responses のリクエストではない。返答判定が会話の窓を読む場合も対象外である。
+- OpenRouter の Response Caching（同じリクエストへの応答そのものを再利用する機能）を使うこと。現在日時と会話が毎回変わるので、同じリクエストにならない。
 
 ## Decisions
 
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
-| 指定を送るかどうかの決め方 | Tasks の Phase 0 の実測で、モデルの系統ごとに決める。決まるまでどの指定も送らない | 書き込みが割高なプロバイダーでは、読まれない書き込みが費用を増やす。読まれるかどうかは、会話の窓がどれだけ動かずにいるかと、応答の間隔で決まり、コードからは見積もれない |
-| 観測の手段 | Phase 0 で、`cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足す。`Cached:` と同じく、値が 0 か報告されないときは出さない | 今は書き込みの量が footer にも記録にも残らないので、指定によって費用が増えたかを確認できない。値はすでに `mapResponsesUsage` が読み、`addUsage` がターンをまたいで合計している |
-| リクエスト直下の自動キャッシュ（`cache_control`）を送るモデル | 採る場合も、Anthropic のモデル（ID が `anthropic/` で始まるもの）に限る | ガイドが自動キャッシュに対応すると書くのは、Anthropic のモデルを出すプロバイダー（Anthropic、Google Vertex AI、Azure、Amazon Bedrock）だけである。ほかのモデルに送ったときの扱いは文書に無く、未確認である。Gemini で明示のキャッシュとして扱われれば、書き込みと保存の費用がかかる |
-| 会話の窓の終わりに置く明示の区切り（`prompt_cache_breakpoint`） | **要判断**（Phase 0 の実測で決める） | 自動キャッシュは最後のブロックにだけ書き込むので、それだけでは応答をまたいで読み込めない（Design の「自動キャッシュと応答の形」）。窓の最後の発言に区切りを置けば、次の応答が前の応答の書き込みを読める可能性があるが、それが実際に起きるかは OpenRouter が入力をどう変換するかに依存する |
-| Bot の発言に区切りを付ける方法 | 区切りを採る場合の**要判断**（Phase 0 の列 B' で決める）。候補は、`assistant` の発言を `input_text` のパートの配列にして区切りを付けるか、区切りをその前の `user` の発言に付けるかである | 窓の最後の発言や返信先は、Bot 自身の返答（`assistant`）になりうる。続けて Bot に話しかける会話では、前の返答が窓の最後になる。今の `toResponsesInput` は `assistant` の内容を文字列のまま送り、`toResponsesContentPart` を通さないので、区切りを付ける経路が無い。OpenAPI 定義の `EasyInputMessage` は `assistant` の役割でも `InputText` の配列を内容に取れるが、OpenRouter がそれを各プロバイダーへ渡せるかは未確認である。前の `user` の発言に付ければ今の型のまま送れるが、Bot の返答の分はキャッシュの先頭に入らない |
-| TTL | 採る場合は既定（Anthropic は 5 分、OpenAI は 30 分）にする。Anthropic の 1 時間と OpenAI の 12 時間は**要判断** | 長い TTL の書き込みは、Anthropic で入力の 2 倍、OpenAI で 2.5 倍かかる。元が取れるかは、同じチャンネルで応答が続く間隔の分布で決まる |
-| `prompt_cache_key` | 送らない | 会話履歴を読む応答には、会話の窓ごとの UUID を `session_id` として送っている（`chatService.ts` の `runChatLoop`）。OpenRouter は `session_id` があればそれを sticky routing の鍵にし、`prompt_cache_key` は `session_id` が無いときの代わりの鍵である（ガイドの Provider Sticky Routing）。OpenAI のプロバイダーへこの値がそのまま渡るかは文書に無く、未確認である |
-| `prompt_cache_options` | 送らない。GPT-5.6 以降で書き込みを止めるかは**要判断** | GPT-5.6 以降は、指定しなくても自動キャッシュの書き込みを入力の 1.25 倍で課金する。`mode: "explicit"` にして区切りを置かなければ書き込みは止まるが、同じ応答の 2 ターン目以降の読み込みも無くなる。1 ターンで終わる応答と複数ターンの応答の割合と、ターンどうしの読み込み量の実測で決める |
-| 変わる部分の並び | 今の並び（変わらないシステムメッセージ → 会話の窓 → 返信先 → 毎回変わるシステムメッセージ → 今回の発言）を保つ。今後足すシステムメッセージも、応答ごとに変わるものは `volatileSystemMessages` に入れる | この並びでは、窓が動かない間、前の応答と同じ先頭が窓の終わりまで続く。分単位の現在日時を先頭側に置くと、その位置より後ろが毎分変わる |
+| 指定の種類 | 会話の窓の終わりに置く明示の区切り（`prompt_cache_breakpoint: { mode: "explicit" }`）だけを送る | 実測では、続けての返答の費用が Anthropic と OpenAI の両方で下がった。ツールを使う返答の費用は、Anthropic で下がり、OpenAI で指定なしの 0.98 倍から 1.04 倍だった（Design の「実測の結果」） |
+| 区切りの位置 | 窓の発言と、窓の外にある返信先を並べた列の、最後の `user` の発言 | 最後の発言は Bot の返答（`assistant`）になりうる。実測では、`assistant` に付けた区切りは、Anthropic では読み込みにつながったが、`openai/gpt-6-luna` では拒否されないまま、読み込みが指定なしと変わらなかった。`user` に付けた区切りは、`anthropic/claude-haiku-5.5` と `openai/gpt-6-luna` の両方で読み込みにつながった。その後ろにある Bot の返答は、キャッシュの先頭に入らない |
+| 送るモデル | モデル ID が `anthropic/` か `openai/` で始まり、かつモデル一覧の `pricing.input_cache_write` が 0 より大きいもの | GPT-5.6 より前の OpenAI のモデルは、明示の区切りに対応せず、書き込みに料金がかからない（ガイドの OpenAI の節）。モデル一覧の料金の `"0"` は無料を表すので、項目が無いときと同じく送らない。ID の世代を解釈する判定は、新しいモデルが出るたびに直すことになるので使わない |
+| モデルの情報が無いとき | 送らない | 書き込み料金の有無を判定できない。会話履歴を読む返答は、文脈の予算のためにもともと `getModelDetails` を呼ぶので、判定のための通信は増えない |
+| Anthropic の 1 回だけの返答 | 常に区切りを送る | 書き込みは入力の 1.25 倍で課金されるので、続けての返答もツールの 2 ターン目も無い返答は、入力の料金が最大 25% 高くなる。一方、読み込みの料金はモデルにより入力の 0.1 倍か 0.05 倍なので、書き込んだ範囲が TTL の間に 1 回読まれれば、その範囲の料金は 2 回とも指定なしで送るより低い。返答を始める時点では、どちらになるか分からない |
+| Gemini | 送らない | 長い会話の費用は指定なしの 0.4 倍から 0.5 倍に下がったが、区切りを付けると、応答全体が返るまで約 2 秒長くなった。キャッシュの読み書きの記録が 0 だった短い会話では、費用がほとんど下がらないまま、同じだけ長くなった。返答の開始への影響は測っていない |
+| Z.AI、DeepSeek、そのほかの系統 | 送らない | Z.AI と DeepSeek の実測では、区切りを付けても費用が下がらなかった。ほかの系統は測っていない |
+| リクエスト直下の自動キャッシュ（`cache_control`） | 送らない | 最後のブロックに書き込むので（ガイドの Automatic caching）、`anthropic/claude-haiku-5.5` では次の返答の読み込みの記録が 0 で、続けての返答の費用は指定なしの 1.25 倍だった。区切りと併用した費用は 0.5 倍弱で、区切りだけの場合と大きくは違わない |
+| `prompt_cache_options` | 送らない | `openai/gpt-6-luna` では、`mode: "explicit"` を区切りと併用しても、`mode: "explicit"` で区切りを付けずに書き込みを止めても、続けての返答とツールを使う返答の合計は区切りだけより高かった。書き込みを止める指定は、1 回だけの返答では区切りだけより約 2 割安いが、返答を始める時点では 1 回だけで終わるか分からない |
+| TTL | 既定（Anthropic は 5 分、OpenAI は 30 分）のままにする | 長い TTL の書き込みは、Anthropic の 1 時間で入力の 2 倍、OpenAI の 12 時間で 2.5 倍かかる。元が取れるほど間隔の空いた返答が多いかは分かっていない |
+| `prompt_cache_key` | 送らない | 会話履歴を読む返答は、窓ごとの UUID を `session_id` として送っている。OpenRouter は `session_id` があればそれを sticky routing の鍵にする（ガイドの Provider Sticky Routing） |
+| `openrouter:datetime` | `anthropic/` のモデルには渡さない | `anthropic/claude-haiku-5.5` の実測では、この tool か `openrouter:web_search` があると区切りが無視され、プロンプト全体が書き込まれた（Design の「server tool を付けたとき」）。ほかの Anthropic のモデルも同じと見て、まとめて外す。この tool は `google/gemini-3.8-flash` の不具合を避けるためのもので、現在日時はシステムメッセージで伝えている |
+| Web 検索が有効なサーバーの Anthropic のモデル | 区切りはそのまま送る | `anthropic/claude-haiku-5.5` の実測では、区切りを付けても付けなくても全体が書き込まれ、次の返答は前の返答のキャッシュを読まず、ツールの 2 ターン目だけが前のターンを読んだ。区切りを外しても、書き込みと読み込みの量は減らない |
+| 観測の手段 | `cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足す | 区切りを送る判断が見合っているかは、書き込みと読み込みの量を比べないと分からない。footer は `Cached:` と同じく、値が 0 か報告されないときは出さない |
+| `usage_logs` の列の既定値 | 既定値の無い、NULL を許す列にする | 列を足す前の行と、書き込み量が報告されなかった行は、書き込みが 0 だったのではなく不明である |
+| 一部のリクエストだけが書き込み量を報告した返答 | 書き込み量を不明として扱い、footer に出さず、`usage_logs` に NULL を保存する | 報告された分だけの合計は、返答全体の書き込み量ではない。この規則は書き込み量だけに適用し、ほかの項目は報告された分を合計する |
+| 変わる部分の並び | 変わらないシステムメッセージ、会話の窓、返信先、毎回変わるシステムメッセージ、今回の発言の順を保つ。応答ごとに変わるシステムメッセージは `volatileSystemMessages` に入れる | 窓が動かない間、前の返答と同じ先頭が窓の終わりまで続く。分単位の現在日時を先頭側に置くと、その位置より後ろが毎分変わる |
 
 ## Design
 
-### 今のリクエストとキャッシュの読み取り
+### 変更対象ファイル
 
-リクエストの本体は `src/llm/openrouter.ts` の `toResponsesBody` が組み立てる。
-`ChatCompletionRequest` のうち `toResponsesBody` が名前で扱わないフィールドは、そのまま本体に載る（`...rest`）。
-今載るのは `model`、`input`、`reasoning`、`max_output_tokens`、`session_id`、`plugins`、`tools`、`tool_choice`、`include` であり、`cache_control`、`prompt_cache_key`、`prompt_cache_options` は送っていない。
-内容の各パート（`toResponsesContentPart` が作る `input_text` など）にも `prompt_cache_breakpoint` を付けていない。
+- 修正: `src/types/index.ts` — テキストのパート（`TextContentPart`、`input_text`）に `prompt_cache_breakpoint` を、`OpenRouterModel` の `pricing` に `input_cache_write` を足す
+- 修正: `src/llm/openrouter.ts` — `toResponsesContentPart` で、区切りを `input_text` の `prompt_cache_breakpoint` に写す
+- 修正: `src/services/modelService.ts` — `ModelDetails` の `pricing` に `input_cache_write` を足す
+- 修正: `src/services/chatService.ts` — 送るモデルの判定（`takesCacheBreakpoint`）と、区切りを付ける処理（`withCacheBreakpoint`）を足し、`buildHistoryMessages` から使う。書き込み量を報告しなかったリクエストがある返答と定期実行の使用量から、書き込み量を除く（`withoutCacheWrites`）
+- 修正: 同じファイルの `runChatLoop` — `anthropic/` のモデルに `openrouter:datetime` を渡さない
+- 修正: `src/llm/toolLoop.ts` — 書き込み量を報告しなかったターンがあることを、結果の `cacheWritesUnknown` で返す
+- 修正: `src/utils/chatContainerBuilder.ts` — `buildUsageDetailsText` に `Cache write:` を足す
+- 修正: `src/db/schema.ts`、`src/db/repositories/usageRepository.ts` — `usage_logs` に `cache_write_tokens` の列を足し、保存する
 
-応答の側では、`mapResponsesUsage` が `usage.input_tokens_details` の `cached_tokens` と `cache_write_tokens` を読み、`prompt_tokens_details` に写す。
-`src/llm/toolLoop.ts` の `addUsage` は、これを 1 回の応答のターンすべてについて合計する。
-footer の `buildUsageDetailsText`（`src/utils/chatContainerBuilder.ts`）は `cached_tokens` だけを `Cached:` として出し、`cache_write_tokens` は出さない。
-使用量の記録（`src/db/repositories/usageRepository.ts` の `insert`、`src/db/schema.ts` の `usage_logs`）も、`cached_tokens` は保存するが `cache_write_tokens` の列は無い。
+`src/llm/toolLoop.ts` は、1 回の返答の全ターンで、同じメッセージの列の末尾に足したものを送る。
+そのため、区切りの位置を保つための変更は要らない。
 
-### リクエストの並び
+### DBスキーマ変更
 
-会話履歴を読む応答のメッセージは、`chatService.ts` の `buildHistoryMessages` が次の順に並べる。
+`usage_logs` に `cache_write_tokens INTEGER` を足す。
+新しいデータベースでは `CREATE TABLE` に含まれ、列の無い既存のデータベースには起動時の `applyMigrations` が `ALTER TABLE` で足す。
+既存の行の値は NULL になる。
 
-1. `leadingSystemMessages`: 依頼ごとのシステムプロンプトと背景の指示（`requestSystemMessages`）、Discord の書式の指示、Bot の自己紹介（システムプロンプトが無いとき。guild 設定とバージョンから作る）、Web 検索の指示（Web 検索が有効なとき）、会話履歴の扱いの指示、ツイートの指示（ツイートのツールを渡すとき）
+新しい行の値は、返答のすべてのリクエストが書き込み量を報告したときだけ、その合計になる。
+1 つでも報告が無ければ NULL になり、使用量そのものが返らなかったターンや、失敗した Web 検索を外して送り直した返答もこれに当たる。
+出力が始まる前に 400 か 404 で拒否され、送り直したリクエストは、ターンの数にも入らないので除いて考える。
+画像生成の費用は使用量に足されるが、ターンではないので、書き込み量の扱いを変えない。
+
+### リクエストの並びと区切り
+
+会話履歴を読む返答のメッセージは、`chatService.ts` の `buildHistoryMessages` が次の順に並べる。
+
+1. `leadingSystemMessages`: カスタムプロンプト、Discord の書式の指示、Bot の自己紹介、会話履歴の扱いの指示など、返答をまたいで変わらないもの
 2. 会話の窓の発言（`[m1]` から順に番号を振ったもの）
 3. 窓の外にある返信先
-4. `volatileSystemMessages`: カスタム絵文字の一覧、ツイートの指示（ツールを渡さないとき）、分単位の現在日時（`buildDateTimeSystemMessage`）、自動応答の指示
+4. `volatileSystemMessages`: カスタム絵文字の一覧、ツイートの指示（ツールを渡さないとき）、分単位の現在日時、自動応答の指示
 5. 今回の発言（`[current]` の目印が付く）
 
-会話履歴を読まない応答（`buildWithoutHistory`）は、`leadingSystemMessages` のうち会話とツイートの指示を除いたもの、`volatileSystemMessages`、今回の発言の順である。
-ツールの定義は `runToolLoop` の始めに一度だけ作り（`registry.buildTools` と `structuredClone`）、同じ応答の全ターンへ同じものを送る。
+区切りは、2 と 3 を並べた列の最後の `user` の発言に 1 つだけ付ける。
+区切りは内容のパートにしか付けられないので、その発言の内容だけを、文字列からテキストのパート 1 つの配列に変える。
+2 と 3 に `user` の発言が無ければ付けない。
+OpenRouter は、Anthropic へ送るときに、この区切りを既定の TTL の `cache_control` に変換する（ガイドの Explicit prompt caching）。
 
-### 1 回の応答の中のターンどうし
+ツイートの画像を外した再送と Web 検索を外した再送は、組み立て済みのメッセージから該当するものだけを除く。
+文脈の溢れからの再送は、tool の結果だけを置き換える。
+どれも区切りの付いた発言を変えないので、区切りの位置は最初のリクエストと同じである。
 
-`runToolLoop` は、client tool を呼んだターンの後、それまでの履歴の末尾に assistant のメッセージ（推論の item と function call）と tool の結果を足して次のリクエストを送る。
-先頭は前のターンとまったく同じなので、キャッシュが最も読まれやすいのはこの場合である。
-前のターンのリクエストから次のターンのリクエストまでの間は、前のターンの生成と client tool の実行にかかる時間である。
-1 ターンの上限（`STREAM_WALL_TIMEOUT_MS`）は 10 分で Anthropic の既定の TTL の 5 分より長いので、長い生成の後のターンでは、前のターンで書き込んだキャッシュが期限切れになっている可能性がある。
+### 実測の結果
 
-ただし、次の場合は先頭の途中から変わる。
+2026-12-22 に、`ChatService` と同じ並びの合成の会話を Responses API へ送り、指定の有無で費用を比べた。
+1 つの条件につき、次の 5 つのリクエストを順に送った。
+どれもストリームを使わないリクエストである。
 
-- 最後のターンは `tool_choice: "none"` で送る（`runTurns` の `finalTurn`）。Anthropic は `tool_choice` を変えるとメッセージの部分のキャッシュを無効にする（Anthropic の Tool use with prompt caching）。
-- `tool_choice: "none"` が拒否されたときの `ANSWER_NOW_MESSAGE` を足した再送、推論の item を除いた再送、文脈の溢れから回復するための tool の結果の置き換えは、変えた位置から後ろが前のターンと違う。
-- `generateChatResponse` は、何も表示しておらず client tool も実行していない失敗に限って、ツイートの画像を外した再試行と、Web 検索を外した再試行を行う。画像の有無の変更は Anthropic のメッセージの部分のキャッシュを、Web 検索のツールと指示を外す変更はツール定義を含むキャッシュ全体を無効にする。
+- B1: 1 回目の返答
+- A2: B1 に function call と tool の結果を足した 2 ターン目
+- A3: A2 と同じ入力を `tool_choice: "none"` で送るもの
+- B2: 窓に 4 発言を足し、現在日時を進めた次の返答
+- C: B2 から現在日時と今回の発言だけを変えた返答
 
-### 応答どうし
+次の表の比は、同じ回に測った指定なしを 1 としたものである。
+「続けて」は B1、B2、C の合計、「ツール」は B1、A2、A3 の合計、「1 回」は B1 だけの比である。
+費用の種類の「入力」は上流の入力の費用（`cost_details.upstream_inference_input_cost`）、「請求」は出力も含む請求の合計（`usage.cost`）を指す。
+入力の長さは条件ごとに最大で約 5% 違うので、その程度の差は指定の効果とは言えない。
+どの行も 1 回ずつの測定である。
+キャッシュの読み書きの量は、応答に報告が無い場合も 0 と記録した。
+そのため、この節で記録が 0 だったと書く値は、読み書きが無かったのか、報告が無かったのかを区別できない。
 
-会話の窓は始点を保つ。
-`ConversationWindowService` はチャンネルごとに窓の始点の message ID（`WindowState.startMessageId`）を覚えており、次の応答では始点を変えずに新しい発言を足す。
-始点が動くのは、窓が上限（`WINDOW_RAW_TOKEN_LIMIT`、`WINDOW_RAW_MESSAGE_LIMIT`、`WINDOW_RAW_AGE_MS`）を超えて縮めるときと、チャンネルが `WINDOW_REBUILD_AFTER_MS` の間使われず窓を作り直すときで、そのとき `session_id` も新しくなる。
-発言の番号は、応答ごとに窓の始点から順に振る（`addShown` の `refCounter`）。
-始点が変わらず、途中の発言が窓から消えない間は、前の応答で `[m1]` から `[mK]` だった発言が同じ番号と同じ本文で並ぶ。
+| モデル | 指定 | 入力のトークン数 | 費用の種類 | 続けて | ツール | 1 回 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `anthropic/claude-haiku-5.5` | `user` に区切り | 約 10,000 | 入力 | 0.53 | 0.52 | 1.29 |
+| `anthropic/claude-haiku-5.5` | `user` に区切り | 約 10,000 | 請求 | 0.53 | 0.52 | 1.26 |
+| `anthropic/claude-haiku-5.5` | `user` に区切り | 約 1,200 から 2,000 | 請求 | 0.64 | 0.68 | 1.04 |
+| `anthropic/claude-haiku-5.5` | `assistant` に区切り | 約 10,000 | 入力 | 0.47 | 0.47 | 1.19 |
+| `anthropic/claude-haiku-5.5` | `cache_control` だけ | 約 10,000 | 入力 | 1.25 | 0.49 | 1.25 |
+| `anthropic/claude-haiku-5.5` | `cache_control` と `user` に区切り | 約 10,000 | 入力 | 0.49 | 0.47 | 1.20 |
+| `anthropic/claude-sonnet-5.5` | `assistant` に区切り | 約 7,000 | 入力 | 0.46 | 0.46 | 1.24 |
+| `openai/gpt-6-luna` | `user` に区切り | 約 8,000 | 入力 | 0.44 | 0.98 | 0.98 |
+| `openai/gpt-6-luna` | `user` に区切り | 約 8,000 | 請求 | 0.48 | 1.04 | 1.05 |
+| `openai/gpt-6-luna` | `user` に区切り | 約 800 から 1,500 | 請求 | 0.66 | 0.98 | 1.00 |
+| `openai/gpt-6-luna` | `assistant` に区切り | 約 6,000 | 入力 | 0.97 | 0.97 | 0.97 |
+| `openai/gpt-6-luna` | `mode: "explicit"` と `user` に区切り | 約 8,000 | 入力 | 0.76 | 1.05 | 1.01 |
+| `openai/gpt-6-luna` | `mode: "explicit"` だけ | 約 8,000 | 入力 | 0.88 | 2.06 | 0.81 |
+| `google/gemini-3.5-flash-lite` | `user` に区切り | 約 5,000 | 入力 | 0.39 | 0.45 | 0.39 |
+| `google/gemini-3.5-flash-lite` | `user` に区切り | 約 5,000 | 請求 | 0.41 | 0.48 | 0.41 |
+| `google/gemini-3.5-flash-lite` | `user` に区切り | 約 7,500 | 請求 | 0.40 | 0.45 | 0.40 |
+| `google/gemini-3.5-flash-lite` | `user` に区切り | 約 700 から 1,300 | 請求 | 0.99 | 0.94 | 0.82 |
+| `z-ai/glm-5.3-flash` | `user` に区切り | 約 8,000 | 入力 | 3.31 | 1.75 | 1.84 |
+| `deepseek/deepseek-v4.1-flash` | `assistant` に区切り | 約 5,500 | 入力 | 1.03 | 1.50 | 1.02 |
 
-したがって、前の応答と次の応答は、`leadingSystemMessages` から窓の `[mK]` までが同じ先頭になりうる。
-この先頭は次の場合に途中から変わる。
+`anthropic/claude-sonnet-5.5` と `deepseek/deepseek-v4.1-flash` は、区切りを `user` の発言に付けた場合を測っていない。
+`z-ai/glm-5.3-flash` は、キャッシュの読み書きの記録がどちらの条件でも 0 だった B1 でも費用が高いので、この比は区切りだけの影響とは言えない。
+`openai/gpt-6-luna` の短い会話の 0.66 は、ほとんどが C で下がった分である。
+C は B2 の窓を再利用したリクエストで、窓に 4 発言を足した B2 の読み込みの記録は、区切りの有無によらず 0 だった。
+約 8,000 トークンの会話では、区切りを付けた B2 でも読み込みが起きた。
 
-- 窓を縮めたか作り直した。始点が移り、番号がすべてずれる。
-- 窓の途中の発言が削除されたか、窓に入れる条件（`src/services/messageEligibility.ts`）を満たさなくなった。それより後ろの番号がずれる。
-- 窓の途中の発言が編集された、または誰かがリアクションを付けた。リアクションは発言の本文の後ろに `[リアクション …]` の行として入る（`src/utils/discordMessageNormalizer.ts` の `formatMessageForModel`）ので、その発言から後ろが変わる。
-- guild 設定を変えた。Bot の自己紹介は設定から作るので、先頭のシステムメッセージが変わる。
-- ツールの組み合わせが変わった。ツールは発言ごとに渡される文脈（会話、Discord 操作、定期実行、ツイート）と guild 設定から決まる。同じチャンネルで続く応答どうしで変わるかは確認していない。
+指定の無いリクエストでは、キャッシュの読み書きの記録が系統によって違った。
 
-前の応答の末尾にあった今回の発言は、次の応答では `[current]` ではなく `[mK+1]` の番号で窓に入り、その前に毎回変わるシステムメッセージは無い。
-前の応答のリクエストの全体は、次の応答のリクエストの先頭にならない。
+- Anthropic: 読み込みも書き込みも、記録は 0 だった。
+- `openai/gpt-6-luna`: 約 5,000 トークン以上の会話では、ツールの 2 ターン目に B1 の書き込みが読み込まれた。次の返答で読み込まれたのは約 1,100 トークンだけで、残りは書き込みとして報告された。
+- `z-ai/glm-5.3-flash`: B2 と C の両方で読み込みが起きた。
+- `deepseek/deepseek-v4.1-flash`: B2 で読み込みが起き、C の記録は 0 だった。
 
-### 自動キャッシュと応答の形
+`user` か `assistant` に区切りだけを付けたリクエストからは、次のことが分かった。
 
-Anthropic の自動キャッシュは、最後のキャッシュできるブロックに区切りを置き、その位置にだけ書き込む。
-読み込みは、区切りから 20 ブロック前までに、前のリクエストが同じ先頭で書き込んだ位置があるときに起きる（Anthropic の Prompt caching の lookback window）。
-これを DisQord のリクエストに当てはめると、次のようになる。
+- Anthropic の C の読み込み量は、B2 の読み込みと書き込みの合計に等しかった。現在日時のシステムメッセージが変わっても、窓の区切りまでが読み込まれている。`openai/gpt-6-luna` の `user` の区切りでも、C の読み込みは窓の終わりの付近まで届いた。
+- Gemini の C は、B2 と同じ量の読み込みと書き込みの両方を報告した。B2 の書き込みが C で使われたかは、この値からは分からない。
+- Anthropic の A3 の読み込み量は、A2 と同じだった。`tool_choice` の変更による読み込みの減少は見られなかった。
+- 1,000 トークン前後の短い会話に `user` の区切りを付けても、`anthropic/claude-haiku-5.5`、`openai/gpt-6-luna`、`google/gemini-3.5-flash-lite` のどれも拒否しなかった。
 
-- 同じ応答の 2 ターン目は、1 ターン目が書き込んだ位置（今回の発言）を先頭に含むので、読み込める。
-- 次の応答の 1 ターン目は、前の応答が書き込んだ位置の先頭（毎回変わるシステムメッセージと `[current]` の発言を含む）を持たないので、読み込めない。前の応答の書き込みのうち、どの部分も使われない。
+`openai/gpt-6-luna` に `mode: "explicit"` と区切りを併用すると、B2 の読み込みの記録は 0 で、C では B2 の書き込みが読み込まれた。
 
-自動キャッシュだけを送ると、1 ターンで終わる応答では、キャッシュできる入力の全体が 1.25 倍で課金されるだけになる。
-応答をまたいで読み込むには、毎回変わる部分の直前、つまり窓の最後の発言（返信先があるときは返信先）に区切りを置く必要がある。
-Responses API では内容のブロックごとの `cache_control` を指定できず、代わりに `input_text` の `prompt_cache_breakpoint` を使う。
-OpenRouter は、Anthropic と Google へ送るときに、これを既定の TTL の `cache_control` に変換する（ガイドの Anthropic Claude の節）。
-区切りは Anthropic で 1 リクエスト 4 個までで、自動キャッシュも 1 個を使う。
+Gemini では、リクエストを送ってから応答全体が返るまでの時間も測った。
+指定なしは 0.7 から 1.1 秒、区切りありは 2.5 から 3.3 秒で、長い会話の A2 だけは区切りありでも 1.3 秒だった。
 
-この見込みには、確認していない前提が 2 つある。
+### server tool を付けたとき
 
-- OpenRouter が、入力の途中にあるシステムメッセージ（`volatileSystemMessages`）を Anthropic と Gemini へどう渡すか。先頭のシステムの部分へまとめて移すなら、分単位の現在日時が会話の窓より前に入り、応答をまたいだ先頭は先頭のシステムメッセージの途中で終わる。Gemini はシステムの指示を 1 つの `systemInstruction` として持ち、キャッシュではそれを変えられないものとして扱う（ガイドの Google Gemini の節）。
-- 1 つの発言が Anthropic の何ブロックになるか。同じ役割の発言が続くとき、OpenRouter がそれらを 1 つのメッセージにまとめるかで、20 ブロックの lookback に収まる発言の数が変わる。
+2026-12-22 に、Bot が送った続けての 2 つの返答のリクエスト（約 4,100 トークン）を、項目を 1 つずつ変えて `anthropic/claude-haiku-5.5` へ送り直した。
+どの条件も 1 回ずつの測定である。
 
-### プロバイダーごとの扱い
+| 条件 | 1 つ目の書き込み | 次の返答の読み込み |
+| --- | --- | --- |
+| `openrouter:datetime` と区切り | 全体 | 0 |
+| `openrouter:web_search` と区切り | 全体 | 0 |
+| `openrouter:web_search` だけ（区切りなし） | 全体 | 0 |
+| `openrouter:datetime` だけ（区切りなし） | 全体 | 0 |
+| `openrouter:datetime` と、パートの `cache_control` | 全体 | 0 |
+| client tool と区切り（server tool なし） | 区切りまで | 区切りまで |
+| client tool だけ（区切りなし） | 0 | 0 |
 
-OpenRouter のプロンプトキャッシュのガイドによる（2026-12-20 に読んだ）。
+`openrouter:datetime` のリクエストに `prompt_cache_options: { mode: "explicit" }` を足すと、書き込みは報告されなくなったが、読み込みも 0 だった。
+`openrouter:web_search` を付けた 2 つの条件では、1 つ目のリクエストに、組み立てた function call と tool の結果を足した 2 ターン目も送り（`tool_choice` はどれも `none`）、どちらも 1 つ目の書き込みの全体を読み込んだ。
+推論の指定、`plugins`、`safety_identifier`、毎回変わるシステムメッセージを外しても、結果は変わらなかった。
+`openai/gpt-6-luna` では、`openrouter:datetime` を付けた Bot の返答（e2e の `history-set` と `history-recall`）で、2,832 トークンのうち 2,378 トークンが前の返答から読み込まれた。
+`openai/gpt-6-luna` と Web 検索の組み合わせは測っていない。
+`openrouter:shell`（[コード実行](../code-execution/design.md)）と `openrouter:web_fetch` は、どのモデルでも測っていない。
 
-| プロバイダー | 有効にする方法 | 書き込み | 読み込み |
-| --- | --- | --- | --- |
-| OpenAI（GPT-5.6 より前） | 自動 | 無料 | 入力の 0.25 倍か 0.5 倍 |
-| OpenAI（GPT-5.6 以降） | 自動。区切りと TTL は `prompt_cache_breakpoint` と `prompt_cache_options` | 入力の 1.25 倍（12 時間の TTL は 2.5 倍） | モデルのキャッシュ読み込みの料金 |
-| Anthropic | `cache_control`（Responses ではリクエスト直下だけ）か `prompt_cache_breakpoint` | 5 分は入力の 1.25 倍、1 時間は 2 倍 | 入力の 0.1 倍 |
-| Google Gemini 2.5 以降 | 暗黙のキャッシュは自動。明示の区切りも使える | 暗黙のキャッシュは無料。明示は入力の料金と保存の料金 | 入力の 0.25 倍 |
-| DeepSeek | 自動 | 入力と同じ | 入力の 0.1 倍 |
-| Z.AI、Grok、Moonshot AI、Groq | 自動 | 無料 | 入力の 0.2 倍から 0.5 倍 |
-| Alibaba | 明示の `cache_control` だけ | 入力の 1.25 倍 | 入力の 0.1 倍 |
+### 先頭が途中から変わる場合
 
-キャッシュの対象になる最短のプロンプトは、OpenAI が 1024 トークン、Anthropic がモデルにより 512 から 4096 トークン、Gemini が 1024 か 4096 トークンである。
-自動で書き込みが無料のプロバイダーでは、今のリクエストのままでも読み込みが起きており、その量は今の `Cached:` に出ている。
-これらのモデルで本 change が変えられるのは、先頭を保つ並びと `session_id` による sticky routing であり、どちらも今のコードにある。
-本 change の指定が費用を変えるのは、指定しないとキャッシュしない Anthropic と Alibaba、指定しなくても書き込みが課金される GPT-5.6 以降と DeepSeek である。
-Alibaba の明示のキャッシュに `prompt_cache_breakpoint` が変換されるかは、ガイドに書かれておらず未確認である。
+`ConversationWindowService` は窓の始点（`WindowState.startMessageId`）を覚えており、次の返答では始点を変えずに新しい発言を足す。
+始点が変わらない間は、前の返答で `[m1]` から `[mK]` だった発言が、同じ番号と同じ本文で並ぶ。
+次の場合は、変わった位置から後ろのキャッシュが読まれない。
 
-停止ボタンで打ち切った応答は、ふつうキャッシュの割引を受けない。
-多くのプロバイダーはキャッシュの量をストリームの最後にしか報告せず、OpenRouter は打ち切られたリクエストの入力をキャッシュなしの料金で課金する（ガイドの Cancelled requests）。
+- 窓を縮めたか作り直した。始点が移り、番号がすべてずれる。このとき `session_id` も新しくなる。
+- 窓の途中の発言が削除されたか、窓に入れる条件（`src/services/messageEligibility.ts`）を満たさなくなった。
+- 窓の途中の発言が編集されたか、リアクションが付いた。リアクションは発言の本文の後ろの行に入る（`src/utils/discordMessageNormalizer.ts` の `formatMessageForModel`）。
+- guild 設定か、渡すツールの組み合わせが変わった。Bot の自己紹介は設定から作り、ツールの定義は Anthropic のキャッシュの先頭に含まれる。
 
-### 実測の方法
+### 効果の確認方法
 
-Phase 0 で、次の 2 つを測る。
+`usage_logs` を、`usage_complete` が 1 で、`cached_tokens` と `cache_write_tokens` がどちらも NULL でない行に絞り、同じ行の集まりから `prompt_tokens`、`cached_tokens`、`cache_write_tokens` の合計をモデルごとに出す。
+列を足す前の行を含めると、書き込みだけが合計から抜け、読み込みと比べられない。
+行は返答ごとに 1 つで、値は全ターンの合計なので、同じ返答の中の読み込みと、返答をまたいだ読み込みは分けられない。
 
-1 つ目は、有料の計測スクリプト `scripts/prompt-cache-eval.ts` である。
-`buildHistoryMessages` を export し、`ChatService` が組み立てるのと同じ並びのリクエストを、固定の会話から作って OpenRouter へ送る。
-送るリクエストの列は次の 4 つである。
-
-- 列 A（1 回の応答の中のターン）: 窓と今回の発言を送り、その結果に function call と tool の結果を足して `tool_choice: "auto"` で送り、さらに足して `tool_choice: "none"` で送る。
-- 列 B（続けての 2 応答）: 窓と今回の発言を送り、窓に 2 発言を足して、現在日時を 1 分進めたものを送る。2 つ目の窓は、実際の続けての応答と同じく Bot の返答（`assistant` の発言）で終わる。
-- 列 B'（Bot の発言への区切り）: 列 B の区切りありの指定で、`assistant` の発言を `input_text` のパートの配列にして区切りを付けたものと、区切りをその前の `user` の発言に付けたものを送り、前者が拒否されないかと、両者の読み込み量を比べる。
-- 列 C（途中のシステムメッセージの扱い）: 列 B の 2 つ目から、窓と今回の発言を変えずに毎回変わるシステムメッセージだけを変えたものを送る。読み込み量が窓の終わりまで届くかで、OpenRouter が途中のシステムメッセージを動かすかが分かる。
-
-それぞれを、指定なし、リクエスト直下の `cache_control` だけ、それに加えて窓の終わりの `prompt_cache_breakpoint`、の 3 つの指定で送る。
-GPT-5.6 以降のモデルには、さらに 2 つの指定を足す。
-`prompt_cache_options.mode` が既定の `"implicit"` のままでは、区切りを付けても OpenAI の自動の区切りが残り、自動の書き込みは止まらない（Prompt Caching のガイドの `prompt_cache_options`）。
-
-- `prompt_cache_options.mode: "explicit"` で区切りを付けない。書き込みも読み込みも起きない指定であり（同ガイドの Disabling prompt caching）、Decisions の「`prompt_cache_options`」の行で書き込みを止める案の費用にあたる。
-- `prompt_cache_options.mode: "explicit"` で窓の終わりにだけ区切りを付ける。自動の書き込みを止め、区切りの位置だけに書き込む指定である。
-
-モデルは、Anthropic の現行の Haiku と Sonnet、Gemini の Flash、e2e の既定の `z-ai/glm-5.3-flash`、GPT-5.6 以降の OpenAI のモデルから、実測の時点で `GET https://openrouter.ai/api/v1/models` を読んで選ぶ。
-リクエストごとに `input_tokens`、`cached_tokens`、`cache_write_tokens`、`cost` を記録し、列ごとの `cost` の合計を指定なしと比べる。
-列の間は TTL より長く空け、前の列の書き込みを読まないようにする。
-
-2 つ目は、本番の使用量の記録とログである。
-`usage_logs` の `created_at` を `channel_id` ごとに並べると、同じチャンネルで応答が続く間隔の分布が分かる。
-この分布を TTL と比べ、列 B の形がどのくらいの割合で起きるかを見積もる。
-`usage_logs` は応答ごとに 1 行で、ターンの数を保存せず、`cached_tokens` もターンの合計である。
-そのため、1 ターンで終わる応答の割合は `usage_logs` からは出せない。
-client tool の呼び出しごとのログ（`src/llm/tools/toolHandler.ts` の `ToolDispatcher.logCall` が出す `Tool call`、`messageId` を持つ）に現れる応答の数を `usage_logs` の会話の応答の数と比べて、複数ターンの応答の割合の粗い目安にする。
-この目安は下限にも上限にもならない。
-client tool を呼ばずに再送したターン（文脈の溢れからの回復など）を数え落とす一方で、client tool の呼び出しで止まった 1 ターンの応答を数え過ぎる。
-後者は、取り消しで次のターンへ進まなかった応答であり、`toolLoop.ts` の `dispatchCalls` は未実行の呼び出しも `Tool call` として記録する。
-取り消された呼び出しの行は `status` で見分けられるが、呼び出しを実行し終えた後に取り消された応答は見分けられない。
-Phase 0 の観測の変更を入れた後は、モデルごとの `cached_tokens` と `cache_write_tokens` の合計を `prompt_tokens` の合計と比べる。
-この比は、同じ応答の中の読み込みと応答をまたいだ読み込みを分けない。
-本番で測った値は、公開のリポジトリに書かない。
-
-指定を採るのは、列 A と列 B の費用の合計を、本番の間隔の分布で重み付けしたとき、指定なしより下がるモデルの系統だけである。
-GPT-5.6 以降では、指定なしに加えて 2 つの `"explicit"` の指定も比べ、合計がいちばん低い指定を採る。
-書き込みを止める指定がいちばん低ければ、Decisions の「`prompt_cache_options`」の行で書き込みを止める案を採る。
-
-### 変更対象ファイル（採る場合）
-
-- 修正: `src/types/index.ts` — `ChatCompletionRequest` に `cache_control` を、テキストのパート（`ChatMessageContent` の `text`）に区切りの目印を足す。GPT-5.6 以降で `"explicit"` の指定を採るなら、`prompt_cache_options` も足す
-- 修正: `src/llm/openrouter.ts` — `toResponsesContentPart` で区切りの目印を `input_text` の `prompt_cache_breakpoint` にする。リクエスト直下の `cache_control` と `prompt_cache_options` は `toResponsesBody` の `...rest` で載るので変えない
-- 修正: `src/services/chatService.ts` — `runChatLoop` の `requestFields` に、Anthropic のモデルのときだけ `cache_control` を足す。GPT-5.6 以降で `"explicit"` の指定を採るなら、そのモデルのときだけ `prompt_cache_options: { mode: "explicit" }` を足す。どのモデルが GPT-5.6 以降かの判定の仕方は、採ると決めたときに決める。区切りを採るなら、`buildHistoryMessages` で窓の最後の発言（返信先があれば返信先）に目印を付ける。文字列の内容は、目印を付けるためにテキストのパートの配列にする。その発言が Bot の返答（`assistant`）のときの扱いは Decisions の「Bot の発言に区切りを付ける方法」の行に従う
-- 修正（Bot の発言に区切りを付ける場合）: `src/types/index.ts` の `AssistantChatMessage` と `ResponsesInputItem` の `assistant`、`src/llm/openrouter.ts` の `toResponsesInput` の `assistant` の分岐 — 今の `assistant` の内容は文字列だけで、`toResponsesContentPart` を通らないので、区切りを付けたテキストのパートを送れるようにする
-- 修正: `src/utils/chatContainerBuilder.ts` — `buildUsageDetailsText` に `Cache write:` を足す（Phase 0）
-- 修正: `src/db/schema.ts`、`src/db/repositories/usageRepository.ts` — `usage_logs` に `cache_write_tokens` の列を足す移行と保存（Phase 0）
-- 新規: `scripts/prompt-cache-eval.ts` — 実測のスクリプト（Phase 0）
-- 修正: `AGENTS.md` — Commands に計測スクリプトの行を足す（Phase 0）
-- `src/llm/toolLoop.ts` は変えない。`cache_control` は `requestFields` として全ターンへ同じ値で送られ、loop が所有するフィールド（`LOOP_OWNED_REQUEST_FIELDS`）ではない
+Anthropic は指定が無ければキャッシュしないので、キャッシュの無い料金と比べれば区切りの効果になる。
+5 分の TTL の書き込みは入力の 1.25 倍なので、読み込みの料金を入力の r 倍とすると、書き込み量の 0.25 倍が読み込み量の (1 - r) 倍より小さいときに費用が下がっている。
+r はモデルによって違い、`anthropic/claude-haiku-5.5` は 0.1、`anthropic/claude-sonnet-5.5` は 0.05 である（Anthropic の Pricing の表）。
+`cached_tokens` は報告されたターンの分だけの合計であり、一部のターンの報告が欠けた行をこの絞り込みでは完全には除けないので、読み込み量は実際より少なく出ることがある。
+OpenAI は指定が無くても書き込みと読み込みが起きるので、この式では区切りの効果を測れない。
+運用で測った値は、公開のリポジトリに書かない。
 
 ## Tasks
 
-### Phase 0: 観測と実測
-
-- [ ] `cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足し、0 か報告が無いときに出さないこと、移行が既存の行を残すことをテストで固定する
-- [ ] `leadingSystemMessages` の大きさを `estimateTextTokens` で見積もり、各プロバイダーの最短のキャッシュ対象の長さと比べる（費用はかからない）
-- [ ] `usage_logs` から同じチャンネルで応答が続く間隔の分布を、`Tool call` のログと `usage_logs` から複数ターンの応答の割合の目安を調べる（値はリポジトリに書かない）
-- [ ] `scripts/prompt-cache-eval.ts` を足し、列 A、列 B、列 B'、列 C を 3 つの指定（GPT-5.6 以降は `"explicit"` の 2 つを足した 5 つ）とモデルの系統ごとに実行する（有料）
-- [ ] 実測の結果で Decisions の**要判断**の行を決め、`status` を `planned` にする
-
-### Phase 1: 指定の実装（Phase 0 で採ると決めた場合）
-
-- [ ] 採ると決めたモデルの系統にだけ指定を送り、ほかのモデルのリクエスト本体が今と同じであることをテストで固定する
-- [ ] 区切りを採るなら、目印が窓の最後の発言（返信先があれば返信先）に 1 つだけ付き、毎回変わるシステムメッセージと今回の発言に付かないことをテストで固定する
-- [ ] 採ったモデルの 1 つで `bun run e2e chat` と、会話履歴を有効にして `bun run e2e read-earlier` を実行する（`read-earlier` は複数ターンの応答を通る）。指定を送らないモデルでも `chat` を実行する
+- [x] `cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足し、0 か報告が無いときに footer に出さないこと、移行が既存の行を NULL のまま残すことをテストで固定する
+- [x] 一部のリクエストが書き込み量を報告しなかった返答の行が NULL になり、ほかの項目の合計が変わらないことをテストで固定する
+- [x] `anthropic/` と `openai/` の、書き込み料金が 0 より大きいモデルにだけ区切りを送り、ほかのモデルとモデルの情報が無いときのメッセージが文字列のままであることをテストで固定する
+- [x] 区切りが、窓と返信先の最後の `user` の発言に 1 つだけ付き、再送とツールの 2 ターン目でも同じ位置に残ることをテストで固定する
+- [x] 会話履歴を読まない返答と定期実行に区切りを送らないことをテストで固定する
+- [x] `anthropic/` のモデルに `openrouter:datetime` を渡さないことをテストで固定する
+- [x] 会話履歴を有効にし、`anthropic/claude-haiku-5.5` で `bun run e2e chat history-set history-recall read-earlier view-image` を実行し、`history-recall` の返答で `cached_tokens` が 0 より大きいことを `usage_logs` で確認する。`read-earlier` は複数ターンの返答を、`view-image` は server tool の無いリクエストで tool が返す画像を通る
+- [x] 会話履歴を有効にし、`openai/gpt-6-luna` で `bun run e2e history-set history-recall` を実行する
 - [ ] `docs/changes/prompt-caching/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
 
-- OpenRouter が入力の途中のシステムメッセージを Anthropic と Gemini へどう渡すかは未確認である。先頭へまとめて移すなら、応答をまたいだ読み込みは先頭のシステムメッセージの範囲に限られ、窓の終わりの区切りは役に立たない。列 C で確認する。
-- 1 つの発言が何ブロックになるかは未確認である。応答の間に 20 ブロックを超える発言が足されると、窓の終わりの区切りを置いても前の応答の書き込みは lookback の範囲から外れる。発言の多いチャンネルでは、区切りをもう 1 つ窓の途中に置く案があるが、区切りの上限 4 個の中で決める必要がある。
-- 指定による費用の増減は、応答の費用を払う側（運営者の既定の鍵、サーバーの鍵、利用者の鍵）にそのまま及ぶ。どの鍵の応答でも同じ指定を送るので、払う側ごとに選ぶ仕組みは本 change に含めない。
-- 会話履歴を読まない応答には `session_id` が無い。OpenRouter は最初のシステムメッセージと最初のシステム以外のメッセージから会話を見分けるので、今回の発言が毎回違うこれらの応答は、同じ guild の中でも別々のプロバイダーへ振り分けられうる。暗黙のキャッシュのヒット率への影響は未確認である。
+- 実 API での確認は、`anthropic/claude-haiku-5.5` と `openai/gpt-6-luna` だけで行った。ほかのモデルでは、区切りの効き方が違う可能性がある。
+- Anthropic の読み込みは、区切りから 20 ブロック前までに前の書き込みがあるときに起きる（Anthropic の Prompt caching の lookback window）。実測では、返答の間に 4 発言が増えた場合だけを確認した。返答の間に多くの発言が足されるチャンネルでは、前の書き込みが範囲から外れ、書き込みだけが続く可能性がある。
+- 窓の外にある `user` の発言へ返信した返答では、区切りがその返信先に付く。次の返答の窓の後ろにその発言は無いので、この書き込みは次の返答では読まれない可能性が高い。同じ返答のツールの 2 ターン目では読まれうる。
+- Anthropic の文書は、`tool_choice` の変更がメッセージの部分のキャッシュを無効にすると書いている。最後のターンは `tool_choice: "none"` で送るので、実測で見られなかった読み込みの減少が、ほかの条件では起きる可能性がある。
+- OpenRouter が途中のシステムメッセージを上流へどう渡すかは、キャッシュの量からしか見ていない。Anthropic と OpenAI の結果は、先頭へ移されていないという見方と矛盾しないが、上流へ渡った形そのものは確認していない。
+- 1 回だけで終わる返答が多いサーバーでは、Anthropic のモデルの費用が増える。増減は、返答の費用を払う側（運営者の既定の鍵、サーバーの鍵、利用者の鍵）にそのまま及ぶ。
+- 停止ボタンで打ち切った返答は、ふつうキャッシュの割引を受けない（ガイドの Cancelled requests）。
 
 ## 参照
 
 - [OpenRouter Prompt Caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching.md) — プロバイダーごとの料金、自動キャッシュ、`prompt_cache_breakpoint` と `prompt_cache_options`、sticky routing と `session_id`、打ち切ったリクエストの課金
 - [OpenRouter Response Caching](https://openrouter.ai/docs/guides/features/response-caching.md) — 同じリクエストへの応答の再利用
-- OpenRouter の公開 OpenAPI 定義（`https://openrouter.ai/openapi.json`）— `ResponsesRequest` の `cache_control`（`AnthropicCacheControlDirective`、TTL は `5m` と `1h`）、`prompt_cache_key`、`prompt_cache_options`（`PromptCacheOptions`）、`InputText.prompt_cache_breakpoint`（`PromptCacheBreakpoint`）、`OpenAIResponsesUsage.input_tokens_details` の `cached_tokens` と `cache_write_tokens`、エンドポイントの `supports_implicit_caching` と `pricing.input_cache_read` / `input_cache_write`
-- [Anthropic Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) — 自動キャッシュの区切りの位置、20 ブロックの lookback window、区切りの上限
-- [Anthropic Tool use with prompt caching](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-use-with-prompt-caching) — `tool_choice`、画像の有無、ツール定義の変更が無効にする範囲
+- OpenRouter の公開 OpenAPI 定義（`https://openrouter.ai/openapi.json`）— `InputText.prompt_cache_breakpoint`（`PromptCacheBreakpoint`）、`PublicPricing.input_cache_write`、`OpenAIResponsesUsage.input_tokens_details` の `cached_tokens` と `cache_write_tokens`
+- [Anthropic Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) — 書き込みと読み込みの料金、20 ブロックの lookback window、`tool_choice` の変更が無効にする範囲

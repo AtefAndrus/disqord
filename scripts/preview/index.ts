@@ -12,7 +12,7 @@
 
 import { mkdir, rename } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { buildFixtures } from "./fixtures";
+import { buildFixtures, type IFixture } from "./fixtures";
 import { FONT_PATH, FONT_URL, OUT_DIR, PROJECT_ROOT } from "./paths";
 import { type IRenderResult, renderFixtures } from "./render";
 
@@ -36,10 +36,7 @@ async function ensureFont(): Promise<void> {
   await rename(tmp, FONT_PATH);
 }
 
-async function writeGallery(
-  fixtures: ReturnType<typeof buildFixtures>,
-  results: IRenderResult[],
-): Promise<void> {
+async function writeGallery(fixtures: IFixture[], results: IRenderResult[]): Promise<void> {
   const lines: string[] = [
     "# Bot UI プレビュー",
     "",
@@ -59,13 +56,17 @@ async function main(): Promise<void> {
   await ensureFont();
   await mkdir(OUT_DIR, { recursive: true });
 
-  const fixtures = buildFixtures();
+  const fixtures = await buildFixtures();
 
   // ペイロード JSON を保存（構造の差分レビュー・回帰用）
   for (const fx of fixtures) {
     await Bun.write(
       join(OUT_DIR, `${fx.id}.payload.json`),
-      `${JSON.stringify(fx.messages, null, 2)}\n`,
+      `${JSON.stringify(
+        fx.messages.map(({ images: _, ...payload }) => payload),
+        null,
+        2,
+      )}\n`,
     );
   }
 

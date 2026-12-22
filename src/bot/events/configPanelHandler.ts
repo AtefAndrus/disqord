@@ -619,6 +619,9 @@ async function handleConfigPanelInteraction(
           case "history":
             await settingsService.setHistoryEnabled(guildId, enabled, actorId);
             break;
+          case "message_search":
+            await settingsService.setMessageSearchEnabled(guildId, enabled, actorId);
+            break;
           case "discord_tools":
             await settingsService.setDiscordToolsEnabled(guildId, enabled, actorId);
             break;
@@ -636,6 +639,9 @@ async function handleConfigPanelInteraction(
             break;
           case "code_execution_network":
             await settingsService.setCodeExecutionNetworkEnabled(guildId, enabled, actorId);
+            break;
+          case "transcription":
+            await settingsService.setTranscriptionEnabled(guildId, enabled, actorId);
             break;
         }
       } else if (action.action === "edit" && interaction.isChannelSelectMenu()) {
@@ -699,7 +705,7 @@ async function handleConfigPanelInteraction(
       await interaction.followUp(
         toNoticePayload(
           buildSuccessNoticeContainer(
-            `Web検索を **有効** にしました（エンジン: ${webSearchEngine}）。\n\n${describeSearchBilling(webSearchEngine)}1回あたりの料金はエンジンごとに異なります: <https://openrouter.ai/docs/guides/features/server-tools/web-search>`,
+            `Web検索を **有効** にしました（エンジン: ${webSearchEngine}）。貼られた URL や検索で見つけたページも読みます。読む URL は OpenRouter を通して取得サービスの Exa に送られるので、署名やトークンを含む URL を貼らないでください。\n\n${describeSearchBilling(webSearchEngine)}1回あたりの料金はエンジンごとに異なります: <https://openrouter.ai/docs/guides/features/server-tools/web-search>`,
             "Web検索設定",
           ),
           true,

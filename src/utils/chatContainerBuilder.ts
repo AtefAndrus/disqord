@@ -11,6 +11,7 @@ import {
 import type { ChatCompletionResponse, MessageId, ResponseArtifact } from "../types";
 import { EmbedColors } from "../types/embed";
 import { createStopButton } from "./buttonBuilder";
+import type { MathPagePart } from "./mathPaging";
 import { ellipsizeUtf16 } from "./message";
 import {
   type LinkedMessageText,
@@ -82,8 +83,12 @@ export interface FinalMetadata {
   usage?: UsageMetadata;
   /** Shown next to the search count; only replies that searched show it. */
   webSearchEngine?: string;
+  /** Pages `openrouter:web_fetch` returned; `usage` counts only searches. */
+  fetchCount?: number;
   /** Generated images attached to the reply. */
   imageCount?: number;
+  /** Seconds of audio transcribed for the reply. */
+  audioSeconds?: number;
   /**
    * Short user-facing annotation for a non-`stop` completion (e.g.
    * finishReason "length"/"content_filter"). Shown regardless of
@@ -438,19 +443,21 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Images/Server tools/TPS）の " | " 区切り文字列。
- * showDetails=false または usage 未取得の場合は undefined。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Fetches/Images/Server tools/Audio/TPS）の " | " 区切り文字列。
+ * showDetails=false の場合と、usage 未取得で取得したページも無い場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
-  if (!metadata.showDetails || !metadata.usage) {
-    return undefined;
-  }
-
+  if (!metadata.showDetails) return undefined;
   const { usage } = metadata;
-  const details: string[] = [
-    `Tokens: ${usage.prompt_tokens}+${usage.completion_tokens}=${usage.total_tokens}`,
-  ];
+  const fetches = metadata.fetchCount ? `Fetches: ${metadata.fetchCount}` : undefined;
+  if (!usage) return fetches;
 
+  const details: string[] = [];
+
+  // Zero when only generated images reported a cost.
+  if (usage.total_tokens > 0) {
+    details.push(`Tokens: ${usage.prompt_tokens}+${usage.completion_tokens}=${usage.total_tokens}`);
+  }
   if (usage.cost !== undefined) {
     details.push(`Cost: $${usage.cost.toFixed(6)}`);
   }
@@ -467,6 +474,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   if (usage.prompt_tokens_details?.cached_tokens) {
     details.push(`Cached: ${usage.prompt_tokens_details.cached_tokens}`);
   }
+  if (usage.prompt_tokens_details?.cache_write_tokens) {
+    details.push(`Cache write: ${usage.prompt_tokens_details.cache_write_tokens}`);
+  }
   if (usage.completion_tokens_details?.reasoning_tokens) {
     details.push(`Reasoning: ${usage.completion_tokens_details.reasoning_tokens}`);
   }
@@ -476,6 +486,7 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
     const engine = metadata.webSearchEngine ? ` (${metadata.webSearchEngine})` : "";
     details.push(`Searches: ${usage.server_tool_use_details.web_search_requests}${engine}`);
   }
+  if (fetches) details.push(fetches);
   if (metadata.imageCount) {
     details.push(`Images: ${metadata.imageCount}`);
   }
@@ -483,6 +494,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   // it went to is not reported, so it is not labelled as the shell's.
   if (usage.cost_details?.server_tool_cost !== undefined) {
     details.push(`Server tools: $${usage.cost_details.server_tool_cost.toFixed(6)}`);
+  }
+  if (metadata.audioSeconds) {
+    details.push(`Audio: ${Math.ceil(metadata.audioSeconds)}s`);
   }
   if (usage.completion_tokens && metadata.latency) {
     const tokensPerSecond = usage.completion_tokens / (metadata.latency / 1000);
@@ -532,6 +546,7 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
+  note?: string,
 ): string {
   const label = {
     user: "Stopped",
@@ -539,7 +554,8 @@ export function buildStoppedFooterText(
     deadline: "Stopped (time limit)",
   }[reason];
   const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
-  return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  const stopped = receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  return note ? `${stopped} | ${note}` : stopped;
 }
 
 /**
@@ -713,8 +729,11 @@ export function splitAtThematicBreaks(text: string): string[] {
 function addBadgeAndBody(
   container: ContainerBuilder,
   params: ChatContainerBaseParams,
-  reasoning?: FittedReasoning,
-  omitEmptyBody = false,
+  {
+    reasoning,
+    omitEmptyBody = false,
+    body = [],
+  }: Pick<FinalContainerParams, "reasoning" | "omitEmptyBody" | "body"> = {},
 ): void {
   if (params.isFirst) {
     container.addTextDisplayComponents((td) => td.setContent(badgeText(params.modelName)));
@@ -729,18 +748,31 @@ function addBadgeAndBody(
   }
   // Paging leaves the first page empty when a link at the start of the answer
   // only fits a page without the reasoning; the answer starts on the next page.
-  if (!params.text.trim() && (omitEmptyBody || (reasoning && !params.isLast))) return;
-  const segments = splitAtThematicBreaks(params.text || EMPTY_TEXT_PLACEHOLDER);
-  segments.forEach((segment, index) => {
-    if (index > 0) {
+  const isEmpty = body.length === 0 && !params.text.trim();
+  if (isEmpty && (omitEmptyBody || (reasoning && !params.isLast))) return;
+  const parts =
+    body.length > 0
+      ? body
+      : splitAtThematicBreaks(params.text || EMPTY_TEXT_PLACEHOLDER).flatMap(
+          (text, index): MathPagePart[] => [
+            ...(index > 0 ? [{ kind: "separator" as const }] : []),
+            { kind: "text", text },
+          ],
+        );
+  for (const part of parts) {
+    if (part.kind === "separator") {
       // A visible divider. The footer's Separator has none, which is how
       // readers of a page tell the two apart (discordMessageNormalizer).
       container.addSeparatorComponents((sep) =>
         sep.setDivider(true).setSpacing(SeparatorSpacingSize.Small),
       );
+    } else if (part.kind === "math" && part.image) {
+      addArtifacts(container, [part.image]);
+    } else {
+      const content = part.kind === "text" ? part.text : part.fallback;
+      container.addTextDisplayComponents((td) => td.setContent(content));
     }
-    container.addTextDisplayComponents((td) => td.setContent(segment));
-  });
+  }
 }
 
 /** One gallery for the images, then each file on its own. The caller sends the files under the same names. */
@@ -798,6 +830,8 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
   metadata: FinalMetadata;
   /** 全 message 数（footer のページ番号表示に使用）。isLast の message でのみ参照される */
   pageInfo?: { page: number; total: number };
+  /** The answer in parts, with math drawn as images, in place of `text`. */
+  body?: readonly MathPagePart[];
   /** Reasoning shown between the badge and the answer on the first page. */
   reasoning?: FittedReasoning;
   /** Shown between the answer and the warning. */
@@ -824,12 +858,10 @@ export function buildWarningText(warnings: readonly string[]): string | undefine
  */
 export function buildFinalContainer(params: FinalContainerParams): ContainerBuilder {
   const container = new ContainerBuilder().setAccentColor(params.color);
-  addBadgeAndBody(
-    container,
-    params,
-    params.isFirst ? params.reasoning : undefined,
-    params.omitEmptyBody,
-  );
+  addBadgeAndBody(container, params, {
+    ...params,
+    reasoning: params.isFirst ? params.reasoning : undefined,
+  });
   addArtifacts(container, params.artifacts ?? []);
   const { warning } = params;
   if (warning) {
@@ -871,6 +903,8 @@ export function remainingPageBudget(
 export const REASONING_COMPONENT_ID = 1_000_000;
 export const REASONING_HEADING = "-# 推論（クリックで表示）";
 const REASONING_TRUNCATED_NOTE = "\n-# 長いため途中までです。全文は reasoning.md にあります。";
+const REASONING_CUT_NOTE = "\n-# 長いため途中までです。";
+const REASONING_OMITTED_TEXT = "-# 推論は長いため表示していません。";
 /** Below this many characters of room the reasoning is not worth showing inline; only the file is attached. */
 const REASONING_MIN_INLINE_CHARS = 200;
 
@@ -912,18 +946,27 @@ export function reasoningReserve(reasoning: string): TextBudget {
   };
 }
 
-export function fitReasoning(reasoning: string, remaining: TextBudget): FittedReasoning {
+/** Without `canAttach` nothing refers to reasoning.md, for a page Discord refused with its files. */
+export function fitReasoning(
+  reasoning: string,
+  remaining: TextBudget,
+  canAttach = true,
+): FittedReasoning {
+  const note = canAttach ? REASONING_TRUNCATED_NOTE : REASONING_CUT_NOTE;
   const escaped = escapeSpoiler(reasoning);
   const whole = `${REASONING_HEADING}\n||${escaped}||`;
   const wholeBudget = measureTextBudget(whole);
   if (wholeBudget.chars <= remaining.chars && wholeBudget.bytes <= remaining.bytes) {
     return { text: whole, needsFile: false };
   }
-  const reserved = measureTextBudget(`${REASONING_HEADING}\n||…||${REASONING_TRUNCATED_NOTE}`);
+  const reserved = measureTextBudget(`${REASONING_HEADING}\n||…||${note}`);
   const maxChars = remaining.chars - reserved.chars;
   const maxBytes = remaining.bytes - reserved.bytes;
   if (maxChars < REASONING_MIN_INLINE_CHARS || maxBytes < REASONING_MIN_INLINE_CHARS) {
-    return { text: `${REASONING_HEADING}${REASONING_TRUNCATED_NOTE}`, needsFile: true };
+    return {
+      text: canAttach ? `${REASONING_HEADING}${note}` : REASONING_OMITTED_TEXT,
+      needsFile: canAttach,
+    };
   }
   let cut = splitTextByCharsAndBytes(escaped, maxChars, maxBytes)[0] ?? "";
   for (let cursor = 0; cursor < cut.length; ) {
@@ -937,8 +980,8 @@ export function fitReasoning(reasoning: string, remaining: TextBudget): FittedRe
   // A cut inside an escaped `\|\|` would leave a stray backslash or bar next to the closing `||`.
   cut = cut.replace(/\\(\|\\?)?$/u, "");
   return {
-    text: `${REASONING_HEADING}\n||${cut}…||${REASONING_TRUNCATED_NOTE}`,
-    needsFile: true,
+    text: `${REASONING_HEADING}\n||${cut}…||${note}`,
+    needsFile: canAttach,
   };
 }
 
@@ -947,6 +990,7 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   elapsedSeconds: number;
   /** 受信済み文字数（Abort 時点までに届いた実テキスト長）。0 なら footer に含めない */
   receivedChars: number;
+  note?: string;
 }
 
 /**
@@ -964,7 +1008,12 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
     );
     container.addTextDisplayComponents((td) =>
       td.setContent(
-        buildStoppedFooterText(params.elapsedSeconds, params.receivedChars, params.reason),
+        buildStoppedFooterText(
+          params.elapsedSeconds,
+          params.receivedChars,
+          params.reason,
+          params.note,
+        ),
       ),
     );
   }

@@ -1,11 +1,20 @@
 import { type Message, MessageType, type Poll } from "discord.js";
-import type { ReplyGeneration } from "../../db/repositories/replyRecord";
+import type { CreateReplyRecordInput, ReplyGeneration } from "../../db/repositories/replyRecord";
 import type { IReplyResultRepository } from "../../db/repositories/replyResult";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { ContainerFileClient } from "../../llm/containerFileClient";
+import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
-import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
+import {
+  audioAvailability,
+  describeRejectedAttachments,
+  type IAttachmentInput,
+  parseAttachments,
+  parseExpressionImages,
+  type RejectedAttachment,
+  transcribableAudio,
+} from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
 import {
   type ConversationWindowContext,
@@ -16,11 +25,14 @@ import type { ICronService } from "../../services/cronService";
 import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
+import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
+  hasPostPermissions,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
+import { MessageSearchService } from "../../services/messageSearchService";
 import type { IModelService } from "../../services/modelService";
 import {
   type IReactionGateService,
@@ -35,6 +47,7 @@ import {
 } from "../../services/replyGateService";
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import type { ISettingsService } from "../../services/settingsService";
+import { TranscriptionSession } from "../../services/transcriptionSession";
 import type { ResolvedApiKey } from "../../types";
 import { getChannelResponseMode } from "../../utils/autoReplyChannel";
 import {
@@ -58,6 +71,7 @@ import {
 } from "../../utils/discordMessageNormalizer";
 import { getColorForModel } from "../../utils/embedBuilder";
 import { logger } from "../../utils/logger";
+import { rewriteOutsideMath } from "../../utils/mathSegments";
 import {
   createMessageRefResolver,
   type LinkedMessageText,
@@ -114,6 +128,7 @@ function operationError(error: unknown): string {
 const REACTION_ONLY_REMEMBER_MS = 60 * 60 * 1000;
 /** The permission checks behind a reaction take over a second; past this the message gets text instead. */
 const REACTION_TIMEOUT_MS = 10_000;
+const RECOVERED_NOTE = "Bot の停止中に届いた発言への返答";
 const CUSTOM_EMOJI_NAME = /^[a-zA-Z0-9_]{2,32}$/u;
 
 function messageCreatedAt(message: Message): number {
@@ -154,6 +169,8 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
     url: attachment.url,
     content_type: attachment.contentType,
     size: attachment.size,
+    ...(attachment.duration != null && { duration_secs: attachment.duration }),
+    ...(attachment.waveform && { waveform: attachment.waveform }),
   }));
   const reference = message.reference
     ? {
@@ -260,6 +277,7 @@ export function createMessageCreateHandler(
     e2eTesterBotId?: string;
     webSearchEngine?: WebSearchEngine;
     conversationWindow?: ConversationWindowService;
+    messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
     replyResults?: IReplyResultRepository;
     cronService?: ICronService;
@@ -272,7 +290,18 @@ export function createMessageCreateHandler(
   const answeredWithReaction = new Set<string>();
   const getGuildEmojis = createGuildEmojiCache();
 
-  return async function onMessageCreate(message: Message): Promise<void> {
+  /** `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record. */
+  return async function onMessageCreate(
+    message: Message,
+    claimRecovered?: (input: CreateReplyRecordInput) => boolean,
+  ): Promise<void> {
+    const recovered = claimRecovered !== undefined;
+    // Another process can refuse the same message in its normal path, where no record is there to
+    // stop the second refusal, and a refusal that arrives late helps nobody.
+    const refuse = async (container: ReturnType<typeof buildErrorContainer>): Promise<void> => {
+      if (recovered) logger.info("Missed message not answered", { messageId: message.id });
+      else await message.reply(toComponentsV2ReplyPayload(container));
+    };
     // Bots are ignored, with one exception: the e2e tester bot, so that
     // `bun run e2e` can drive the real message path. This bot's own messages
     // stay ignored even if the tester id is misconfigured to its own id,
@@ -317,16 +346,13 @@ export function createMessageCreateHandler(
     } catch (error) {
       if (!(error instanceof ApiKeyUnreadableError)) throw error;
       logger.warn("OpenRouter key unreadable", { guildId: message.guild.id });
-      if (directMention)
-        await message.reply(toComponentsV2ReplyPayload(buildErrorContainer(error.userMessage)));
+      if (directMention) await refuse(buildErrorContainer(error.userMessage));
       return;
     }
     if (!payer) {
       if (directMention)
-        await message.reply(
-          toComponentsV2ReplyPayload(
-            buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
-          ),
+        await refuse(
+          buildErrorContainer("`/account` で OpenRouter アカウントを接続してください。"),
         );
       return;
     }
@@ -366,11 +392,24 @@ export function createMessageCreateHandler(
       return;
     }
 
-    if (gated && !inputText && message.attachments.size === 0) return;
+    if ((gated || recovered) && !inputText && message.attachments.size === 0) return;
 
     const guildId = message.guild.id;
+    const audioUse = audioAvailability(settings);
+    const transcription =
+      audioUse === "on"
+        ? new TranscriptionSession(apiKeyService.clientFor(payer), message.id)
+        : undefined;
+    const replyRejected = async (rejected: readonly RejectedAttachment[]): Promise<void> => {
+      const errorContainer = buildErrorContainer(
+        describeRejectedAttachments(rejected, audioUse),
+        "添付ファイルエラー",
+      );
+      await refuse(errorContainer);
+    };
     const prepareInput = async (): Promise<
       | {
+          audio: IAttachmentInput[];
           parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
           modelName: string;
           color: number;
@@ -379,32 +418,15 @@ export function createMessageCreateHandler(
       | undefined
     > => {
       // 添付ファイルをパース（画像はそのまま、PDF は data URL 化）
-      const attachmentResult = await parseAttachments(message.attachments);
+      const attachmentResult = await parseAttachments(message.attachments, audioUse);
 
       if (attachmentResult.rejected.length > 0) {
-        const rejectionLines = attachmentResult.rejected
-          .map((r) => {
-            switch (r.reason) {
-              case "MISSING_MIME":
-                return `- ${r.filename}: MIME を判定できませんでした`;
-              case "FETCH_FAILED":
-                return `- ${r.filename}: ファイルの取得に失敗しました`;
-              case "FILE_TOO_LARGE":
-                return `- ${r.filename}: PDF のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています`;
-              default:
-                return `- ${r.filename}: サポート外の形式です`;
-            }
-          })
-          .join("\n");
-        const errorContainer = buildErrorContainer(
-          `添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n${rejectionLines}`,
-          "添付ファイルエラー",
-        );
-        await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        await replyRejected(attachmentResult.rejected);
         return;
       }
 
-      if (!inputText && attachmentResult.parts.length === 0) {
+      const { audio } = attachmentResult;
+      if (!inputText && attachmentResult.parts.length === 0 && audio.length === 0) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
         await message.reply(toComponentsV2ReplyPayload(errorContainer));
         return;
@@ -425,7 +447,7 @@ export function createMessageCreateHandler(
         modelService,
       );
       if (resolved.modelError) {
-        await message.reply(toComponentsV2ReplyPayload(buildErrorContainer(resolved.modelError)));
+        await refuse(buildErrorContainer(resolved.modelError));
         return;
       }
       const model = resolved.model.value;
@@ -444,27 +466,70 @@ export function createMessageCreateHandler(
             `現在のモデル \`${model}\` は画像入力に対応していません。\n管理者は \`/model\` で画像対応モデルに変更できます。変更できない場合は管理者に頼んでください。`,
             "モデル非対応",
           );
-          await message.reply(toComponentsV2ReplyPayload(errorContainer));
+          await refuse(errorContainer);
           return;
         }
         if (capable === true && hasExpressionImages) {
           parts.push(...(await parseExpressionImages(expressions.attachments)));
         }
       }
-      return { parts, modelName, color, resolved };
+      return { audio, parts, modelName, color, resolved };
     };
 
-    let prepared = gated ? undefined : await prepareInput();
-    if (!gated && !prepared) return;
+    let replyRecordCreated = false;
+    // Without the record, a crash or a restart would have a recovered message judged and billed again.
+    const endWithoutReply = async (): Promise<boolean> =>
+      recovered
+        ? ((await options.replyRecordService?.finalize(message.id, "failed", 0)) ?? false)
+        : ((await options.replyRecordService?.deletePendingWithoutPages(message.id)) ?? false);
+    if (claimRecovered) {
+      // Before the attachments are read, so that a message which brings the process down is not
+      // picked up again by every start.
+      if (chatService.isClosing || answeredWithReaction.has(message.id)) return;
+      replyRecordCreated = claimRecovered({
+        triggerMsgId: message.id,
+        channelId: message.channel.id,
+        guildId,
+        createdAt: messageCreatedAt(message),
+      });
+      if (!replyRecordCreated) return;
+    }
+
+    let prepared: Awaited<ReturnType<typeof prepareInput>>;
+    if (!gated) {
+      try {
+        prepared = await prepareInput();
+      } finally {
+        if (!prepared && replyRecordCreated) await endWithoutReply();
+      }
+      if (!prepared) return;
+    }
+
+    const audio = prepared?.audio ?? transcribableAudio(message.attachments, audioUse);
+    // A recording is billed and leaves Discord, so not for an answer that could not be posted.
+    if (
+      transcription &&
+      audio.length > 0 &&
+      !hasPostPermissions(
+        message.channel as unknown as AuthorizationChannelLike,
+        message.client.user,
+      )
+    ) {
+      logger.warn("Not transcribing: the bot cannot post in the channel", {
+        guildId,
+        channelId: message.channel.id,
+        messageId: message.id,
+      });
+      return;
+    }
 
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
-    let replyRecordCreated = false;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
     // when the first one ends and deletes its record, and that can also land while this awaits, after
     // createPending saw the record and before findByTrigger looks for it.
     if (answeredWithReaction.has(message.id)) return;
-    if (options.replyRecordService) {
+    if (options.replyRecordService && !recovered) {
       replyRecordCreated = await options.replyRecordService.createPending({
         triggerMsgId: message.id,
         channelId: message.channel.id,
@@ -499,6 +564,8 @@ export function createMessageCreateHandler(
           reauthorize: (budget, signal) =>
             reauthorizeConversationAccess(message as Message<true>, budget, signal),
           historyEnabled: true,
+          ...(transcription && { transcription }),
+          ...(recovered && { detached: true }),
           e2eTesterBotId: options.e2eTesterBotId,
           nodeEnv: process.env.NODE_ENV,
         });
@@ -509,6 +576,17 @@ export function createMessageCreateHandler(
         });
       }
     }
+
+    // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
+    // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
+    const transcribed = await transcription?.transcribeAll(
+      message.id,
+      audio,
+      chatService.closingSignal,
+    );
+    // Nothing is posted about a recording the shutdown cut off, as for the replies below.
+    if (transcribed && chatService.isClosing) return;
+    const requestText = [inputText, ...(transcribed?.texts ?? [])].filter(Boolean).join("\n");
 
     const botName = message.guild.members.me?.displayName ?? message.client.user.username;
     const judgedConversation = conversation
@@ -542,6 +620,8 @@ export function createMessageCreateHandler(
         // A bot reply's exchange is the message it answered.
         isAutoReply: (reply) => options.replyGate?.wasAnswered(reply.exchangeId) ?? false,
       });
+    // As below, a pending record without a page is failed by the next start.
+    if (chatService.isClosing) return;
     if (gated && options.replyGate) {
       const decision = await options.replyGate.judge(
         {
@@ -549,14 +629,13 @@ export function createMessageCreateHandler(
           channelId: message.channel.id,
           messageId: message.id,
           botName,
-          state: judgmentState(inputText),
+          state: judgmentState(requestText),
         },
         apiKeyService.clientFor(payer),
         payer.source,
       );
       if (decision === "silent") {
-        if (replyRecordCreated)
-          await options.replyRecordService?.deletePendingWithoutPages(message.id);
+        if (replyRecordCreated) await endWithoutReply();
         return;
       }
       // The record exists from here on, unlike on the ungated path where these checks run
@@ -564,10 +643,17 @@ export function createMessageCreateHandler(
       try {
         prepared = await prepareInput();
       } finally {
-        if (!prepared && replyRecordCreated)
-          await options.replyRecordService?.deletePendingWithoutPages(message.id);
+        if (!prepared && replyRecordCreated) await endWithoutReply();
       }
       if (!prepared) return;
+    }
+    if (transcribed?.rejected.length) {
+      try {
+        await replyRejected(transcribed.rejected);
+      } finally {
+        if (replyRecordCreated) await endWithoutReply();
+      }
+      return;
     }
     if (!prepared || !("send" in message.channel)) return;
     const { parts, modelName, color, resolved } = prepared;
@@ -648,10 +734,7 @@ export function createMessageCreateHandler(
           ).unref();
           // `completed` with no pages would read as a reply the window cannot confirm, and list_pins
           // would skip the message; without a record, or `failed`, it reads as an unanswered message.
-          if (
-            replyRecordCreated &&
-            !(await options.replyRecordService?.deletePendingWithoutPages(message.id))
-          ) {
+          if (replyRecordCreated && !(await endWithoutReply())) {
             await options.replyRecordService?.finalize(message.id, "failed", 0);
           }
           logger.info("Reaction-only reply", {
@@ -687,7 +770,8 @@ export function createMessageCreateHandler(
             )
         : undefined;
     const transformText = transformWithPositions
-      ? (text: string): string => transformWithPositions(text).text
+      ? (text: string): string =>
+          rewriteOutsideMath(text, (prose) => transformWithPositions(prose).text)
       : undefined;
 
     // Keep all reply-page writes behind this callback so sends from the initial,
@@ -715,7 +799,9 @@ export function createMessageCreateHandler(
         isLast: true,
         triggerMessageId: message.id,
       });
-      const initialBotMessage = await message.channel.send(toComponentsV2Payload(initialContainer));
+      const initialBotMessage = recovered
+        ? await message.reply(toComponentsV2ReplyPayload(initialContainer))
+        : await message.channel.send(toComponentsV2Payload(initialContainer));
       destination = new ChannelReplyDestination(
         message,
         initialBotMessage,
@@ -729,14 +815,16 @@ export function createMessageCreateHandler(
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
-          text: inputText,
+          text: requestText,
           parts,
+          ...(transcription && { transcription }),
           ...(customEmojis.length > 0 && {
             customEmojiNames: customEmojis.map(({ name }) => name),
           }),
           authorLabel: authorNames(rawMessage.author).label,
           // Also when the judgment failed and fell back to replying: the message still did not call the bot.
           ...(gated && { autoReply: true }),
+          ...(recovered && { missedAt: messageCreatedAt(message) }),
           ...(conversation && { conversation }),
           ...(conversation && {
             discordInfo: new DiscordInfoService(
@@ -745,10 +833,22 @@ export function createMessageCreateHandler(
               toRawDiscordMessage,
             ),
           }),
+          ...(conversation &&
+            settings.messageSearchEnabled &&
+            options.messageSearcher && {
+              messageSearch: new MessageSearchService(
+                message as Message<true>,
+                conversation,
+                options.messageSearcher,
+                () => settingsService.getGuildSettings(guildId),
+              ),
+            }),
           ...(settings.discordToolsEnabled && {
-            discord: new DiscordActionService(message as Message<true>, (ref) =>
-              conversation?.toolContext.resolveMessageRef(ref),
-            ),
+            discord: new DiscordActionService(message as Message<true>, (ref) => {
+              // The actions work on this channel only, and a search result can be from another.
+              const target = conversation?.toolContext.describeMessageRef(ref);
+              return target?.channelId === message.channelId ? target.messageId : undefined;
+            }),
           }),
           ...(settings.cronEnabled &&
             options.cronService && {
@@ -798,9 +898,15 @@ export function createMessageCreateHandler(
           elapsedSeconds,
           receivedChars,
           reason,
+          recovered ? RECOVERED_NOTE : undefined,
         );
         if (replyRecordCreated) {
-          await options.replyRecordService?.finalize(message.id, "stopped", renderedPageCount);
+          await options.replyRecordService?.finalize(
+            message.id,
+            "stopped",
+            renderedPageCount,
+            selectedModel,
+          );
           if (generations?.length)
             await options.replyRecordService?.saveGenerations(message.id, generations);
         }
@@ -830,9 +936,12 @@ export function createMessageCreateHandler(
         latency,
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
+        fetchCount: countFetchedPages(result.webFetches),
         imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
+        audioSeconds: result.audioSeconds,
         note:
           [
+            recovered ? RECOVERED_NOTE : undefined,
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
             buildFinishReasonNote(result.finishReason),
           ]
@@ -878,7 +987,12 @@ export function createMessageCreateHandler(
         { artifacts: result.artifacts, warnings: result.warnings },
       );
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "completed", renderedPageCount);
+        await options.replyRecordService?.finalize(
+          message.id,
+          "completed",
+          renderedPageCount,
+          result.model ?? selectedModel,
+        );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }
@@ -910,7 +1024,12 @@ export function createMessageCreateHandler(
             )
           : 0;
       if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(message.id, "failed", renderedPageCount);
+        await options.replyRecordService?.finalize(
+          message.id,
+          "failed",
+          renderedPageCount,
+          selectedModel,
+        );
         if (generations?.length)
           await options.replyRecordService?.saveGenerations(message.id, generations);
       }

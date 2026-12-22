@@ -1,5 +1,12 @@
 import { ConversationWindowService } from "../../src/services/conversationWindow";
-import { BOT_CONTEXT_PREFIX, botContextMarker, INPUT_PREFIX, observeResponsesBody } from "./input";
+import {
+  BOT_CONTEXT_PREFIX,
+  botContextMarker,
+  DOWNLOAD_PREFIX,
+  downloadedAttachmentId,
+  INPUT_PREFIX,
+  observeResponsesBody,
+} from "./input";
 
 // This module is loaded only by the E2E child, before src/index.ts imports.
 const build = ConversationWindowService.prototype.build;
@@ -35,6 +42,8 @@ function observedFetch(...args: Parameters<typeof fetch>): ReturnType<typeof fet
       // No observation makes the assertion fail; don't log a raw body on error.
     }
   }
+  const attachmentId = downloadedAttachmentId(url);
+  if (attachmentId) console.log(`${DOWNLOAD_PREFIX}${attachmentId}`);
   // Preserve the request arguments and response stream exactly as supplied.
   return originalFetch(...args);
 }
