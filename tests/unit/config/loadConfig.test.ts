@@ -120,7 +120,7 @@ describe("loadConfig: WEB_SEARCH_ENGINE", () => {
       imageGenerationModel: "demo/image",
     });
     process.env.IMAGE_GENERATION_ENABLED = "yes";
-    expect(() => loadConfig()).toThrow();
+    expect(() => loadConfig()).toThrow(/imageGenerationEnabled|IMAGE_GENERATION_ENABLED/);
   });
 
   test("reply gate threshold defaults to 0.45 and accepts both boundaries", () => {

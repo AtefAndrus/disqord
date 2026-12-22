@@ -1,4 +1,4 @@
-import { AppError } from "../errors";
+import { AppError, TimeoutError } from "../errors";
 import type { IImageClient } from "../llm/openrouter";
 import type { ImageAspectRatio, ImageToolContext } from "../llm/tools/registry";
 import type { ResponseArtifact } from "../types";
@@ -45,8 +45,10 @@ function decodeImage(
 export class ImageGenerationSession implements ImageToolContext {
   readonly artifacts: ResponseArtifact[] = [];
   private reserved = 0;
+  /** Images whose request has not settled. A timed-out one stays here while the reply finishes. */
+  private pending = 0;
   private failures = 0;
-  private totalCost = 0;
+  private totalCost: number | undefined;
   private unknownCost = false;
 
   constructor(
@@ -55,18 +57,23 @@ export class ImageGenerationSession implements ImageToolContext {
     private readonly requestId: string,
   ) {}
 
-  /** What the images cost so far; undefined when none was requested. */
+  /** What the images are known to have cost; undefined when no response reported a cost. */
   get cost(): number | undefined {
-    return this.reserved > 0 ? this.totalCost : undefined;
+    return this.totalCost;
   }
 
   /** False when an image may have been billed without its cost being reported. */
   get costComplete(): boolean {
-    return !this.unknownCost;
+    return !this.unknownCost && this.pending === 0;
   }
 
   get warnings(): string[] {
-    return this.failures > 0 ? [`画像を ${this.failures} 枚生成できませんでした`] : [];
+    const missing = this.failures + this.pending;
+    return missing > 0 ? [`画像を ${missing} 枚生成できませんでした`] : [];
+  }
+
+  hasImages(): boolean {
+    return this.artifacts.length > 0;
   }
 
   async generate(
@@ -81,18 +88,24 @@ export class ImageGenerationSession implements ImageToolContext {
     const index = this.reserved;
 
     let base64: string | undefined;
+    this.pending += 1;
     try {
       const result = await this.client.generateImage(
         { model: this.model, prompt, ...(aspectRatio && { aspect_ratio: aspectRatio }) },
         signal,
       );
       if (result.cost === undefined) this.unknownCost = true;
-      else this.totalCost += result.cost;
+      else this.totalCost = (this.totalCost ?? 0) + result.cost;
       base64 = result.base64;
     } catch (error) {
-      // An AppError is OpenRouter refusing the request, which is not billed. Anything else (a
-      // timeout, a lost connection, an unreadable body) leaves open whether the image was made.
-      if (!(error instanceof AppError)) this.unknownCost = true;
+      // A 4xx is OpenRouter refusing the request, which is not billed. Anything else (a timeout,
+      // a gateway error, a lost connection, an unreadable body) leaves open whether the image
+      // was made.
+      const refused =
+        error instanceof AppError &&
+        (error.statusCode ?? 500) < 500 &&
+        !(error instanceof TimeoutError);
+      if (!refused) this.unknownCost = true;
       this.failures += 1;
       logger.warn("Image generation failed", {
         messageId: this.requestId,
@@ -101,6 +114,8 @@ export class ImageGenerationSession implements ImageToolContext {
         error: error instanceof AppError ? { name: error.name, status: error.statusCode } : error,
       });
       return failure("generation_failed");
+    } finally {
+      this.pending -= 1;
     }
 
     const image = decodeImage(base64);

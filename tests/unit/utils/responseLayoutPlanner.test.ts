@@ -4,6 +4,7 @@ import type { ResponseArtifact } from "../../../src/types";
 import {
   badgeText,
   buildWarningText,
+  MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
   reasoningReserve,
@@ -70,8 +71,9 @@ function expectAccepted(message: PlannedMessage): void {
   const components = componentsOf(message);
   expect(components.length + 1).toBeLessThanOrEqual(MAX_COMPONENTS_PER_MESSAGE);
   expect(message.files.length).toBeLessThanOrEqual(MAX_FILES_PER_MESSAGE);
-  const text = textsOf(message).join("");
-  expect(text.length).toBeLessThanOrEqual(MAX_TOTAL_CHARS_PER_MESSAGE);
+  const text = measureTextBudget(textsOf(message).join(""));
+  expect(text.chars).toBeLessThanOrEqual(MAX_TOTAL_CHARS_PER_MESSAGE);
+  expect(text.bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
   const shown = components.flatMap((c) => {
     if (c.type === ComponentType.MediaGallery) return c.items.map(({ media }) => media.url);
     return c.type === ComponentType.File ? [c.file.url] : [];
@@ -164,14 +166,30 @@ describe("planFinalMessages", () => {
     expect(messages.map((m) => m.files.length)).toEqual([10, 1]);
   });
 
+  test("three of the largest images fill a page, and reasoning.md takes its share of the bytes", () => {
+    const images = (count: number) =>
+      Array.from({ length: count }, (_, i) => image(i, 8 * 1024 * 1024));
+    expect(plan("answer", { artifacts: images(4) }).map((m) => m.files.length)).toEqual([3, 1]);
+    const withReasoning = plan("answer", {
+      artifacts: images(3),
+      reasoning: { text: "考えた。".repeat(3000), model: "demo" },
+    });
+    expect(withReasoning.map((m) => m.files.length)).toEqual([3, 1]);
+  });
+
   test("the page rebuilt after a refusal keeps the answer and the other warnings, and still fits", () => {
-    const [message] = plan("あ".repeat(1200), {
-      artifacts: [image(1)],
-      warnings: ["画像を 1 枚生成できませんでした"],
-    }).slice(-1);
-    const rebuilt = message?.withoutArtifacts?.();
+    // Every length up to a second page, so that one of them fills the last page to the byte.
+    let rebuilt: PlannedMessage | undefined;
+    for (let length = 2800; length <= 3010; length++) {
+      const messages = plan("あ".repeat(length), {
+        artifacts: [image(1)],
+        warnings: ["画像を 1 枚生成できませんでした"],
+      });
+      rebuilt = messages.at(-1)?.withoutArtifacts?.();
+      if (!rebuilt) throw new Error("expected a fallback");
+      expectAccepted(rebuilt);
+    }
     if (!rebuilt) throw new Error("expected a fallback");
-    expectAccepted(rebuilt);
     expect(rebuilt.files).toEqual([]);
     expect(rebuilt.withoutArtifacts).toBeUndefined();
     const text = textsOf(rebuilt).join("\n");

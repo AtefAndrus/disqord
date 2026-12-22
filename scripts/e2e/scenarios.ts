@@ -422,23 +422,22 @@ export async function inputPreconditions(
   const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
   if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
   const db = new Database(env.databasePath, { readonly: true });
-  let settings: { history: number; tweet: number; images: number; details: number } | null;
+  // Whole rows, so that a bot of an older version, which lacks a newer column, can still be tested.
+  let settings: Record<string, unknown> | null;
   try {
     settings = db
-      .query<{ history: number; tweet: number; images: number; details: number }, [string]>(
-        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, image_generation_enabled AS images, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
-      )
+      .query<Record<string, unknown>, [string]>("SELECT * FROM guild_settings WHERE guild_id=?")
       .get(guildId);
   } finally {
     db.close();
   }
   return [
-    ...(requirements.history && !settings?.history
+    ...(requirements.history && !settings?.history_enabled
       ? [
           `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
         ]
       : []),
-    ...(requirements.tweet && settings?.tweet === 0
+    ...(requirements.tweet && settings?.twitter_expand_enabled === 0
       ? [
           `ツイート展開 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → ツイート展開`,
         ]
@@ -446,12 +445,12 @@ export async function inputPreconditions(
     ...(requirements.images && !env.imageGenerationEnabled
       ? ["image generation is off for this deployment: set IMAGE_GENERATION_ENABLED=true in .env"]
       : []),
-    ...(requirements.images && !settings?.images
+    ...(requirements.images && !settings?.image_generation_enabled
       ? [
           `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
         ]
       : []),
-    ...(settings?.details === 0
+    ...(settings?.show_llm_details === 0
       ? [
           `LLM 詳細表示 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → LLM 詳細表示`,
         ]
