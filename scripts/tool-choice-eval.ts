@@ -220,6 +220,8 @@ function settingsFor(model: string): GuildSettings {
     settingsVersion: 0,
     updatedBy: null,
     defaultModel: model,
+    imageModel: null,
+    transcriptionModel: null,
     freeModelsOnly: false,
     showLlmDetails: false,
     autoReplyChannels: [],

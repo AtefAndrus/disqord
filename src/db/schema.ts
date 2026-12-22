@@ -382,4 +382,14 @@ export function applyMigrations(db: Database): void {
         `ALTER TABLE ${table} ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0 CHECK (web_search IN (0,1))`,
       );
   }
+  for (const [table, name] of [
+    ["guild_settings", "image_model"],
+    ["guild_settings", "transcription_model"],
+    ["channel_settings", "image_model"],
+    ["user_settings", "image_model"],
+  ] as const) {
+    const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+    if (!columns.some((column) => column.name === name))
+      db.run(`ALTER TABLE ${table} ADD COLUMN ${name} TEXT`);
+  }
 }

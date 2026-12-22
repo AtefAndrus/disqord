@@ -1,5 +1,5 @@
 import { AppError } from "../errors";
-import type { ITranscriptionClient } from "../llm/openrouter";
+import type { ITranscriptionClient, TranscriptionRequest } from "../llm/openrouter";
 import { formatTranscript } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 import {
@@ -9,11 +9,18 @@ import {
   type IAttachmentInput,
   type RejectedAttachment,
 } from "./attachmentParser";
+import type { ITranscriptionModels } from "./mediaModelService";
 
-const TRANSCRIPTION_MODEL = "microsoft/mai-transcribe-2.5";
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 /** OpenRouter's own upstream timeout is 60 seconds; past it no transcript can arrive. */
 const REQUEST_TIMEOUT_MS = 65_000;
+
+/**
+ * How OpenRouter refuses a model that is gone, does not take the format, or has no provider the
+ * paying key allows. 403 and 503 have other causes too, but telling them apart would save only one
+ * refused request, and none of the four is billed.
+ */
+const MODEL_REFUSED_STATUSES: readonly (number | undefined)[] = [400, 403, 404, 503];
 
 export type TranscriptionResult = { text: string } | { error: AttachmentRejectReason };
 
@@ -35,10 +42,15 @@ export class TranscriptionSession {
   private billed = false;
   private seconds: number | undefined = 0;
   private cost: number | undefined = 0;
+  /** Set once the chosen model is refused, so that the response's other recordings are not too. */
+  private chosenRefused = false;
 
   constructor(
     private readonly client: ITranscriptionClient,
     private readonly requestId: string,
+    /** The guild's choice; null for the default. */
+    private readonly selected: string | null,
+    private readonly models: ITranscriptionModels,
   ) {}
 
   /** Undefined when nothing was, or may have been, billed. */
@@ -86,6 +98,16 @@ export class TranscriptionSession {
       AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])]);
     const format = audioFormat(audio.contentType);
     if (!format) return { error: "UNSUPPORTED_MIME" };
+    // For each recording, because the lists can withdraw a model before the response ends.
+    const model = await this.models.resolveTranscriptionModel(
+      this.chosenRefused ? null : this.selected,
+    );
+    if (model === null) {
+      logger.warn("No transcription model meets the retention requirement", {
+        messageId: this.requestId,
+      });
+      return { error: "TRANSCRIPTION_FAILED" };
+    }
     const downloaded = await downloadDiscordAttachment(
       { url: audio.url, mimeType: audio.contentType },
       "audio",
@@ -93,15 +115,32 @@ export class TranscriptionSession {
     );
     if (downloaded === "too-large") return { error: "AUDIO_TOO_LARGE" };
     if (!downloaded) return { error: "FETCH_FAILED" };
+    const request = {
+      audio: downloaded.dataUrl.slice(downloaded.dataUrl.indexOf(",") + 1),
+      format,
+      zdr: this.models.transcriptionZdr,
+    };
+    const result = await this.send({ ...request, model }, audio, within(REQUEST_TIMEOUT_MS));
+    if (result !== "model-refused") return result;
+    this.chosenRefused = true;
+    const fallback = await this.models.resolveTranscriptionModel(null);
+    if (fallback === null || fallback === model || signal?.aborted)
+      return { error: "TRANSCRIPTION_FAILED" };
+    const retried = await this.send(
+      { ...request, model: fallback },
+      audio,
+      within(REQUEST_TIMEOUT_MS),
+    );
+    return retried === "model-refused" ? { error: "TRANSCRIPTION_FAILED" } : retried;
+  }
+
+  private async send(
+    request: TranscriptionRequest,
+    audio: IAttachmentInput,
+    signal: AbortSignal,
+  ): Promise<TranscriptionResult | "model-refused"> {
     try {
-      const { text, seconds, cost } = await this.client.transcribe(
-        {
-          model: TRANSCRIPTION_MODEL,
-          audio: downloaded.dataUrl.slice(downloaded.dataUrl.indexOf(",") + 1),
-          format,
-        },
-        within(REQUEST_TIMEOUT_MS),
-      );
+      const { text, seconds, cost } = await this.client.transcribe(request, signal);
       this.addUsage(seconds ?? audio.duration ?? undefined, cost);
       return { text };
     } catch (error) {
@@ -111,12 +150,14 @@ export class TranscriptionSession {
       logger.warn("Transcription failed", {
         messageId: this.requestId,
         attachmentId: audio.id,
-        model: TRANSCRIPTION_MODEL,
+        model: request.model,
         // Never the message: a parse error or a provider's refusal can quote what was said.
         error: error instanceof Error ? error.name : typeof error,
         ...(error instanceof AppError && { status: error.statusCode }),
       });
-      return { error: "TRANSCRIPTION_FAILED" };
+      return error instanceof AppError && MODEL_REFUSED_STATUSES.includes(error.statusCode)
+        ? "model-refused"
+        : { error: "TRANSCRIPTION_FAILED" };
     }
   }
 

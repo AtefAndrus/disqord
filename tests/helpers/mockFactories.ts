@@ -1,5 +1,6 @@
 import { mock } from "bun:test";
 import type { ILLMClient } from "../../src/llm/openrouter";
+import type { IMediaModelService } from "../../src/services/mediaModelService";
 import type { ISettingsService, ModelCheck } from "../../src/services/settingsService";
 import type { ITweetService } from "../../src/services/tweetService";
 import type { ChatCompletionResponse, GuildSettings } from "../../src/types";
@@ -66,12 +67,14 @@ export function createMockSettingsService(): ISettingsService {
     getGuildSettings: mock((guildId: string) => Promise.resolve(settings(guildId))),
     getScopedSettings: mock(async () => ({
       model: null,
+      imageModel: null,
       llmParams: null,
       systemPrompt: null,
       version: 0,
     })),
     resolveSettings: mock(async (guild: GuildSettings) => ({
       model: { value: guild.defaultModel, source: "guild" as const },
+      imageModel: null,
       llmParams: {},
       systemPrompt: null,
     })),
@@ -90,6 +93,9 @@ export function createMockSettingsService(): ISettingsService {
     ),
     setGuildModel: mock((guildId: string, check: ModelCheck) =>
       Promise.resolve(settings(guildId, { defaultModel: check.model })),
+    ),
+    setTranscriptionModel: mock((guildId: string, transcriptionModel: string | null) =>
+      Promise.resolve(settings(guildId, { transcriptionModel })),
     ),
     setFreeModelsOnly: mock((guildId: string, freeModelsOnly: boolean, _check?: ModelCheck) =>
       Promise.resolve(settings(guildId, { freeModelsOnly })),
@@ -133,6 +139,21 @@ export function createMockSettingsService(): ISettingsService {
   };
 }
 
+export function createMockMediaModels(
+  overrides: Partial<IMediaModelService> = {},
+): IMediaModelService {
+  return {
+    transcriptionZdr: true,
+    resolveTranscriptionModel: mock(async (selected: string | null) => selected ?? "default/stt"),
+    getAutocompleteImageModels: mock(() => []),
+    getFreshImageModel: mock(async () => null),
+    describeImagePrice: mock(async () => undefined),
+    getTranscriptionModels: mock(async () => []),
+    getFreshTranscriptionModel: mock(async () => null),
+    ...overrides,
+  };
+}
+
 export function createMockTweetService(): ITweetService {
   return {
     extractTweetIds: mock(() => []),
@@ -158,6 +179,8 @@ export function createMockGuildSettings(overrides?: Partial<GuildSettings>): Gui
     settingsVersion: 0,
     updatedBy: null,
     defaultModel: "test-model:fixture",
+    imageModel: null,
+    transcriptionModel: null,
     llmParams: null,
     systemPrompt: null,
     freeModelsOnly: false,

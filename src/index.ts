@@ -51,6 +51,7 @@ import {
   type DiscordRestClient,
   toSearchParams,
 } from "./services/discordMessageReader";
+import { MediaModelService } from "./services/mediaModelService";
 import { MessageBatcher } from "./services/messageBatcher";
 import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
 import { ModelService } from "./services/modelService";
@@ -119,6 +120,11 @@ async function bootstrap(): Promise<void> {
   void modelService.refreshCache().catch((error: unknown) => {
     logger.warn("Failed to warm the model cache", { error });
   });
+  const mediaModels = new MediaModelService(
+    llmClient,
+    config.transcriptionZdrRequired,
+    config.imageGenerationEnabled ? config.imageGenerationModel : undefined,
+  );
   const tweetService = new TweetService(config.fxtwitterApiBase, packageJson.version);
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(createReadEarlierMessagesTool());
@@ -150,7 +156,7 @@ async function bootstrap(): Promise<void> {
     usageRepository,
     // A secret of this deployment that OpenRouter never receives, unlike the API keys.
     config.discordToken,
-    config.imageGenerationEnabled ? config.imageGenerationModel : undefined,
+    mediaModels.defaultImageModel,
     config.codeExecutionEnabled
       ? { allowedDomains: config.codeExecutionAllowedDomains }
       : undefined,
@@ -165,6 +171,7 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     new StatsService(usageRepository),
     hiddenSwitches,
+    mediaModels,
   );
 
   const client = await createBotClient();
@@ -231,6 +238,7 @@ async function bootstrap(): Promise<void> {
       replyGate: new ReplyGateService(llmClient, config.replyGateThreshold),
       reactionGate: new ReactionGateService(),
       batcher,
+      mediaModels,
     },
   );
   const tracker = createInFlightTracker();
@@ -257,6 +265,7 @@ async function bootstrap(): Promise<void> {
     createRegenerateHandler(replyRecordService, chatService, (message, regeneration) =>
       messageCreateHandler(message, undefined, regeneration),
     ),
+    mediaModels,
   );
 
   const botState = new BotStateRepository(db);

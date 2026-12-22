@@ -26,7 +26,7 @@ export interface ModelCheck {
 
 export type ScopedSettingsChange =
   | { item: "model"; value: ModelCheck | null }
-  | { item: "llmParams" | "systemPrompt"; value: string | null };
+  | { item: "imageModel" | "llmParams" | "systemPrompt"; value: string | null };
 
 interface ScopeWriter {
   userId: string;
@@ -59,6 +59,16 @@ export interface ISettingsService {
     check: ModelCheck,
     actorId?: string,
     actor?: SettingsActor,
+  ): Promise<GuildSettings>;
+  /**
+   * Null goes back to the built-in default. Checks the permission of `actor` and, like
+   * `changeChannelList`, `expectedVersion` in the same transaction as the write.
+   */
+  setTranscriptionModel(
+    guildId: string,
+    model: string | null,
+    writer: { userId: string; actor: SettingsActor },
+    expectedVersion: number,
   ): Promise<GuildSettings>;
   setFreeModelsOnly(
     guildId: string,
@@ -134,6 +144,7 @@ export interface ISettingsService {
 function asScopedSettings(guild: GuildSettings): ScopedSettings {
   return {
     model: guild.defaultModel,
+    imageModel: guild.imageModel,
     llmParams: guild.llmParams,
     systemPrompt: guild.systemPrompt,
     version: guild.settingsVersion,
@@ -171,6 +182,7 @@ export class SettingsService implements ISettingsService {
     return (
       this.repo.scoped.find(guildId, target) ?? {
         model: null,
+        imageModel: null,
         llmParams: null,
         systemPrompt: null,
         version: 0,
@@ -204,7 +216,12 @@ export class SettingsService implements ISettingsService {
 
     const llmParams: ResolvedLlmParameters = {};
     let systemPrompt: ResolvedSettings["systemPrompt"] = null;
+    let imageModel: ResolvedSettings["imageModel"] = null;
     for (const { source, row } of layers) {
+      // Not as for the chat model, whose user row always counts: the price of an image differs
+      // widely between models, so a user's choice counts only where that user pays.
+      if (row?.imageModel && (source !== "user" || context.keySource === "user"))
+        imageModel = { value: row.imageModel, source };
       if (row?.systemPrompt?.trim()) systemPrompt = { value: row.systemPrompt, source };
       mergeLlmParameterLayer(llmParams, row?.llmParams, source);
     }
@@ -232,12 +249,13 @@ export class SettingsService implements ISettingsService {
       }
       const price = prices.get(value);
       if (!freeOnly || price === true || (source === "guild" && price === null))
-        return { model: { value, source }, llmParams, systemPrompt };
+        return { model: { value, source }, imageModel, llmParams, systemPrompt };
     }
     return {
       model: { value: guild.defaultModel, source: "guild" },
       modelError:
         "現在のサーバーモデルは無料ではありません。管理者は `/model <model>` で無料モデルを選び直してください。",
+      imageModel,
       llmParams,
       systemPrompt,
     };
@@ -299,7 +317,10 @@ export class SettingsService implements ISettingsService {
     await this.repo.update(
       guildId,
       (guild) => {
-        const { model, llmParams, systemPrompt } = mutate(asScopedSettings(guild), guild);
+        const { model, imageModel, llmParams, systemPrompt } = mutate(
+          asScopedSettings(guild),
+          guild,
+        );
         if (model === null)
           throw new SettingsRuleError(
             "guild model cannot inherit",
@@ -307,6 +328,7 @@ export class SettingsService implements ISettingsService {
           );
         return {
           ...(model !== undefined && { defaultModel: model }),
+          ...(imageModel !== undefined && { imageModel }),
           ...(llmParams !== undefined && { llmParams }),
           ...(systemPrompt !== undefined && { systemPrompt }),
         };
@@ -410,6 +432,32 @@ export class SettingsService implements ISettingsService {
         return { defaultModel: check.model };
       },
       actorId,
+    );
+  }
+
+  async setTranscriptionModel(
+    guildId: string,
+    model: string | null,
+    writer: { userId: string; actor: SettingsActor },
+    expectedVersion: number,
+  ): Promise<GuildSettings> {
+    return this.repo.update(
+      guildId,
+      (current) => {
+        if (!canManageGuildSettings(writer.actor, current)) {
+          throw new SettingsRuleError(
+            "transcription model change permission denied",
+            settingsPermissionDeniedMessage(current),
+          );
+        }
+        if (current.settingsVersion !== expectedVersion) {
+          throw new SettingsConflictError(
+            `transcription model change expected version ${expectedVersion} but the stored version is ${current.settingsVersion}`,
+          );
+        }
+        return { transcriptionModel: model };
+      },
+      writer.userId,
     );
   }
 

@@ -29,7 +29,7 @@ import {
   needsConfirmation,
   scopedEditId,
 } from "../../../../src/utils/configPanel";
-import { createMockApiKeyService } from "../../../helpers/mockFactories";
+import { createMockApiKeyService, createMockMediaModels } from "../../../helpers/mockFactories";
 
 function interaction(
   customId: string,
@@ -1012,6 +1012,206 @@ describe("config panel interactions", () => {
       expect(full).not.toContain("cfg:channels:edit:auto:");
       expect(full).toContain("cfg:channels:add:auto");
       expect(full).toContain("cfg:channels:edit:allowed:");
+    });
+  });
+  describe("transcription model", () => {
+    const listed = { id: "demo/stt", name: "Demo STT", created: 0 };
+    function withModels(overrides: Parameters<typeof createMockMediaModels>[0] = {}) {
+      const mediaModels = createMockMediaModels({
+        getTranscriptionModels: mock(async () => [listed]),
+        getFreshTranscriptionModel: mock(async (id: string) => (id === listed.id ? listed : null)),
+        ...overrides,
+      });
+      const run = createInteractionCreateHandler(
+        {} as CommandHandlers,
+        service,
+        model,
+        { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
+        "perplexity",
+        {} as ICronService,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mediaModels,
+      );
+      return { mediaModels, run: (press: unknown) => run(press as Interaction) };
+    }
+    const saved = async () => (await service.getGuildSettings("guild")).transcriptionModel;
+    const version = async () => (await service.getGuildSettings("guild")).settingsVersion;
+    const pick = async (id = listed.id) =>
+      interaction(`cfg:features:stt-pick:${await version()}`, "string", [id]);
+
+    test("the features page names the model in use", async () => {
+      const { run } = withModels();
+      const page = interaction("cfg:page", "string", ["features"], false);
+      await run(page);
+      expect(page.deferUpdate).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(page.editReply.mock.calls[0][0])).toContain(
+        "**モデル** `default/stt`（既定）",
+      );
+    });
+
+    test("every step that can wait for the lists answers Discord first", async () => {
+      const answered: string[] = [];
+      let acknowledged = false;
+      const note =
+        <T>(name: string, result: T) =>
+        async (): Promise<T> => {
+          answered.push(acknowledged ? name : `${name} too early`);
+          return result;
+        };
+      const { run } = withModels({
+        resolveTranscriptionModel: mock(note("resolve", "default/stt")),
+        getTranscriptionModels: mock(note("list", [listed])),
+        getFreshTranscriptionModel: mock(note("fresh", listed)),
+      });
+      const steps: [ReturnType<typeof interaction>, string[]][] = [
+        [interaction("cfg:page", "string", ["features"], false), ["resolve"]],
+        [interaction("cfg:features:stt-open"), ["resolve", "list"]],
+        [interaction("cfg:features:stt-list:0"), ["resolve", "list"]],
+        [await pick(), ["fresh", "resolve", "list"]],
+      ];
+      for (const [step, expected] of steps) {
+        acknowledged = false;
+        answered.length = 0;
+        for (const defer of [step.deferUpdate, step.deferReply]) {
+          const respond = defer.getMockImplementation() as (payload: unknown) => Promise<void>;
+          defer.mockImplementation(async (payload?: unknown) => {
+            await respond(payload);
+            await Bun.sleep(1);
+            acknowledged = true;
+          });
+        }
+        await run(step);
+        expect(answered).toEqual(expected);
+      }
+    });
+
+    test("the features page shows the model beside the choice it was worked out from", async () => {
+      const { run } = withModels({
+        resolveTranscriptionModel: mock(async (selected: string | null) => {
+          await service.setTranscriptionModel(
+            "guild",
+            "newer/stt",
+            {
+              userId: "other",
+              actor: {
+                permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+                roleIds: [],
+              },
+            },
+            await version(),
+          );
+          return selected ?? "default/stt";
+        }),
+      });
+      const page = interaction("cfg:page", "string", ["features"], false);
+      await run(page);
+      expect(JSON.stringify(page.editReply.mock.calls[0][0])).toContain(
+        "**モデル** `default/stt`（既定）",
+      );
+    });
+
+    test("the list opens for the presser alone", async () => {
+      const { run } = withModels();
+      const open = interaction("cfg:features:stt-open");
+      await run(open);
+      expect(flags(open.deferReply.mock.calls[0][0]) & MessageFlags.Ephemeral).toBeTruthy();
+      expect(open.update).not.toHaveBeenCalled();
+      expect(JSON.stringify(open.editReply.mock.calls[0][0])).toContain(listed.id);
+    });
+
+    test("a choice is saved and shown, and the reset removes it", async () => {
+      const { run } = withModels();
+      const press = await pick();
+      await run(press);
+      expect(await saved()).toBe(listed.id);
+      expect(JSON.stringify(press.editReply.mock.calls[0][0])).toContain(
+        `**今のモデル** \`${listed.id}\`\\n`,
+      );
+      const reset = interaction(`cfg:features:stt-reset:${await version()}`);
+      await run(reset);
+      expect(await saved()).toBeNull();
+    });
+
+    test.each(["stt-open", "stt-pick:0", "stt-reset:0"])(
+      "%s is refused to a member who may not manage",
+      async (id) => {
+        const { run, mediaModels } = withModels();
+        const values = id.startsWith("stt-pick") ? [listed.id] : [];
+        const press = interaction(
+          `cfg:features:${id}`,
+          values.length ? "string" : "button",
+          values,
+          false,
+        );
+        await run(press);
+        expect(await saved()).toBeNull();
+        expect(mediaModels.getFreshTranscriptionModel).not.toHaveBeenCalled();
+        expect(JSON.stringify(press.reply.mock.calls[0]?.[0])).toContain("「サーバーの管理」権限");
+      },
+    );
+
+    test.each(["pick", "reset"])("a %s is refused once the permission is gone", async (kind) => {
+      const { run } = withModels();
+      await run(await pick());
+      const press =
+        kind === "pick" ? await pick() : interaction(`cfg:features:stt-reset:${await version()}`);
+      const before = await service.getGuildSettings("guild");
+      press.fetchMember.mockImplementation(async () => ({
+        permissions: new PermissionsBitField(),
+        roles: { cache: new Map() },
+      }));
+      await run(press);
+      expect(await service.getGuildSettings("guild")).toEqual(before);
+      const notice = press.followUp.mock.calls[0]?.[0];
+      expect(flags(notice) & MessageFlags.Ephemeral).toBeTruthy();
+      expect(JSON.stringify(notice)).toContain("「サーバーの管理」権限");
+    });
+
+    test.each(["pick", "reset"])(
+      "a %s from a panel drawn before another change saves nothing",
+      async (kind) => {
+        const { run } = withModels();
+        await run(await pick());
+        const press =
+          kind === "pick" ? await pick() : interaction(`cfg:features:stt-reset:${await version()}`);
+        await service.setTranscriptionModel(
+          "guild",
+          "other/stt",
+          {
+            userId: "other",
+            actor: {
+              permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+              roleIds: [],
+            },
+          },
+          await version(),
+        );
+        await run(press);
+        expect(await saved()).toBe("other/stt");
+        expect(JSON.stringify(press.editReply.mock.calls[0][0])).toContain("other/stt");
+        expect(press.followUp).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    test("a model that left the list, or a list that cannot be read, saves nothing", async () => {
+      const gone = await pick("demo/gone");
+      await withModels().run(gone);
+      expect(JSON.stringify(gone.followUp.mock.calls[0]?.[0])).toContain("選べなくなりました");
+      const offline = await pick();
+      await withModels({
+        getFreshTranscriptionModel: mock(async () => {
+          throw new Error("offline");
+        }),
+      }).run(offline);
+      expect(JSON.stringify(offline.followUp.mock.calls[0]?.[0])).toContain("取得できませんでした");
+      expect(await saved()).toBeNull();
     });
   });
 });

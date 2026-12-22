@@ -25,6 +25,7 @@ import {
   createMockApiKeyService,
   createMockGuildSettings,
   createMockLLMClient,
+  createMockMediaModels,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -144,6 +145,7 @@ describe("consecutive messages of one person", () => {
         replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
         reactionGate: { judge: judgeReaction },
         batcher,
+        mediaModels: createMockMediaModels(),
       },
     );
 

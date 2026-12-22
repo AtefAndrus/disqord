@@ -23,6 +23,7 @@ import {
 import { withModelParameterDefaults } from "../../llm/parameters";
 import { describeSearchBilling, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
+import type { IMediaModelService } from "../../services/mediaModelService";
 import type { IModelService } from "../../services/modelService";
 import { resolveReleaseChannel } from "../../services/releaseAnnouncer";
 import {
@@ -32,7 +33,7 @@ import {
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
-import type { ApiKeySource } from "../../types";
+import type { ApiKeySource, GuildSettings } from "../../types";
 import type { ScopedSettingsTarget } from "../../types/settings";
 import {
   buildErrorContainer,
@@ -45,7 +46,9 @@ import {
   buildPersonalSettingsPanel,
   buildSettingsModal,
   buildSwitchConfirmation,
+  buildTranscriptionModelsPanel,
   CONFIG_SWITCHES,
+  type ConfigAction,
   type ConfigPage,
   type EditableSettingItem,
   type HiddenSwitches,
@@ -105,6 +108,8 @@ interface SettingsDraft {
 }
 
 const DRAFT_TTL_MS = 15 * 60 * 1000;
+const STALE_PANEL_MESSAGE =
+  "パネルを表示した後に設定が変わったため、保存しませんでした。最新の一覧でもう一度選んでください。";
 
 export function createConfigPanelHandler(
   settingsService: ISettingsService,
@@ -114,6 +119,7 @@ export function createConfigPanelHandler(
   now: () => number = Date.now,
   hiddenSwitches?: HiddenSwitches,
   codeExecutionAllowedDomains: readonly string[] = [],
+  mediaModels?: IMediaModelService,
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
 
@@ -132,6 +138,7 @@ export function createConfigPanelHandler(
         codeExecutionAllowedDomains,
         apiKeys,
         hiddenSwitches,
+        mediaModels,
       );
       return;
     }
@@ -222,6 +229,7 @@ export function createConfigPanelHandler(
         resolved,
         payerNote,
         supportedParameters: details?.supportedParameters,
+        defaultImageModel: mediaModels?.defaultImageModel,
       };
       return target.scope === "user"
         ? buildPersonalSettingsPanel({ target, ...view })
@@ -428,6 +436,7 @@ async function handleConfigPanelInteraction(
   codeExecutionAllowedDomains: readonly string[],
   apiKeys?: IApiKeyService,
   hiddenSwitches?: HiddenSwitches,
+  mediaModels?: IMediaModelService,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
     const payload = toNoticePayload(buildErrorContainer(message, "設定エラー"), true);
@@ -500,6 +509,15 @@ async function handleConfigPanelInteraction(
         ((action.action === "set" || action.action === "confirm") &&
           interaction.isButton() &&
           !hiddenSwitches?.has(action.key)) ||
+        ((action.action === "stt-open" ||
+          action.action === "stt-list" ||
+          action.action === "stt-reset") &&
+          interaction.isButton() &&
+          mediaModels !== undefined) ||
+        (action.action === "stt-pick" &&
+          interaction.isStringSelectMenu() &&
+          interaction.values.length === 1 &&
+          mediaModels !== undefined) ||
         (action.action === "edit" && interaction.isChannelSelectMenu()) ||
         (action.action === "add" &&
           interaction.isChannelSelectMenu() &&
@@ -520,6 +538,17 @@ async function handleConfigPanelInteraction(
         return;
       }
       const actorId = interaction.user.id;
+      if (isTranscriptionModelAction(action) && mediaModels) {
+        await handleTranscriptionModels(
+          interaction,
+          action,
+          guildId,
+          settingsService,
+          mediaModels,
+          notice,
+        );
+        return;
+      }
       if (action.action === "confirm" && interaction.isButton()) {
         if (action.key === "code_execution")
           await settingsService.setCodeExecutionEnabled(guildId, true, actorId);
@@ -689,17 +718,23 @@ async function handleConfigPanelInteraction(
     if (page === "admin" && apiKeys?.enabled) {
       options.guildConnection = apiKeys.getConnection({ scope: "guild", guildId });
     }
-    const payload = buildConfigPanel(
-      page,
-      await settingsService.getGuildSettings(guildId),
-      options,
-    );
+    let shown: GuildSettings | undefined;
+    if (page === "features" && mediaModels) {
+      // Finding out which model is used can wait for the lists of models past Discord's 3-second
+      // deadline.
+      if (!interaction.deferred) await interaction.deferUpdate();
+      shown = await settingsService.getGuildSettings(guildId);
+      options.usedTranscriptionModel = await mediaModels.resolveTranscriptionModel(
+        shown.transcriptionModel,
+      );
+    }
+    // Read once: the model in use is shown beside the choice it was worked out from.
+    shown ??= await settingsService.getGuildSettings(guildId);
+    const payload = buildConfigPanel(page, shown, options);
     if (interaction.deferred) await interaction.editReply(payload);
     else await interaction.update(payload);
     if (staleEdit) {
-      await notice(
-        "パネルを表示した後に設定が変わったため、保存しませんでした。最新の一覧でもう一度選んでください。",
-      );
+      await notice(STALE_PANEL_MESSAGE);
     }
     if (action.action === "set" && action.key === "web_search" && action.enabled) {
       await interaction.followUp(
@@ -719,4 +754,83 @@ async function handleConfigPanelInteraction(
     });
     await notice(isSettingsRejection(error) ? error.userMessage : "操作中にエラーが発生しました。");
   }
+}
+
+type TranscriptionModelAction = Extract<
+  ConfigAction,
+  { action: "stt-open" | "stt-list" | "stt-pick" | "stt-reset" }
+>;
+
+function isTranscriptionModelAction(action: ConfigAction): action is TranscriptionModelAction {
+  return action.action.startsWith("stt-");
+}
+
+/** The caller has checked the permission the interaction carries. */
+async function handleTranscriptionModels(
+  interaction: ConfigInteraction,
+  action: TranscriptionModelAction,
+  guildId: string,
+  settingsService: ISettingsService,
+  mediaModels: IMediaModelService,
+  notice: (message: string) => Promise<void>,
+): Promise<void> {
+  const show = async (index?: number): Promise<void> => {
+    const settings = await settingsService.getGuildSettings(guildId);
+    const [used, models] = await Promise.all([
+      mediaModels.resolveTranscriptionModel(settings.transcriptionModel),
+      mediaModels.getTranscriptionModels(),
+    ]);
+    await interaction.editReply(
+      toNoticeEditPayload(
+        buildTranscriptionModelsPanel({
+          settings,
+          used,
+          models,
+          zdr: mediaModels.transcriptionZdr,
+          index,
+        }),
+      ),
+    );
+  };
+  if (action.action === "stt-open") {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await show();
+    return;
+  }
+  await interaction.deferUpdate();
+  if (action.action === "stt-list") {
+    await show(action.index);
+    return;
+  }
+
+  const model =
+    action.action === "stt-pick" && interaction.isStringSelectMenu() ? interaction.values[0] : null;
+  if (model !== null) {
+    let listed: boolean;
+    try {
+      listed = (await mediaModels.getFreshTranscriptionModel(model)) !== null;
+    } catch (error) {
+      logger.warn("Failed to fetch transcription models for model change", { error });
+      await notice(
+        "文字起こしのモデル一覧を取得できませんでした。時間をおいてやり直してください。",
+      );
+      return;
+    }
+    if (!listed) {
+      await show();
+      await notice(`\`${model}\` は選べなくなりました。最新の一覧でもう一度選んでください。`);
+      return;
+    }
+  }
+  const userId = interaction.user.id;
+  const actor = await fetchSettingsActor(interaction.client, guildId, userId);
+  let stale = false;
+  try {
+    await settingsService.setTranscriptionModel(guildId, model, { userId, actor }, action.version);
+  } catch (error) {
+    if (!(error instanceof SettingsConflictError)) throw error;
+    stale = true;
+  }
+  await show();
+  if (stale) await notice(STALE_PANEL_MESSAGE);
 }

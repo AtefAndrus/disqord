@@ -14,6 +14,7 @@ import {
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
+import type { MediaModel } from "../llm/openrouter";
 import { supportsLlmParameter } from "../llm/parameters";
 import type { ConnectionStatus, ConnectionTarget } from "../services/apiKeyService";
 import type { GuildSettings } from "../types";
@@ -224,6 +225,9 @@ export type ConfigAction =
   | { action: "open" | "page" }
   | { action: "set"; page: "response" | "features"; key: ConfigSwitch; enabled: boolean }
   | { action: "confirm"; page: "features"; key: ConfirmedSwitch }
+  | { action: "stt-open"; page: "features" }
+  | { action: "stt-list"; page: "features"; index: number }
+  | { action: "stt-pick" | "stt-reset"; page: "features"; version: number }
   | { action: "edit"; page: "channels"; list: ChannelList; version: number }
   | {
       action: "add" | "remove";
@@ -251,6 +255,10 @@ export function configCustomId(action: ConfigAction): string {
   if (action.action === "set")
     return `cfg:${action.page}:set:${action.key}:${action.enabled ? "on" : "off"}`;
   if (action.action === "confirm") return `cfg:${action.page}:confirm:${action.key}`;
+  if (action.action === "stt-open") return `cfg:${action.page}:${action.action}`;
+  if (action.action === "stt-list") return `cfg:${action.page}:${action.action}:${action.index}`;
+  if (action.action === "stt-pick" || action.action === "stt-reset")
+    return `cfg:${action.page}:${action.action}:${action.version}`;
   if (action.action === "edit") return `cfg:channels:edit:${action.list}:${action.version}`;
   if (action.action === "list" || action.action === "add" || action.action === "remove") {
     const positions =
@@ -287,6 +295,16 @@ export function parseConfigCustomId(value: string): ConfigAction | undefined {
     needsConfirmation(key as ConfigSwitch)
   ) {
     return { page, action, key: key as ConfirmedSwitch };
+  }
+  if (value === "cfg:features:stt-open") return { action: "stt-open", page: "features" };
+  const transcription = /^cfg:features:(stt-list|stt-pick|stt-reset):(0|[1-9]\d*)$/.exec(value);
+  if (transcription) {
+    const number = Number(transcription[2]);
+    if (!Number.isSafeInteger(number)) return undefined;
+    const name = transcription[1] as "stt-list" | "stt-pick" | "stt-reset";
+    return name === "stt-list"
+      ? { action: name, page: "features", index: number }
+      : { action: name, page: "features", version: number };
   }
   if (page === "channels" && (key === "auto" || key === "allowed")) {
     if (action === "edit")
@@ -342,6 +360,123 @@ export interface IConfigPanelOptions {
   guildConnection?: ConnectionStatus;
   scopedSettings?: ScopedSettingsView;
   hiddenSwitches?: HiddenSwitches;
+  /** What recordings are transcribed with now, null when no model may be used; not shown when absent. */
+  usedTranscriptionModel?: string | null;
+}
+
+function describeTranscriptionModel(selected: string | null, used: string | null): string {
+  if (used === null) return "使えるモデルがありません";
+  if (selected === null) return `\`${used}\`（既定）`;
+  return selected === used
+    ? `\`${used}\``
+    : `\`${used}\`（選んだ \`${selected}\` を使えることを確認できないため、既定のモデルを使います）`;
+}
+
+const TRANSCRIPTION_MODELS_PER_PAGE = 25;
+
+export interface TranscriptionModelsView {
+  settings: Pick<GuildSettings, "transcriptionModel" | "settingsVersion">;
+  used: string | null;
+  /** Null when the list could not be read. */
+  models: readonly MediaModel[] | null;
+  /** Whether `models` holds only those whose providers keep no recording. */
+  zdr: boolean;
+  /** The page of the chosen model when absent. */
+  index?: number;
+}
+
+export function buildTranscriptionModelsPanel({
+  settings,
+  used,
+  models,
+  zdr,
+  index,
+}: TranscriptionModelsView): ContainerBuilder {
+  const selected = settings.transcriptionModel;
+  const count = models?.length ?? 0;
+  const lastPage = Math.max(0, Math.ceil(count / TRANSCRIPTION_MODELS_PER_PAGE) - 1);
+  const selectedIndex = models?.findIndex((model) => model.id === selected) ?? -1;
+  const page = Math.min(
+    index ?? Math.floor(Math.max(0, selectedIndex) / TRANSCRIPTION_MODELS_PER_PAGE),
+    lastPage,
+  );
+  const notes = !models
+    ? ["モデルの一覧を取得できませんでした。時間をおいて開き直してください。"]
+    : count === 0
+      ? ["選べるモデルがありません。"]
+      : [
+          "日本語に対応しないモデルがあります。",
+          ...(zdr ? ["録音を保存しない事業者だけが提供するモデルを表示しています。"] : []),
+        ];
+  const container = new ContainerBuilder().addTextDisplayComponents((text) =>
+    text.setContent(
+      [
+        "### 文字起こしのモデル",
+        `**今のモデル** ${describeTranscriptionModel(selected, used)}`,
+        ...notes,
+        "-# 設定パネルの表示は、ページを選び直すと更新されます。",
+      ].join("\n"),
+    ),
+  );
+  if (models && count > 0) {
+    container.addActionRowComponents(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(
+            configCustomId({
+              action: "stt-pick",
+              page: "features",
+              version: settings.settingsVersion,
+            }),
+          )
+          .setPlaceholder("文字起こしのモデルを選択")
+          .addOptions(
+            models
+              .slice(
+                page * TRANSCRIPTION_MODELS_PER_PAGE,
+                (page + 1) * TRANSCRIPTION_MODELS_PER_PAGE,
+              )
+              .map(({ id, name }) => ({
+                label: name.slice(0, 100).replace(/[\uD800-\uDBFF]$/u, ""),
+                description: id,
+                value: id,
+                default: id === selected,
+              })),
+          ),
+      ),
+    );
+  }
+  const buttons = new ActionRowBuilder<ButtonBuilder>();
+  if (lastPage > 0) {
+    buttons.addComponents(
+      new ButtonBuilder()
+        .setCustomId(
+          configCustomId({ action: "stt-list", page: "features", index: Math.max(0, page - 1) }),
+        )
+        .setLabel("前へ")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(page === 0),
+      new ButtonBuilder()
+        .setCustomId(configCustomId({ action: "stt-list", page: "features", index: page + 1 }))
+        .setLabel(`次へ (${page + 1}/${lastPage + 1})`)
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(page === lastPage),
+    );
+  }
+  buttons.addComponents(
+    new ButtonBuilder()
+      .setCustomId(
+        configCustomId({
+          action: "stt-reset",
+          page: "features",
+          version: settings.settingsVersion,
+        }),
+      )
+      .setLabel("既定に戻す")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(selected === null),
+  );
+  return container.addActionRowComponents(buttons);
 }
 
 export function buildSwitchConfirmation(
@@ -416,11 +551,16 @@ export function buildConfigPanel(
       enabled && !isSwitchEffective(key, settings)
         ? "\n-# 保存値は有効ですが、コード実行が無効なので、実効値は無効です。"
         : "";
+    const usedModel = key === "transcription" ? options.usedTranscriptionModel : undefined;
+    const modelLine =
+      usedModel === undefined
+        ? ""
+        : `\n**モデル** ${describeTranscriptionModel(settings.transcriptionModel, usedModel)}`;
     container.addSectionComponents((section) =>
       section
         .addTextDisplayComponents((text) =>
           text.setContent(
-            `**${entry.label}: ${enabled ? "有効" : "無効"}**\n${entry.description}${idleNote}`,
+            `**${entry.label}: ${enabled ? "有効" : "無効"}**\n${entry.description}${idleNote}${modelLine}`,
           ),
         )
         .setButtonAccessory(
@@ -433,6 +573,16 @@ export function buildConfigPanel(
             .setStyle(enabled ? ButtonStyle.Success : ButtonStyle.Secondary),
         ),
     );
+    if (usedModel !== undefined) {
+      container.addActionRowComponents(
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(configCustomId({ action: "stt-open", page: "features" }))
+            .setLabel("モデルを選ぶ")
+            .setStyle(ButtonStyle.Secondary),
+        ),
+      );
+    }
   }
   if (page === "channels") {
     const clampPage = (length: number, index = 0): number =>
@@ -617,6 +767,7 @@ export function buildConfigPanel(
 
 const SETTING_LABELS = {
   model: "モデル",
+  imageModel: "画像生成のモデル",
   llmParams: "LLM パラメータ",
   systemPrompt: "システムプロンプト",
 } as const;
@@ -628,7 +779,12 @@ const SOURCE_LABELS: Record<SettingsSource, string> = {
   model_default: "モデル既定値",
 };
 type SettingItem = keyof typeof SETTING_LABELS;
-export type EditableSettingItem = Exclude<SettingItem, "model">;
+type ModelItem = "model" | "imageModel";
+export type EditableSettingItem = Exclude<SettingItem, ModelItem>;
+
+function isModelItem(item: SettingItem): item is ModelItem {
+  return item === "model" || item === "imageModel";
+}
 type PersonalTarget = Extract<ScopedSettingsTarget, { scope: "user" }>;
 
 export interface ScopedSettingsView {
@@ -637,6 +793,8 @@ export interface ScopedSettingsView {
   resolved: ResolvedSettings;
   payerNote?: string;
   supportedParameters?: readonly string[];
+  /** The deployment's image model; image models are not shown without it. */
+  defaultImageModel?: string;
 }
 export type ScopedConfigAction =
   | { action: "personal" }
@@ -663,7 +821,7 @@ export function parseScopedConfigId(
   const draft = /^cfg:draft:([\w-]{12})$/.exec(value);
   if (draft) return { action: "draft", id: draft[1] };
   const match =
-    /^cfg:(modal:|prompts:(?:edit|remove):)(model|llmParams|systemPrompt):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
+    /^cfg:(modal:|prompts:(?:edit|remove):)(model|imageModel|llmParams|systemPrompt):(guild|channel:\d{1,20}|user)(?::(\d{1,20}))?$/.exec(
       value,
     );
   if (!match) return undefined;
@@ -676,7 +834,11 @@ export function parseScopedConfigId(
         ? { scope, userId: prefix === "modal:" ? actorId : argument }
         : { scope: "guild" };
   if (prefix === "modal:") {
-    if (item === "model" || argument === undefined || !Number.isSafeInteger(Number(argument)))
+    if (
+      isModelItem(item as SettingItem) ||
+      argument === undefined ||
+      !Number.isSafeInteger(Number(argument))
+    )
       return undefined;
     return {
       action: "submit",
@@ -688,7 +850,7 @@ export function parseScopedConfigId(
   if ((scope === "user") !== (argument !== undefined)) return undefined;
   if (prefix === "prompts:remove:" && (item !== "model" || target.scope !== "guild"))
     return { action: "remove", item: item as SettingItem, target };
-  if (prefix === "prompts:edit:" && item !== "model")
+  if (prefix === "prompts:edit:" && !isModelItem(item as SettingItem))
     return { action: "edit", item: item as EditableSettingItem, target };
   return undefined;
 }
@@ -717,6 +879,11 @@ export function buildSettingsModal(
     .setTitle(`${label}を編集`)
     .addLabelComponents(new LabelBuilder().setLabel(label).setTextInputComponent(input));
 }
+
+const CHANGE_HINTS: Partial<Record<SettingItem, string>> = {
+  model: "\n-# 変更するには `/model` を使います。",
+  imageModel: "\n-# 変更するには `/model kind:画像生成` を使います。",
+};
 
 function settingsPreview(value: string | null): string {
   if (value === null) return "未設定";
@@ -765,7 +932,7 @@ function addScopedSettings(container: ContainerBuilder, view?: ScopedSettingsVie
     }
   }
   if (!view) return;
-  const { target, stored, resolved, payerNote, supportedParameters } = view;
+  const { target, stored, resolved, payerNote, supportedParameters, defaultImageModel } = view;
   if (target.scope === "channel") {
     container.addTextDisplayComponents((text) => text.setContent(`対象 <#${target.channelId}>`));
   }
@@ -781,22 +948,26 @@ function addScopedSettings(container: ContainerBuilder, view?: ScopedSettingsVie
     model:
       resolved.modelError ??
       `\`${resolved.model.value}\`（${SOURCE_LABELS[resolved.model.source]}）`,
+    imageModel: resolved.imageModel
+      ? `\`${resolved.imageModel.value}\`（${SOURCE_LABELS[resolved.imageModel.source]}）`
+      : `\`${defaultImageModel}\`（Bot の既定）`,
     llmParams: params.length ? params.join("\n") : "未設定",
     systemPrompt: resolved.systemPrompt
       ? `${settingsPreview(resolved.systemPrompt.value)}（${SOURCE_LABELS[resolved.systemPrompt.source]}）`
       : "未設定",
   };
-  for (const item of ["model", "llmParams", "systemPrompt"] as const) {
+  for (const item of ["model", "imageModel", "llmParams", "systemPrompt"] as const) {
+    if (item === "imageModel" && !defaultImageModel) continue;
     const saved = stored[item];
     const savedText =
       item === "systemPrompt" || saved === null ? settingsPreview(saved) : `\`${saved}\``;
     container.addTextDisplayComponents((text) =>
       text.setContent(
-        `### ${SETTING_LABELS[item]}\n**保存値** ${savedText}\n**実効値** ${item === "llmParams" && params.length ? "\n" : ""}${effective[item]}${item === "model" ? "\n-# 変更するには `/model` を使います。" : ""}`,
+        `### ${SETTING_LABELS[item]}\n**保存値** ${savedText}\n**実効値** ${item === "llmParams" && params.length ? "\n" : ""}${effective[item]}${CHANGE_HINTS[item] ?? ""}`,
       ),
     );
     const buttons = new ActionRowBuilder<ButtonBuilder>();
-    if (item !== "model") {
+    if (!isModelItem(item)) {
       buttons.addComponents(
         new ButtonBuilder()
           .setCustomId(scopedEditId(item, target))

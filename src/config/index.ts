@@ -127,6 +127,7 @@ const configSchema = z.object({
   webSearchEngine: z.enum(["perplexity", "exa", "parallel", "native", "auto", "firecrawl"]),
   imageGenerationEnabled: z.enum(["true", "false"]).transform((value) => value === "true"),
   imageGenerationModel: z.string().min(1),
+  transcriptionZdrRequired: z.enum(["true", "false"]).transform((value) => value === "true"),
   codeExecutionEnabled: z.enum(["true", "false"]).transform((value) => value === "true"),
   codeExecutionAllowedDomains: z
     .string()
@@ -181,6 +182,8 @@ export function loadConfig(): AppConfig {
       process.env.IMAGE_GENERATION_ENABLED || envDefault("IMAGE_GENERATION_ENABLED"),
     imageGenerationModel:
       process.env.IMAGE_GENERATION_MODEL || envDefault("IMAGE_GENERATION_MODEL"),
+    transcriptionZdrRequired:
+      process.env.TRANSCRIPTION_ZDR_REQUIRED || envDefault("TRANSCRIPTION_ZDR_REQUIRED"),
     fxtwitterApiBase: process.env.FXTWITTER_API_BASE || envDefault("FXTWITTER_API_BASE"),
     // Dropped before validation rather than checked by each reader: a
     // production bot must never answer another bot, and a malformed value of

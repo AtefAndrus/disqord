@@ -54,8 +54,8 @@ OpenRouter には、サーバーのモデルとは別に音声を文字にする
 | 判断事項 | 選択 | 理由 |
 | -------- | ---- | ---- |
 | 音声の渡し方 | 文字起こしの API で文字にしてから渡す。`input_audio` は使わない | サーバーのモデルが音声に対応するかによらず使える。文字になれば、返答判定、会話の窓、`view_attachment` の予算の見積もりがそのまま使える。`input_audio` は音声に対応したモデルでしか使えず、音声のトークン数を bot が見積もれない |
-| 文字起こしのモデル | `microsoft/mai-transcribe-2.5` をコードに固定する。サーバーのモデルの設定とは関係させない | 12 モデルを日本語の録音で比べ、意味の誤りが無く、`zdr` の指定で使え、技術の用語と数の表記が読みやすかった（Design の「文字起こしのモデルの比較」） |
-| 録音の保持 | 文字起こしのリクエストに必ず `provider: { zdr: true }` を付ける | 録音には話した人の声と、周りの人の声が入る。料金が約 1/8 で精度が同等のモデルもあったが、`zdr` の指定では使えなかった。事業者に録音を残さないことを、料金の差より優先する |
+| 文字起こしのモデル | サーバーごとに選べる。選んでいなければ、コードに書いた既定の `microsoft/mai-transcribe-2.5` を使う（[画像生成と文字起こしのモデルの選択](../media-model-selection/design.md)）。会話のモデルの設定とは関係させない | 既定のモデルは、12 モデルを日本語の録音で比べ、意味の誤りが無く、`zdr` の指定で使え、技術の用語と数の表記が読みやすかった（Design の「文字起こしのモデルの比較」） |
+| 録音の保持 | 環境変数 `TRANSCRIPTION_ZDR_REQUIRED` が `true`（既定）なら、文字起こしのリクエストに `provider: { zdr: true }` を付ける | 録音には話した人の声と、周りの人の声が入る。料金が約 1/8 で精度が同等のモデルもあったが、`zdr` の指定では使えなかった。既定では、事業者に録音を残さないことを、料金の差より優先する |
 | 有効化の設定 | `/config` の「機能」に「音声の文字起こし」を足し、`guild_settings.transcription_enabled`（既定 0）で切り替える | 文字起こしは 1 回ごとに課金され、録音を外部の事業者へ送る。常に有効にすると、自動応答チャンネルのあるサーバーで、更新した時点から音声メッセージごとに課金が始まる |
 | 支払い元 | 返答と同じ支払い元の API キーで呼ぶ。`view_attachment` で開く過去の音声も、その返答の支払い元で呼ぶ | 支払い元は返答ごとに決まっており、文字起こしは返答を作る作業の一部なので、別の支払い元を作らない |
 | 無料モデル限定のサーバー | 文字起こしをしない。音声の添付には、無料モデル限定のため文字起こしできないことを返す | 有料の判定モデルを使う返答判定とリアクションの判定も、無料モデル限定のサーバーでは動かさない |
@@ -122,7 +122,7 @@ bot の返答への返信として音声メッセージを送れるか、送れ�
 
 openapi.json と Speech-to-Text の guide（どちらも 2026-12-20 に読んだ）、および 2026-12-22 の実測による。
 
-- リクエストは `{ model, input_audio: { data, format }, provider: { zdr: true } }` である。`data` は base64 で、data URL ではない。
+- リクエストは `{ model, input_audio: { data, format }, provider: { zdr: true } }` である。`TRANSCRIPTION_ZDR_REQUIRED` が `false` なら `provider` を付けない。`data` は base64 で、data URL ではない。
 - 応答は `text` と `usage`（`seconds`、`cost` など）である。
 - guide が挙げる形式は `wav`、`mp3`、`flac`、`m4a`、`ogg`、`webm`、`aac` で、受け付ける形式は事業者ごとに違う。採用したモデルで確認したのは Ogg の Opus だけで、ほかの 6 つは未確認である。受け付けない形式では HTTP のエラーになり、文字起こしの失敗として理由を返す。
 - 5 秒の無音には、HTTP 200 と空の `text` が返り、費用がかかった。音声でないデータには HTTP 400 が返った。
@@ -138,7 +138,7 @@ openapi.json と Speech-to-Text の guide（どちらも 2026-12-20 に読んだ
 
 ### 音声の変更対象ファイル
 
-- 新規: `src/services/transcriptionSession.ts` — 1 つの返答の間の文字起こしの結果、費用、秒数を持つ `TranscriptionSession`。モデルの定数もここに置く
+- 新規: `src/services/transcriptionSession.ts` — 1 つの返答の間の文字起こしの結果、費用、秒数を持つ `TranscriptionSession`
 - 修正: `src/llm/openrouter.ts` — `OpenRouterClient.transcribe`
 - 修正: `src/services/attachmentParser.ts` — 音声の形式、上限、断る理由と、その文。発言の処理と「解説する」が同じ文を使う
 - 修正: `src/utils/discordMessageNormalizer.ts` — 添付の `duration_secs` と `waveform`、種類 `audio`、文字起こしの見出し
@@ -158,7 +158,7 @@ openapi.json と Speech-to-Text の guide（どちらも 2026-12-20 に読んだ
 
 ### 文字起こしの流れ
 
-`TranscriptionSession` は返答ごとに 1 つ作り、支払い元の client を渡す。
+`TranscriptionSession` は返答ごとに 1 つ作り、支払い元の client とサーバーが選んだモデルを渡す。
 今の発言の文字起こしと `view_attachment` が同じものを使うので、同じ添付は 1 度しか文字起こしされず、費用が 1 か所に集まる。
 結果は発言 ID と添付 ID の組で覚える。
 ダウンロードは 30 秒、リクエストは 65 秒で打ち切る。

@@ -1,7 +1,16 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { BadRequestError } from "../../../src/errors";
+import {
+  BadRequestError,
+  InsufficientCreditsError,
+  ModelNotServedError,
+  ModelUnavailableError,
+  ModerationError,
+  RateLimitError,
+  TimeoutError,
+} from "../../../src/errors";
 import type { ITranscriptionClient } from "../../../src/llm/openrouter";
 import { type IAttachmentInput, MAX_AUDIO_BYTES } from "../../../src/services/attachmentParser";
+import type { ITranscriptionModels } from "../../../src/services/mediaModelService";
 import { TranscriptionSession } from "../../../src/services/transcriptionSession";
 
 const originalFetch = globalThis.fetch;
@@ -19,12 +28,23 @@ function audio(id: string, overrides: Partial<IAttachmentInput> = {}): IAttachme
   };
 }
 
-function sessionOf(transcribe: Transcribe): {
+const DEFAULT = "default/stt";
+
+function sessionOf(
+  transcribe: Transcribe,
+  selected: string | null = null,
+  models: Partial<ITranscriptionModels> = {},
+): {
   session: TranscriptionSession;
   transcribe: ReturnType<typeof mock<Transcribe>>;
 } {
   const spy = mock<Transcribe>(transcribe);
-  return { session: new TranscriptionSession({ transcribe: spy }, "42"), transcribe: spy };
+  const session = new TranscriptionSession({ transcribe: spy }, "42", selected, {
+    transcriptionZdr: true,
+    resolveTranscriptionModel: async (choice) => choice ?? DEFAULT,
+    ...models,
+  });
+  return { session, transcribe: spy };
 }
 
 let logged: ReturnType<typeof spyOn>[];
@@ -56,9 +76,10 @@ describe("TranscriptionSession", () => {
     expect(await session.transcribe("m", audio("a"))).toEqual({ text: "こんにちは" });
     expect(transcribe).toHaveBeenCalledTimes(1);
     expect(transcribe.mock.calls[0]?.[0]).toEqual({
-      model: "microsoft/mai-transcribe-2.5",
+      model: DEFAULT,
       audio: "AQID",
       format: "ogg",
+      zdr: true,
     });
     expect(session.usage).toEqual({ seconds: 12, cost: 0.001 });
   });
@@ -142,5 +163,119 @@ describe("TranscriptionSession", () => {
     const result = await session.transcribe("m", audio("a", { url: "https://example.com/a.ogg" }));
     expect(result).toEqual({ error: "FETCH_FAILED" });
     expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  describe("with a chosen model", () => {
+    const CHOSEN = "demo/stt";
+    const modelsOf = (transcribe: ReturnType<typeof mock<Transcribe>>): string[] =>
+      transcribe.mock.calls.map(([request]) => request.model);
+
+    test.each([
+      ["400", new BadRequestError("x")],
+      ["403", new ModerationError("x")],
+      ["404", new ModelNotServedError("x")],
+      ["503", new ModelUnavailableError("x", 503)],
+    ])(
+      "a refusal with %s is retried once with the default, which the rest then use",
+      async (_status, error) => {
+        const { session, transcribe } = sessionOf(async ({ model }) => {
+          if (model === CHOSEN) throw error;
+          return { text: "x", seconds: 2, cost: 0.5 };
+        }, CHOSEN);
+        expect(await session.transcribe("m", audio("a"))).toEqual({ text: "x" });
+        expect(await session.transcribe("m", audio("b"))).toEqual({ text: "x" });
+        expect(modelsOf(transcribe)).toEqual([CHOSEN, DEFAULT, DEFAULT]);
+        expect(session.usage).toEqual({ seconds: 4, cost: 1 });
+      },
+    );
+
+    test.each<[string, Error, object | undefined]>([
+      ["402", new InsufficientCreditsError("x"), undefined],
+      ["408", new TimeoutError("x"), undefined],
+      ["429", new RateLimitError("x"), undefined],
+      ["502", new ModelUnavailableError("x", 502), undefined],
+      ["a lost connection", new Error("x"), {}],
+    ])("%s is not retried", async (_name, error, usage) => {
+      const { session, transcribe } = sessionOf(async () => {
+        throw error;
+      }, CHOSEN);
+      expect(await session.transcribe("m", audio("a"))).toEqual({ error: "TRANSCRIPTION_FAILED" });
+      expect(modelsOf(transcribe)).toEqual([CHOSEN]);
+      expect(session.usage).toEqual(usage as never);
+    });
+
+    test.each([
+      [CHOSEN, [CHOSEN, DEFAULT]],
+      [null, [DEFAULT]],
+      [DEFAULT, [DEFAULT]],
+    ])("a refused default ends it (chosen: %s)", async (selected, expected) => {
+      const { session, transcribe } = sessionOf(async () => {
+        throw new ModelNotServedError("x");
+      }, selected);
+      expect(await session.transcribe("m", audio("a"))).toEqual({
+        error: "TRANSCRIPTION_FAILED",
+      });
+      expect(modelsOf(transcribe)).toEqual(expected);
+      expect(session.usage).toBeUndefined();
+    });
+
+    test("a recording is not sent to a default that may keep it", async () => {
+      const { session, transcribe } = sessionOf(
+        async () => {
+          throw new ModelNotServedError("x");
+        },
+        CHOSEN,
+        { resolveTranscriptionModel: async (choice) => choice },
+      );
+      expect(await session.transcribe("m", audio("a"))).toEqual({ error: "TRANSCRIPTION_FAILED" });
+      expect(await session.transcribe("m", audio("b"))).toEqual({ error: "TRANSCRIPTION_FAILED" });
+      expect(modelsOf(transcribe)).toEqual([CHOSEN]);
+    });
+
+    test("a model withdrawn during the response is not sent the next recording", async () => {
+      let withdrawn = false;
+      const { session, transcribe } = sessionOf(async () => ({ text: "x" }), CHOSEN, {
+        resolveTranscriptionModel: async (choice) =>
+          choice === null || withdrawn ? DEFAULT : choice,
+      });
+      await session.transcribe("m", audio("a"));
+      withdrawn = true;
+      await session.transcribe("m", audio("b"));
+      expect(modelsOf(transcribe)).toEqual([CHOSEN, DEFAULT]);
+    });
+
+    test("nothing is downloaded or sent when no model may be used", async () => {
+      const { session, transcribe } = sessionOf(async () => ({ text: "x" }), CHOSEN, {
+        resolveTranscriptionModel: async () => null,
+      });
+      expect(await session.transcribe("m", audio("a"))).toEqual({ error: "TRANSCRIPTION_FAILED" });
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(transcribe).not.toHaveBeenCalled();
+      expect(session.usage).toBeUndefined();
+    });
+
+    test("a stopped reply is not retried", async () => {
+      const stop = new AbortController();
+      const { session, transcribe } = sessionOf(async () => {
+        stop.abort();
+        throw new ModelNotServedError("x");
+      }, CHOSEN);
+      await session.transcribe("m", audio("a"), stop.signal);
+      expect(modelsOf(transcribe)).toEqual([CHOSEN]);
+      expect(session.usage).toBeUndefined();
+    });
+
+    test("passes on whether providers may keep the recording, and logs the model that failed", async () => {
+      const { session, transcribe } = sessionOf(
+        async () => {
+          throw new Error("x");
+        },
+        CHOSEN,
+        { transcriptionZdr: false },
+      );
+      await session.transcribe("m", audio("a"));
+      expect(transcribe.mock.calls[0]?.[0].zdr).toBe(false);
+      expect(JSON.stringify(logged.map((spy) => spy.mock.calls))).toContain(CHOSEN);
+    });
   });
 });

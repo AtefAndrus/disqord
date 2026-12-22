@@ -16,7 +16,7 @@ export class ScopedSettingsRepository {
     const id = target.scope === "channel" ? target.channelId : target.userId;
     return this.db
       .query<ScopedSettings, [string, string]>(
-        `SELECT model, system_prompt AS systemPrompt, llm_params AS llmParams, version
+        `SELECT model, image_model AS imageModel, system_prompt AS systemPrompt, llm_params AS llmParams, version
          FROM ${table} WHERE guild_id = ? AND ${column} = ?`,
       )
       .get(guildId, id);
@@ -33,6 +33,7 @@ export class ScopedSettingsRepository {
     this.withGuild(guildId, (guild) => {
       const current = this.find(guildId, target) ?? {
         model: null,
+        imageModel: null,
         systemPrompt: null,
         llmParams: null,
         version: 0,
@@ -44,14 +45,22 @@ export class ScopedSettingsRepository {
       const conflict = target.scope === "channel" ? "channel_id" : "guild_id, user_id";
       const result = this.db
         .query(
-          `INSERT INTO ${table} (guild_id, ${column}, model, system_prompt, llm_params, version)
-         VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO ${table} (guild_id, ${column}, model, image_model, system_prompt, llm_params, version)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(${conflict}) DO UPDATE SET
-           model = excluded.model, system_prompt = excluded.system_prompt,
+           model = excluded.model, image_model = excluded.image_model, system_prompt = excluded.system_prompt,
            llm_params = excluded.llm_params, version = excluded.version
          WHERE ${table}.guild_id = excluded.guild_id`,
         )
-        .run(guildId, id, next.model, next.systemPrompt, next.llmParams, next.version);
+        .run(
+          guildId,
+          id,
+          next.model,
+          next.imageModel,
+          next.systemPrompt,
+          next.llmParams,
+          next.version,
+        );
       if (result.changes === 0) throw new Error("Channel settings belong to another guild");
     });
   }

@@ -18,6 +18,7 @@ import {
   createMockApiKeyService,
   createMockGuildSettings,
   createMockLLMClient,
+  createMockMediaModels,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -169,6 +170,7 @@ async function run(options: Options = {}) {
     ),
     {
       replyRecordService: records,
+      mediaModels: createMockMediaModels(),
       replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
     },
   )(message as never, options.recovered ? () => true : undefined);
@@ -205,6 +207,11 @@ describe("audio in a message to the bot", () => {
     expect(result.input?.transcription?.usage).toEqual({ seconds: 12, cost: 0.001 });
     expect(result.shown).toContain("Audio: 12s");
     expect(result.order).toEqual(["pending", "transcribe"]);
+  });
+
+  test("the guild's choice of model is used", async () => {
+    const { transcribe } = await run({ settings: { transcriptionModel: "demo/stt" } });
+    expect(transcribe.mock.calls[0]?.[0].model).toBe("demo/stt");
   });
 
   test("the transcript follows what was typed", async () => {

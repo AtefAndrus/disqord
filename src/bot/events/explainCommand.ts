@@ -32,6 +32,7 @@ import {
 } from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
 import { type ConversationWindowService, untilAborted } from "../../services/conversationWindow";
+import type { ITranscriptionModels } from "../../services/mediaModelService";
 import type { AuthorizationChannelLike } from "../../services/messageAuthorization";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
@@ -405,6 +406,7 @@ export async function handleExplainCommand(
   chatService: IChatService,
   apiKeyService: IApiKeyService,
   webSearchEngine: WebSearchEngine,
+  mediaModels: ITranscriptionModels,
   conversation?: IExplainConversation,
 ): Promise<void> {
   const { guildId, channelId, id: requestId } = interaction;
@@ -552,7 +554,12 @@ export async function handleExplainCommand(
     // Billed, so it comes after every check that can end the explanation.
     const transcription =
       attachmentResult.audio.length > 0
-        ? new TranscriptionSession(apiKeyService.clientFor(payer), requestId)
+        ? new TranscriptionSession(
+            apiKeyService.clientFor(payer),
+            requestId,
+            settings.transcriptionModel,
+            mediaModels,
+          )
         : undefined;
     const transcribed = await transcription?.transcribeAll(
       interaction.targetId,

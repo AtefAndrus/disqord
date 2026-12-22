@@ -12,6 +12,8 @@ import type { ConversationAccess } from "../../../src/services/messageAuthorizat
 import { TranscriptionSession } from "../../../src/services/transcriptionSession";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
+import { createMockMediaModels } from "../../helpers/mockFactories";
+
 const originalFetch = globalThis.fetch;
 const now = Date.parse("2026-09-22T12:00:00.000Z");
 
@@ -354,7 +356,12 @@ describe("view_attachment", () => {
         historyEnabled: true,
         authorize: async () => true,
         ...(options.enabled !== false && {
-          transcription: new TranscriptionSession({ transcribe }, "101"),
+          transcription: new TranscriptionSession(
+            { transcribe },
+            "101",
+            null,
+            createMockMediaModels(),
+          ),
         }),
       });
       if (!context) throw new Error("missing context");

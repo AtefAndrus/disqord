@@ -16,4 +16,10 @@ export const modelCommand = new SlashCommandBuilder()
         { name: "このチャンネル", value: "channel" },
         { name: "自分", value: "user" },
       ),
+  )
+  .addStringOption((option) =>
+    option
+      .setName("kind")
+      .setDescription("モデルの用途（既定は会話）")
+      .addChoices({ name: "会話", value: "chat" }, { name: "画像生成", value: "image" }),
   );
