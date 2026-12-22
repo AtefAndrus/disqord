@@ -1,6 +1,6 @@
 ---
 title: "設定階層化 + LLMパラメータ + カスタムプロンプト"
-status: in-progress
+status: implemented
 priority: medium
 summary: "guild/channel/user 設定階層 + LLM パラメータ + カスタムプロンプト"
 ---
@@ -160,7 +160,7 @@ DB は `PRAGMA foreign_keys = ON` で開く（`src/db/index.ts:11`）が、`guil
 
 - 「プロンプトとパラメータ」ページ（チャンネルに公開）は guild と channel のスコープを扱う。対象のスコープを String Select で選び、channel のときは Channel Select で対象のチャンネルを選ぶ。
 - 項目はモデル、LLM パラメータ、システムプロンプトの 3 つで、それぞれに選んだスコープの保存値、実際に効いている値、その値がどのスコープ由来か（モデル既定値を含む）を表示する。LLM パラメータの由来はキーごとに示す。
-- LLM パラメータとシステムプロンプトは「編集」で modal を開いて書き換える。LLM パラメータは JSON の Text Input とし、送信時に後述の検証を行う。
+- LLM パラメータとシステムプロンプトは modal を開いて書き換える。LLM パラメータは 1 項目に 1 つの入力欄を置き、値が決まっている項目は選択メニューにする。Discord の modal に置ける欄は 5 つまでなので、「応答の傾向を編集」（`temperature`、`top_p`、`top_k`、`presence_penalty`、`frequency_penalty`）と「長さと推論を編集」（`max_output_tokens`、`reasoning_effort`、`reasoning_max_tokens`、`verbosity`）の 2 つに分ける。
 - channel と user のスコープでは、3 項目とも「上書きを削除」で選んだスコープの値を NULL に戻して上位を継承させる。
   guild スコープでは LLM パラメータとシステムプロンプトだけを削除でき、モデルは削除できない（`guild_settings.default_model` は NOT NULL で、解決の最後の段なので継承先が無い）。
   モデルの設定は `/model <model>` で行い、パネルでは表示と上書きの削除を扱う。
@@ -231,7 +231,7 @@ Responses API（`POST /api/v1/responses`、`ResponsesRequest`）で送れるパ�
 - モデルは `/model <model> [scope]` で設定する。
   scope は `guild`（既定）、`channel`、`user` から選べる。
   `channel` を選ぶと、コマンドを実行したチャンネルが対象になる。
-- LLM パラメータ: 設定パネルの「編集」の modal に JSON で入力する。「上書きを削除」でそのスコープの設定を消して上位を継承させる
+- LLM パラメータ: 設定パネルの 2 つの modal に項目ごとに入力する。空欄か「上書きしない」の項目は、そのスコープの保存値から除く。もう一方の modal の項目は変えない。全角の数字も受け付け、範囲の外の値は、該当する項目をすべて並べて断る。すべての項目が空なら、そのスコープの設定を消す。「上書きを削除」でそのスコープの設定を消して上位を継承させる
 - 解決後の値と、各キーがどのスコープ由来かは、設定パネルの「プロンプトとパラメータ」ページと「自分の設定」のパネルに表示する
 
 **JSON パラメータの検証**:
