@@ -1,15 +1,17 @@
 import {
   ContainerBuilder,
   type InteractionReplyOptions,
+  MediaGalleryItemBuilder,
   type MessageCreateOptions,
   type MessageEditOptions,
   MessageFlags,
   type MessageReplyOptions,
   SeparatorSpacingSize,
 } from "discord.js";
-import type { ChatCompletionResponse, MessageId } from "../types";
+import type { ChatCompletionResponse, MessageId, ResponseArtifact } from "../types";
 import { EmbedColors } from "../types/embed";
 import { createStopButton } from "./buttonBuilder";
+import { ellipsizeUtf16 } from "./message";
 import {
   type LinkedMessageText,
   readLinkAt,
@@ -80,6 +82,8 @@ export interface FinalMetadata {
   usage?: UsageMetadata;
   /** Shown next to the search count; only replies that searched show it. */
   webSearchEngine?: string;
+  /** Generated images attached to the reply. */
+  imageCount?: number;
   /**
    * Short user-facing annotation for a non-`stop` completion (e.g.
    * finishReason "length"/"content_filter"). Shown regardless of
@@ -434,7 +438,7 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/TPS）の " | " 区切り文字列。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Images/TPS）の " | " 区切り文字列。
  * showDetails=false または usage 未取得の場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
@@ -472,6 +476,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
     const engine = metadata.webSearchEngine ? ` (${metadata.webSearchEngine})` : "";
     details.push(`Searches: ${usage.server_tool_use_details.web_search_requests}${engine}`);
   }
+  if (metadata.imageCount) {
+    details.push(`Images: ${metadata.imageCount}`);
+  }
   if (usage.completion_tokens && metadata.latency) {
     const tokensPerSecond = usage.completion_tokens / (metadata.latency / 1000);
     details.push(`TPS: ${tokensPerSecond.toFixed(2)}`);
@@ -503,6 +510,7 @@ export function buildFinalFooterText(
 export function appendReplyNotes(text: string, ...notes: Array<string | undefined>): string {
   const suffix = notes.filter(Boolean).join("\n\n");
   if (!suffix) return text;
+  if (!text) return suffix;
   // An answer cut off inside a code block would otherwise render the notes as code.
   const openFence = (text.match(/```/g)?.length ?? 0) % 2 === 1;
   return `${text}${openFence ? "\n```" : ""}\n\n${suffix}`;
@@ -703,6 +711,7 @@ function addBadgeAndBody(
   container: ContainerBuilder,
   params: ChatContainerBaseParams,
   reasoning?: FittedReasoning,
+  omitEmptyBody = false,
 ): void {
   if (params.isFirst) {
     container.addTextDisplayComponents((td) => td.setContent(badgeText(params.modelName)));
@@ -717,7 +726,7 @@ function addBadgeAndBody(
   }
   // Paging leaves the first page empty when a link at the start of the answer
   // only fits a page without the reasoning; the answer starts on the next page.
-  if (!params.text.trim() && reasoning && !params.isLast) return;
+  if (!params.text.trim() && (omitEmptyBody || (reasoning && !params.isLast))) return;
   const segments = splitAtThematicBreaks(params.text || EMPTY_TEXT_PLACEHOLDER);
   segments.forEach((segment, index) => {
     if (index > 0) {
@@ -729,8 +738,25 @@ function addBadgeAndBody(
     }
     container.addTextDisplayComponents((td) => td.setContent(segment));
   });
-  // 将来: multimodal 出力 (画像 / ファイル) はここに
-  // addMediaGalleryComponents / addFileComponents で追加予定（chat-response-v2 Phase D、現状 noop）
+}
+
+/** One gallery for the images, then each file on its own. The caller sends the files under the same names. */
+function addArtifacts(container: ContainerBuilder, artifacts: readonly ResponseArtifact[]): void {
+  const images = artifacts.filter(({ kind }) => kind === "image");
+  if (images.length > 0) {
+    container.addMediaGalleryComponents((gallery) =>
+      gallery.addItems(
+        images.map(({ filename, description }) => {
+          const item = new MediaGalleryItemBuilder().setURL(`attachment://${filename}`);
+          return description ? item.setDescription(description) : item;
+        }),
+      ),
+    );
+  }
+  for (const { kind, filename } of artifacts) {
+    if (kind === "file")
+      container.addFileComponents((file) => file.setURL(`attachment://${filename}`));
+  }
 }
 
 export interface StreamingContainerParams extends ChatContainerBaseParams {
@@ -766,6 +792,20 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
   pageInfo?: { page: number; total: number };
   /** Reasoning shown between the badge and the answer on the first page. */
   reasoning?: FittedReasoning;
+  /** Shown between the answer and the warning. */
+  artifacts?: readonly ResponseArtifact[];
+  /** `buildWarningText()` output, shown right before the footer. */
+  warning?: string;
+  /** Leaves an empty body out instead of writing EMPTY_TEXT_PLACEHOLDER. */
+  omitEmptyBody?: boolean;
+}
+
+/** Component id of the warnings about a reply, by which readers of a page keep them out of the answer. */
+export const WARNING_COMPONENT_ID = 1_000_001;
+
+/** One line per warning. The warnings are fixed sentences of the bot's own, so nothing is escaped. */
+export function buildWarningText(warnings: readonly string[]): string | undefined {
+  return warnings.length > 0 ? warnings.map((text) => `-# ⚠️ ${text}`).join("\n") : undefined;
 }
 
 /**
@@ -776,7 +816,17 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
  */
 export function buildFinalContainer(params: FinalContainerParams): ContainerBuilder {
   const container = new ContainerBuilder().setAccentColor(params.color);
-  addBadgeAndBody(container, params, params.isFirst ? params.reasoning : undefined);
+  addBadgeAndBody(
+    container,
+    params,
+    params.isFirst ? params.reasoning : undefined,
+    params.omitEmptyBody,
+  );
+  addArtifacts(container, params.artifacts ?? []);
+  const { warning } = params;
+  if (warning) {
+    container.addTextDisplayComponents((td) => td.setId(WARNING_COMPONENT_ID).setContent(warning));
+  }
 
   // LLM 詳細情報は末尾 message のみ。非末尾 message は showDetails: false 相当にしてページ番号のみにする
   const footerMetadata: FinalMetadata = params.isLast ? params.metadata : { showDetails: false };
@@ -921,27 +971,13 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
 }
 
 /** エラー表示用の Container を構築する（accent: RED、単一 TextDisplay） */
-/** Cuts to at most `maxLength` UTF-16 units (the length discord.js checks) without splitting a surrogate pair. */
-function truncateUtf16(text: string, maxLength: number): string {
-  let length = 0;
-  let result = "";
-  for (const codePoint of text) {
-    if (length + codePoint.length > maxLength) break;
-    length += codePoint.length;
-    result += codePoint;
-  }
-  return result;
-}
-
 export function buildErrorContainer(message: string, title = "エラー"): ContainerBuilder {
   // The message can quote user input (an unknown model ID can be up to 6000
   // characters), and a TextDisplay over 4000 characters throws while building.
   const content = `## ⚠️ ${title}\n\n${message}`;
   return new ContainerBuilder()
     .setAccentColor(EmbedColors.RED)
-    .addTextDisplayComponents((td) =>
-      td.setContent(content.length > 4000 ? `${truncateUtf16(content, 3999)}…` : content),
-    );
+    .addTextDisplayComponents((td) => td.setContent(ellipsizeUtf16(content, 4000)));
 }
 
 /** 成功通知用の Container を構築する（accent: BLURPLE、単一 TextDisplay） */

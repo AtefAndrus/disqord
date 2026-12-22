@@ -163,6 +163,16 @@ export function applyMigrations(db: Database): void {
   ) {
     db.run("ALTER TABLE guild_settings ADD COLUMN reply_gate_enabled INTEGER NOT NULL DEFAULT 0");
   }
+  if (
+    !db
+      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
+      .all()
+      .some((column) => column.name === "image_generation_enabled")
+  ) {
+    db.run(
+      "ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL DEFAULT 0",
+    );
+  }
 
   // Migration: Add the optional guild settings administrator role
   const columnsAfterHistory = db

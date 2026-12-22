@@ -117,6 +117,7 @@ const botId = config.applicationId;
 const interruption = new AbortController();
 const env: ScenarioEnv = {
   databasePath: config.databasePath,
+  imageGenerationEnabled: config.imageGenerationEnabled,
   botToken: config.discordToken,
   testerBotId: config.e2eTesterBotId ?? "",
   interrupted: interruption.signal,

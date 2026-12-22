@@ -398,10 +398,21 @@ function componentInContainerToMarkup(c: APIComponentInContainer): string {
       return sectionToMarkup(c);
     case ComponentType.ActionRow:
       return `<discord-action-row>${actionRowInnerToMarkup(c)}</discord-action-row>`;
+    case ComponentType.MediaGallery:
+      return `<div class="dq-gallery">${c.items
+        .map(({ media, description }) => attachmentToMarkup("画像", media.url, description))
+        .join("")}</div>`;
+    case ComponentType.File:
+      return attachmentToMarkup("ファイル", c.file.url);
     default:
-      // File / MediaGallery は Bot が未使用（chat-response-v2 Phase D で追加予定）
       return "";
   }
+}
+
+/** The payload names an attachment without its bytes, so a labelled box stands in for the picture. */
+function attachmentToMarkup(label: string, url: string, description?: string | null): string {
+  const name = escapeHtml(url.replace("attachment://", ""));
+  return `<div class="dq-attachment">［${label}］${name}${description ? `<br><small>ALT: ${escapeHtml(description)}</small>` : ""}</div>`;
 }
 
 function componentsToMarkup(components: APIMessageTopLevelComponent[]): string {

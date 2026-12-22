@@ -29,6 +29,7 @@ import { createGetChannelInfoTool } from "./llm/tools/discord/getChannelInfo";
 import { createListEventsTool } from "./llm/tools/discord/listEvents";
 import { createListPinsTool } from "./llm/tools/discord/listPins";
 import { createPinMessageTool } from "./llm/tools/discord/pinMessage";
+import { createGenerateImageTool } from "./llm/tools/generateImage";
 import { createProposeCronJobTool } from "./llm/tools/proposeCronJob";
 import { createReadEarlierMessagesTool } from "./llm/tools/readEarlierMessages";
 import { createReadXPostTool } from "./llm/tools/readXPost";
@@ -54,6 +55,7 @@ import { ReplyRecordService } from "./services/replyRecordService";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
+import type { HiddenSwitches } from "./utils/configPanel";
 import { createInFlightTracker } from "./utils/inFlight";
 import { createLogFileWriter } from "./utils/logFile";
 import { logger, setLogFileWriter } from "./utils/logger";
@@ -117,6 +119,10 @@ async function bootstrap(): Promise<void> {
   toolRegistry.register(createGetChannelInfoTool());
   toolRegistry.register(createListEventsTool());
   toolRegistry.register(createProposeCronJobTool());
+  toolRegistry.register(createGenerateImageTool());
+  const hiddenSwitches: HiddenSwitches = new Set(
+    config.imageGenerationEnabled ? [] : ["image_generation"],
+  );
   const chatService = new ChatService(
     llmClient,
     settingsService,
@@ -128,6 +134,7 @@ async function bootstrap(): Promise<void> {
     usageRepository,
     // A secret of this deployment that OpenRouter never receives, unlike the API keys.
     config.discordToken,
+    config.imageGenerationEnabled ? config.imageGenerationModel : undefined,
   );
 
   const releaseNotes = await loadReleaseNotes();
@@ -137,6 +144,7 @@ async function bootstrap(): Promise<void> {
     releaseNotes,
     apiKeyService,
     new StatsService(usageRepository),
+    hiddenSwitches,
   );
 
   const client = await createBotClient();
@@ -216,6 +224,7 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     tracker,
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
+    hiddenSwitches,
   );
 
   const botState = new BotStateRepository(db);

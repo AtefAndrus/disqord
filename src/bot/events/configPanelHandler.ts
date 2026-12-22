@@ -45,6 +45,7 @@ import {
   buildSettingsModal,
   type ConfigPage,
   type EditableSettingItem,
+  type HiddenSwitches,
   type IConfigPanelOptions,
   isConfigPage,
   parseConfigCustomId,
@@ -107,6 +108,7 @@ export function createConfigPanelHandler(
   webSearchEngine: WebSearchEngine,
   apiKeys?: IApiKeyService,
   now: () => number = Date.now,
+  hiddenSwitches?: HiddenSwitches,
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
 
@@ -123,6 +125,7 @@ export function createConfigPanelHandler(
         modelService,
         webSearchEngine,
         apiKeys,
+        hiddenSwitches,
       );
       return;
     }
@@ -417,6 +420,7 @@ async function handleConfigPanelInteraction(
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
   apiKeys?: IApiKeyService,
+  hiddenSwitches?: HiddenSwitches,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
     const payload = toNoticePayload(buildErrorContainer(message, "設定エラー"), true);
@@ -443,6 +447,7 @@ async function handleConfigPanelInteraction(
     };
     let page: ConfigPage = "page" in action ? action.page : "response";
     const options: IConfigPanelOptions = {
+      hiddenSwitches,
       channel: (id) => {
         const channel = interaction.guild?.channels.cache.get(id);
         if (!channel) return undefined;
@@ -484,7 +489,8 @@ async function handleConfigPanelInteraction(
           interaction.isChannelSelectMenu() &&
           interaction.values.length === 1) ||
         (action.action === "release-clear" && interaction.isButton()) ||
-        (action.action === "set" && interaction.isButton()) ||
+        // A panel opened before a restart can still show a switch that is hidden now.
+        (action.action === "set" && interaction.isButton() && !hiddenSwitches?.has(action.key)) ||
         (action.action === "edit" && interaction.isChannelSelectMenu()) ||
         (action.action === "add" &&
           interaction.isChannelSelectMenu() &&
@@ -588,6 +594,9 @@ async function handleConfigPanelInteraction(
             break;
           case "reply_gate":
             await settingsService.setReplyGateEnabled(guildId, enabled, actorId);
+            break;
+          case "image_generation":
+            await settingsService.setImageGenerationEnabled(guildId, enabled, actorId);
             break;
         }
       } else if (action.action === "edit" && interaction.isChannelSelectMenu()) {
