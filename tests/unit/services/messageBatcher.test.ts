@@ -49,11 +49,11 @@ describe("MessageBatcher", () => {
     });
   }
 
-  test("ends two seconds after the last message, which alone gets the batch", async () => {
+  test("ends four seconds after the last message, which alone gets the batch", async () => {
     add(fragment("1"));
-    await advance(1_999);
+    await advance(3_999);
     add(fragment("2"));
-    await advance(1_999);
+    await advance(3_999);
     expect(ended).toEqual({ "1": null });
     await advance(1);
     expect(ended).toEqual({ "1": null, "2": ["1", "2"] });
@@ -63,7 +63,7 @@ describe("MessageBatcher", () => {
     add(fragment("1"));
     add(fragment("2", "other"));
     add(fragment("3", "user", "thread"));
-    await advance(2_000);
+    await advance(4_000);
     expect(ended).toEqual({ "1": ["1"], "2": ["2"], "3": ["3"] });
   });
 
@@ -92,7 +92,7 @@ describe("MessageBatcher", () => {
     batcher.typing("channel", "user");
     await advance(10_000);
     add(fragment("2"));
-    await advance(2_000);
+    await advance(4_000);
     expect(ended).toEqual({ "1": null, "2": ["1", "2"] });
   });
 
@@ -101,7 +101,7 @@ describe("MessageBatcher", () => {
     add(fragment("1"));
     batcher.typing("channel", "other");
     batcher.typing("thread", "user");
-    await advance(2_000);
+    await advance(4_000);
     expect(ended).toEqual({ "1": ["1"] });
   });
 
@@ -111,7 +111,7 @@ describe("MessageBatcher", () => {
     await advance(0);
     expect(ended).toEqual({ "1": null, "2": ["1", "2"] });
     add(fragment("3"));
-    await advance(2_000);
+    await advance(4_000);
     expect(ended["3"]).toEqual(["3"]);
   });
 
@@ -132,7 +132,7 @@ describe("MessageBatcher", () => {
     add(fragment("4", "other"));
     await advance(1_000);
     batcher.delete(["1", "3", "4", "unknown"]);
-    await advance(999);
+    await advance(2_999);
     expect(ended).toEqual({ "1": null, "2": null, "4": null });
     await advance(1);
     expect(ended).toEqual({ "1": null, "2": null, "3": ["2"], "4": null });
@@ -164,7 +164,7 @@ describe("MessageBatcher", () => {
     add(fragment("3"));
     expect(batcher.takeFor(fragment("2").message)).toBeUndefined();
     expect(batcher.has("2")).toBe(false);
-    await advance(2_000);
+    await advance(4_000);
     expect(ended).toEqual({ "1": null, "3": ["3"] });
   });
 
