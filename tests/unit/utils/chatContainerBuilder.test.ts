@@ -518,6 +518,24 @@ describe("chatContainerBuilder", () => {
       expect(text).toContain("Reasoning: 20");
     });
 
+    test("the seconds of transcribed audio are rounded up, and absent without audio", () => {
+      expect(buildUsageDetailsText({ showDetails: true, usage, audioSeconds: 12.1 })).toContain(
+        "Audio: 13s",
+      );
+      expect(buildUsageDetailsText({ showDetails: true, usage })).not.toContain("Audio");
+    });
+
+    test("Cache writeは書き込みがあった場合だけ含む", () => {
+      const details = (cache_write_tokens?: number): string | undefined =>
+        buildUsageDetailsText({
+          showDetails: true,
+          usage: { ...usage, prompt_tokens_details: { cached_tokens: 10, cache_write_tokens } },
+        });
+      expect(details(30)).toContain("Cached: 10 | Cache write: 30");
+      expect(details(0)).not.toContain("Cache write");
+      expect(details()).not.toContain("Cache write");
+    });
+
     test("Web検索を使った応答だけ検索回数を含む", () => {
       const searched: FinalMetadata = {
         showDetails: true,

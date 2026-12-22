@@ -4,7 +4,15 @@ import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
-import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
+import {
+  audioAvailability,
+  describeRejectedAttachments,
+  type IAttachmentInput,
+  parseAttachments,
+  parseExpressionImages,
+  type RejectedAttachment,
+  transcribableAudio,
+} from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
 import {
   type ConversationWindowContext,
@@ -19,6 +27,7 @@ import type { IGuildMessageSearcher } from "../../services/discordMessageReader"
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
+  hasPostPermissions,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
 import type { MessageBatcher, MessageFragment } from "../../services/messageBatcher";
@@ -37,6 +46,7 @@ import {
 } from "../../services/replyGateService";
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import type { ISettingsService } from "../../services/settingsService";
+import { TranscriptionSession } from "../../services/transcriptionSession";
 import type { ResolvedApiKey } from "../../types";
 import { getChannelResponseMode } from "../../utils/autoReplyChannel";
 import {
@@ -123,8 +133,13 @@ function joinTexts(fragments: readonly { text: string }[], last: string): string
 }
 
 /** Names the attachments too: only those of the last message are sent, and the model should not answer as if there were none. */
-function describeUnseenFragment({ message, text }: MessageFragment): { text: string } {
-  const names = [...message.attachments.values()].map(({ name }) => name);
+function describeUnseenFragment(
+  { message, text }: MessageFragment,
+  transcribed: readonly IAttachmentInput[],
+): { text: string } {
+  const names = [...message.attachments.values()]
+    .filter(({ id }) => !transcribed.some((audio) => audio.id === id))
+    .map(({ name }) => name);
   return {
     text: [text, names.length > 0 && `[添付ファイルあり、内容は未取得: ${names.join(", ")}]`]
       .filter(Boolean)
@@ -170,6 +185,8 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
     url: attachment.url,
     content_type: attachment.contentType,
     size: attachment.size,
+    ...(attachment.duration != null && { duration_secs: attachment.duration }),
+    ...(attachment.waveform && { waveform: attachment.waveform }),
   }));
   const reference = message.reference
     ? {
@@ -450,6 +467,18 @@ export function createMessageCreateHandler(
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
     const guildId = message.guild.id;
+    const audioUse = audioAvailability(settings);
+    const transcription =
+      audioUse === "on"
+        ? new TranscriptionSession(apiKeyService.clientFor(payer), message.id)
+        : undefined;
+    const replyRejected = async (rejected: readonly RejectedAttachment[]): Promise<void> => {
+      const errorContainer = buildErrorContainer(
+        describeRejectedAttachments(rejected, audioUse),
+        "添付ファイルエラー",
+      );
+      await refuse(errorContainer);
+    };
     const prepareInput = async (): Promise<
       | {
           parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
@@ -467,34 +496,18 @@ export function createMessageCreateHandler(
           : [...fragments.map((fragment) => fragment.message), message].flatMap(
               ({ attachments }) => [...attachments.values()],
             ),
+        audioUse,
       );
 
       if (attachmentResult.rejected.length > 0) {
-        const rejectionLines = attachmentResult.rejected
-          .map((r) => {
-            switch (r.reason) {
-              case "MISSING_MIME":
-                return `- ${r.filename}: MIME を判定できませんでした`;
-              case "FETCH_FAILED":
-                return `- ${r.filename}: ファイルの取得に失敗しました`;
-              case "FILE_TOO_LARGE":
-                return `- ${r.filename}: PDF のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています`;
-              default:
-                return `- ${r.filename}: サポート外の形式です`;
-            }
-          })
-          .join("\n");
-        const errorContainer = buildErrorContainer(
-          `添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n${rejectionLines}`,
-          "添付ファイルエラー",
-        );
-        await refuse(errorContainer);
+        await replyRejected(attachmentResult.rejected);
         return;
       }
 
       if (
         !joinTexts(fragments, inputText) &&
         attachmentResult.parts.length === 0 &&
+        attachmentResult.audio.length === 0 &&
         fragments.every((fragment) => fragment.message.attachments.size === 0)
       ) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
@@ -575,6 +588,29 @@ export function createMessageCreateHandler(
       if (!prepared) return;
     }
 
+    const recordings = new Map(
+      [...fragments.map((fragment) => fragment.message), message].map((source) => [
+        source.id,
+        transcribableAudio(source.attachments, audioUse),
+      ]),
+    );
+    // A recording is billed and leaves Discord, so not for an answer that could not be posted.
+    if (
+      transcription &&
+      [...recordings.values()].some((audio) => audio.length > 0) &&
+      !hasPostPermissions(
+        message.channel as unknown as AuthorizationChannelLike,
+        message.client.user,
+      )
+    ) {
+      logger.warn("Not transcribing: the bot cannot post in the channel", {
+        guildId,
+        channelId: message.channel.id,
+        messageId: message.id,
+      });
+      return;
+    }
+
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
     // Checked on both sides of createPending: a repeated event can already be past any earlier check
@@ -616,6 +652,7 @@ export function createMessageCreateHandler(
           reauthorize: (budget, signal) =>
             reauthorizeConversationAccess(message as Message<true>, budget, signal),
           historyEnabled: true,
+          ...(transcription && { transcription }),
           ...(recovered && { detached: true }),
           e2eTesterBotId: options.e2eTesterBotId,
           nodeEnv: process.env.NODE_ENV,
@@ -627,6 +664,32 @@ export function createMessageCreateHandler(
         });
       }
     }
+
+    // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
+    // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
+    const transcripts = new Map<string, string>();
+    let rejectedAudio: readonly RejectedAttachment[] = [];
+    if (transcription) {
+      for (const [id, audio] of recordings) {
+        const { texts, rejected } = await transcription.transcribeAll(
+          id,
+          audio,
+          chatService.closingSignal,
+        );
+        rejectedAudio = rejected;
+        if (rejected.length > 0) break;
+        if (texts.length > 0) transcripts.set(id, texts.join("\n"));
+      }
+    }
+    // Nothing is posted about a recording the shutdown cut off, as for the replies below.
+    if (transcription && chatService.isClosing) return;
+    const withTranscript = (id: string, text: string): string =>
+      [text, transcripts.get(id)].filter(Boolean).join("\n");
+    const lastText = withTranscript(message.id, inputText);
+    fragments = fragments.map((fragment) => ({
+      ...fragment,
+      text: withTranscript(fragment.message.id, fragment.text),
+    }));
 
     const botName = message.guild.members.me?.displayName ?? message.client.user.username;
     const judgedConversation = conversation
@@ -672,7 +735,7 @@ export function createMessageCreateHandler(
           channelId: message.channel.id,
           messageId: message.id,
           botName,
-          state: judgmentState(inputText),
+          state: judgmentState(lastText),
         },
         apiKeyService.clientFor(payer),
         payer.source,
@@ -689,6 +752,14 @@ export function createMessageCreateHandler(
         if (!prepared && replyRecordCreated) await endWithoutReply();
       }
       if (!prepared) return;
+    }
+    if (rejectedAudio.length > 0) {
+      try {
+        await replyRejected(rejectedAudio);
+      } finally {
+        if (replyRecordCreated) await endWithoutReply();
+      }
+      return;
     }
     if (!prepared || !("send" in message.channel)) return;
     const { parts, modelName, color, resolved } = prepared;
@@ -831,11 +902,14 @@ export function createMessageCreateHandler(
     const requestText = joinTexts(
       fragments.flatMap((fragment) => {
         if (!settings.historyEnabled) return [fragment];
-        return inputText && shownIds.has(fragment.message.id)
-          ? []
-          : [describeUnseenFragment(fragment)];
+        const { id } = fragment.message;
+        const transcript = transcripts.get(id);
+        if (!lastText || !shownIds.has(id))
+          return [describeUnseenFragment(fragment, (transcript && recordings.get(id)) || [])];
+        // The window reads the message from Discord again, without what was said in it.
+        return transcript ? [{ text: transcript }] : [];
       }),
-      inputText,
+      lastText,
     );
     let generations: ReplyGeneration[] | undefined;
     try {
@@ -866,6 +940,7 @@ export function createMessageCreateHandler(
         {
           text: requestText,
           parts,
+          ...(transcription && { transcription }),
           ...(customEmojis.length > 0 && {
             customEmojiNames: customEmojis.map(({ name }) => name),
           }),
@@ -981,6 +1056,7 @@ export function createMessageCreateHandler(
         webSearchEngine: options.webSearchEngine,
         fetchCount: countFetchedPages(result.webFetches),
         imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
+        audioSeconds: result.audioSeconds,
         note:
           [
             recovered ? RECOVERED_NOTE : undefined,

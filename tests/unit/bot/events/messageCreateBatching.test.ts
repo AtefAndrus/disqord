@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
-import { type Message, MessageType } from "discord.js";
+import { ChannelType, type Message, MessageType } from "discord.js";
 import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
 import { applyMigrations } from "../../../../src/db/schema";
+import type { ITranscriptionClient } from "../../../../src/llm/openrouter";
 import type { ChatUserInput, IChatService } from "../../../../src/services/chatService";
 import type {
   BuildConversationWindowInput,
@@ -23,6 +24,7 @@ import type { GuildSettings } from "../../../../src/types";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
+  createMockLLMClient,
   createMockSettingsService,
 } from "../../../helpers/mockFactories";
 
@@ -117,15 +119,25 @@ describe("consecutive messages of one person", () => {
         toolContext: { resolveMessageRef: () => undefined },
       };
     });
+    let transcribed = 0;
+    const transcribe = mock<ITranscriptionClient["transcribe"]>(async () => ({
+      text: `録音 ${++transcribed}`,
+      seconds: 1,
+      cost: 0.001,
+    }));
     const batcher = new MessageBatcher(() => now);
     const handler = createMessageCreateHandler(
-      { isClosing: false, generateChatResponse: generate } as unknown as IChatService,
+      {
+        isClosing: false,
+        closingSignal: new AbortController().signal,
+        generateChatResponse: generate,
+      } as unknown as IChatService,
       { ...createMockSettingsService(), getGuildSettings: mock(async () => ({ ...settings })) },
       {
         getModelName: mock(async () => "model"),
         isMultimodalCapable: mock(async () => true),
       } as unknown as IModelService,
-      createMockApiKeyService(),
+      createMockApiKeyService(Object.assign(createMockLLMClient(), { transcribe })),
       {
         replyRecordService: new ReplyRecordService(records),
         conversationWindow: { build } as unknown as ConversationWindowService,
@@ -148,7 +160,13 @@ describe("consecutive messages of one person", () => {
         reference: extra.repliesTo
           ? { channelId: "channel", messageId: extra.repliesTo.id }
           : undefined,
-        channel: { id: "channel", send, isThread: () => false },
+        channel: {
+          id: "channel",
+          type: ChannelType.GuildText,
+          send,
+          isThread: () => false,
+          permissionsFor: () => ({ has: () => true }),
+        },
         channelId: "channel",
         mentions: {
           has: () => extra.mentioned === true,
@@ -165,7 +183,13 @@ describe("consecutive messages of one person", () => {
         attachments: new Map(
           (extra.attachments ?? []).map((name) => [
             name,
-            { id: name, name, url: `https://cdn.test/${name}`, contentType: "image/png", size: 1 },
+            {
+              id: name,
+              name,
+              url: `https://${name.endsWith(".ogg") ? "cdn.discordapp.com/attachments" : "cdn.test"}/${name}`,
+              contentType: name.endsWith(".ogg") ? "audio/ogg" : "image/png",
+              size: 1,
+            },
           ]),
         ),
         poll: null,
@@ -204,6 +228,7 @@ describe("consecutive messages of one person", () => {
       reply,
       settings,
       state,
+      transcribe,
       wait,
     };
   }
@@ -251,6 +276,56 @@ describe("consecutive messages of one person", () => {
     await bot.wait();
     expect(bot.state().new_message).toBe("user (@user): これ\n何の種類？ [画像 cat.png]");
     expect(bot.input().text).toBe("これ\n[添付ファイルあり、内容は未取得: cat.png]\n何の種類？");
+  });
+
+  describe("with recordings", () => {
+    const originalFetch = globalThis.fetch;
+    const settings = { transcriptionEnabled: true };
+    const heard = (name: string, number: number): string =>
+      `[音声 "${name}.ogg"の文字起こし]\n録音 ${number}`;
+
+    beforeEach(() => {
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } }),
+      ) as unknown as typeof fetch;
+    });
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    test("the gate reads each transcript with its message, and the model each of them once", async () => {
+      const bot = setup({ settings });
+      await bot.post("10", "これ聞いて", { attachments: ["a.ogg"] });
+      await bot.post("11", "", { attachments: ["b.ogg"] });
+      await bot.wait();
+      expect(bot.transcribe).toHaveBeenCalledTimes(2);
+      expect(bot.state().new_message).toContain(`これ聞いて\n${heard("a", 1)}\n${heard("b", 2)}`);
+      expect(bot.input().text).toBe(`${heard("a", 1)}\n${heard("b", 2)}`);
+    });
+
+    test("one that the window leaves out is sent with its text", async () => {
+      const bot = setup({ settings, outsideWindow: ["10"] });
+      await bot.post("10", "これ聞いて", { attachments: ["a.ogg", "cat.png"] });
+      await bot.post("11", "どう思う？");
+      await bot.wait();
+      expect(bot.input().text).toBe(
+        `これ聞いて\n${heard("a", 1)}\n[添付ファイルあり、内容は未取得: cat.png]\nどう思う？`,
+      );
+    });
+
+    test("one that fails is reported instead of answered around", async () => {
+      const bot = setup({ settings });
+      bot.transcribe.mockImplementationOnce(async () => {
+        throw new Error("lost");
+      });
+      await bot.post("10", "これ聞いて", { attachments: ["a.ogg"] });
+      await bot.post("11", "", { attachments: ["b.ogg"] });
+      await bot.wait();
+      expect(bot.transcribe).toHaveBeenCalledTimes(1);
+      expect(bot.generate).not.toHaveBeenCalled();
+      expect(JSON.stringify(bot.reply.mock.calls)).toContain("文字起こしに失敗");
+    });
   });
 
   test("wait for as long as their author is typing, up to the limit", async () => {

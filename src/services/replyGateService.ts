@@ -63,7 +63,7 @@ function formatMessage(
     message.kind === "assistant"
       ? `${botName}${message.autoReply ? AUTO_REPLY_MARK : ""}`
       : message.author;
-  const labels = { image: "画像", pdf: "PDF", other: "ファイル" };
+  const labels = { image: "画像", pdf: "PDF", audio: "ファイル", other: "ファイル" };
   const attachments = message.attachments.map((attachment) =>
     "expression" in attachment && attachment.expression
       ? formatExpression(attachment)

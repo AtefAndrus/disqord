@@ -233,6 +233,59 @@ describe("OpenRouterClient", () => {
     });
   });
 
+  describe("transcribe", () => {
+    const request = { model: "demo/stt", audio: "AQID", format: "ogg" };
+
+    test("asks only providers that keep nothing, and returns the text with its cost", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: " hello ", usage: { seconds: 12.5, cost: 0.001 } })),
+      );
+      expect(await client.transcribe(request)).toEqual({
+        text: "hello",
+        seconds: 12.5,
+        cost: 0.001,
+      });
+      const [url, init] = mockFetch.mock.calls[0] ?? [];
+      expect(url).toBe("https://openrouter.ai/api/v1/audio/transcriptions");
+      expect(JSON.parse(init.body)).toEqual({
+        model: "demo/stt",
+        input_audio: { data: "AQID", format: "ogg" },
+        provider: { zdr: true },
+      });
+    });
+
+    test.each([[{ text: "" }], [{ text: "", usage: { seconds: null, cost: -1 } }]])(
+      "leaves out usage the response does not carry: %j",
+      async (body) => {
+        mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(body)));
+        expect(await client.transcribe(request)).toEqual({ text: "" });
+      },
+    );
+
+    test("a rate limit on a recording leaves the client free to answer", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("{}", {
+          status: 429,
+          headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) },
+        }),
+      );
+      await expect(client.transcribe(request)).rejects.toBeInstanceOf(RateLimitError);
+      expect(client.isRateLimited()).toBe(false);
+    });
+
+    test("a refusal is an AppError whose text is not logged, and a body without text is an error", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "bad SECRET-SPEECH" } }), { status: 400 }),
+      );
+      await expect(client.transcribe(request)).rejects.toBeInstanceOf(AppError);
+      const logged = JSON.stringify((console.error as ReturnType<typeof mock>).mock.calls);
+      expect(logged).toContain("OpenRouter API error");
+      expect(logged).not.toContain("SECRET-SPEECH");
+      mockFetch.mockResolvedValueOnce(new Response("{}"));
+      await expect(client.transcribe(request)).rejects.toThrow("has no text");
+    });
+  });
+
   describe("generation IDs", () => {
     test("chat reports the header before reading the body and only once", async () => {
       const onGenerationId = mock(() => {});
@@ -813,6 +866,39 @@ describe("OpenRouterClient", () => {
         },
       ]);
       expect(body.plugins).toEqual([{ id: "file-parser", pdf: { engine: "cloudflare-ai" } }]);
+    });
+
+    test("区切りの目印は、付けたテキストの input_text にだけ prompt_cache_breakpoint として載る", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve({}),
+      });
+
+      await client.chat({
+        model: "test-model",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "window", prompt_cache_breakpoint: { mode: "explicit" } },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "now" }] },
+        ],
+      });
+
+      const body = JSON.parse((mockFetch.mock.calls[0][1] as RequestInit).body as string) as {
+        input: unknown;
+      };
+      expect(body.input).toEqual([
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "window", prompt_cache_breakpoint: { mode: "explicit" } },
+          ],
+        },
+        { role: "user", content: [{ type: "input_text", text: "now" }] },
+      ]);
     });
 
     test("tools が未指定の場合は body の JSON に tools/tool_choice/parallel_tool_calls が含まれない", async () => {

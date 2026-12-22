@@ -69,6 +69,7 @@ import type { ConversationWindowContext } from "./conversationWindow";
 import { ImageGenerationSession } from "./imageGenerationSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
+import type { TranscriptionSession } from "./transcriptionSession";
 import {
   buildTweetSystemMessage,
   type ITweetService,
@@ -118,6 +119,8 @@ export interface ChatUserInput {
   rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
+  /** Read once the answer ends, for what the transcripts in `text` and those of `view_attachment` cost. */
+  transcription?: Pick<TranscriptionSession, "usage">;
   /** When the message was posted, if it arrived while the bot was down and is answered late. */
   missedAt?: number;
 }
@@ -137,6 +140,8 @@ export type GeneratedReply = ToolLoopOutcome & {
   artifacts?: ResponseArtifact[];
   /** Fixed sentences for the user about what could not be made. */
   warnings?: string[];
+  /** Seconds of audio transcribed for this reply; its cost is part of `usage.cost`. */
+  audioSeconds?: number;
 };
 
 export interface IChatService {
@@ -150,6 +155,8 @@ export interface IChatService {
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
+  /** Aborted once `isClosing` is true, for work that runs before a request is made here. */
+  readonly closingSignal: AbortSignal;
 }
 
 function pickDefaultPrompt(parts: ChatMessageContent[]): string {
@@ -241,11 +248,57 @@ export function buildChatRequest(
   };
 }
 
+/**
+ * Gemini also gets cheaper with the breakpoint, but its complete, unstreamed
+ * responses took about two seconds longer, even with no caching recorded
+ * (google/gemini-3.5-flash-lite, 2026-12-22). The write price leaves out the
+ * OpenAI models from before explicit breakpoints; "0" marks a free feature.
+ */
+function takesCacheBreakpoint(details: ModelDetails | null): boolean {
+  return (
+    details !== null &&
+    /^(anthropic|openai)\//.test(details.id) &&
+    Number(details.pricing.input_cache_write) > 0
+  );
+}
+
+/**
+ * Marks the last `user` message, not simply the last message: OpenAI accepts
+ * the marker on an `assistant` message and ignores it.
+ */
+function withCacheBreakpoint(messages: ChatMessage[]): ChatMessage[] {
+  const index = messages.findLastIndex((message) => message.role === "user");
+  return messages.map((message, i) =>
+    i === index && message.role === "user" && typeof message.content === "string"
+      ? {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: message.content,
+              prompt_cache_breakpoint: { mode: "explicit" },
+            },
+          ],
+        }
+      : message,
+  );
+}
+
+/** For a reply in which some request's cache writes are unknown: the others' sum is not the total. */
+function withoutCacheWrites(
+  usage: ChatCompletionResponse["usage"],
+): ChatCompletionResponse["usage"] {
+  if (!usage?.prompt_tokens_details) return usage;
+  const { cache_write_tokens: _partial, ...details } = usage.prompt_tokens_details;
+  return { ...usage, prompt_tokens_details: details };
+}
+
 function buildHistoryMessages(
   input: ChatUserInput,
   tweetParts: ChatMessageContent[],
   leadingSystemMessages: ChatMessage[],
   volatileSystemMessages: ChatMessage[],
+  cacheBreakpoint: boolean,
 ): ChatMessage[] {
   const conversation = input.conversation;
   if (!conversation) return buildChatMessages(input, tweetParts);
@@ -281,8 +334,9 @@ function buildHistoryMessages(
         ];
   return [
     ...leadingSystemMessages,
-    ...quoted,
-    ...replyTarget,
+    ...(cacheBreakpoint
+      ? withCacheBreakpoint([...quoted, ...replyTarget])
+      : [...quoted, ...replyTarget]),
     ...volatileSystemMessages,
     { role: "user", content: currentContent },
   ];
@@ -290,14 +344,18 @@ function buildHistoryMessages(
 
 export class ChatService implements IChatService {
   private readonly activeRequests = new Map<MessageId, AbortController>();
-  private closing = false;
+  private readonly closing = new AbortController();
 
   get isClosing(): boolean {
-    return this.closing;
+    return this.closing.signal.aborted;
+  }
+
+  get closingSignal(): AbortSignal {
+    return this.closing.signal;
   }
 
   cancelAll(): void {
-    this.closing = true;
+    this.closing.abort();
     for (const controller of this.activeRequests.values()) controller.abort();
     this.activeRequests.clear();
   }
@@ -474,6 +532,7 @@ export class ChatService implements IChatService {
           retried = true;
         }
       }
+      if (retried) response.usage = withoutCacheWrites(response.usage);
     } finally {
       if (responseReceived) {
         this.recordUsage({
@@ -553,13 +612,14 @@ export class ChatService implements IChatService {
     };
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
-    if (this.closing) return { ...cancelled, generations };
+    if (this.isClosing) return { ...cancelled, generations };
     const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
     let usage: ToolLoopResult["usage"];
     let turnCount = 0;
     let costReportedTurnCount = 0;
+    let cacheWritesUnknown = false;
     const webFetches: WebFetchCall[] = [];
     let images: ImageGenerationSession | undefined;
     const finish = (result: ToolLoopOutcome): GeneratedReply => {
@@ -571,6 +631,13 @@ export class ChatService implements IChatService {
           cost: images.cost,
         });
       }
+      const transcription = input.transcription?.usage;
+      const costKnown =
+        turnCount > 0 &&
+        turnCount === costReportedTurnCount &&
+        images?.costComplete !== false &&
+        (!transcription || transcription.cost !== undefined);
+      if (cacheWritesUnknown) usage = withoutCacheWrites(usage);
       if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
@@ -585,12 +652,9 @@ export class ChatService implements IChatService {
           source: "chat",
           model: model ?? requestedModel,
           outcome,
-          usageComplete:
-            outcome === "completed" &&
-            turnCount > 0 &&
-            turnCount === costReportedTurnCount &&
-            images?.costComplete !== false,
+          usageComplete: outcome === "completed" && costKnown,
           usage,
+          ...(transcription && { transcription }),
           keySource: ctx.payer.source,
           latencyMs: Math.round(performance.now() - startedAt),
         });
@@ -600,10 +664,17 @@ export class ChatService implements IChatService {
       if (webFetches.length > 0) {
         logger.info("Web fetch", { guildId, messageId: requestId, fetches: webFetches });
       }
+      // On a copy: the log keeps the two costs in separate columns, and the known part of a cost that
+      // is not shown.
+      const shownUsage = usage && {
+        ...usage,
+        cost: costKnown ? (usage.cost ?? 0) + (transcription?.cost ?? 0) : undefined,
+      };
       return {
         ...result,
-        ...(usage && { usage }),
+        ...(shownUsage && { usage: shownUsage }),
         ...(webFetches.length > 0 && { webFetches }),
+        ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
         generations,
         ...(result.status === "final" &&
           images && { artifacts: images.artifacts, warnings: images.warnings }),
@@ -784,7 +855,13 @@ export class ChatService implements IChatService {
             selectedModel,
             input,
             tweetParts,
-            buildHistoryMessages(input, tweetParts, leadingSystemMessages, volatileSystemMessages),
+            buildHistoryMessages(
+              input,
+              tweetParts,
+              leadingSystemMessages,
+              volatileSystemMessages,
+              takesCacheBreakpoint(details),
+            ),
             supportsTools,
           )
         : buildWithoutHistory();
@@ -931,6 +1008,7 @@ export class ChatService implements IChatService {
         const {
           turnCount: attemptTurns,
           costReportedTurnCount: attemptCostReportedTurns,
+          cacheWritesUnknown: attemptCacheWritesUnknown,
           webFetches: attemptWebFetches = [],
           ...result
         } = await this.runChatLoop(
@@ -958,6 +1036,7 @@ export class ChatService implements IChatService {
         model = result.model ?? model;
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
+        cacheWritesUnknown ||= attemptCacheWritesUnknown === true;
         webFetches.push(...attemptWebFetches);
         const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
         if (result.status === "error" && untouched) {
@@ -1135,7 +1214,9 @@ export class ChatService implements IChatService {
       registry: this.toolRegistry,
       ...(webTools.length > 0
         ? { serverTools: webTools }
-        : conversation && toolsAllowed && { serverTools: [DATETIME_SERVER_TOOL] }),
+        : conversation &&
+          toolsAllowed &&
+          !request.model.startsWith("anthropic/") && { serverTools: [DATETIME_SERVER_TOOL] }),
       ctx: {
         guildId,
         channelId: ctx.channelId,
@@ -1231,6 +1312,11 @@ function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatM
  * The tool has no charge beyond token usage, and with the date already in the
  * system prompt the models called it in 2 of 48 requests, both asking for the
  * time of day.
+ *
+ * Not sent to Anthropic models: with this tool or `openrouter:web_search` in
+ * the request OpenRouter ignored the cache breakpoint and wrote the whole
+ * prompt to the cache, so the next reply read nothing
+ * (anthropic/claude-haiku-5.5, 2026-12-22; other models not measured).
  */
 const DATETIME_SERVER_TOOL: ServerTool = {
   type: "openrouter:datetime",
