@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import type { ReplyReport } from "../../src/db/repositories/replyReport";
 import { canonicalizeQuery } from "../../src/http/adminAuth";
 import { createAdminHandlers } from "../../src/http/adminEndpoints";
 import { hmacSha256Hex } from "../../src/http/hmac";
-import type { ReportedConversation } from "../../src/services/replyReportService";
+import type { ReportedConversation, ReportedMessage } from "../../src/services/replyReportService";
 import type { LogFileWriter } from "../../src/utils/logFile";
 import { metrics } from "../../src/utils/metrics";
 
@@ -187,7 +187,10 @@ describe("adminEndpoints", () => {
     function reports(result: ReportedConversation = { status: "not-found" }) {
       return {
         list: mock((_since?: number) => [report]),
-        readConversation: mock(async (_id: number, _signal?: AbortSignal) => result),
+        readConversation: mock(
+          async (id: number, _signal?: AbortSignal): Promise<ReportedConversation> =>
+            id === report.id ? result : { status: "not-found" },
+        ),
       };
     }
 
@@ -242,7 +245,17 @@ describe("adminEndpoints", () => {
     });
 
     it("returns the conversation uncached, or the reason it cannot be read", async () => {
-      const conversation = { report, before: [], reply: [], after: [] };
+      const said = (id: string): ReportedMessage => ({
+        id,
+        content: `body of ${id}`,
+        author: { username: `author of ${id}` },
+      });
+      const conversation = {
+        report,
+        before: [said("before-1"), said("before-2")],
+        reply: [said("page-1"), said("page-2")],
+        after: [said("after")],
+      };
       const read = async (result: ReportedConversation): Promise<Response> =>
         createAdminHandlers({
           adminApiSecret: SECRET,
@@ -257,6 +270,30 @@ describe("adminEndpoints", () => {
       expect((await read({ status: "not-found" })).status).toBe(404);
       expect((await read({ status: "reply-deleted" })).status).toBe(410);
       expect((await read({ status: "unreadable" })).status).toBe(502);
+    });
+
+    it("answers 502 at its own deadline when Discord keeps the read waiting", async () => {
+      const deadline = new AbortController();
+      const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      try {
+        const replyReports = {
+          ...reports(),
+          readConversation: mock(() => new Promise<ReportedConversation>(() => {})),
+        };
+        const handlers = createAdminHandlers({ adminApiSecret: SECRET, replyReports });
+        const pending = handlers.handleAdminReportConversation(
+          await signedRequest("GET", `${URL_BASE}/conversation?id=7`),
+        );
+        while (replyReports.readConversation.mock.calls.length === 0) await Bun.sleep(1);
+        deadline.abort();
+        const res = await Promise.race([pending, Bun.sleep(1000)]);
+        expect(res?.status).toBe(502);
+        expect(await res?.json()).toHaveProperty("error");
+        // Bun closes the connection of this route after 30 seconds (health.ts).
+        expect(timeout.mock.calls[0]?.[0]).toBeLessThan(30_000);
+      } finally {
+        timeout.mockRestore();
+      }
     });
   });
 });

@@ -1,4 +1,4 @@
-import type { IReplyReportService } from "../services/replyReportService";
+import type { IReplyReportService, ReportedConversation } from "../services/replyReportService";
 import type { LogFileWriter, LogLevel } from "../utils/logFile";
 import { metrics } from "../utils/metrics";
 import { verifyAdminRequest } from "./adminAuth";
@@ -119,10 +119,15 @@ export function createAdminHandlers(options: AdminHandlersOptions): AdminHandler
 
       const id = new URL(req.url).searchParams.get("id") ?? "";
       if (!/^[1-9]\d{0,14}$/.test(id)) return jsonError(400, "Invalid id");
-      const result = await replyReports?.readConversation(
-        Number(id),
-        AbortSignal.timeout(CONVERSATION_TIMEOUT_MS),
-      );
+      // A request waiting for Discord's rate limit does not end when its signal is aborted.
+      const signal = AbortSignal.timeout(CONVERSATION_TIMEOUT_MS);
+      const timedOut = new Promise<ReportedConversation>((resolve) => {
+        signal.addEventListener("abort", () => resolve({ status: "unreadable" }), { once: true });
+      });
+      const result = await Promise.race([
+        replyReports?.readConversation(Number(id), signal),
+        timedOut,
+      ]);
       if (!result || result.status === "not-found") return jsonError(404, "Report not found");
       if (result.status === "reply-deleted")
         return jsonError(410, "The reported reply was deleted from Discord");

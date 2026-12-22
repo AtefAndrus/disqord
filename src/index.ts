@@ -52,7 +52,7 @@ import {
 import { loadReleaseNotes } from "./services/releaseNotes";
 import { ReplyGateService } from "./services/replyGateService";
 import { ReplyRecordService } from "./services/replyRecordService";
-import { ReplyReportService } from "./services/replyReportService";
+import { hasLeftGuildSince, ReplyReportService } from "./services/replyReportService";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
@@ -189,6 +189,7 @@ async function bootstrap(): Promise<void> {
     new ReplyReportRepository(db),
     replyRecordRepository,
     messageReader,
+    (guildId, since) => hasLeftGuildSince(client, guildId, since),
   );
   replyReportService.deleteExpired();
 
@@ -239,6 +240,7 @@ async function bootstrap(): Promise<void> {
     cronRepository,
     apiKeyService,
     replyReportService,
+    (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
@@ -249,8 +251,7 @@ async function bootstrap(): Promise<void> {
   });
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
-  client.on(Events.ThreadDelete, (thread) => void replyRecordCleanup.threadDelete(thread));
-  client.on(Events.Raw, (packet) => void replyRecordCleanup.rawPacket(packet));
+  client.on(Events.Raw, (packet, shardId) => void replyRecordCleanup.rawPacket(packet, shardId));
   let shuttingDown = false;
   client.on("messageCreate", (message): void => {
     if (shuttingDown) return;

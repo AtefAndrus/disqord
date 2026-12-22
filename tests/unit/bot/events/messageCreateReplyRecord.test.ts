@@ -318,7 +318,7 @@ describe("message create reply-record funnel", () => {
             text: renderedText,
             finishReason: "stop" as const,
             history: [],
-            model: "model",
+            model: "answered/model",
             provider: "provider",
             usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
           };
@@ -345,7 +345,12 @@ describe("message create reply-record funnel", () => {
       },
     )(message);
 
-    expect(replyRecordService.finalize).toHaveBeenCalledWith("trigger", "completed", 3, "model");
+    expect(replyRecordService.finalize).toHaveBeenCalledWith(
+      "trigger",
+      "completed",
+      3,
+      "answered/model",
+    );
   });
 
   test("does not leak reply text into logs when fatal cleanup fails", async () => {

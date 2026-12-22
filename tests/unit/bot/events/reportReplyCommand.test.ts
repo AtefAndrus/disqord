@@ -1,5 +1,5 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
-import { type ContainerBuilder, MessageFlags } from "discord.js";
+import { ChannelType, type ContainerBuilder, MessageFlags, PermissionFlagsBits } from "discord.js";
 import { commandDefinitions } from "../../../../src/bot/commands";
 import {
   type CommandHandlers,
@@ -10,6 +10,7 @@ import type { ReplyRecord } from "../../../../src/db/repositories/replyRecord";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
 import type { IModelService } from "../../../../src/services/modelService";
+import type { ReplyPagesState } from "../../../../src/services/replyReportService";
 import { logger } from "../../../../src/utils/logger";
 import { createMockSettingsService } from "../../../helpers/mockFactories";
 
@@ -24,12 +25,29 @@ const RECORD: ReplyRecord = {
 };
 
 function setup(record: Partial<ReplyRecord> = {}) {
+  const state: { pages: ReplyPagesState; denied: bigint | null; channel: object | null } = {
+    pages: "present",
+    denied: null,
+    channel: null,
+  };
+  const channel = {
+    type: ChannelType.GuildText,
+    permissionsFor: (subject: unknown) => ({
+      has: (permission: bigint) => subject !== MEMBER || permission !== state.denied,
+    }),
+  };
+  state.channel = channel;
+  const fetchChannel = mock(async () => channel);
   const found = { ...RECORD, ...record };
   const records = {
     findByPage: mock((id: string) => (id === "page" ? found : null)),
     findByTrigger: mock((id: string) => (id === "trigger" ? found : null)),
   };
-  const reports = { report: mock(() => {}), cancel: mock(() => true) };
+  const reports = {
+    confirmPages: mock(async (_record: ReplyRecord) => state.pages),
+    report: mock(() => {}),
+    cancel: mock(() => true),
+  };
   const handler = createInteractionCreateHandler(
     {} as CommandHandlers,
     createMockSettingsService(),
@@ -43,28 +61,47 @@ function setup(record: Partial<ReplyRecord> = {}) {
     undefined,
     createReportReplyHandler(records, reports),
   );
-  const open = async (targetId = "page"): Promise<ReturnType<typeof mock>> => {
-    const reply = mock(async () => {});
+  const send = async (
+    kind: "command" | "select" | "button",
+    fields: Record<string, unknown>,
+  ): Promise<Answer> => {
+    const deferReply = mock(async (_options: { flags: number }) => {});
+    const deferUpdate = mock(async () => {});
+    const editReply = mock(async (_payload: { components: ContainerBuilder[] }) => {});
     await handler(
-      interaction("command", {
-        commandName: "返答を報告",
-        targetMessage: { id: targetId },
-        reply,
+      interaction(kind, {
+        channel: state.channel,
+        client: { user: { id: "bot" }, channels: { fetch: fetchChannel } },
+        deferReply,
+        deferUpdate,
+        editReply,
+        ...fields,
       }) as never,
     );
-    return reply;
+    expect(editReply).toHaveBeenCalledTimes(1);
+    expect(deferUpdate).toHaveBeenCalledTimes(kind === "command" ? 0 : 1);
+    return {
+      json: JSON.stringify(editReply.mock.calls[0]?.[0].components[0]?.toJSON()),
+      flags: deferReply.mock.calls[0]?.[0].flags,
+    };
   };
-  const press = async (
+  const open = (targetId = "page"): Promise<Answer> =>
+    send("command", { commandName: "返答を報告", targetMessage: { id: targetId } });
+  const press = (
     kind: "select" | "button",
     customId: string,
     values: string[] = [],
-  ): Promise<ReturnType<typeof mock>> => {
-    const update = mock(async () => {});
-    await handler(interaction(kind, { customId, values, update }) as never);
-    return update;
-  };
-  return { reports, open, press };
+  ): Promise<Answer> => send(kind, { customId, values });
+  return { state, fetchChannel, reports, open, press };
 }
+
+interface Answer {
+  json: string;
+  /** Set only when the answer is a new message rather than an edit of the panel. */
+  flags: number | undefined;
+}
+
+const MEMBER = { id: "reporter" };
 
 function interaction(
   kind: "command" | "select" | "button",
@@ -74,6 +111,7 @@ function interaction(
     guildId: "guild",
     channelId: "channel",
     user: { id: "reporter" },
+    member: MEMBER,
     isAutocomplete: () => false,
     isButton: () => kind === "button",
     isStringSelectMenu: () => kind === "select",
@@ -86,12 +124,6 @@ function interaction(
   };
 }
 
-function shown(callable: ReturnType<typeof mock>): { json: string; flags: number } {
-  expect(callable).toHaveBeenCalledTimes(1);
-  const payload = callable.mock.calls[0]?.[0] as { components: ContainerBuilder[]; flags: number };
-  return { json: JSON.stringify(payload.components[0]?.toJSON()), flags: payload.flags };
-}
-
 describe("返答を報告", () => {
   test("is registered for messages in servers, for every member", () => {
     const command = commandDefinitions.find(({ name }) => name === "返答を報告")?.toJSON();
@@ -101,14 +133,20 @@ describe("返答を報告", () => {
 
   test("shows the disclosure privately and records nothing until a reason is chosen", async () => {
     const { reports, open, press } = setup();
-    const { json, flags } = shown(await open());
-    expect(flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
-    for (const text of ["運営者", "それぞれ 10 件", "保存しません", "ユーザー ID", "90 日"])
+    const { json, flags } = await open();
+    expect(flags).toBe(MessageFlags.Ephemeral);
+    for (const text of [
+      "運営者",
+      "それぞれ 10 件",
+      "保存しません",
+      "報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、90 日",
+      "ログには報告の番号と理由が残り、どちらにも上の日数の期限はありません",
+    ])
       expect(json).toContain(text);
     expect(json).toContain('"custom_id":"report:reason:trigger"');
     expect(reports.report).not.toHaveBeenCalled();
 
-    const done = shown(await press("select", "report:reason:trigger", ["wrong_facts"]));
+    const done = await press("select", "report:reason:trigger", ["wrong_facts"]);
     expect(reports.report.mock.calls as unknown[]).toEqual([
       ["trigger", "reporter", "wrong_facts"],
     ]);
@@ -118,7 +156,7 @@ describe("返答を報告", () => {
 
   test("the cancel button withdraws only the presser's own report", async () => {
     const { reports, press } = setup();
-    expect(shown(await press("button", "report:cancel:trigger")).json).toContain("取り消し");
+    expect((await press("button", "report:cancel:trigger")).json).toContain("取り消し");
     expect(reports.cancel.mock.calls as unknown[]).toEqual([["trigger", "reporter"]]);
   });
 
@@ -128,7 +166,7 @@ describe("返答を報告", () => {
     ["a record of another channel", { channelId: "elsewhere" }, "page"],
   ])("refuses %s", async (_name, record, target) => {
     const { open } = setup(record);
-    const { json } = shown(await open(target));
+    const { json } = await open(target);
     expect(json).toContain("この発言は報告できません");
     expect(json).not.toContain("report:reason:");
   });
@@ -141,14 +179,56 @@ describe("返答を報告", () => {
       [{}, "report:reason:trigger", "made-up"],
     ] as const) {
       const { reports, press } = setup(record);
-      shown(await press("select", customId, [value]));
+      await press("select", customId, [value]);
       expect(reports.report).not.toHaveBeenCalled();
     }
   });
 
+  test.each([
+    ["the reply was deleted", { pages: "deleted" }, "削除されている"],
+    ["a page was never recorded", { pages: "incomplete" }, "この発言は報告できません"],
+    ["Discord did not answer", { pages: "unconfirmed" }, "確認できませんでした"],
+    ["the member lost the channel", { denied: PermissionFlagsBits.ViewChannel }, "権限が必要"],
+    ["the member lost history", { denied: PermissionFlagsBits.ReadMessageHistory }, "権限が必要"],
+  ] as const)(
+    "refuses both the menu and a reason chosen in an open panel when %s",
+    async (_name, change, text) => {
+      const { state, reports, open, press } = setup();
+      expect((await open()).json).toContain("report:reason:");
+      Object.assign(state, change);
+      const chosen = await press("select", "report:reason:trigger", ["slow"]);
+      expect(chosen.json).toContain(text);
+      expect(reports.report).not.toHaveBeenCalled();
+      const reopened = await open();
+      expect(reopened.json).toContain(text);
+      expect(reopened.json).not.toContain("report:reason:");
+    },
+  );
+
+  test("refuses a reason when membership of a private thread cannot be checked", async () => {
+    const { state, reports, press } = setup();
+    state.channel = {
+      type: ChannelType.PrivateThread,
+      permissionsFor: () => ({
+        has: (permission: bigint) => permission !== PermissionFlagsBits.ManageThreads,
+      }),
+      members: { fetch: async () => Promise.reject(new Error("503")) },
+    };
+    const { json } = await press("select", "report:reason:trigger", ["slow"]);
+    expect(json).toContain("権限を確認できませんでした");
+    expect(reports.report).not.toHaveBeenCalled();
+  });
+
+  test("fetches a channel missing from the cache", async () => {
+    const { state, fetchChannel, open } = setup();
+    state.channel = null;
+    expect((await open()).json).toContain("report:reason:");
+    expect(fetchChannel).toHaveBeenCalledTimes(1);
+  });
+
   test("asks to wait while the reply is still being generated", async () => {
     const { open } = setup({ status: "pending", finalizedAt: null });
-    expect(shown(await open()).json).toContain("まだ生成中です");
+    expect((await open()).json).toContain("まだ生成中です");
   });
 
   test("tells the reporter when the report could not be saved", async () => {
@@ -158,7 +238,7 @@ describe("返答を報告", () => {
     });
     const errors = spyOn(logger, "error").mockImplementation(() => {});
     try {
-      const { json } = shown(await press("select", "report:reason:trigger", ["slow"]));
+      const { json } = await press("select", "report:reason:trigger", ["slow"]);
       expect(json).toContain("報告を処理できませんでした");
       expect(errors).toHaveBeenCalled();
     } finally {

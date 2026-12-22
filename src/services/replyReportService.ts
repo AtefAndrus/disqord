@@ -1,4 +1,5 @@
-import type { IReplyRecordRepository } from "../db/repositories/replyRecord";
+import type { Client } from "discord.js";
+import type { IReplyRecordRepository, ReplyRecord } from "../db/repositories/replyRecord";
 import type {
   IReplyReportRepository,
   ReplyReport,
@@ -6,7 +7,11 @@ import type {
 } from "../db/repositories/replyReport";
 import type { RawDiscordMessage } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
-import { DiscordRestBudget, type IDiscordMessageReader } from "./discordMessageReader";
+import {
+  type DiscordMessageFetchResult,
+  DiscordRestBudget,
+  type IDiscordMessageReader,
+} from "./discordMessageReader";
 
 export const REPORT_RETENTION_DAYS = 90;
 /** Messages shown to the operator on each side of a reported reply. */
@@ -34,11 +39,16 @@ export type ReportedConversation =
     }
   /** No report with this ID, including one past the retention period. */
   | { status: "not-found" }
-  /** The reply was deleted from Discord, so nothing around it is read either. */
+  /** The reply or its channel was deleted from Discord, so nothing around it is read either. */
   | { status: "reply-deleted" }
   | { status: "unreadable" };
 
+/** "incomplete" means a page was never recorded, so nothing would tell when that page is deleted. */
+export type ReplyPagesState = "present" | "deleted" | "incomplete" | "unconfirmed";
+
 export interface IReplyReportService {
+  /** Asks Discord for every page of the reply. Reports left behind by a missed deletion are removed. */
+  confirmPages(record: ReplyRecord): Promise<ReplyPagesState>;
   report(triggerMsgId: string, reporterId: string, reason: ReplyReportReason): void;
   cancel(triggerMsgId: string, reporterId: string): boolean;
   list(since?: number): ReplyReport[];
@@ -65,13 +75,56 @@ function toReportedMessage(message: RawDiscordMessage): ReportedMessage {
   };
 }
 
+/**
+ * Whether the bot has been out of the guild at any time since `since`; null when the Gateway
+ * cannot tell. The join time catches a guild the bot left and rejoined without seeing either event.
+ */
+export function hasLeftGuildSince(
+  client: Pick<Client, "isReady" | "guilds">,
+  guildId: string,
+  since: number,
+): boolean | null {
+  if (!client.isReady()) return null;
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) return true;
+  // The cached join time of an unavailable guild may predate a rejoin.
+  return guild.available && guild.joinedTimestamp ? guild.joinedTimestamp > since : null;
+}
+
 export class ReplyReportService implements IReplyReportService {
+  /** The pages `confirmPages` is asking for, from which a deletion event takes its own. */
+  private readonly confirming = new Set<Set<string>>();
+
   constructor(
     private readonly repository: IReplyReportRepository,
-    private readonly replyRecords: Pick<IReplyRecordRepository, "listPages">,
+    private readonly replyRecords: Pick<IReplyRecordRepository, "findByTrigger" | "listPages">,
     private readonly messageReader: IDiscordMessageReader,
+    private readonly leftGuildSince: (guildId: string, since: number) => boolean | null,
     private readonly now: () => number = Date.now,
   ) {}
+
+  async confirmPages(record: ReplyRecord): Promise<ReplyPagesState> {
+    const pageIds = this.recordedPages(record.triggerMsgId);
+    if (!pageIds) return "incomplete";
+    const remaining = new Set(pageIds);
+    this.confirming.add(remaining);
+    try {
+      const pages = await this.fetchPages(
+        record.channelId,
+        pageIds,
+        new DiscordRestBudget(pageIds.length),
+      );
+      // Discord may have answered before a deletion whose event arrived first.
+      if (remaining.size < pageIds.length) return "deleted";
+      if (pages.some(({ status }) => status === "not-found")) {
+        this.repository.deleteByPages(pageIds);
+        return "deleted";
+      }
+      return pages.every(({ status }) => status === "found") ? "present" : "unconfirmed";
+    } finally {
+      this.confirming.delete(remaining);
+    }
+  }
 
   report(triggerMsgId: string, reporterId: string, reason: ReplyReportReason): void {
     const reportId = this.repository.upsert(triggerMsgId, reporterId, reason, this.now());
@@ -88,27 +141,25 @@ export class ReplyReportService implements IReplyReportService {
   }
 
   async readConversation(id: number, signal?: AbortSignal): Promise<ReportedConversation> {
-    const report = this.repository.findSince(id, this.oldestKept());
-    if (!report) return { status: "not-found" };
-    const pageIds = this.replyRecords
-      .listPages(report.triggerMsgId)
-      .map(({ pageMsgId }) => pageMsgId);
-    const [first, last] = [pageIds[0], pageIds.at(-1)];
-    if (!first || !last) return { status: "not-found" };
-
+    const target = this.readable(id);
+    if (target.status !== "ok") return target;
+    const { pageIds, report } = target;
     const budget = new DiscordRestBudget(pageIds.length + 2);
-    const pages = await Promise.all(
-      pageIds.map((pageId) => this.messageReader.fetch(report.channelId, pageId, budget, signal)),
-    );
-    // One missing page is enough, as in `deleteByPages`: the reply was deleted while the bot was stopped.
-    if (pages.some(({ status }) => status === "not-found")) return { status: "reply-deleted" };
+    const pages = await this.fetchPages(report.channelId, pageIds, budget, signal);
+    const afterPages = this.readable(id);
+    if (afterPages.status !== "ok") return afterPages;
+    // One missing page is enough, as in `deleteByPages`, which its event would have called.
+    if (pages.some(({ status }) => status === "not-found")) {
+      this.repository.deleteByPages(pageIds);
+      return { status: "reply-deleted" };
+    }
     const reply = pages.flatMap((page) =>
       page.status === "found" ? [toReportedMessage(page.message)] : [],
     );
     if (reply.length < pageIds.length) return { status: "unreadable" };
 
     const [before, after] = await Promise.all(
-      [{ before: first }, { after: last }].map((cursor) =>
+      [{ before: pageIds[0] }, { after: pageIds.at(-1) }].map((cursor) =>
         this.messageReader.list(
           report.channelId,
           { ...cursor, limit: REPORT_CONTEXT_MESSAGES },
@@ -117,10 +168,12 @@ export class ReplyReportService implements IReplyReportService {
         ),
       ),
     );
+    const afterContext = this.readable(id);
+    if (afterContext.status !== "ok") return afterContext;
     if (before?.status !== "ok" || after?.status !== "ok") return { status: "unreadable" };
     return {
       status: "ok",
-      report,
+      report: afterContext.report,
       before: before.messages.map(toReportedMessage),
       reply,
       after: after.messages.map(toReportedMessage),
@@ -128,6 +181,7 @@ export class ReplyReportService implements IReplyReportService {
   }
 
   deleteByPages(pageMsgIds: readonly string[]): number {
+    for (const remaining of this.confirming) for (const id of pageMsgIds) remaining.delete(id);
     return this.repository.deleteByPages(pageMsgIds);
   }
 
@@ -139,6 +193,43 @@ export class ReplyReportService implements IReplyReportService {
     } catch (error) {
       logger.error("Failed to remove expired reply reports", { error });
     }
+  }
+
+  /** Everything that can end while Discord is answering, so it is asked again after each wait. */
+  private readable(
+    id: number,
+  ):
+    | { status: "ok"; report: ReplyReport; pageIds: string[] }
+    | { status: "not-found" | "unreadable" } {
+    const report = this.repository.findSince(id, this.oldestKept());
+    if (!report) return { status: "not-found" };
+    const left = this.leftGuildSince(report.guildId, report.reportedAt);
+    if (left) {
+      this.repository.delete(report.triggerMsgId, report.reporterId);
+      return { status: "not-found" };
+    }
+    const pageIds = this.recordedPages(report.triggerMsgId);
+    return left === null || !pageIds ? { status: "unreadable" } : { status: "ok", report, pageIds };
+  }
+
+  /** Null unless every page the reply was finalized with is recorded. */
+  private recordedPages(triggerMsgId: string): string[] | null {
+    const pages = this.replyRecords.listPages(triggerMsgId);
+    return pages.length > 0 &&
+      pages.length === this.replyRecords.findByTrigger(triggerMsgId)?.pageCount
+      ? pages.map(({ pageMsgId }) => pageMsgId)
+      : null;
+  }
+
+  private fetchPages(
+    channelId: string,
+    pageIds: readonly string[],
+    budget: DiscordRestBudget,
+    signal?: AbortSignal,
+  ): Promise<DiscordMessageFetchResult[]> {
+    return Promise.all(
+      pageIds.map((pageId) => this.messageReader.fetch(channelId, pageId, budget, signal)),
+    );
   }
 
   private oldestKept(): number {
