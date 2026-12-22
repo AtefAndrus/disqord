@@ -669,7 +669,7 @@ function recordShellItem(
 /** Which server tools' items a turn has received. */
 interface ServerToolsSeen {
   any: boolean;
-  /** The shell or a page fetch, which only `tool_calls_requested` counts. */
+  /** Anything but a search, which only `tool_calls_requested` counts. */
   requested: boolean;
   search: boolean;
 }
@@ -1592,12 +1592,11 @@ async function runTurns(
       },
       onServerTool: async (event) => {
         serverToolsSeen.any = true;
-        if (event.type === SHELL_TOOL_TYPE || event.type === WEB_FETCH_TOOL_TYPE) {
-          serverToolsSeen.requested = true;
-        }
         // The second is a provider's own search (openapi.json, `OutputItems`).
         if (event.type === "openrouter:web_search" || event.type === "web_search_call") {
           serverToolsSeen.search = true;
+        } else {
+          serverToolsSeen.requested = true;
         }
         if (event.phase === "seen") return;
         const { index, type } = event;

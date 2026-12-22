@@ -1179,6 +1179,7 @@ describe("runToolLoop: server tool budget", () => {
   test.each([
     ["shell run", shellRun(0)],
     ["page fetch", [webFetch("https://a.test/")]],
+    ["datetime call", [serverToolSeen("openrouter:datetime")]],
   ])("a native search count says nothing about a %s that goes uncounted", async (_name, run) => {
     const usage = { ...usage1(1), server_tool_use_details: { web_search_requests: 1 } };
     const { client, requests } = makeClient([
