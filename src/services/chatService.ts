@@ -100,6 +100,8 @@ export interface ChatUserInput {
   discord?: DiscordToolContext;
   discordInfo?: DiscordInfoContext;
   cron?: CronToolContext;
+  /** The caller renders `artifacts`; image generation is offered only then. */
+  rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
 }
@@ -647,6 +649,7 @@ export class ChatService implements IChatService {
           : []),
         ...requestSystemMessages(shownInput),
         DISCORD_FORMAT_SYSTEM_MESSAGE,
+        ...(input.rendersArtifacts ? [MATH_FORMAT_SYSTEM_MESSAGE] : []),
       ];
       if (!input.systemPrompt) {
         commonSystemMessages.push({
@@ -1085,14 +1088,21 @@ const DATETIME_SERVER_TOOL: ServerTool = {
  * Converting tables into lists after generation is not done, because the
  * model can choose a list shape that fits the content, and a converted table
  * would still flash as raw pipes while the reply streams.
- *
- * Japanese is kept out of math because the renderer has no glyphs for it and
- * such a formula falls back to a code block.
  */
 const DISCORD_FORMAT_SYSTEM_MESSAGE: ChatMessage = {
   role: "system",
   content:
-    "回答は Discord のメッセージとして表示される。Discord は Markdown の表を表示しないので、表を使わないこと。表にしたくなる内容は、見出しと箇条書きで書くこと。" +
+    "回答は Discord のメッセージとして表示される。Discord は Markdown の表を表示しないので、表を使わないこと。表にしたくなる内容は、見出しと箇条書きで書くこと。",
+};
+
+/**
+ * Sent only for replies that draw math as images; a scheduled job's post shows
+ * TeX as written. Japanese is kept out of math because the renderer has no
+ * glyphs for it and such a formula falls back to a code block.
+ */
+const MATH_FORMAT_SYSTEM_MESSAGE: ChatMessage = {
+  role: "system",
+  content:
     "別行立ての数式は $$ … $$ か \\[ … \\] で囲んだ TeX で書くこと。数式の中に日本語を入れず、説明は数式の外に書くこと。",
 };
 

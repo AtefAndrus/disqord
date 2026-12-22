@@ -3,7 +3,9 @@ import type { LiteElement } from "@mathjax/src/js/adaptors/lite/Element.js";
 import type { LiteText } from "@mathjax/src/js/adaptors/lite/Text.js";
 import { liteAdaptor } from "@mathjax/src/js/adaptors/liteAdaptor.js";
 import { RegisterHTMLHandler } from "@mathjax/src/js/handlers/html.js";
-import { NoTags, TagsFactory } from "@mathjax/src/js/input/tex/Tags.js";
+import { Configuration } from "@mathjax/src/js/input/tex/Configuration.js";
+import { MathtoolsConfiguration } from "@mathjax/src/js/input/tex/mathtools/MathtoolsConfiguration.js";
+import { NewcommandConfig } from "@mathjax/src/js/input/tex/newcommand/NewcommandConfiguration.js";
 import { TeX } from "@mathjax/src/js/input/tex.js";
 import { mathjax } from "@mathjax/src/js/mathjax.js";
 import { SVG } from "@mathjax/src/js/output/svg.js";
@@ -11,8 +13,6 @@ import "@mathjax/src/js/util/asyncLoad/esm.js";
 import "@mathjax/src/js/input/tex/ams/AmsConfiguration.js";
 import "@mathjax/src/js/input/tex/boldsymbol/BoldsymbolConfiguration.js";
 import "@mathjax/src/js/input/tex/cancel/CancelConfiguration.js";
-import "@mathjax/src/js/input/tex/mathtools/MathtoolsConfiguration.js";
-import "@mathjax/src/js/input/tex/newcommand/NewcommandConfiguration.js";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import { logger } from "./logger";
 
@@ -30,7 +30,17 @@ const EX_PX = 8;
 
 // `noundefined`, `require`, `autoload`, and the color extensions are left out so
 // that an undefined command or a color ends in `merror`, not in a misleading image.
-const TEX_PACKAGES = ["base", "ams", "newcommand", "boldsymbol", "cancel", "mathtools"];
+const TEX_PACKAGES = ["base", "ams", "newcommand", "boldsymbol", "cancel", "mathtools-shared-tags"];
+// mathtools' own setup registers a tag class for `\newtagform` under a new global
+// name per input, which nothing removes. The rest of that setup acts only on options
+// that are not set here.
+Configuration.create("mathtools-shared-tags", {
+  handler: MathtoolsConfiguration.handler,
+  items: MathtoolsConfiguration.items,
+  options: MathtoolsConfiguration.options,
+  postprocessors: MathtoolsConfiguration.postprocessors,
+  config: NewcommandConfig,
+});
 const MAX_MACROS = 200;
 const MAX_BUFFER = 2048;
 /** Layout time grows faster than the node count; plain TeX of MAX_TEX_LENGTH stays far below this. */
@@ -45,11 +55,10 @@ let resvgReady: Promise<void> | undefined;
 
 function convertToSvg(tex: string): LiteElement {
   const input = new TeX({ packages: TEX_PACKAGES, maxBuffer: MAX_BUFFER });
-  const { options } = input.parseOptions;
   // MathJax restarts its count in every braced argument, so nested definitions of
   // a few hundred characters would expand for hours. This counts the whole formula.
   let macrosLeft = MAX_MACROS;
-  Object.defineProperty(options, "maxMacros", {
+  Object.defineProperty(input.parseOptions.options, "maxMacros", {
     get: (): number => (macrosLeft-- > 0 ? MAX_MACROS : 0),
   });
   input.postFilters.add(() => {
@@ -57,14 +66,51 @@ function convertToSvg(tex: string): LiteElement {
     input.parseOptions.root.walkTree(() => nodes++);
     if (nodes > MAX_NODES) throw new Error("The formula has too many nodes");
   });
-  try {
-    const document = mathjax.document("", { InputJax: input, OutputJax: svgOutput });
-    return adaptor.firstChild(document.convert(tex, { display: true })) as LiteElement;
-  } finally {
-    // mathtools registers a tag class per input under a new name and never removes
-    // it, and the class holds the whole input.
-    TagsFactory.add(options.tags, NoTags);
+  const document = mathjax.document("", { InputJax: input, OutputJax: svgOutput });
+  return adaptor.firstChild(document.convert(tex, { display: true })) as LiteElement;
+}
+
+const PLAIN_ELEMENTS = new Set(["svg", "g", "a", "path", "rect", "line", "polygon", "text"]);
+const PLAIN_ATTRIBUTES = new Set(
+  (
+    "accent accentunder d focusable height href id pointer-events points preserveAspectRatio " +
+    "role stroke-width transform viewBox width x x1 x2 xmlns y y1 y2"
+  ).split(" "),
+);
+/** The brackets of `\overbracket` are borders without a color. */
+const PLAIN_BORDER = /^(?:border(?:-(?:top|right|bottom|left))?: (?:none|[\d.]+em solid);\s*)+$/u;
+
+function isPlainAttribute(node: LiteElement, name: string, value: string): boolean {
+  if (name === "fill" || name === "stroke") {
+    if (adaptor.hasAttribute(node, "data-bgcolor")) {
+      // `\rule` is a space with a black background.
+      return (
+        value === "black" &&
+        adaptor.getAttribute(adaptor.parent(node), "data-mml-node") === "mspace"
+      );
+    }
+    return value === "currentColor" || (value === "none" && node.kind !== "g");
   }
+  if (name === "class") return /^(?:MathJax_ref|mjx-(?:solid|dashed|dotted))$/u.test(value);
+  if (name === "style") return node.kind === "svg" || PLAIN_BORDER.test(value);
+  return name.startsWith("data-") || PLAIN_ATTRIBUTES.has(name);
+}
+
+/**
+ * Whether the SVG holds only what formulas are drawn with, in black. `\mmlToken` and
+ * the options of `\cancel` pass colors, styles, and image URLs from the TeX, so what
+ * reaches resvg is checked rather than each command that could add them.
+ */
+function isPlainSvg(node: LiteElement): boolean {
+  return (
+    PLAIN_ELEMENTS.has(node.kind) &&
+    adaptor
+      .allAttributes(node)
+      .every(({ name, value }) => isPlainAttribute(node, name, String(value))) &&
+    adaptor
+      .childNodes(node)
+      .every((child) => child.kind.startsWith("#") || isPlainSvg(child as LiteElement))
+  );
 }
 
 function lengthPx(value: string): number {
@@ -76,6 +122,8 @@ async function renderSvg(svg: LiteElement): Promise<Uint8Array | undefined> {
   // MathJax falls back to <text> for glyphs its font lacks, and no font is loaded to
   // draw them. Tagged formulas also hold an empty <text> as an alignment anchor.
   if (adaptor.tags(svg, "text").some((node) => adaptor.textContent(node) !== "")) return undefined;
+
+  if (!isPlainSvg(svg)) return undefined;
 
   // A formula with a tag is `width="100%"` and carries its real width in `min-width`.
   const widthAttribute = String(adaptor.getAttribute(svg, "width"));

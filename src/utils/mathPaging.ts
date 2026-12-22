@@ -85,9 +85,13 @@ function pageAtoms(
   const atoms: Atom[] = [];
   let text = "";
   let afterBlock = false;
+  let afterCode = false;
   const append = (addition: string): void => {
     if (afterBlock && !addition.startsWith("\n")) text += "\n";
+    // Backticks that touch join into one run, which breaks both code spans.
+    if (afterCode && addition.startsWith("`")) text += " ";
     afterBlock = false;
+    afterCode = false;
     text += addition;
   };
   const appendBlock = (atom: Atom): void => {
@@ -106,7 +110,9 @@ function pageAtoms(
     if (segment.kind === "inline") {
       const code = inlineMathCode(segment.tex);
       if (fits(code)) {
-        append(placeholderFor(code));
+        const touchesCode = afterCode || text.endsWith("`");
+        append(`${touchesCode ? " " : ""}${placeholderFor(code)}`);
+        afterCode = true;
         atoms.push({ text: code });
         continue;
       }

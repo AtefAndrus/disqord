@@ -41,6 +41,17 @@ describe("splitMathSegments", () => {
     ["amounts of money", "$5 と $10、$5から$10"],
     ["a $ after a space", "$x $ と $ y$"],
     ["a $ pair across a blank line", "$x\n\ny$"],
+    [
+      "an amount before a $ in a masked link",
+      "The tier costs $5. See [API docs](<https://example.com/items?$select=name>) for details.",
+    ],
+    ["an amount before a $ in a bare URL", "It costs $5: https://e.test/?a=$select=name"],
+    ["an amount before a $ in an autolink", "It costs $5: <https://e.test/?$select=name>"],
+    ["an amount before a $ in inline code", "It costs $5, so set `a$b`"],
+    ["an amount before a $ in a link label", "It costs $5: [a$b](https://e.test)"],
+    ["a $ pair around a mention", "It costs $5 <@123>, not$"],
+    ["display math that only closes in inline code", "$$a と `b$$`"],
+    ["display math that only closes in a link", "\\[a と [b](https://e.test/\\])"],
   ])("leaves %s as text", (_name, source) => {
     expect(splitMathSegments(source)).toEqual([text(source)]);
   });
@@ -76,6 +87,38 @@ describe("splitMathSegments", () => {
       inline("x"),
       text(" $$y$$ \\[z\\]|| "),
       display("w"),
+    ]);
+  });
+
+  test("an escaped bar does not close a spoiler", () => {
+    const source = "||The escaped delimiter is \\|| and the answer is $$x+1$$||";
+    expect(splitMathSegments(`${source} $$y$$`)).toEqual([text(`${source} `), display("y")]);
+  });
+
+  test("an escaped bar or bracket opens nothing", () => {
+    expect(splitMathSegments("\\||$$x$$ と \\[$$y$$](https://e.test)")).toEqual([
+      text("\\||"),
+      display("x"),
+      text(" と \\["),
+      display("y"),
+      text("](https://e.test)"),
+    ]);
+  });
+
+  test.each([
+    ["bars in inline code", "||`a||b` $$x$$||"],
+    ["bars at its start", "||||a $$x$$||"],
+    ["an earlier spoiler around a URL", "||https://e.test|| と ||$$x$$||"],
+    ["an unclosed longer run of backticks", "||``` a `` b||`` $$x$$||"],
+  ])("a spoiler hides its display math after %s", (_name, source) => {
+    expect(splitMathSegments(source)).toEqual([text(source)]);
+  });
+
+  test("a closing delimiter inside a link or code is skipped", () => {
+    expect(splitMathSegments("$$a `$$` b$$ \\(c <https://e.test/\\)> d\\)")).toEqual([
+      display("a `$$` b"),
+      text(" "),
+      inline("c <https://e.test/\\)> d"),
     ]);
   });
 

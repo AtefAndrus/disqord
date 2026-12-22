@@ -1,5 +1,6 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
 import { liteAdaptor } from "@mathjax/src/js/adaptors/liteAdaptor.js";
+import { TagsFactory } from "@mathjax/src/js/input/tex/Tags.js";
 import { MATH_RENDER_BUDGET_MS, renderMathPng } from "../../../src/utils/mathRenderer";
 
 const NOW = 1_000;
@@ -44,6 +45,49 @@ describe("renderMathPng", () => {
     expect(await render(tex)).toBeUndefined();
   });
 
+  test.each([
+    ["a color on a token", '\\mmlToken{mi}[mathcolor="white"]{x}'],
+    ["a color on one token of many", 'a+\\frac{1}{\\mmlToken{mn}[color="#fff"]{2}}'],
+    ["a style", '\\mmlToken{mi}[style="fill:white"]{x}'],
+    ["an opacity", '\\mmlToken{mi}[style="opacity:0"]{x}'],
+    ["a colored border", '\\mmlToken{mi}[style="border:3px solid white"]{x}'],
+    ["a background", '\\mmlToken{mi}[mathbackground="black"]{x}'],
+    ["a white space", 'x\\mmlToken{mspace}[mathbackground="white" width="1em"]{}'],
+    ["an image", '\\mmlToken{mglyph}[src="https://e.test/a.png" width="2em" height="2em"]{}'],
+    ["a color on \\cancel", "\\cancel[mathcolor=white]{x}"],
+    ["a background on \\cancelto", "\\cancelto[mathbackground=black]{0}{x}"],
+    ["a color from a macro", '\\def\\a#1{\\mmlToken{mi}[mathcolor="#1"]{x}}\\a{white}'],
+  ])("does not draw %s given in the TeX", async (_name, tex) => {
+    expect(await render(tex)).toBeUndefined();
+  });
+
+  test.each([
+    ["mathtools brackets", "\\underbracket{a+b}_{c} \\overbracket[2pt][3pt]{d}"],
+    ["rules", "\\rule{2em}{1em}"],
+    ["boxes", "\\boxed{x} \\fbox{a}"],
+    ["\\cancel with a thickness", "\\cancel[data-thickness=5]{x}"],
+    ["array lines", "\\begin{array}{|c:c|}\\hline a&b\\\\ \\hdashline c&d\\end{array}"],
+    ["references", "x \\label{a} \\eqref{a}"],
+    ["limits built from \\mmlToken", "\\varlimsup_n x"],
+    ["roots, stretched arrows, and accents", "\\sqrt[3]{x} \\xrightarrow[b]{a} \\widehat{abc}"],
+  ])("still draws %s", async (_name, tex) => {
+    sizeOf(await render(tex));
+  });
+
+  test("adds no new name to MathJax's global table of tag classes per formula", async () => {
+    const add = spyOn(TagsFactory, "add");
+    const namesFor = async (tex: string): Promise<string[]> => {
+      add.mockClear();
+      sizeOf(await render(tex));
+      return add.mock.calls.map(([name]) => name);
+    };
+    try {
+      expect(await namesFor("x \\coloneqq y \\tag{1}")).toEqual(await namesFor("z"));
+    } finally {
+      add.mockRestore();
+    }
+  });
+
   test("rejects a formula of no width before resvg, which panics on it", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -74,6 +118,7 @@ describe("renderMathPng", () => {
     const plain = await render(array(""));
     const solid = await render(array("\\hline"));
     const dashed = await render(array("\\hdashline"));
+    for (const png of [plain, solid, dashed]) sizeOf(png);
     // The layout is the same with and without the stylesheet, so only the pixels tell.
     const noCss = spyOn(liteAdaptor().constructor.prototype, "cssText").mockReturnValue("");
     try {
@@ -81,7 +126,7 @@ describe("renderMathPng", () => {
       const dashedWithoutCss = await render(array("\\hdashline"));
       expect(solid).not.toEqual(solidWithoutCss);
       expect(dashed).not.toEqual(dashedWithoutCss);
-      expect(solidWithoutCss).toBeDefined();
+      for (const png of [solidWithoutCss, dashedWithoutCss]) sizeOf(png);
     } finally {
       noCss.mockRestore();
     }

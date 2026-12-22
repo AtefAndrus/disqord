@@ -52,6 +52,16 @@ describe("splitMathIntoPages", () => {
     ]);
   });
 
+  test.each([
+    ["Multiply \\(x\\)\\(y\\) to get the area.", "Multiply `x` `y` to get the area."],
+    ["\\(x\\)$y$\\(z\\)", "`x` `y` `z`"],
+    ["`a`$x$`b`", "`a` `x` `b`"],
+    ["$x$、$y$ と$z$", "`x`、`y` と`z`"],
+  ])("keeps touching code spans apart in both paths: %s", (source, expected) => {
+    expect(allImages(source)).toEqual([[text(expected)]]);
+    expect(codeOf(source)).toEqual([expected]);
+  });
+
   test("a formula alone or at either end leaves no empty text", () => {
     expect(allImages("$$a$$")).toEqual([[math("a")]]);
     expect(allImages("\n$$a$$\n文\n$$b$$\n")).toEqual([[math("a"), text("文"), math("b")]]);
@@ -167,12 +177,25 @@ describe("splitMathAsCode", () => {
     expectWithinBudget(pages);
     expect(pages.join("")).not.toContain("\uE001");
     expect(pages.join("")).not.toContain("```tex");
+    // The splitter closes and reopens the fence at the cut, which adds these to the TeX.
+    expect(pages.join("").replace(/\n|```\w*/gu, "")).toContain(`$$${"x".repeat(60)}$$`);
   });
 
   test("never exceeds the budget or leaks a placeholder", () => {
     const piece = fc.oneof(
       fc.constantFrom("$x$", "$$a$$", "\\[b\\]", "\n---\n", "\n", " ", "`c`", "```\nd\n```\n"),
-      fc.constantFrom("```", "$$", "$", "`", "\\", "[f](https://e.test/$g$)", "<", "||", "||e||"),
+      fc.constantFrom(
+        "```",
+        "$$",
+        "$",
+        "`",
+        "\\",
+        "[f](https://e.test/$g$)",
+        "<",
+        "||",
+        "||e||",
+        "\\(x\\)",
+      ),
       fc.integer({ min: 1, max: 1500 }).map((length) => "あ".repeat(length)),
       fc.integer({ min: 1, max: 1500 }).map((length) => `$$${"y".repeat(length)}$$`),
       fc.integer({ min: 1, max: 700 }).map((length) => `$${"ω`".repeat(length)}z$`),

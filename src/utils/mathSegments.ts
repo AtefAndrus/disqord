@@ -1,4 +1,9 @@
-import { readLinkAt, transformOutsideCodeFences } from "./messageRefLinks";
+import {
+  readDiscordMarkupAt,
+  readLinkAt,
+  readMaskedLinkAt,
+  transformOutsideCodeFences,
+} from "./messageRefLinks";
 
 export type MathSegment =
   | { kind: "text"; text: string }
@@ -11,24 +16,66 @@ interface MathSpan {
   length: number;
 }
 
-/** The index of `close` in `text`, skipping backslash escapes, or -1 when it is not before `limit`. */
+interface CodeSpan {
+  length: number;
+  /** False for a run of backticks that nothing closes; `length` is then the run's. */
+  closed: boolean;
+  run: number;
+}
+
+function readCodeSpanAt(text: string, cursor: number): CodeSpan | undefined {
+  if (text[cursor] !== "`") return undefined;
+  const run = /^`+/u.exec(text.slice(cursor))?.[0] ?? "`";
+  const closing = new RegExp(`(?<!\`)${run}(?!\`)`, "gu");
+  closing.lastIndex = cursor + run.length;
+  const end = closing.exec(text)?.index;
+  return {
+    length: (end ?? cursor) + run.length - cursor,
+    closed: end !== undefined,
+    run: run.length,
+  };
+}
+
+/** The length of a link, mention, or code span at `cursor`, whose characters delimit nothing. */
+function readOpaqueAt(text: string, cursor: number): number | undefined {
+  const code = readCodeSpanAt(text, cursor);
+  if (code?.closed) return code.length;
+  return (readDiscordMarkupAt(text, cursor) ?? readLinkAt(text, cursor))?.length;
+}
+
+/** The index of `close` outside escapes, links, mentions, and code, or -1 when it is not before `limit`. */
 function findClosing(text: string, from: number, close: string, limit: number): number {
-  for (let cursor = from; cursor + close.length <= limit; cursor++) {
+  for (let cursor = from; cursor + close.length <= limit; ) {
     if (text.startsWith(close, cursor)) return cursor;
-    if (text[cursor] === "\\") cursor++;
+    // Bars right after a bare URL close the spoiler around it, though a URL may hold them.
+    const isUrlInSpoiler = close === "||" && /[a-z]/iu.test(text[cursor] ?? "");
+    const opaque = isUrlInSpoiler ? undefined : readOpaqueAt(text, cursor);
+    // A lone `$` is often money, and a pair around a link would turn the link into code.
+    if (opaque && close === "$") return -1;
+    cursor += opaque ?? readCodeSpanAt(text, cursor)?.length ?? (text[cursor] === "\\" ? 2 : 1);
   }
   return -1;
 }
 
-function readMathAt(text: string, cursor: number, limit: number): MathSpan | undefined {
+function readMathAt(
+  text: string,
+  cursor: number,
+  limit: number,
+  unclosed: Map<string, number>,
+): MathSpan | undefined {
   const delimiter = /\$\$|\$|\\\[|\\\(/uy;
   delimiter.lastIndex = cursor;
   const open = delimiter.exec(text)?.[0];
   if (!open) return undefined;
   const close = open === "\\[" ? "\\]" : open === "\\(" ? "\\)" : open;
+  if ((unclosed.get(close) ?? 0) >= limit) return undefined;
   const start = cursor + open.length;
   const end = findClosing(text, start, close, limit);
-  if (end === -1) return undefined;
+  if (end === -1) {
+    // Every later delimiter of the kind would search the same rest in vain. A `$` gives up early.
+    if (close !== "$") unclosed.set(close, limit);
+    return undefined;
+  }
   const body = text.slice(start, end);
   // Pandoc's rules, which keep amounts such as `$5 と $10` as text.
   if (open === "$" && (/^\s|\s$|\n[^\S\n]*\n/u.test(body) || /\d/u.test(text[end + 1] ?? ""))) {
@@ -47,12 +94,13 @@ function readEnclosureAt(
   cursor: number,
 ): { end: number; resume: number } | undefined {
   if (text.startsWith("||", cursor)) {
-    const end = text.indexOf("||", cursor + 3);
+    // A spoiler holds at least one character, so bars right after the opening ones are content.
+    const start = cursor + (text.startsWith("||", cursor + 2) ? 3 : 2);
+    const end = findClosing(text, start, "||", text.length);
     return end === -1 ? undefined : { end, resume: end + 2 };
   }
-  const link = text[cursor] === "[" ? readLinkAt(text, cursor) : undefined;
-  if (!link) return undefined;
-  return { end: cursor + link.lastIndexOf("]("), resume: cursor + link.length };
+  const link = readMaskedLinkAt(text, cursor);
+  return link && { end: link.labelEnd, resume: cursor + link.text.length };
 }
 
 /**
@@ -73,6 +121,7 @@ export function splitMathSegments(source: string): MathSegment[] {
   };
 
   transformOutsideCodeFences(text, (outside, offset) => {
+    const unclosed = new Map<string, number>();
     let enclosure: { end: number; resume: number } | undefined;
     for (let cursor = 0; cursor < outside.length && !insideUnclosedFence; ) {
       if (enclosure && cursor >= enclosure.end) {
@@ -80,7 +129,7 @@ export function splitMathSegments(source: string): MathSegment[] {
         enclosure = undefined;
         continue;
       }
-      const math = readMathAt(outside, cursor, enclosure?.end ?? outside.length);
+      const math = readMathAt(outside, cursor, enclosure?.end ?? outside.length, unclosed);
       if (math) {
         // An image or a code block would show a spoiler's content and break a link's label.
         if (math.tex && !(math.kind === "display" && enclosure)) push(offset + cursor, math);
@@ -91,14 +140,11 @@ export function splitMathSegments(source: string): MathSegment[] {
         cursor += 2;
         continue;
       }
-      if (outside[cursor] === "`") {
-        const run = /^`+/u.exec(outside.slice(cursor))?.[0] ?? "`";
-        const closing = new RegExp(`(?<!\`)${run}(?!\`)`, "gu");
-        closing.lastIndex = cursor + run.length;
-        const end = closing.exec(outside)?.index;
+      const code = readCodeSpanAt(outside, cursor);
+      if (code) {
         // The page splitter reads an unclosed ``` as a fence running to the end.
-        if (end === undefined && run.length >= 3) insideUnclosedFence = true;
-        cursor = (end ?? cursor) + run.length;
+        if (!code.closed && code.run >= 3) insideUnclosedFence = true;
+        cursor += code.length;
         continue;
       }
       if (!enclosure) {
@@ -108,7 +154,7 @@ export function splitMathSegments(source: string): MathSegment[] {
           continue;
         }
       }
-      cursor += readLinkAt(outside, cursor)?.length ?? 1;
+      cursor += readOpaqueAt(outside, cursor) ?? 1;
     }
     return outside;
   });
