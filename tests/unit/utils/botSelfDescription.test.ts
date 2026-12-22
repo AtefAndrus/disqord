@@ -50,6 +50,29 @@ describe("buildBotSelfDescription", () => {
     expect(disabled).not.toContain("定期実行");
   });
 
+  test("names image generation only where the deployment offers it", () => {
+    const describe = (options: { supportsTools: boolean; hidden: boolean }): string =>
+      buildBotSelfDescription(
+        createMockGuildSettings({ imageGenerationEnabled: true }),
+        {
+          autoReply: "off",
+          supportsTools: options.supportsTools,
+          ...(options.hidden && { hiddenSwitches: new Set(["image_generation"] as const) }),
+        },
+        "1.20.1",
+        commands,
+      );
+    const lineWith = (text: string): string | undefined =>
+      text.split("\n").find((line) => line.includes("画像生成"));
+    expect(lineWith(describe({ supportsTools: true, hidden: false }))).toStartWith(
+      "このサーバーで有効な機能",
+    );
+    expect(lineWith(describe({ supportsTools: false, hidden: false }))).toStartWith(
+      "今のモデルがツールに対応しないため使えない機能",
+    );
+    expect(lineWith(describe({ supportsTools: true, hidden: true }))).toBeUndefined();
+  });
+
   test.each([
     ["off", "このチャンネルでの呼び出しにはメンションが必要"],
     ["available", "メンションの無い発言にも返答する"],
