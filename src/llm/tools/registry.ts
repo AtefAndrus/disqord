@@ -162,6 +162,8 @@ export interface IClientTool<Args = unknown> {
   parameters: Record<string, unknown>;
   /** Per-tool timeout override. Clamped to [MIN_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS] by the dispatcher. */
   timeoutMs?: number;
+  /** Set when the arguments quote the conversation at length: the call log then holds their size only. */
+  privateArguments?: boolean;
   /** Evaluated both when building the request's `tools` array and again at dispatch time. */
   isEnabled(ctx: IToolContext): boolean;
   /** Runtime validation of the parsed JSON arguments (JSON Schema / zod / hand-written). */

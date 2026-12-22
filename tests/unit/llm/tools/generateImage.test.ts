@@ -1,17 +1,24 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { RateLimitError } from "../../../../src/errors";
+import {
+  ModelUnavailableError,
+  RateLimitError,
+  TimeoutError,
+  UnknownApiError,
+} from "../../../../src/errors";
 import type { IImageClient, ImageResult } from "../../../../src/llm/openrouter";
 import {
   createGenerateImageTool,
   MAX_IMAGE_PROMPT_CHARS,
 } from "../../../../src/llm/tools/generateImage";
-import type { IToolContext } from "../../../../src/llm/tools/registry";
+import { type IToolContext, ToolRegistry } from "../../../../src/llm/tools/registry";
+import { ToolDispatcher } from "../../../../src/llm/tools/toolHandler";
 import {
   ImageGenerationSession,
   imageExtension,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_RESPONSE,
 } from "../../../../src/services/imageGenerationSession";
+import { logger } from "../../../../src/utils/logger";
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 const signal = new AbortController().signal;
@@ -108,7 +115,7 @@ describe("ImageGenerationSession", () => {
         session.generate("a cat", undefined, signal),
       ),
     );
-    expect(generateImage).toHaveBeenCalledTimes(MAX_IMAGES_PER_RESPONSE);
+    expect(generateImage).toHaveBeenCalledTimes(4);
     expect(results.map((text) => JSON.parse(text).reason)).toEqual([
       ...Array(MAX_IMAGES_PER_RESPONSE).fill("generation_failed"),
       "limit_reached",
@@ -124,11 +131,18 @@ describe("ImageGenerationSession", () => {
     await refused.generate("a cat", undefined, signal);
     expect(refused.costComplete).toBe(true);
 
-    const lost = sessionOf(async () => {
-      throw new TypeError("connection reset");
-    }).session;
-    await lost.generate("a cat", undefined, signal);
-    expect(lost.costComplete).toBe(false);
+    for (const error of [
+      new TypeError("connection reset"),
+      new TimeoutError("HTTP 408"),
+      new ModelUnavailableError("HTTP 502", 502),
+      new UnknownApiError("HTTP 504", 504),
+    ]) {
+      const lost = sessionOf(async () => {
+        throw error;
+      }).session;
+      await lost.generate("a cat", undefined, signal);
+      expect(lost.costComplete).toBe(false);
+    }
 
     const unpriced = sessionOf(async () => ({ base64: PNG.toString("base64") })).session;
     await unpriced.generate("a cat", undefined, signal);
@@ -139,7 +153,12 @@ describe("ImageGenerationSession", () => {
   test.each([
     ["no image", undefined],
     ["an SVG", Buffer.from("<svg/>").toString("base64")],
-    ["an oversized PNG", Buffer.concat([PNG, Buffer.alloc(MAX_IMAGE_BYTES)]).toString("base64")],
+    ["a far too large PNG", Buffer.concat([PNG, Buffer.alloc(MAX_IMAGE_BYTES)]).toString("base64")],
+    // As long in base64 as a PNG of exactly the limit.
+    [
+      "a PNG one byte too large",
+      Buffer.concat([PNG, Buffer.alloc(8 * 1024 * 1024 + 1 - PNG.length)]).toString("base64"),
+    ],
   ])("refuses %s but counts its cost", async (_name, base64) => {
     const { session } = sessionOf(async () => ({ ...(base64 && { base64 }), cost: 0.02 }));
     expect(JSON.parse(await session.generate("a cat", undefined, signal))).toEqual({
@@ -169,6 +188,27 @@ describe("ImageGenerationSession", () => {
     await session.generate("SECRET-PROMPT", undefined, signal);
     const logged = JSON.stringify((console.warn as ReturnType<typeof mock>).mock.calls);
     expect(logged).toContain("Image generation failed");
+    expect(logged).not.toContain("SECRET-PROMPT");
+  });
+
+  test("the call log of the dispatcher holds the size of the arguments, not the prompt", async () => {
+    const info = spyOn(logger, "info").mockImplementation(() => {});
+    const { session } = sessionOf(ok);
+    const registry = new ToolRegistry();
+    registry.register(createGenerateImageTool());
+    const rawArguments = JSON.stringify({ prompt: "SECRET-PROMPT" });
+    const outcome = await new ToolDispatcher(registry).dispatch(
+      { index: 0, id: "c1", name: "generate_image", rawArguments },
+      {
+        ctx: { guildId: "guild", channelId: "channel", userId: "user", images: session },
+        frozenToolNames: new Set(["generate_image"]),
+        requestId: "42",
+      },
+    );
+    const logged = JSON.stringify(info.mock.calls);
+    expect(outcome.status).toBe("ok");
+    expect(logged).toContain("Tool call");
+    expect(logged).toContain(String(rawArguments.length));
     expect(logged).not.toContain("SECRET-PROMPT");
   });
 });

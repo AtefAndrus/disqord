@@ -1,4 +1,4 @@
-import { AppError } from "../errors";
+import { AppError, TimeoutError } from "../errors";
 import type { IImageClient } from "../llm/openrouter";
 import type { ImageAspectRatio, ImageToolContext } from "../llm/tools/registry";
 import type { ResponseArtifact } from "../types";
@@ -90,9 +90,14 @@ export class ImageGenerationSession implements ImageToolContext {
       else this.totalCost += result.cost;
       base64 = result.base64;
     } catch (error) {
-      // An AppError is OpenRouter refusing the request, which is not billed. Anything else (a
-      // timeout, a lost connection, an unreadable body) leaves open whether the image was made.
-      if (!(error instanceof AppError)) this.unknownCost = true;
+      // A 4xx is OpenRouter refusing the request, which is not billed. Anything else (a timeout,
+      // a gateway error, a lost connection, an unreadable body) leaves open whether the image
+      // was made.
+      const refused =
+        error instanceof AppError &&
+        (error.statusCode ?? 500) < 500 &&
+        !(error instanceof TimeoutError);
+      if (!refused) this.unknownCost = true;
       this.failures += 1;
       logger.warn("Image generation failed", {
         messageId: this.requestId,

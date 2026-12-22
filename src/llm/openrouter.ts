@@ -115,6 +115,7 @@ export interface IImageClient {
  * with it that can be larger than the image itself.
  */
 export const MAX_IMAGE_RESPONSE_BYTES = 32 * 1024 * 1024;
+export const MAX_IMAGE_ERROR_BYTES = 1024 * 1024;
 
 /** Reads a body without ever holding more than `maxBytes` of it, whatever `Content-Length` says. */
 async function readBodyText(response: Response, maxBytes: number): Promise<string> {
@@ -910,8 +911,18 @@ export class OpenRouterClient
         body: JSON.stringify({ ...request, n: 1 }),
         signal,
       });
-      if (!response.ok) await this.handleErrorResponse(response, false);
-      const data: unknown = JSON.parse(await readBodyText(response, MAX_IMAGE_RESPONSE_BYTES));
+      if (!response.ok)
+        await this.handleErrorResponse(response, false, () =>
+          readBodyText(response, MAX_IMAGE_ERROR_BYTES).then(JSON.parse),
+        );
+      const text = await readBodyText(response, MAX_IMAGE_RESPONSE_BYTES);
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        // Not the original error: its message quotes the body, which can hold the prompt.
+        throw new Error("The image response is not JSON");
+      }
       const image = isPlainObject(data) && Array.isArray(data.data) ? data.data[0] : undefined;
       const cost = isPlainObject(data) && isPlainObject(data.usage) ? data.usage.cost : undefined;
       return {
@@ -1593,8 +1604,12 @@ export class OpenRouterClient
     return { remaining: data.data.limit_remaining ?? Number.POSITIVE_INFINITY };
   }
 
-  private async handleErrorResponse(response: Response, logDetails = true): Promise<never> {
-    const rawBody: unknown = await response.json().catch(() => ({}));
+  private async handleErrorResponse(
+    response: Response,
+    logDetails = true,
+    readBody: () => Promise<unknown> = () => response.json(),
+  ): Promise<never> {
+    const rawBody: unknown = await readBody().catch(() => ({}));
     const errorBody = (isPlainObject(rawBody) ? rawBody : {}) as OpenRouterErrorResponse;
     const message = errorBody.error?.message ?? `HTTP ${response.status}`;
     const metadata = errorBody.error?.metadata;

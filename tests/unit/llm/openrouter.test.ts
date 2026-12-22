@@ -186,6 +186,28 @@ describe("OpenRouterClient", () => {
       expect(pulled).toBeLessThanOrEqual(MAX_IMAGE_RESPONSE_BYTES + 3 * chunk.byteLength);
     });
 
+    test("stops reading an error body over the limit and still reports the status", async () => {
+      let pulled = 0;
+      const chunk = new Uint8Array(1024 * 1024);
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += chunk.byteLength;
+          if (pulled > 48 * chunk.byteLength) controller.close();
+          else controller.enqueue(chunk);
+        },
+      });
+      mockFetch.mockResolvedValueOnce(new Response(body, { status: 502 }));
+      await expect(client.generateImage(request)).rejects.toBeInstanceOf(ModelUnavailableError);
+      expect(pulled).toBeLessThanOrEqual(5 * chunk.byteLength);
+    });
+
+    test("a body that is not JSON fails without quoting it", async () => {
+      mockFetch.mockResolvedValueOnce(new Response("SECRET-PROMPT"));
+      await expect(client.generateImage(request)).rejects.toThrow(
+        /^The image response is not JSON$/,
+      );
+    });
+
     test("a refusal is an AppError whose text, which can quote the prompt, is not logged", async () => {
       mockFetch.mockResolvedValueOnce(
         new Response(JSON.stringify({ error: { message: "bad SECRET-PROMPT" } }), { status: 400 }),

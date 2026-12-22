@@ -32,6 +32,7 @@ export class GenerateImageTool implements IClientTool<GenerateImageArgs> {
     additionalProperties: false,
   };
   readonly timeoutMs = MAX_TOOL_TIMEOUT_MS;
+  readonly privateArguments = true;
 
   isEnabled(ctx: IToolContext): boolean {
     return ctx.guildId !== null && ctx.toolsAllowed !== false && !!ctx.images;
