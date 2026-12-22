@@ -9,6 +9,8 @@ Claude Code や運用者がログ・メトリクスを直接取得するため�
 | -------- | ---- | ---- |
 | `GET` | `/admin/metrics` | プロセス・Discord・OpenRouter・コマンド・SQLite・ログ容量の JSON スナップショット |
 | `GET` | `/admin/logs` | 直近のログ行（`?level=` `?lines=` `?since=` でフィルタ）|
+| `GET` | `/admin/reports` | 利用者が報告した返答の一覧（`?since=` でフィルタ）|
+| `GET` | `/admin/reports/conversation` | 報告 1 件の返答と、その前後の発言（`?id=` が必須）|
 
 非 GET メソッドは常に `405 Method Not Allowed` + `Allow: GET` を返す。
 
@@ -83,6 +85,49 @@ query パラメータ:
 
 不正値（範囲外、形式不正など）は `400 Bad Request`。
 
+## 報告のレスポンス
+
+利用者がメニュー「返答を報告」で報告した返答を読む。
+報告されていない返答の会話を読む方法はない。
+保存期間の 90 日を過ぎた報告は、一覧にも会話の口にも現れない。
+
+`GET /admin/reports` は、報告を報告時刻の古い順に返す。
+`since` には `Date.parse` で解釈可能な文字列を渡し、その時刻以降の報告に絞る。
+
+```json
+{
+  "reports": [
+    {
+      "id": 7,
+      "triggerMsgId": "400000000000000001",
+      "replyMsgId": "400000000000000002",
+      "guildId": "100000000000000000",
+      "channelId": "300000000000000000",
+      "reporterId": "200000000000000000",
+      "reason": "wrong_facts",
+      "model": "provider/model-id",
+      "reportedAt": 1751342400000
+    }
+  ]
+}
+```
+
+- `replyMsgId` は返答の最初のページ、`triggerMsgId` は bot が返答した発言の ID である
+- `reason` は `wrong_facts`（事実の誤り）、`off_target`（頼んだことに答えていない）、`interruption`（呼んでいないのに割り込んだ）、`slow`（返答が遅い）、`error`（エラーや表示の崩れ）、`other`（その他）のどれかである
+- `model` は、モデルの記録がない返答では `null` になる
+
+`GET /admin/reports/conversation?id=<報告の ID>` は、`report`（上と同じ形）、`before`（返答の前の最大 10 件）、`reply`（返答のすべてのページ）、`after`（返答の後の最大 10 件）を返す。
+発言は、呼び出しのたびに bot が Discord から取得し、保存しない。
+
+| ステータス | 意味 |
+| ---------- | ---- |
+| `400` | `id` がないか、報告の ID の形ではない |
+| `404` | その ID の報告がない（取り消し、期限切れを含む） |
+| `410` | 報告された返答が Discord から削除されている。前後の発言も返さない |
+| `502` | 権限の不足や Discord の障害で、発言を取得できない |
+
+応答には利用者の発言が含まれるので、ファイルや Issue に写さない。
+
 ## 検証用 curl 例
 
 ```bash
@@ -152,4 +197,6 @@ HTTP サーバー（ポート 3000）はインターネットに公開せず、V
 `bun scripts/admin.ts message <Discord のメッセージリンク>` は、リンク先の前後の会話と、その時刻の前後のログをまとめて表示する。
 あわせて、`/health` が返す稼働中のバージョンとその起動時刻、リンク先より前の最後の起動行を表示する。
 `bun scripts/admin.ts channel <チャンネル ID> --since <ISO 8601>` は、その時刻以降のチャンネルの発言をすべてと、同じ時刻以降のログを表示する。
+`bun scripts/admin.ts reports [--since <ISO 8601>]` は報告の一覧を、`bun scripts/admin.ts report <報告の ID>` は報告された返答とその前後の発言を表示する。
+この 2 つは管理 API だけを使うので、手元の bot のトークンが参加していないサーバーの報告も読める。
 調査の手順は `.agents/skills/production-investigation/SKILL.md` にある。

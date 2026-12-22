@@ -43,6 +43,7 @@ It prints the message's UTC time and the surrounding messages oldest first, with
 - `--around N` splits N between messages before and after the link. When the question is what the model could see, widen it (Discord caps it at 100) until the output reaches back past the history window, whose age and count limits are the `WINDOW_RAW_*` constants in `src/services/conversationWindow.ts`.
 - `no bot token could read the channel` means neither `DISCORD_TOKEN` nor `E2E_TESTER_BOT_TOKEN` in `.env` belongs to a bot in that guild. Ask the user to paste the messages.
 - Without a link, for example an audit of a channel since the last release, `bun scripts/admin.ts channel <channel id> --since <ISO 8601>` prints every message since then and the log lines since then (all channels, up to 10,000). Pick a bot reply from it and run `message` on that reply's link for the steps below.
+- For replies users reported, `bun scripts/admin.ts reports` lists them with the reason, the model, and a link, and `bun scripts/admin.ts report <id>` prints the reply and ten messages on each side. The deployed bot reads those messages, so it also works in a server no local token is in; read the logs around the reply's time with `logs --since`.
 
 ### 2. Read the logs
 

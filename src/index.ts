@@ -8,6 +8,7 @@ import { createInteractionCreateHandler } from "./bot/events/interactionCreate";
 import { createMessageCreateHandler } from "./bot/events/messageCreate";
 import { onReady } from "./bot/events/ready";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
+import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
@@ -15,6 +16,7 @@ import { BotStateRepository } from "./db/repositories/botState";
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
+import { ReplyReportRepository } from "./db/repositories/replyReport";
 import { UsageRepository } from "./db/repositories/usageRepository";
 import { assertEncryptionKeyConfigured } from "./db/schema";
 import { startHttpServer, trackGatewayConnection } from "./health";
@@ -50,6 +52,7 @@ import {
 import { loadReleaseNotes } from "./services/releaseNotes";
 import { ReplyGateService } from "./services/replyGateService";
 import { ReplyRecordService } from "./services/replyRecordService";
+import { ReplyReportService } from "./services/replyReportService";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
@@ -60,6 +63,7 @@ import { metrics } from "./utils/metrics";
 
 // Fit below Kubernetes' default 30s termination grace period and docker stop's default 10s.
 const CHAT_SHUTDOWN_TIMEOUT_MS = 8_000;
+const REPORT_EXPIRY_INTERVAL_MS = 24 * 60 * 60_000;
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
@@ -181,6 +185,12 @@ async function bootstrap(): Promise<void> {
     () => Date.now(),
     async (model) => (await modelService.isMultimodalCapable(model, "image")) === true,
   );
+  const replyReportService = new ReplyReportService(
+    new ReplyReportRepository(db),
+    replyRecordRepository,
+    messageReader,
+  );
+  replyReportService.deleteExpired();
 
   const messageCreateHandler = createMessageCreateHandler(
     chatService,
@@ -215,6 +225,7 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     tracker,
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
+    createReportReplyHandler(replyRecordService, replyReportService),
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(
@@ -227,6 +238,7 @@ async function bootstrap(): Promise<void> {
     replyRecordService,
     cronRepository,
     apiKeyService,
+    replyReportService,
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
@@ -238,6 +250,7 @@ async function bootstrap(): Promise<void> {
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
   client.on(Events.ThreadDelete, (thread) => void replyRecordCleanup.threadDelete(thread));
+  client.on(Events.Raw, (packet) => void replyRecordCleanup.rawPacket(packet));
   let shuttingDown = false;
   client.on("messageCreate", (message): void => {
     if (shuttingDown) return;
@@ -265,6 +278,7 @@ async function bootstrap(): Promise<void> {
     port: config.healthPort,
     adminApiSecret: config.adminApiSecret,
     logFileWriter,
+    replyReports: replyReportService,
     ...(config.oauthCallbackUrl && { oauthCallback: createOAuthCallbackHandler(apiKeyService) }),
   });
   const windowSweepTimer = setInterval(
@@ -272,12 +286,18 @@ async function bootstrap(): Promise<void> {
     WINDOW_REBUILD_AFTER_MS,
   );
   windowSweepTimer.unref();
+  const reportExpiryTimer = setInterval(
+    () => replyReportService.deleteExpired(),
+    REPORT_EXPIRY_INTERVAL_MS,
+  );
+  reportExpiryTimer.unref();
 
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Received ${signal}, shutting down gracefully...`);
     clearInterval(windowSweepTimer);
+    clearInterval(reportExpiryTimer);
     httpServer.stop();
     chatService.cancelAll();
     const [unsettled] = await Promise.all([

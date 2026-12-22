@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import type { ReplyReport } from "../../src/db/repositories/replyReport";
 import { canonicalizeQuery } from "../../src/http/adminAuth";
 import { createAdminHandlers } from "../../src/http/adminEndpoints";
 import { hmacSha256Hex } from "../../src/http/hmac";
+import type { ReportedConversation } from "../../src/services/replyReportService";
 import type { LogFileWriter } from "../../src/utils/logFile";
 import { metrics } from "../../src/utils/metrics";
 
@@ -166,6 +168,95 @@ describe("adminEndpoints", () => {
       const res = await handlers.handleAdminLogs(req);
       expect(res.status).toBe(200);
       expect(await res.text()).toBe("");
+    });
+  });
+
+  describe("reply reports", () => {
+    const URL_BASE = "https://example.com/admin/reports";
+    const report: ReplyReport = {
+      id: 7,
+      triggerMsgId: "trigger",
+      replyMsgId: "page",
+      guildId: "guild",
+      channelId: "channel",
+      reporterId: "reporter",
+      reason: "slow",
+      model: "model",
+      reportedAt: 1,
+    };
+    function reports(result: ReportedConversation = { status: "not-found" }) {
+      return {
+        list: mock((_since?: number) => [report]),
+        readConversation: mock(async (_id: number, _signal?: AbortSignal) => result),
+      };
+    }
+
+    it("reads nothing for an unsigned, badly signed, or non-GET request", async () => {
+      const replyReports = reports();
+      const handlers = createAdminHandlers({ adminApiSecret: SECRET, replyReports });
+      const url = `${URL_BASE}/conversation?id=7`;
+      for (const [request, status] of [
+        [new Request(url), 401],
+        [await signedRequest("GET", url, "another-secret"), 401],
+        [await signedRequest("POST", url), 405],
+      ] as const) {
+        expect((await handlers.handleAdminReportConversation(request.clone())).status).toBe(status);
+        expect((await handlers.handleAdminReports(request)).status).toBe(status);
+      }
+      const unset = createAdminHandlers({ replyReports });
+      expect(
+        (await unset.handleAdminReportConversation(await signedRequest("GET", url))).status,
+      ).toBe(503);
+      expect(replyReports.list).not.toHaveBeenCalled();
+      expect(replyReports.readConversation).not.toHaveBeenCalled();
+    });
+
+    it("lists reports, optionally since a time", async () => {
+      const replyReports = reports();
+      const handlers = createAdminHandlers({ adminApiSecret: SECRET, replyReports });
+      const res = await handlers.handleAdminReports(await signedRequest("GET", URL_BASE));
+      expect(await res.json()).toEqual({ reports: [report] });
+      await handlers.handleAdminReports(
+        await signedRequest("GET", `${URL_BASE}?since=1970-01-01T00:00:01Z`),
+      );
+      expect(replyReports.list.mock.calls).toEqual([[undefined], [1000]]);
+      const invalid = await signedRequest("GET", `${URL_BASE}?since=yesterday`);
+      expect((await handlers.handleAdminReports(invalid)).status).toBe(400);
+    });
+
+    it("requires a report ID and does not accept a message in its place", async () => {
+      const replyReports = reports();
+      const handlers = createAdminHandlers({ adminApiSecret: SECRET, replyReports });
+      for (const query of [
+        "",
+        "?id=",
+        "?id=0",
+        "?id=1.5",
+        "?id=400000000000000000",
+        "?message=7",
+      ]) {
+        const req = await signedRequest("GET", `${URL_BASE}/conversation${query}`);
+        expect((await handlers.handleAdminReportConversation(req)).status).toBe(400);
+      }
+      expect(replyReports.readConversation).not.toHaveBeenCalled();
+    });
+
+    it("returns the conversation uncached, or the reason it cannot be read", async () => {
+      const conversation = { report, before: [], reply: [], after: [] };
+      const read = async (result: ReportedConversation): Promise<Response> =>
+        createAdminHandlers({
+          adminApiSecret: SECRET,
+          replyReports: reports(result),
+        }).handleAdminReportConversation(
+          await signedRequest("GET", `${URL_BASE}/conversation?id=7`),
+        );
+      const ok = await read({ status: "ok", ...conversation });
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get("Cache-Control")).toBe("no-store");
+      expect(await ok.json()).toEqual(conversation);
+      expect((await read({ status: "not-found" })).status).toBe(404);
+      expect((await read({ status: "reply-deleted" })).status).toBe(410);
+      expect((await read({ status: "unreadable" })).status).toBe(502);
     });
   });
 });

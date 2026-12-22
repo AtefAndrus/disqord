@@ -10,6 +10,8 @@ export interface ReplyRecordCleanupHandlers {
   guildDelete(guild: { id: string }): Promise<void>;
   channelDelete(channel: { id: string }): Promise<void>;
   threadDelete(thread: { id: string }): Promise<void>;
+  /** Removes the reports of replies whose page a MESSAGE_DELETE or MESSAGE_DELETE_BULK names. */
+  rawPacket(packet: { t?: string | null; d?: unknown }): Promise<void>;
   /** Run once the client is ready, with every guild it is in, to catch guilds left while stopped. */
   reconcileGuilds(guildIds: Iterable<string>): Promise<void>;
 }
@@ -20,6 +22,10 @@ export interface ReplyRecordCleanupHandlers {
  * behind: a thread outside the cache, a thread under a deleted parent, and
  * anything deleted while the bot was stopped other than a whole guild. Those
  * channels are never read again, so the rows only take space.
+ *
+ * Reports of a reply go with its record. Message deletions are taken from the
+ * raw packets because discord.js emits `messageDelete` only for a message in
+ * its cache, and a reported reply is usually older than that.
  */
 export function createReplyRecordCleanupHandlers(
   service: ReplyRecordDeleter,
@@ -32,6 +38,7 @@ export function createReplyRecordCleanupHandlers(
     removeGuild(guildId: string): void;
     removeGuildsNotIn(guildIds: readonly string[]): void;
   },
+  reports?: { deleteByPages(pageMsgIds: readonly string[]): number },
 ): ReplyRecordCleanupHandlers {
   const log = (scope: string, id: string, removed: number): void => {
     if (removed > 0)
@@ -91,6 +98,11 @@ export function createReplyRecordCleanupHandlers(
         () => service.deleteByChannel(thread.id),
         () => cron?.deleteByChannel(thread.id),
       );
+    },
+    rawPacket: async (packet) => {
+      if (packet.t !== "MESSAGE_DELETE" && packet.t !== "MESSAGE_DELETE_BULK") return;
+      const { id, ids } = packet.d as { id?: string; ids?: string[] };
+      reports?.deleteByPages(ids ?? (id ? [id] : []));
     },
     reconcileGuilds: async (guildIds) => {
       const ids = [...guildIds];

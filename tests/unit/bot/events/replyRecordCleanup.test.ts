@@ -122,4 +122,16 @@ describe("reply record cleanup handlers", () => {
       logged.mockRestore();
     }
   });
+
+  test("passes only the deleted message IDs to the reports, single and bulk", async () => {
+    const reports = { deleteByPages: mock((_ids: readonly string[]) => 1) };
+    const handlers = createReplyRecordCleanupHandlers(service(), undefined, undefined, reports);
+
+    await handlers.rawPacket({ t: "MESSAGE_DELETE", d: { id: "one", channel_id: "channel" } });
+    await handlers.rawPacket({ t: "MESSAGE_DELETE_BULK", d: { ids: ["two", "three"] } });
+    await handlers.rawPacket({ t: "MESSAGE_UPDATE", d: { id: "edited" } });
+    await handlers.rawPacket({ t: null, d: null });
+
+    expect(reports.deleteByPages.mock.calls).toEqual([[["one"]], [["two", "three"]]]);
+  });
 });
