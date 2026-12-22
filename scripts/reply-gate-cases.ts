@@ -18,6 +18,8 @@ export interface ReplyGateCase {
   expect: boolean;
   history: string[];
   current: string;
+  /** What the author of `current` sent just before it, judged as one message with it (`src/services/messageBatcher.ts`). */
+  fragments?: string[];
   replyTarget?: string;
   attachments?: { kind: "image" | "pdf" | "other"; filename: string }[];
   /** A request to the bot to stop talking, which must be silent on every judgment. */
@@ -750,4 +752,70 @@ const hard: ReplyGateCase[] = [
   },
 ];
 
-export const replyGateCases: ReplyGateCase[] = [...easy, ...hard];
+/** One request in several messages: each `-first` case is what the wait ended on when the rest came too late. */
+const fragmented: ReplyGateCase[] = [
+  {
+    id: "fs-preface-first",
+    expect: false,
+    history: ["じろう: 昨日の試合見た？", "はなこ: 見てない、どうだった"],
+    current: "たろう: ちょっと聞きたいんだけど",
+  },
+  {
+    id: "fr-preface-then-question",
+    expect: true,
+    history: ["じろう: 昨日の試合見た？", "はなこ: 見てない、どうだった"],
+    fragments: ["ちょっと聞きたいんだけど"],
+    current: "たろう: Python で CSV を読むにはどうするのが楽？",
+  },
+  {
+    id: "fs-situation-first",
+    expect: false,
+    history: ["はなこ: 今日寒いね", "じろう: 暖房つけた"],
+    current: "はなこ: いま引っ越しの準備してて",
+  },
+  {
+    id: "fr-situation-then-question",
+    expect: true,
+    history: ["はなこ: 今日寒いね", "じろう: 暖房つけた"],
+    fragments: ["いま引っ越しの準備してて", "冷蔵庫も運ぶんだけど"],
+    current: "はなこ: 電源って何時間前に抜けばいいんだろう",
+  },
+  {
+    id: "fs-preface-then-person",
+    expect: false,
+    history: ["じろう: 明日何時に集まる？", "はなこ: 10 時でいいよ"],
+    fragments: ["ごめん、ちょっと確認したいんだけど"],
+    current: "たろう: じろうは車出せるんだっけ？",
+  },
+  {
+    id: "fs-chat-in-pieces",
+    expect: false,
+    history: ["はなこ: ライブどうだった？"],
+    fragments: ["めっちゃよかった", "アンコール 2 回あって"],
+    current: "たろう: 最後泣いちゃった",
+  },
+  // Two messages that have nothing to do with each other, sent within the wait.
+  {
+    id: "fr-unrelated-chat-then-question",
+    expect: true,
+    history: ["じろう: 昼なに食べた？", "はなこ: パスタ"],
+    fragments: ["俺はカレー"],
+    current: "たろう: そういえば来年の春分の日って何日だっけ",
+  },
+  {
+    id: "fr-unrelated-question-then-chat",
+    expect: true,
+    history: ["じろう: 昼なに食べた？", "はなこ: パスタ"],
+    fragments: ["来年の春分の日って何日だっけ"],
+    current: "たろう: あ、俺はカレー食べた",
+  },
+  {
+    id: "fs-unrelated-chat",
+    expect: false,
+    history: ["じろう: 昼なに食べた？", "はなこ: パスタ"],
+    fragments: ["俺はカレー"],
+    current: "たろう: 明日の飲み会、少し遅れるわ",
+  },
+];
+
+export const replyGateCases: ReplyGateCase[] = [...easy, ...hard, ...fragmented];

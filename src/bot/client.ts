@@ -6,6 +6,7 @@ export async function createBotClient(): Promise<Client> {
     intents: [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.GuildMessageTyping,
       GatewayIntentBits.MessageContent,
     ],
     // ClientUser#setActivity では IDENTIFY 時の presence が更新されないため、

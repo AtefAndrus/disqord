@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ActivityType } from "discord.js";
+import { ActivityType, GatewayIntentBits } from "discord.js";
 import packageJson from "../../../package.json";
 import { createBotClient } from "../../../src/bot/client";
 
@@ -10,5 +10,11 @@ describe("createBotClient", () => {
     expect(client.options.presence?.activities).toEqual([
       { name: `v${packageJson.version}`, type: ActivityType.Playing },
     ]);
+  });
+
+  test("receives the typing signals that hold a batch of messages", async () => {
+    const client = await createBotClient();
+
+    expect(client.options.intents.has(GatewayIntentBits.GuildMessageTyping)).toBe(true);
   });
 });
