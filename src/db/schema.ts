@@ -23,6 +23,7 @@ export function applyMigrations(db: Database): void {
       completion_tokens INTEGER,
       total_tokens INTEGER,
       cached_tokens INTEGER,
+      cache_write_tokens INTEGER,
       reasoning_tokens INTEGER,
       web_search_requests INTEGER,
       cost REAL,
@@ -32,6 +33,15 @@ export function applyMigrations(db: Database): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
   `);
+  // No default: rows from before the column hold an unknown amount, not 0.
+  if (
+    !db
+      .query<{ name: string }, []>("PRAGMA table_info(usage_logs)")
+      .all()
+      .some((column) => column.name === "cache_write_tokens")
+  ) {
+    db.run("ALTER TABLE usage_logs ADD COLUMN cache_write_tokens INTEGER");
+  }
   db.run("CREATE INDEX IF NOT EXISTS idx_usage_guild ON usage_logs(guild_id, created_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_logs(user_id, created_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_logs(model, created_at)");
