@@ -382,6 +382,20 @@ describe("regenerate button", () => {
     expect(edit).not.toHaveBeenCalled();
   });
 
+  test("a button on a page that is not the reply's last recorded one is refused and removed", async () => {
+    const trigger = await reply("記録にある本文");
+    (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+    const { interaction, notices } = press(trigger.id);
+    const recorded = interaction.message as unknown as Page;
+    const stray = addPage({ components: recorded.json.map((c) => ({ toJSON: () => c })) });
+    interaction.message = stray as unknown as typeof interaction.message;
+    await onPress(interaction);
+    expect(notices.join()).toContain("最後の返答だけ");
+    expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+    expect(JSON.stringify(stray.json)).not.toContain("regenerate_response_");
+    expect(JSON.stringify(recorded.json)).toContain("regenerate_response_");
+  });
+
   test("a moderator cannot spend for an asker who can no longer post in the channel", async () => {
     const trigger = await reply();
     (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();

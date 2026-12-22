@@ -116,6 +116,7 @@ describe("checkPostAccess", () => {
       type = ChannelType.GuildText,
       locked = false,
       timedOut = false,
+      pending = false,
       threadMember = async (): Promise<unknown> => ({}),
     } = {},
   ): Promise<string> {
@@ -127,7 +128,7 @@ describe("checkPostAccess", () => {
         permissionsFor: () => new PermissionsBitField(permissions),
         members: { fetch: threadMember },
       } as unknown as GuildTextBasedChannel,
-      { id: "1", isCommunicationDisabled: () => timedOut } as unknown as GuildMember,
+      { id: "1", pending, isCommunicationDisabled: () => timedOut } as unknown as GuildMember,
     );
   }
 
@@ -135,11 +136,12 @@ describe("checkPostAccess", () => {
   const privateThread = { type: ChannelType.PrivateThread };
   const inThread = ViewChannel | SendMessagesInThreads;
 
-  test("posting needs the channel's own send permission, and no timeout", async () => {
+  test("posting needs the channel's own send permission, accepted rules, and no timeout", async () => {
     expect(await access(ViewChannel | SendMessages)).toBe("allowed");
     expect(await access(SendMessages)).toBe("denied");
     expect(await access(ViewChannel | SendMessagesInThreads)).toBe("denied");
     expect(await access(ViewChannel | SendMessages, { timedOut: true })).toBe("denied");
+    expect(await access(ViewChannel | SendMessages, { pending: true })).toBe("denied");
   });
 
   test("a thread uses the thread permission, and a locked one needs Manage Threads", async () => {

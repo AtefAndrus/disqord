@@ -599,7 +599,11 @@ describe("regenerate button", () => {
     mock.restore();
   });
 
-  function finalPage(id: string, regenerateMessageId?: string): DiscordMessage {
+  function finalPage(
+    id: string,
+    regenerateMessageId?: string,
+    { text = "接続確認OK", showDetails = true } = {},
+  ): DiscordMessage {
     return {
       ...page(id, []),
       components: [
@@ -608,9 +612,9 @@ describe("regenerate button", () => {
           isFirst: true,
           isLast: true,
           modelName: "Model X",
-          text: "接続確認OK",
+          text,
           metadata: {
-            showDetails: true,
+            showDetails,
             provider: "P",
             usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
           },
@@ -620,7 +624,7 @@ describe("regenerate button", () => {
     };
   }
 
-  test("chat needs the button, and tweet needs it gone from the chat reply", async () => {
+  test("chat needs the button, and tweet needs it gone from an otherwise unchanged chat reply", async () => {
     expect(check("chat", [finalPage("chat-page")])).toEqual([
       "the last page has no regenerate button",
     ]);
@@ -645,6 +649,12 @@ describe("regenerate button", () => {
     expect(await verify(withButton, withButton, without)).toEqual([]);
     expect(sleep).toHaveBeenCalledTimes(2);
     expect(await verify(withButton)).toHaveLength(1);
+    expect(await verify(finalPage("chat-page", undefined, { text: "別の本文" }))).toEqual([
+      "removing the regenerate button changed the text of the chat reply",
+    ]);
+    expect(await verify(finalPage("chat-page", undefined, { showDetails: false }))).toEqual([
+      "removing the regenerate button changed the footer of the chat reply",
+    ]);
   });
 });
 

@@ -158,7 +158,8 @@ export async function checkPostAccess(
     !permissions.has(
       isThread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
     ) ||
-    // `permissionsFor` does not account for a timeout.
+    // `permissionsFor` accounts for neither unaccepted server rules nor a timeout.
+    member.pending ||
     member.isCommunicationDisabled() ||
     (isThread && channel.locked && !permissions.has(PermissionFlagsBits.ManageThreads))
   )

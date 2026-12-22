@@ -175,6 +175,9 @@ export function createRegenerateHandler(
       const record = records.findByTrigger(triggerId);
       if (record?.status === "pending") return () => refuse(PENDING_MESSAGE);
       if (record?.settledAt !== pressed?.settledAt) return () => refuse(REPLACED_MESSAGE);
+      // A page that is not in the record is not rewritten, so it would keep the old answer.
+      if (records.listPages(triggerId).at(-1)?.pageMsgId !== interaction.message.id)
+        return () => refuseForGood(NOT_LATEST_MESSAGE);
       return undefined;
     };
     const refused = refusal();

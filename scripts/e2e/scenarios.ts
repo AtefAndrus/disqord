@@ -364,7 +364,7 @@ const VIEW_IMAGE_TOKEN = randomSixDigits();
 const DISCORD_INFO_TOKEN = `PIN-${crypto.randomUUID()}`;
 const DISCORD_INFO_SECRET = crypto.randomUUID();
 /** The last page of this run's `chat` reply, whose regenerate button the next reply removes. */
-let chatLastPageId: string | undefined;
+let chatLastPage: DiscordMessage | undefined;
 let discordInfoFixtureId: string | undefined;
 let discordInfoPinNoticeId: string | undefined;
 let discordInfoChannelName = "";
@@ -980,7 +980,7 @@ export const SCENARIOS: Scenario[] = [
     prompt: "[e2e] 「接続確認OK」という語を含めて、1文で返事をして。",
     check: (reply) => {
       const lastPage = reply.messages.at(-1);
-      chatLastPageId = lastPage?.id;
+      chatLastPage = lastPage;
       return [
         ...(reply.body.includes("接続確認OK") ? [] : ["the reply does not contain 接続確認OK"]),
         ...hasUsageFooter(reply),
@@ -1002,14 +1002,24 @@ export const SCENARIOS: Scenario[] = [
     ],
     // Only a reply of the same run: an earlier one may be missing from this bot's database.
     verify: async (_triggerId, channelId, request) => {
-      if (!chatLastPageId) return [];
+      if (!chatLastPage) return [];
+      const before = toReply([chatLastPage]);
       // The bot removes it in the background, so it can outlast the new reply for a moment.
       for (let attempt = 0; attempt < 10; attempt++) {
         if (attempt > 0) await Bun.sleep(1_000);
-        const page = await request(`/channels/${channelId}/messages/${chatLastPageId}`);
+        const page = await request(`/channels/${channelId}/messages/${chatLastPage.id}`);
         if (!page.ok) return [`cannot read the chat reply: HTTP ${page.status}`];
-        const { components } = (await page.json()) as DiscordMessage;
-        if (!hasButton(components, REGENERATE_BUTTON_PREFIX)) return [];
+        const message = (await page.json()) as DiscordMessage;
+        if (hasButton(message.components, REGENERATE_BUTTON_PREFIX)) continue;
+        const after = toReply([message]);
+        return [
+          ...(after.body === before.body
+            ? []
+            : ["removing the regenerate button changed the text of the chat reply"]),
+          ...(after.footers.join() === before.footers.join()
+            ? []
+            : ["removing the regenerate button changed the footer of the chat reply"]),
+        ];
       }
       return ["the chat reply still has its regenerate button after the next reply"];
     },
