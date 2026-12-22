@@ -28,7 +28,7 @@ export interface IMediaModelService extends ITranscriptionModels {
   getAutocompleteImageModels(): readonly MediaModel[];
   /** Always reads the list again; throws when that fails. Null when the model is not in it. */
   getFreshImageModel(modelId: string): Promise<MediaModel | null>;
-  /** One line on what an image costs; undefined when the prices could not be read. */
+  /** What one image costs, without a label; undefined when the prices could not be read. */
   describeImagePrice(modelId: string): Promise<string | undefined>;
   /** The models to choose from; null when the list has never been read. */
   getTranscriptionModels(): Promise<readonly MediaModel[] | null>;
@@ -132,13 +132,10 @@ export class MediaModelService implements IMediaModelService {
         ({ billable }) => billable === "output_image",
       );
       if (prices.length === 0) return undefined;
-      if (prices.some(({ unit }) => unit !== "image"))
-        return "1 枚の費用は、画像の大きさや内容で変わります。";
+      if (prices.some(({ unit }) => unit !== "image")) return "画像の大きさや内容で変わる";
       const costs = prices.map(({ costUsd }) => costUsd);
       const [low, high] = [Math.min(...costs), Math.max(...costs)].map(formatDollars);
-      return low === high
-        ? `OpenRouter の料金表では 1 枚 ${low} ドルです。`
-        : `OpenRouter の料金表では 1 枚 ${low}〜${high} ドルです（大きさや使い方で変わります）。`;
+      return low === high ? `$${low}` : `$${low}〜$${high}（大きさや使い方で変わる）`;
     } catch (error) {
       logger.warn("Failed to read the price of an image model", { error, model: modelId });
       return undefined;

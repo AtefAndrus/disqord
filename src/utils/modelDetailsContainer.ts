@@ -1,4 +1,5 @@
 import { ContainerBuilder } from "discord.js";
+import type { MediaModel } from "../llm/openrouter";
 import type { ModelDetails } from "../services/modelService";
 import { EmbedColors } from "../types/embed";
 import { buildSuccessNoticeContainer } from "./chatContainerBuilder";
@@ -91,6 +92,52 @@ export function buildModelChangeContainer(
         ...diff("出力できる形式", (model) => formatModalityList(model.outputModalities)),
       ]),
     ].join("\n"),
+  ]);
+}
+
+type ImageModelView = Pick<MediaModel, "id"> & { name?: string; price?: string };
+
+/** `previous` is null when the scope had no image model of its own. */
+export function buildImageModelChangeContainer(
+  model: ImageModelView,
+  previous: ImageModelView | null,
+  notes: string[] = [],
+): ContainerBuilder {
+  const title = "画像生成のモデル変更";
+  const modelUrl = getOpenRouterModelUrl(model.id);
+  const heading = `## [${title}](${modelUrl})`;
+  const price = model.price ?? "不明";
+  if (!previous || previous.id === model.id) {
+    return buildModelCard([
+      heading,
+      previous
+        ? `画像生成のモデルは変更前と同じ \`${model.id}\` です。`
+        : `画像生成のモデルを \`${model.id}\` に変更しました。`,
+      [
+        ...(model.name ? [`**モデル名** ${model.name}`] : []),
+        `**1 枚の価格** ${price}`,
+        `**OpenRouter** <${modelUrl}>`,
+      ].join("\n"),
+      ...notes,
+    ]);
+  }
+  const names = (sign: string, { id, name }: ImageModelView): string[] =>
+    name ? [`${sign} ${name}`, `${sign}   ${id}`] : [`${sign} ${id}`];
+  const previousPrice = previous.price ?? "不明";
+  return buildModelCard([
+    [
+      heading,
+      diffBlock([...names("-", previous), ...names("+", model)]),
+      `OpenRouter で見る: [変更前のモデル](${getOpenRouterModelUrl(previous.id)}) / [変更後のモデル](${modelUrl})`,
+      "### 価格",
+      diffBlock(
+        // Equal words such as 不明 do not mean equal prices.
+        price === previousPrice && !price.startsWith("$")
+          ? ["  1 枚", `  ${price}`]
+          : formatDiff("1 枚", previousPrice, price),
+      ),
+    ].join("\n"),
+    ...notes,
   ]);
 }
 
