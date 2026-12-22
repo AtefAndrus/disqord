@@ -11,6 +11,7 @@ import {
   costOf,
   type DiscordMessage,
   IMAGE_TOKEN,
+  isApart,
   isFinished,
   isShellResult,
   isStreaming,
@@ -1093,6 +1094,13 @@ describe("code-execution", () => {
     expect(
       [answer, runMessage, fileMessage, message("w", warned.container)].map(isShellResult),
     ).toEqual([false, true, true, true]);
+  });
+
+  test("keeps the results out of the reply of a scenario that does not ask for code", () => {
+    const card = page("card", ["提案"], USAGE);
+    const own = { excludeFromReply: ({ id }: DiscordMessage) => id === "card" };
+    expect([answer, runMessage, card].map((one) => isApart({}, one))).toEqual([false, true, false]);
+    expect([answer, runMessage, card].map((one) => isApart(own, one))).toEqual([false, true, true]);
   });
 
   test("requires the digest and the server tool cost in the answer", () => {

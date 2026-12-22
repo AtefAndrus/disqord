@@ -579,6 +579,14 @@ export function isShellResult(message: DiscordMessage): boolean {
   );
 }
 
+/** Whether a bot message is not a page of the reply. A model may run code in any scenario. */
+export function isApart(
+  scenario: Pick<Scenario, "excludeFromReply">,
+  message: DiscordMessage,
+): boolean {
+  return isShellResult(message) || scenario.excludeFromReply?.(message) === true;
+}
+
 function hasShellAttachments(message: DiscordMessage): boolean {
   const [first] = childrenOf(containerOf(message));
   return typeof first?.content === "string" && first.content.startsWith(ATTACHMENTS_HEADING);
@@ -1471,7 +1479,6 @@ export const SCENARIOS: Scenario[] = [
     prompt: `[e2e] シェルのツールでコマンドを実行して、文字列 ${CODE_INPUT} （改行は含めない）の SHA-256 を計算して。結果の 16 進数 64 文字だけを 1 行書いた result.csv を、最初の作業ディレクトリに作って。返信の本文には「ハッシュ: 」に続けて、計算した 16 進数を省略せずに書いて。`,
     before: (channelId, request, env) =>
       inputPreconditions(channelId, request, env, { code: true }),
-    excludeFromReply: isShellResult,
     check: (reply) => [
       ...(reply.body.includes(CODE_ANSWER) ? [] : ["the answer lacks the digest"]),
       ...(/Server tools: \$\d/u.test(reply.footers.at(-1) ?? "")
