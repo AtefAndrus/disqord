@@ -66,6 +66,7 @@ describe("linkMessageRefs", () => {
     ["[m10] assistant: 信濃川です。", "信濃川です。"],
     ["[m10] の依頼への返信です。", "発言 の依頼への返信です。"],
     ["答えは\n[m10]\n信濃川です。", "答えは\n発言\n信濃川です。"],
+    ["```\nls\n```\n[m10]\n結果です。", "```\nls\n```\n発言\n結果です。"],
     ["```\n[m10]\n```", "```\n[m10]\n```"],
     ["`[m10]` と [m12]", `\`[m10]\` と ${linked}`],
   ])("a number that no message has is not shown: %j", (text, shown) => {
