@@ -1188,9 +1188,10 @@ function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatM
  * system prompt the models called it in 2 of 48 requests, both asking for the
  * time of day.
  *
- * Not sent to Anthropic models: with any server tool in the request OpenRouter
- * ignored the cache breakpoint and wrote the whole prompt to the cache, so the
- * next reply read nothing (anthropic/claude-haiku-5.5, 2026-12-22).
+ * Not sent to Anthropic models: with this tool or `openrouter:web_search` in
+ * the request OpenRouter ignored the cache breakpoint and wrote the whole
+ * prompt to the cache, so the next reply read nothing
+ * (anthropic/claude-haiku-5.5, 2026-12-22; other models not measured).
  */
 const DATETIME_SERVER_TOOL: ServerTool = {
   type: "openrouter:datetime",

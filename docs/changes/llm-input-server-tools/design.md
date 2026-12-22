@@ -2,7 +2,7 @@
 title: "サーバーツール付きの返答の LLM 入力を見る"
 status: investigating
 priority: low
-summary: "Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない。見られるようにする方法を決める"
+summary: "Web 検索や会話履歴を有効にしたギルドでは、OpenRouter のサーバーツールを渡すので「LLM 入力を見る」で入力を見られない（Web 検索が無効なときの Anthropic のモデルを除く）。見られるようにする方法を決める"
 ---
 
 # サーバーツール付きの返答の LLM 入力を見る

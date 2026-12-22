@@ -1,6 +1,6 @@
 ---
 title: "プロンプトキャッシュの指定"
-status: in-progress
+status: implemented
 priority: medium
 summary: "会話履歴を読む返答のリクエストで、Anthropic と OpenAI のモデルにだけ会話の窓の終わりへキャッシュの区切り（prompt_cache_breakpoint）を付け、書き込み量を footer と使用量の記録に残す"
 ---
@@ -53,8 +53,8 @@ Anthropic では、ツールを使う返答の 2 ターン目以降の入力の�
 | `prompt_cache_options` | 送らない | `openai/gpt-6-luna` では、`mode: "explicit"` を区切りと併用しても、`mode: "explicit"` で区切りを付けずに書き込みを止めても、続けての返答とツールを使う返答の合計は区切りだけより高かった。書き込みを止める指定は、1 回だけの返答では区切りだけより約 2 割安いが、返答を始める時点では 1 回だけで終わるか分からない |
 | TTL | 既定（Anthropic は 5 分、OpenAI は 30 分）のままにする | 長い TTL の書き込みは、Anthropic の 1 時間で入力の 2 倍、OpenAI の 12 時間で 2.5 倍かかる。元が取れるほど間隔の空いた返答が多いかは分かっていない |
 | `prompt_cache_key` | 送らない | 会話履歴を読む返答は、窓ごとの UUID を `session_id` として送っている。OpenRouter は `session_id` があればそれを sticky routing の鍵にする（ガイドの Provider Sticky Routing） |
-| `openrouter:datetime` | `anthropic/` のモデルには渡さない | server tool が 1 つでもあると、OpenRouter は Anthropic のモデルで区切りを無視し、プロンプト全体を書き込む（Design の「server tool を付けたとき」）。この tool は `google/gemini-3.8-flash` の不具合を避けるためのもので、現在日時はシステムメッセージで伝えている |
-| Web 検索が有効なサーバーの Anthropic のモデル | 区切りはそのまま送る | `anthropic/claude-haiku-5.5` の実測では、区切りを付けても付けなくても全体が書き込まれ、次の返答は前の返答のキャッシュを読まず、ツールの 2 ターン目だけが前のターンを読んだ。区切りを外しても費用は下がらない |
+| `openrouter:datetime` | `anthropic/` のモデルには渡さない | `anthropic/claude-haiku-5.5` の実測では、この tool か `openrouter:web_search` があると区切りが無視され、プロンプト全体が書き込まれた（Design の「server tool を付けたとき」）。ほかの Anthropic のモデルも同じと見て、まとめて外す。この tool は `google/gemini-3.8-flash` の不具合を避けるためのもので、現在日時はシステムメッセージで伝えている |
+| Web 検索が有効なサーバーの Anthropic のモデル | 区切りはそのまま送る | `anthropic/claude-haiku-5.5` の実測では、区切りを付けても付けなくても全体が書き込まれ、次の返答は前の返答のキャッシュを読まず、ツールの 2 ターン目だけが前のターンを読んだ。区切りを外しても、書き込みと読み込みの量は減らない |
 | 観測の手段 | `cache_write_tokens` を footer の `Cache write:` と `usage_logs` の列に足す | 区切りを送る判断が見合っているかは、書き込みと読み込みの量を比べないと分からない。footer は `Cached:` と同じく、値が 0 か報告されないときは出さない |
 | `usage_logs` の列の既定値 | 既定値の無い、NULL を許す列にする | 列を足す前の行と、書き込み量が報告されなかった行は、書き込みが 0 だったのではなく不明である |
 | 一部のリクエストだけが書き込み量を報告した返答 | 書き込み量を不明として扱い、footer に出さず、`usage_logs` に NULL を保存する | 報告された分だけの合計は、返答全体の書き込み量ではない。この規則は書き込み量だけに適用し、ほかの項目は報告された分を合計する |
@@ -188,8 +188,8 @@ Gemini では、リクエストを送ってから応答全体が返るまでの�
 | client tool と区切り（server tool なし） | 区切りまで | 区切りまで |
 | client tool だけ（区切りなし） | 0 | 0 |
 
-`prompt_cache_options: { mode: "explicit" }` を足すと、server tool があっても書き込みは報告されなくなったが、読み込みも 0 だった。
-`openrouter:web_search` を付けた 2 つの条件では、1 つ目のリクエストに function call と tool の結果を足した 2 ターン目も送り、どちらも 1 つ目の書き込みの全体を読み込んだ。
+`openrouter:datetime` のリクエストに `prompt_cache_options: { mode: "explicit" }` を足すと、書き込みは報告されなくなったが、読み込みも 0 だった。
+`openrouter:web_search` を付けた 2 つの条件では、1 つ目のリクエストに、組み立てた function call と tool の結果を足した 2 ターン目も送り（`tool_choice` はどれも `none`）、どちらも 1 つ目の書き込みの全体を読み込んだ。
 推論の指定、`plugins`、`safety_identifier`、毎回変わるシステムメッセージを外しても、結果は変わらなかった。
 `openai/gpt-6-luna` では、`openrouter:datetime` を付けた Bot の返答（e2e の `history-set` と `history-recall`）で、2,832 トークンのうち 2,378 トークンが前の返答から読み込まれた。
 `openai/gpt-6-luna` と Web 検索の組み合わせは測っていない。
@@ -226,13 +226,13 @@ OpenAI は指定が無くても書き込みと読み込みが起きるので、�
 - [x] 区切りが、窓と返信先の最後の `user` の発言に 1 つだけ付き、再送とツールの 2 ターン目でも同じ位置に残ることをテストで固定する
 - [x] 会話履歴を読まない返答と定期実行に区切りを送らないことをテストで固定する
 - [x] `anthropic/` のモデルに `openrouter:datetime` を渡さないことをテストで固定する
-- [ ] 会話履歴を有効にし、`anthropic/claude-haiku-5.5` で `bun run e2e chat history-set history-recall read-earlier view-image` を実行し、`history-recall` の返答で `cached_tokens` が 0 より大きいことを `usage_logs` で確認する。`read-earlier` は複数ターンの返答を、`view-image` は server tool の無いリクエストで tool が返す画像を通る
+- [x] 会話履歴を有効にし、`anthropic/claude-haiku-5.5` で `bun run e2e chat history-set history-recall read-earlier view-image` を実行し、`history-recall` の返答で `cached_tokens` が 0 より大きいことを `usage_logs` で確認する。`read-earlier` は複数ターンの返答を、`view-image` は server tool の無いリクエストで tool が返す画像を通る
 - [x] 会話履歴を有効にし、`openai/gpt-6-luna` で `bun run e2e history-set history-recall` を実行する
 - [ ] `docs/changes/prompt-caching/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
 
-- 実装した Bot から実 API へ区切りを送る確認は済んでいない。実測は、同じ並びのリクエストを組み立てるスクリプトで行った。
+- 実 API での確認は、`anthropic/claude-haiku-5.5` と `openai/gpt-6-luna` だけで行った。ほかのモデルでは、区切りの効き方が違う可能性がある。
 - Anthropic の読み込みは、区切りから 20 ブロック前までに前の書き込みがあるときに起きる（Anthropic の Prompt caching の lookback window）。実測では、返答の間に 4 発言が増えた場合だけを確認した。返答の間に多くの発言が足されるチャンネルでは、前の書き込みが範囲から外れ、書き込みだけが続く可能性がある。
 - 窓の外にある `user` の発言へ返信した返答では、区切りがその返信先に付く。次の返答の窓の後ろにその発言は無いので、この書き込みは次の返答では読まれない可能性が高い。同じ返答のツールの 2 ターン目では読まれうる。
 - Anthropic の文書は、`tool_choice` の変更がメッセージの部分のキャッシュを無効にすると書いている。最後のターンは `tool_choice: "none"` で送るので、実測で見られなかった読み込みの減少が、ほかの条件では起きる可能性がある。
