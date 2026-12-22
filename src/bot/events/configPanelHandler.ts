@@ -37,17 +37,21 @@ import type { ScopedSettingsTarget } from "../../types/settings";
 import {
   buildErrorContainer,
   buildSuccessNoticeContainer,
+  toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
 import {
   buildConfigPanel,
   buildPersonalSettingsPanel,
   buildSettingsModal,
+  buildSwitchConfirmation,
+  CONFIG_SWITCHES,
   type ConfigPage,
   type EditableSettingItem,
   type HiddenSwitches,
   type IConfigPanelOptions,
   isConfigPage,
+  needsConfirmation,
   parseConfigCustomId,
   parseScopedConfigId,
   scopedEditId,
@@ -109,6 +113,7 @@ export function createConfigPanelHandler(
   apiKeys?: IApiKeyService,
   now: () => number = Date.now,
   hiddenSwitches?: HiddenSwitches,
+  codeExecutionAllowedDomains: readonly string[] = [],
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
 
@@ -124,6 +129,7 @@ export function createConfigPanelHandler(
         settingsService,
         modelService,
         webSearchEngine,
+        codeExecutionAllowedDomains,
         apiKeys,
         hiddenSwitches,
       );
@@ -419,6 +425,7 @@ async function handleConfigPanelInteraction(
   settingsService: ISettingsService,
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
+  codeExecutionAllowedDomains: readonly string[],
   apiKeys?: IApiKeyService,
   hiddenSwitches?: HiddenSwitches,
 ): Promise<void> {
@@ -490,7 +497,9 @@ async function handleConfigPanelInteraction(
           interaction.values.length === 1) ||
         (action.action === "release-clear" && interaction.isButton()) ||
         // A panel opened before a restart can still show a switch that is hidden now.
-        (action.action === "set" && interaction.isButton() && !hiddenSwitches?.has(action.key)) ||
+        ((action.action === "set" || action.action === "confirm") &&
+          interaction.isButton() &&
+          !hiddenSwitches?.has(action.key)) ||
         (action.action === "edit" && interaction.isChannelSelectMenu()) ||
         (action.action === "add" &&
           interaction.isChannelSelectMenu() &&
@@ -511,6 +520,30 @@ async function handleConfigPanelInteraction(
         return;
       }
       const actorId = interaction.user.id;
+      if (action.action === "confirm" && interaction.isButton()) {
+        if (action.key === "code_execution")
+          await settingsService.setCodeExecutionEnabled(guildId, true, actorId);
+        else await settingsService.setCodeExecutionNetworkEnabled(guildId, true, actorId);
+        await interaction.update(
+          toNoticeEditPayload(
+            buildSuccessNoticeContainer(
+              `${CONFIG_SWITCHES[action.key].label}を **有効** にしました。設定パネルの表示は、ページを選び直すと更新されます。`,
+            ),
+          ),
+        );
+        return;
+      }
+      if (
+        action.action === "set" &&
+        action.enabled &&
+        needsConfirmation(action.key) &&
+        !settings[CONFIG_SWITCHES[action.key].field]
+      ) {
+        await interaction.reply(
+          toNoticePayload(buildSwitchConfirmation(action.key, codeExecutionAllowedDomains), true),
+        );
+        return;
+      }
       if (action.action === "release" || action.action === "release-clear") {
         let channelId: string | null = null;
         if (action.action === "release" && interaction.isChannelSelectMenu()) {
@@ -600,6 +633,12 @@ async function handleConfigPanelInteraction(
             break;
           case "image_generation":
             await settingsService.setImageGenerationEnabled(guildId, enabled, actorId);
+            break;
+          case "code_execution":
+            await settingsService.setCodeExecutionEnabled(guildId, enabled, actorId);
+            break;
+          case "code_execution_network":
+            await settingsService.setCodeExecutionNetworkEnabled(guildId, enabled, actorId);
             break;
           case "transcription":
             await settingsService.setTranscriptionEnabled(guildId, enabled, actorId);

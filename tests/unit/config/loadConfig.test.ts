@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { loadConfig } from "../../../src/config";
+import { buildSwitchConfirmation } from "../../../src/utils/configPanel";
 
 const KEYS = [
   "DISCORD_TOKEN",
@@ -12,6 +13,8 @@ const KEYS = [
   "IMAGE_GENERATION_MODEL",
   "REPLY_GATE_THRESHOLD",
   "FXTWITTER_API_BASE",
+  "CODE_EXECUTION_ENABLED",
+  "CODE_EXECUTION_ALLOWED_DOMAINS",
 ] as const;
 
 describe("loadConfig: E2E_TESTER_BOT_ID", () => {
@@ -179,6 +182,86 @@ describe("loadConfig: FXTWITTER_API_BASE", () => {
   ])("クエリ、フラグメント、userinfo、非http(s)を拒否する: %s", (value) => {
     process.env.FXTWITTER_API_BASE = value;
     expect(() => loadConfig()).toThrow();
+  });
+});
+
+describe("loadConfig: code execution", () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    process.env.DISCORD_TOKEN = "token";
+    process.env.DISCORD_APPLICATION_ID = "1";
+    process.env.OPENROUTER_API_KEY = "key";
+    process.env.NODE_ENV = "development";
+    delete process.env.CODE_EXECUTION_ENABLED;
+    delete process.env.CODE_EXECUTION_ALLOWED_DOMAINS;
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  test("is off by default, with the package registries as the allowlist", () => {
+    expect(loadConfig()).toMatchObject({
+      codeExecutionEnabled: false,
+      codeExecutionAllowedDomains: ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"],
+    });
+  });
+
+  test("turns on only for true", () => {
+    process.env.CODE_EXECUTION_ENABLED = "true";
+    expect(loadConfig().codeExecutionEnabled).toBe(true);
+    process.env.CODE_EXECUTION_ENABLED = "1";
+    expect(() => loadConfig()).toThrow("codeExecutionEnabled");
+  });
+
+  test("reads exact host names", () => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = "PyPI.org, sub-1.example.test";
+    expect(loadConfig().codeExecutionAllowedDomains).toEqual(["pypi.org", "sub-1.example.test"]);
+  });
+
+  const hosts = (count: number, length: number): string[] =>
+    Array.from({ length: count }, (_, index) => `${`h${index}`.padEnd(length - 5, "x")}.test`);
+
+  test.each([
+    ["more hosts than OpenRouter takes", hosts(51, 10)],
+    ["more characters than the confirmation holds", hosts(25, 120).map((host) => `a.${host}`)],
+  ])("rejects %s", (_label, value) => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = value.join(",");
+    expect(() => loadConfig()).toThrow("must hold at most 50 hosts and 3000 characters");
+  });
+
+  test("the confirmation can list the longest allowlist accepted", () => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = hosts(50, 59).join(",");
+    const { codeExecutionAllowedDomains } = loadConfig();
+    expect(codeExecutionAllowedDomains.join(",")).toHaveLength(2_999);
+    const confirmation = buildSwitchConfirmation(
+      "code_execution_network",
+      codeExecutionAllowedDomains,
+    ).toJSON();
+    expect(JSON.stringify(confirmation)).toContain(codeExecutionAllowedDomains.at(-1) as string);
+  });
+
+  test.each([
+    "*",
+    "*.*",
+    "*.pypi.org",
+    "https://pypi.org",
+    "pypi.org/simple",
+    "pypi.org:443",
+    "user@pypi.org",
+    "localhost",
+    "127.0.0.1",
+    "pypi.org,",
+    "pypi.org,*",
+    "-a.example",
+  ])("rejects %s", (value) => {
+    process.env.CODE_EXECUTION_ALLOWED_DOMAINS = value;
+    expect(() => loadConfig()).toThrow("CODE_EXECUTION_ALLOWED_DOMAINS");
   });
 });
 

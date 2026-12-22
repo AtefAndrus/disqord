@@ -65,6 +65,26 @@ describe("buildStatusMessage", () => {
     expect(statusText(message)).toContain(`**このチャンネルでの応答**\n${expected}\n`);
   });
 
+  test.each([
+    { codeExecutionEnabled: true, expected: "コード実行、コード実行からの通信\n" },
+    {
+      codeExecutionEnabled: false,
+      expected: "コード実行からの通信（コード実行が無効のため停止中）\n",
+    },
+  ])("shows the network switch with its effect: %j", ({ codeExecutionEnabled, expected }) => {
+    const settings = createMockGuildSettings({
+      codeExecutionEnabled,
+      codeExecutionNetworkEnabled: true,
+    });
+    const guild = { settings, channelId: "channel", payer: "default" } as const;
+    expect(statusText(buildStatusMessage({ version: "1.3.2", guild }))).toContain(expected);
+    const hidden = buildStatusMessage({
+      version: "1.3.2",
+      guild: { ...guild, hiddenSwitches: new Set(["code_execution", "code_execution_network"]) },
+    });
+    expect(statusText(hidden)).not.toContain("コード実行");
+  });
+
   test("personal billing guidance applies only to members who connected an account", () => {
     const message = buildStatusMessage({
       version: "1.3.2",

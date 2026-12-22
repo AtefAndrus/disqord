@@ -19,6 +19,7 @@ import { ApiKeyUnreadableError } from "../../../../src/errors";
 import { ModelService } from "../../../../src/services/modelService";
 import { SettingsService } from "../../../../src/services/settingsService";
 import type { OpenRouterModel } from "../../../../src/types";
+import type { ConfigSwitch } from "../../../../src/utils/configPanel";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -137,6 +138,29 @@ describe("public command replies", () => {
     await handlers.config(c.interaction);
     expect(payload(c.reply).flags).toBe(MessageFlags.IsComponentsV2);
     expect(JSON.stringify(payload(c.reply))).toContain("cfg:page");
+  });
+
+  test("/status leaves out the switches this deployment hides", async () => {
+    const statusWith = async (hidden?: ReadonlySet<ConfigSwitch>): Promise<string> => {
+      const c = command();
+      const settings = createMockSettingsService();
+      settings.getGuildSettings = mock(async () =>
+        createMockGuildSettings({ codeExecutionEnabled: true }),
+      );
+      await createCommandHandlers(
+        settings,
+        new ModelService(createMockLLMClient()),
+        undefined,
+        undefined,
+        undefined,
+        hidden,
+      ).status(c.interaction);
+      return repliedText(c.reply);
+    };
+    expect(await statusWith()).toContain("コード実行");
+    expect(
+      await statusWith(new Set<ConfigSwitch>(["code_execution", "code_execution_network"])),
+    ).not.toContain("コード実行");
   });
 
   test("/help lists slash commands with options and describes the app menu", async () => {

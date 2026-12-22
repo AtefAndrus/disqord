@@ -69,6 +69,7 @@ export function createInteractionCreateHandler(
   explainConversation?: IExplainConversation,
   reportReply?: (interaction: ReportReplyInteraction) => Promise<void>,
   hiddenSwitches?: HiddenSwitches,
+  codeExecutionAllowedDomains?: readonly string[],
   regenerate?: (interaction: ButtonInteraction) => Promise<void>,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
@@ -79,6 +80,7 @@ export function createInteractionCreateHandler(
     apiKeyService,
     undefined,
     hiddenSwitches,
+    codeExecutionAllowedDomains,
   );
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (

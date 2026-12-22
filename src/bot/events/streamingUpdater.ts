@@ -4,7 +4,8 @@ import {
   type Message,
   type MessageCreateOptions,
 } from "discord.js";
-import type { IToolLoopUpdater } from "../../llm/toolLoop";
+import { SHELL_TOOL_TYPE } from "../../llm/serverTools/shell";
+import type { IToolLoopUpdater, ServerToolOutcome } from "../../llm/toolLoop";
 import type { ToolRenderPayload } from "../../llm/tools/registry";
 import {
   badgeText,
@@ -18,6 +19,7 @@ import {
   measureTextBudget,
   prepareStreamingText,
   reasoningReserve,
+  remainingPageBudget,
   STREAMING_LABEL,
   type StopReason,
   splitPreparedTextIntoMessages,
@@ -150,6 +152,7 @@ export class ChannelReplyDestination implements IReplyDestination<Message> {
 
 const STREAM_UPDATE_INTERVAL = 2000; // 2秒
 const STREAM_NEXT_PAGE_MIN_CHARS = 200;
+const MAX_SHOWN_SHELL_RUNS = 3;
 
 interface FixedStreamingPage {
   end: MessageSourcePosition;
@@ -159,6 +162,17 @@ interface FixedStreamingPage {
 interface StreamingPageState {
   fixed: FixedStreamingPage[];
   visibleEnd?: MessageSourcePosition;
+}
+
+/**
+ * The progress lines are left out of a page they do not fit in. Pages are cut
+ * without them, so that a shell run never adds a page: one still being sent
+ * when the final reply is written would appear below it with a stop button.
+ */
+function streamingLabel(pageText: string, modelName: string, progress: string): string {
+  const label = `${STREAMING_LABEL}${progress}`;
+  const left = remainingPageBudget(pageText, modelName, measureTextBudget(label));
+  return left.chars >= 0 && left.bytes >= 0 ? label : STREAMING_LABEL;
 }
 
 /**
@@ -179,6 +193,7 @@ async function restoreStreamingSection<Page>(
   modelName: string,
   color: number,
   isFinalized: () => boolean,
+  progress: string,
 ): Promise<void> {
   if (isFinalized()) return;
   try {
@@ -189,6 +204,7 @@ async function restoreStreamingSection<Page>(
       isFirst,
       isLast: true,
       triggerMessageId: destination.requestId,
+      label: streamingLabel(text, modelName, progress),
     });
     await destination.edit(page, container);
   } catch (restoreError) {
@@ -226,6 +242,7 @@ async function updateStreamingMessages<Page>(
   color: number,
   isFinalized: () => boolean,
   minOverflowChars: number,
+  progress: string,
 ): Promise<boolean> {
   if (isFinalized()) return false;
 
@@ -254,6 +271,7 @@ async function updateStreamingMessages<Page>(
     const isFirst = i === 0;
     remainingChars -= page.rawChars;
     const isLast = offset === pages.length - 1 || remainingChars < minOverflowChars;
+    const label = streamingLabel(page.text, modelName, progress);
     const container = buildStreamingContainer({
       text: page.text,
       modelName,
@@ -261,6 +279,7 @@ async function updateStreamingMessages<Page>(
       isFirst,
       isLast,
       triggerMessageId: destination.requestId,
+      label,
     });
 
     const rememberVisiblePage = (): void => {
@@ -311,6 +330,7 @@ async function updateStreamingMessages<Page>(
           modelName,
           color,
           isFinalized,
+          progress,
         );
       }
       // 一部の message だけ成功していても（例: message[0] は edit できたが message[1] の send が
@@ -358,7 +378,10 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
   private updateInFlight?: Promise<void>;
   private dirty = false;
   private flushPending = false;
+  private progressPending = false;
   private lastRenderedText = "";
+  /** What to show for each shell run, by block key, in the order they began. */
+  private readonly shellRuns = new Map<string, string>();
 
   constructor(
     private readonly destination: IReplyDestination<Page>,
@@ -443,8 +466,14 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
         // updateInFlight 中に立った dirty をここまで持ち越すと、その古い dirty が「今回のパス実行中に
         // 変更が来た」と誤認されて、実際には変更のない内容へ同一内容の throttle-bypass edit を
         // もう1回発生させてしまう。dirty はこのパスの実行中に到着した変更だけを表すようにする。
+        const progressOnly = this.progressPending && !this.dirty;
         this.dirty = false;
-        const minOverflowChars = this.flushPending ? 0 : STREAM_NEXT_PAGE_MIN_CHARS;
+        this.progressPending = false;
+        const minOverflowChars = this.flushPending
+          ? 0
+          : progressOnly
+            ? Number.POSITIVE_INFINITY // Only edits the last page.
+            : STREAM_NEXT_PAGE_MIN_CHARS;
         this.flushPending = false;
         const snapshotText = this.text;
         const rendered = await updateStreamingMessages(
@@ -455,11 +484,12 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
           this.color,
           () => this.finalized,
           minOverflowChars,
+          this.progressLines(),
         );
         if (rendered) this.lastRenderedText = snapshotText;
 
         if (this.finalized) return;
-        if (this.flushPending) {
+        if (this.flushPending || this.progressPending) {
           this.lastUpdate = Date.now();
           continue;
         }
@@ -511,6 +541,56 @@ export class DiscordStreamingUpdater<Page> implements IToolLoopUpdater {
   endToolBlock(_name: string, _render?: ToolRenderPayload): void {
     // 同上。
   }
+
+  beginServerToolBlock(key: string, type: string): void | Promise<void> {
+    if (type !== SHELL_TOOL_TYPE) return;
+    this.shellRuns.set(key, SHELL_RUNNING);
+    return this.renderProgress();
+  }
+
+  endServerToolBlock(key: string, type: string, outcome: ServerToolOutcome): void | Promise<void> {
+    if (type !== SHELL_TOOL_TYPE) return;
+    this.shellRuns.set(key, describeServerToolOutcome(outcome));
+    return this.renderProgress();
+  }
+
+  /**
+   * Kept out of `text`, which ends up in the final message and would have to
+   * lose these lines again.
+   */
+  private progressLines(): string {
+    return formatShellProgress([...this.shellRuns.values()]);
+  }
+
+  /** Not throttled: the next chunk can be minutes away while a command runs. */
+  private renderProgress(): Promise<void> {
+    this.progressPending = true;
+    return this.updateInFlight ?? this.startReconciliation(Date.now());
+  }
+}
+
+export const SHELL_RUNNING = "実行中";
+
+export function formatShellProgress(statuses: readonly string[]): string {
+  return statuses
+    .map((status, index) => `\n-# コード実行 ${index + 1}: ${status}`)
+    .slice(-MAX_SHOWN_SHELL_RUNS)
+    .join("");
+}
+
+export function describeServerToolOutcome(outcome: ServerToolOutcome): string {
+  switch (outcome.kind) {
+    case "shell":
+      return `完了（${outcome.commands} コマンド${outcome.failed > 0 ? `、うち失敗 ${outcome.failed}` : ""}）`;
+    case "sandbox-failed":
+      return "サンドボックスで失敗しました";
+    case "unreadable":
+      return "実行結果を表示できませんでした";
+    case "aborted":
+      return "中断されました";
+    case "finished":
+      return "完了";
+  }
 }
 
 export function buildFinishReasonNote(
@@ -540,7 +620,7 @@ async function writePage<Page>(
 }
 
 /** A write Discord refused outright, unlike a failure that leaves open whether the message arrived. */
-function isRefusedByDiscord(error: unknown): error is DiscordAPIError {
+export function isRefusedByDiscord(error: unknown): error is DiscordAPIError {
   return error instanceof DiscordAPIError && error.status >= 400 && error.status < 500;
 }
 

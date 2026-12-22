@@ -9,6 +9,8 @@ export interface ScenarioEnv {
   databasePath: string;
   /** IMAGE_GENERATION_ENABLED of the deployment. */
   imageGenerationEnabled?: boolean;
+  /** CODE_EXECUTION_ENABLED of the deployment. */
+  codeExecutionEnabled?: boolean;
   testerBotId: string;
   /** Bot under test's token, used to remove its own scheduled events. */
   botToken?: string;

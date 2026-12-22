@@ -187,6 +187,9 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
     abortTurn: () => update("abortTurn"),
     beginToolBlock: () => update("beginToolBlock"),
     endToolBlock: () => update("endToolBlock"),
+    // The scenarios stream no server tool items.
+    beginServerToolBlock: () => {},
+    endServerToolBlock: () => {},
   };
 
   const tool: IClientTool<{ id: string; kind: ToolKind }> = {

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { commandDefinitions } from "../../../src/bot/commands";
 import { buildBotSelfDescription } from "../../../src/utils/botSelfDescription";
+import type { ConfigSwitch } from "../../../src/utils/configPanel";
 import { createMockGuildSettings } from "../../helpers/mockFactories";
 
 const commands = commandDefinitions.map((command) => command.toJSON());
@@ -31,6 +32,23 @@ describe("buildBotSelfDescription", () => {
     expect(lines).toContain(
       "発言に添付された画像、PDF、動画を読める。画像と動画は、その入力に対応するモデルを使っているときだけ読める。",
     );
+  });
+
+  test("reports what takes effect, and nothing about switches the deployment hides", () => {
+    const describeWith = (hiddenSwitches?: ReadonlySet<ConfigSwitch>): string[] =>
+      buildBotSelfDescription(
+        createMockGuildSettings({ codeExecutionNetworkEnabled: true }),
+        { autoReply: "off", supportsTools: true, hiddenSwitches },
+        "1.20.1",
+        commands,
+      ).split("\n");
+    const lines = describeWith();
+    const disabled = lines.find((line) => line.startsWith("このサーバーで無効な機能"));
+    expect(disabled).toContain("コード実行（");
+    expect(disabled).toContain("コード実行からの通信（");
+    expect(
+      describeWith(new Set(["code_execution", "code_execution_network"])).join("\n"),
+    ).not.toContain("コード実行");
   });
 
   test("distinguishes tools the model cannot use from disabled features", () => {

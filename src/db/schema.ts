@@ -224,6 +224,8 @@ export function applyMigrations(db: Database): void {
     ["llm_params", "TEXT"],
     ["system_prompt", "TEXT"],
     ["message_search_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["code_execution_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["code_execution_network_enabled", "INTEGER NOT NULL DEFAULT 0"],
   ]) {
     if (!columnsAfterHistory.some((column) => column.name === name)) {
       db.run(`ALTER TABLE guild_settings ADD COLUMN ${name} ${definition}`);
@@ -344,6 +346,15 @@ export function applyMigrations(db: Database): void {
     )
   `);
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_reports_reported ON reply_reports(reported_at)");
+  // reply_pages には入れない。会話の窓は、登録されたページをすべて返答の本文として読み、
+  // 1 つでも見つからなければそのやり取りを外すからである。
+  db.run(`
+    CREATE TABLE IF NOT EXISTS reply_results (
+      result_msg_id   TEXT PRIMARY KEY,         -- コード実行の結果を載せたメッセージ
+      trigger_msg_id  TEXT NOT NULL REFERENCES reply_records(trigger_msg_id) ON DELETE CASCADE
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS idx_reply_results_trigger ON reply_results(trigger_msg_id)");
   db.run(`CREATE TABLE IF NOT EXISTS cron_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,
     user_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL,

@@ -185,6 +185,8 @@ function fixture(
           abortTurn: mock(),
           beginToolBlock: mock(),
           endToolBlock: mock(),
+          beginServerToolBlock: mock(),
+          endServerToolBlock: mock(),
         },
         { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
       ),

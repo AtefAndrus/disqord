@@ -264,6 +264,7 @@ describe("interactionCreate: 停止ボタン", () => {
       undefined,
       undefined,
       undefined,
+      undefined,
       regenerate,
     );
     const interaction = buttonInteraction("regenerate_response_1234567890");

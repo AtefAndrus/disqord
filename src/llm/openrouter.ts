@@ -141,8 +141,8 @@ export interface ITranscriptionClient {
 const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
 
 /** Reads a body without ever holding more than `maxBytes` of it, whatever `Content-Length` says. */
-async function readBodyText(response: Response, maxBytes: number): Promise<string> {
-  if (!response.body) return "";
+export async function readBodyBytes(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0);
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of response.body) {
@@ -150,15 +150,25 @@ async function readBodyText(response: Response, maxBytes: number): Promise<strin
     if (total > maxBytes) throw new Error(`Response body exceeds ${maxBytes} bytes`);
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+async function readBodyText(response: Response, maxBytes: number): Promise<string> {
+  return (await readBodyBytes(response, maxBytes)).toString("utf8");
 }
 
 /**
  * Maximum UTF-8 byte length for a single SSE line (either a completed
  * `data:`/comment/field line, or the unterminated carry buffer held across
  * reads). Guards against unbounded buffering on a malformed/malicious stream.
+ * 1 MiB is not enough: a finished `openrouter:shell` item carries the stdout
+ * and stderr of every command in one line, 16,384 characters per stream by
+ * default and 65,536 at most, so 32 commands with full output reach it.
  */
-export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+/** `openrouter:shell` items one response may open. */
+export const MAX_STREAMED_SHELL_ITEMS = 32;
 
 /**
  * Fixed per-fragment structural overhead charged to `carryBytes` for every
@@ -167,9 +177,9 @@ export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 1 MiB
  * without it, a stream delivered at a granularity of one byte per `read()`
  * keeps the *actual* carried bytes far under `MAX_SSE_FRAME_BYTES` while
  * `carryParts` still grows by one string object per byte, unboundedly
- * consuming heap and CPU (a 1 MiB carry limit alone permits roughly a
+ * consuming heap and CPU (a 4 MiB carry limit alone permits roughly four
  * million such fragments). Charging a flat cost per fragment bounds fragment
- * *count* itself by `MAX_SSE_FRAME_BYTES` (~32K fragments for a
+ * *count* itself by `MAX_SSE_FRAME_BYTES` (~127K fragments for a
  * one-byte-per-read stream) — this only bites pathologically small reads;
  * normal chunk sizes (hundreds of bytes or more) are unaffected.
  */
@@ -233,6 +243,12 @@ interface SseStreamState {
   // whatever it accumulated, so every way of reaching a terminal "tool_calls"
   // with a call that skipped part of that lifecycle has to fail here.
   functionCalls: Map<number, FunctionCallProgress>;
+  // Whether each `openrouter:shell` item has finished, keyed by
+  // `output_index`. An item left open at the terminal event is not an error
+  // here: `toolLoop.ts` reports it as aborted and the answer is kept.
+  shellItems: Map<number, boolean>;
+  // `output_index` of every item that is not a shell item.
+  otherItems: Set<number>;
   webSearch: WebSearchTrace;
   // `output_index` of the item the last text delta belonged to. A server
   // tool run between two `message` items leaves their texts adjacent with no
@@ -317,7 +333,7 @@ function readReasoningItem(item: Record<string, unknown>): ResponsesReasoningIte
  * Arrays are excluded: a JSON array is `typeof "object"` but never the
  * intended shape for an event, its `item`, or its `response`.
  */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -681,6 +697,9 @@ function toResponsesInput(messages: ChatMessage[]): ResponsesInputItem[] {
           output: message.content,
         });
         break;
+      case "server_tool_item":
+        input.push(message.item);
+        break;
     }
   }
   return input;
@@ -728,14 +747,18 @@ function toResponsesBody(request: ChatCompletionRequest, stream: boolean): Recor
  * and message items take indices too).
  */
 function readOutputIndex(value: unknown): number {
-  if (
-    !Number.isSafeInteger(value) ||
-    (value as number) < 0 ||
-    (value as number) > MAX_TOOL_CALL_INDEX
-  ) {
+  if (!isOutputIndex(value)) {
     throw new StreamProtocolError(`invalid output_index: ${JSON.stringify(value)}`);
   }
-  return value as number;
+  return value;
+}
+
+function isOutputIndex(value: unknown): value is number {
+  return (
+    Number.isSafeInteger(value) &&
+    (value as number) >= 0 &&
+    (value as number) <= MAX_TOOL_CALL_INDEX
+  );
 }
 
 /**
@@ -752,6 +775,30 @@ function openFunctionCall(state: SseStreamState, index: number): FunctionCallPro
     );
   }
   return call;
+}
+
+/**
+ * Moves the shell item at `index` through its one `added` and one `done`. The
+ * bound applies at `added`: an item that never finishes is held until the
+ * response ends, so nothing later can limit it.
+ */
+function trackShellItem(state: SseStreamState, index: number, finished: boolean): void {
+  const alreadyFinished = state.shellItems.get(index);
+  if (finished ? alreadyFinished !== false : alreadyFinished !== undefined) {
+    throw new StreamProtocolError(
+      `shell item at output_index ${index} was ${
+        !finished
+          ? "added twice"
+          : alreadyFinished
+            ? "finished twice"
+            : "finished without being added"
+      }`,
+    );
+  }
+  if (!finished && state.shellItems.size >= MAX_STREAMED_SHELL_ITEMS) {
+    throw new StreamProtocolError("too many shell items in one response");
+  }
+  state.shellItems.set(index, finished);
 }
 
 /**
@@ -1167,11 +1214,11 @@ export class OpenRouterClient
       // read's own decoded chunk is ever scanned for a terminator — the
       // carry itself is never re-scanned — so a line delivered unterminated
       // across many reads costs O(chunk) per read instead of O(carry-so-far)
-      // per read (which would total O(n^2) CPU by the time the 1 MiB guard
+      // per read (which would total O(n^2) CPU by the time the 4 MiB guard
       // finally trips).
       let carryParts: string[] = [];
       // Running UTF-8 byte length of `carryParts` joined, maintained
-      // incrementally so the 1 MiB guard never needs to re-encode the whole
+      // incrementally so the 4 MiB guard never needs to re-encode the whole
       // carry either.
       let carryBytes = 0;
       const state: SseStreamState = {
@@ -1181,8 +1228,10 @@ export class OpenRouterClient
         lastUsage: undefined,
         finishReasonSeen: undefined,
         functionCalls: new Map(),
+        shellItems: new Map(),
         webSearch: { calls: [], results: [] },
         lastTextOutputIndex: undefined,
+        otherItems: new Set(),
       };
 
       try {
@@ -1432,6 +1481,8 @@ export class OpenRouterClient
     // (which would turn a real upstream failure into a silent heartbeat).
     const errorPayload = event.type === "error" ? event : event.error;
     if (errorPayload !== undefined && errorPayload !== null) {
+      // So that a consumer can tell it from a request refused before the stream began.
+      yield { heartbeat: true, done: false };
       // The wire payload is untyped, so a provider sending e.g. a bare string
       // must be caught here rather than reach `throwForStreamErrorPayload()`,
       // which destructures `message`.
@@ -1515,15 +1566,40 @@ export class OpenRouterClient
       case "response.output_item.added":
       case "response.output_item.done": {
         const item = event.item;
+        // The item itself stays out of the error message: a shell item holds
+        // the user's commands and their output.
         if (!isPlainObject(item) || typeof item.type !== "string") {
+          throw new StreamProtocolError(`${event.type} carries a malformed item`);
+        }
+        if (item.type === "openrouter:shell") {
+          const index = readOutputIndex(event.output_index);
+          const { type } = item;
+          const finished = event.type === "response.output_item.done";
+          if (state.otherItems.has(index) || state.functionCalls.has(index)) {
+            throw new StreamProtocolError(`item at output_index ${index} became a shell item`);
+          }
+          trackShellItem(state, index, finished);
+          yield {
+            serverTool: finished
+              ? { phase: "finished", index, type, item }
+              : { phase: "started", index, type },
+            done: false,
+          };
+          return false;
+        }
+        if (state.shellItems.has(event.output_index as number)) {
           throw new StreamProtocolError(
-            `${event.type} carries a malformed item: ${JSON.stringify(item)}`,
+            `shell item at output_index ${event.output_index} changed its type`,
           );
         }
+        // An index no shell item could have is not an error for the other items.
+        if (isOutputIndex(event.output_index)) state.otherItems.add(event.output_index);
+        // The other server tools are not held to the lifecycle above: whether
+        // `openrouter:datetime` always sends `added` is unverified, and nothing
+        // is lost by reading a search from its `done` alone.
         if (item.type === "openrouter:web_search" && event.type === "response.output_item.done") {
           const call = readWebSearchCall(item);
           if (call) state.webSearch.calls.push(call);
-          break;
         }
         if (item.type === WEB_FETCH_TOOL_TYPE) {
           const index = readOutputIndex(event.output_index);
@@ -1537,13 +1613,21 @@ export class OpenRouterClient
           };
           return false;
         }
-        if (item.type === "reasoning" && event.type === "response.output_item.done") {
-          yield { reasoningItem: readReasoningItem(item), done: false };
+        if (item.type === "reasoning") {
+          if (event.type === "response.output_item.done") {
+            yield { reasoningItem: readReasoningItem(item), done: false };
+          } else {
+            yield { heartbeat: true, done: false };
+          }
           return false;
         }
-        // Every other item type (`message`, `reasoning`, a server tool run
-        // such as `openrouter:datetime`, ...) has nothing for the caller.
-        if (item.type !== "function_call") break;
+        if (item.type === "message") break;
+        // Not limited to the `openrouter:` prefix: a provider's own search
+        // arrives as `web_search_call` (openapi.json, `OutputItems`).
+        if (item.type !== "function_call") {
+          yield { serverTool: { phase: "seen", type: item.type }, done: false };
+          return false;
+        }
 
         const index = readOutputIndex(event.output_index);
         // A non-string id/name/arguments must fail here rather than reach
@@ -1648,6 +1732,8 @@ export class OpenRouterClient
             `response.failed carries a malformed response: ${JSON.stringify(event.response)}`,
           );
         }
+        // As above: `runToolLoop()` takes a failure with no chunk before it for a refused request.
+        yield { heartbeat: true, done: false };
         this.throwForFailedResponse(event.response); // always throws
       }
     }

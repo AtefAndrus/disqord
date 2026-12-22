@@ -10,6 +10,7 @@ import { onReady } from "./bot/events/ready";
 import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
+import { deleteShellResultsOnPacket } from "./bot/shellResultPublisher";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
@@ -18,6 +19,7 @@ import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
 import { ReplyReportRepository } from "./db/repositories/replyReport";
+import { ReplyResultRepository } from "./db/repositories/replyResult";
 import { UsageRepository } from "./db/repositories/usageRepository";
 import { assertEncryptionKeyConfigured } from "./db/schema";
 import { startHttpServer, trackGatewayConnection } from "./health";
@@ -98,6 +100,7 @@ async function bootstrap(): Promise<void> {
   const guildSettingsRepo = new GuildSettingsRepository(db, config.defaultModel);
   const cronRepository = new CronRepository(db);
   const replyRecordRepository = new ReplyRecordRepository(db);
+  const replyResults = new ReplyResultRepository(db);
   const usageRepository = new UsageRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
@@ -132,9 +135,10 @@ async function bootstrap(): Promise<void> {
   toolRegistry.register(createListEventsTool());
   toolRegistry.register(createProposeCronJobTool());
   toolRegistry.register(createGenerateImageTool());
-  const hiddenSwitches: HiddenSwitches = new Set(
-    config.imageGenerationEnabled ? [] : ["image_generation"],
-  );
+  const hiddenSwitches: HiddenSwitches = new Set([
+    ...(config.imageGenerationEnabled ? [] : (["image_generation"] as const)),
+    ...(config.codeExecutionEnabled ? [] : (["code_execution", "code_execution_network"] as const)),
+  ]);
   const chatService = new ChatService(
     llmClient,
     settingsService,
@@ -147,6 +151,10 @@ async function bootstrap(): Promise<void> {
     // A secret of this deployment that OpenRouter never receives, unlike the API keys.
     config.discordToken,
     config.imageGenerationEnabled ? config.imageGenerationModel : undefined,
+    config.codeExecutionEnabled
+      ? { allowedDomains: config.codeExecutionAllowedDomains }
+      : undefined,
+    hiddenSwitches,
   );
 
   const releaseNotes = await loadReleaseNotes();
@@ -218,6 +226,7 @@ async function bootstrap(): Promise<void> {
       conversationWindow,
       messageSearcher: messageReader,
       replyRecordService,
+      replyResults,
       cronService,
       replyGate: new ReplyGateService(llmClient, config.replyGateThreshold),
       reactionGate: new ReactionGateService(),
@@ -244,6 +253,7 @@ async function bootstrap(): Promise<void> {
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
     createReportReplyHandler(replyRecordService, replyReportService),
     hiddenSwitches,
+    config.codeExecutionAllowedDomains,
     createRegenerateHandler(replyRecordService, chatService, (message, regeneration) =>
       messageCreateHandler(message, undefined, regeneration),
     ),
@@ -271,6 +281,11 @@ async function bootstrap(): Promise<void> {
     );
     void releaseAnnouncer.announce(packageJson.version, releaseNotes);
   });
+  client.on(
+    Events.Raw,
+    (packet) =>
+      void deleteShellResultsOnPacket(packet, replyResults, (id) => client.channels.fetch(id)),
+  );
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
   client.on(Events.Raw, (packet, shardId) => void replyRecordCleanup.rawPacket(packet, shardId));

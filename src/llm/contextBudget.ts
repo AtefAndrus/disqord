@@ -101,6 +101,9 @@ export function estimateChatMessageTokens(message: ChatMessage): number {
   if (message.role === "tool") {
     return estimateToolResultTokens(message.content) + estimateTextTokens(message.tool_call_id);
   }
+  if (message.role === "server_tool_item") {
+    return estimateTextTokens(JSON.stringify(message.item)) + MESSAGE_OVERHEAD_TOKENS;
+  }
   let tokens = estimateContentTokens(message.content) + MESSAGE_OVERHEAD_TOKENS;
   if (message.role === "assistant") {
     if (message.reasoningItems && message.reasoningItems.length > 0) {

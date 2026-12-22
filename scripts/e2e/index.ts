@@ -52,11 +52,11 @@ import {
 import {
   costOf,
   type DiscordMessage,
+  isApart,
   modelOf,
   type Reply,
   requireGuildSettings,
   SCENARIOS,
-  type Scenario,
   type ScenarioPost,
   toReply,
 } from "./scenarios";
@@ -119,6 +119,7 @@ const interruption = new AbortController();
 const env: ScenarioEnv = {
   databasePath: config.databasePath,
   imageGenerationEnabled: config.imageGenerationEnabled,
+  codeExecutionEnabled: config.codeExecutionEnabled,
   botToken: config.discordToken,
   testerBotId: config.e2eTesterBotId ?? "",
   interrupted: interruption.signal,
@@ -222,7 +223,7 @@ async function post(
 async function repliesAfter(
   messageId: string,
   deadline: number,
-  exclude: Scenario["excludeFromReply"],
+  exclude?: (message: DiscordMessage) => boolean,
 ): Promise<Reply> {
   const response = await discord(
     `/channels/${channelId}/messages?after=${messageId}&limit=50`,
@@ -465,7 +466,8 @@ async function main(): Promise<number> {
             if (scenario.userAction) console.log(`  ${scenario.name}: ${scenario.userAction}…`);
             if (scenario.stopBotWhileStreaming) {
               await waitForStreaming({
-                read: () => repliesAfter(messageId, deadline, scenario.excludeFromReply),
+                read: () =>
+                  repliesAfter(messageId, deadline, (message) => isApart(scenario, message)),
                 pause: () => Bun.sleep(Math.min(POLL_INTERVAL_MS, remaining(deadline))),
                 log: console.log,
               });
@@ -487,7 +489,8 @@ async function main(): Promise<number> {
               }
             }
             const waiting = {
-              read: () => repliesAfter(messageId, deadline, scenario.excludeFromReply),
+              read: () =>
+                repliesAfter(messageId, deadline, (message) => isApart(scenario, message)),
               pause: () => Bun.sleep(Math.min(POLL_INTERVAL_MS, remaining(deadline))),
               log: console.log,
             };
@@ -544,7 +547,11 @@ async function main(): Promise<number> {
           for (const problem of problems) console.log(`     - ${problem}`);
           console.log(`     reply: ${reply.body.replace(/\s+/g, " ").slice(0, 300)}`);
           console.log(`     footers: ${reply.footers.join(" / ").slice(0, 300)}`);
-          console.log(`     components: ${await saveFailedReply(scenario.name, reply)}`);
+          // With what `isApart` hides, which `verify` may have failed on.
+          const shown = triggerId
+            ? await repliesAfter(triggerId, deadline).catch(() => reply)
+            : reply;
+          console.log(`     components: ${await saveFailedReply(scenario.name, shown)}`);
           if (scenario.postBeforeStart) printRecoveryLog(bot?.lines);
           if (scenario.input)
             console.log(`     input: ${await saveFailedInput(scenario.name, evidence)}`);

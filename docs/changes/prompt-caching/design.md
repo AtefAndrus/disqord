@@ -193,6 +193,7 @@ Gemini では、リクエストを送ってから応答全体が返るまでの�
 推論の指定、`plugins`、`safety_identifier`、毎回変わるシステムメッセージを外しても、結果は変わらなかった。
 `openai/gpt-6-luna` では、`openrouter:datetime` を付けた Bot の返答（e2e の `history-set` と `history-recall`）で、2,832 トークンのうち 2,378 トークンが前の返答から読み込まれた。
 `openai/gpt-6-luna` と Web 検索の組み合わせは測っていない。
+`openrouter:shell`（[コード実行](../code-execution/design.md)）と `openrouter:web_fetch` は、どのモデルでも測っていない。
 
 ### 先頭が途中から変わる場合
 

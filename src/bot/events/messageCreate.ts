@@ -1,6 +1,8 @@
 import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
 import type { CreateReplyRecordInput, ReplyGeneration } from "../../db/repositories/replyRecord";
+import type { IReplyResultRepository } from "../../db/repositories/replyResult";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
+import { ContainerFileClient } from "../../llm/containerFileClient";
 import { countFetchedPages } from "../../llm/tools/webFetch";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
@@ -79,6 +81,11 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
+import {
+  deleteShellResults,
+  publishShellResults,
+  type ShellPublication,
+} from "../shellResultPublisher";
 import {
   clearRegenerateButton,
   REGENERATE_REFUSED_TITLE,
@@ -339,6 +346,7 @@ export function createMessageCreateHandler(
     conversationWindow?: ConversationWindowService;
     messageSearcher?: IGuildMessageSearcher;
     replyRecordService?: IReplyRecordService;
+    replyResults?: IReplyResultRepository;
     cronService?: ICronService;
     replyGate?: IReplyGateService;
     reactionGate?: IReactionGateService;
@@ -1004,8 +1012,14 @@ export function createMessageCreateHandler(
       options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
-    if (regeneration && !(await regeneration.begin())) return;
+    if (regeneration) {
+      if (!(await regeneration.begin())) return;
+      // They show what the old answer ran. Not awaited, because it never rejects and the pages come first.
+      if (options.replyResults)
+        void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
+    }
     let generations: ReplyGeneration[] | undefined;
+    let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
       const initialContainer = buildStreamingContainer({
@@ -1101,6 +1115,11 @@ export function createMessageCreateHandler(
         },
       );
       generations = result.generations;
+      if (result.shellRuns && result.status !== "cancelled")
+        shell = {
+          runs: result.shellRuns,
+          completed: result.status === "final" && result.finishReason === "stop",
+        };
 
       if (result.status === "cancelled") {
         const reason = chatService.isClosing ? "shutdown" : "user";
@@ -1280,5 +1299,15 @@ export function createMessageCreateHandler(
         });
       }
     }
+
+    // After the record above is final, so that a slow file or send cannot delay the answer.
+    if (shell)
+      await publishShellResults({
+        ...shell,
+        trigger: message,
+        files: new ContainerFileClient(payer.key),
+        results: options.replyResults,
+        closing: chatService.closingSignal,
+      });
   };
 }

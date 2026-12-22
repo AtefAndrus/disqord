@@ -321,6 +321,25 @@ describe("SettingsService", () => {
     expect((await service.getGuildSettings(G)).replyGateEnabled).toBe(false);
   });
 
+  test("the two code execution switches default off and are stored independently", async () => {
+    expect(await service.getGuildSettings(G)).toMatchObject({
+      codeExecutionEnabled: false,
+      codeExecutionNetworkEnabled: false,
+    });
+    await service.setCodeExecutionNetworkEnabled(G, true, "actor");
+    expect(await repo.findByGuildId(G)).toMatchObject({
+      codeExecutionEnabled: false,
+      codeExecutionNetworkEnabled: true,
+      updatedBy: "actor",
+    });
+    await service.setCodeExecutionEnabled(G, true, "actor");
+    await service.setCodeExecutionEnabled(G, false, "actor");
+    expect(await repo.findByGuildId(G)).toMatchObject({
+      codeExecutionEnabled: false,
+      codeExecutionNetworkEnabled: true,
+    });
+  });
+
   describe("getGuildSettings", () => {
     test("行が無ければ既定値の行を作り、保存された行を返す", async () => {
       const settings = await service.getGuildSettings(G);

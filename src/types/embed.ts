@@ -4,6 +4,7 @@
 export const EmbedColors = {
   BLURPLE: 0x5865f2, // Discord標準色（通常時）
   RED: 0xed4245, // エラー時
+  ORANGE: 0xf26522, // タイムアウト時
   GREEN: 0x57f287, // 成功時（将来用）
   YELLOW: 0xfee75c, // 警告時（将来用）
 } as const;
@@ -19,7 +20,7 @@ export const MODEL_COLOR_PALETTE = [
   EmbedColors.GREEN, // GREEN
   0x1f8b4c, // DARK_GREEN
   EmbedColors.YELLOW, // YELLOW
-  0xf26522, // ORANGE
+  EmbedColors.ORANGE, // ORANGE
   EmbedColors.RED, // RED
   0xe91e63, // MAGENTA
   0xeb459e, // PINK

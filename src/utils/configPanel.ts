@@ -171,6 +171,19 @@ export const CONFIG_SWITCHES = {
     label: "画像生成",
     description: "頼まれたときに画像を作って返信に付けます。1 枚ごとに費用が発生します。",
   },
+  code_execution: {
+    page: "features",
+    field: "codeExecutionEnabled",
+    label: "コード実行",
+    description:
+      "モデルが必要と判断したコマンドを、OpenRouter のサンドボックスで実行します。実行した時間に応じて費用が発生します。",
+  },
+  code_execution_network: {
+    page: "features",
+    field: "codeExecutionNetworkEnabled",
+    label: "コード実行からの通信",
+    description: "コード実行のサンドボックスから、一覧のホストへの通信を許可します。",
+  },
   transcription: {
     page: "features",
     field: "transcriptionEnabled",
@@ -190,12 +203,27 @@ export function visibleSwitches(
     .filter((key) => !hidden?.has(key))
     .map((key) => [key, CONFIG_SWITCHES[key]]);
 }
+/** Turning one of these on takes a second press, on a message that says what it means. */
+export type ConfirmedSwitch = "code_execution" | "code_execution_network";
+
+export function needsConfirmation(key: ConfigSwitch): key is ConfirmedSwitch {
+  return key === "code_execution" || key === "code_execution_network";
+}
+
+/** The stored network switch survives turning code execution off, and does nothing until it is back on. */
+export function isSwitchEffective(key: ConfigSwitch, settings: GuildSettings): boolean {
+  return (
+    settings[CONFIG_SWITCHES[key].field] &&
+    (key !== "code_execution_network" || settings.codeExecutionEnabled)
+  );
+}
 /** The most options a select can hold or preselect. */
 export const CHANNEL_SELECT_LIMIT = 25;
 export type ChannelList = "auto" | "allowed";
 export type ConfigAction =
   | { action: "open" | "page" }
   | { action: "set"; page: "response" | "features"; key: ConfigSwitch; enabled: boolean }
+  | { action: "confirm"; page: "features"; key: ConfirmedSwitch }
   | { action: "edit"; page: "channels"; list: ChannelList; version: number }
   | {
       action: "add" | "remove";
@@ -222,6 +250,7 @@ export function configCustomId(action: ConfigAction): string {
   if (action.action === "open" || action.action === "page") return `cfg:${action.action}`;
   if (action.action === "set")
     return `cfg:${action.page}:set:${action.key}:${action.enabled ? "on" : "off"}`;
+  if (action.action === "confirm") return `cfg:${action.page}:confirm:${action.key}`;
   if (action.action === "edit") return `cfg:channels:edit:${action.list}:${action.version}`;
   if (action.action === "list" || action.action === "add" || action.action === "remove") {
     const positions =
@@ -250,6 +279,14 @@ export function parseConfigCustomId(value: string): ConfigAction | undefined {
     const typedKey = key as ConfigSwitch;
     if (CONFIG_SWITCHES[typedKey].page !== page) return undefined;
     return { page, action, key: typedKey, enabled: state === "on" };
+  }
+  if (
+    page === "features" &&
+    action === "confirm" &&
+    parts.length === 4 &&
+    needsConfirmation(key as ConfigSwitch)
+  ) {
+    return { page, action, key: key as ConfirmedSwitch };
   }
   if (page === "channels" && (key === "auto" || key === "allowed")) {
     if (action === "edit")
@@ -307,6 +344,40 @@ export interface IConfigPanelOptions {
   hiddenSwitches?: HiddenSwitches;
 }
 
+export function buildSwitchConfirmation(
+  key: ConfirmedSwitch,
+  allowedDomains: readonly string[],
+): ContainerBuilder {
+  const { label, page } = CONFIG_SWITCHES[key];
+  const lines =
+    key === "code_execution"
+      ? [
+          "実行するコマンド、その出力、作られたファイルは、OpenRouter のサンドボックスに渡ります。",
+          "サンドボックスの home に置かれたファイルは、最後に使われてから 30 日間残ります。それより前に削除する方法はありません。",
+          "実行した時間に応じて費用が発生し、返答の費用と同じ支払い先に請求されます。",
+        ]
+      : [
+          `サンドボックスから通信できるようになるホスト: ${allowedDomains.map((host) => `\`${host}\``).join("、")}`,
+          "許可するのはこれらのホストへの通信で、用途は制限できません。",
+          "パッケージのインストールでは、配布元のコードがサンドボックスで実行されます。",
+          "コード実行が無効の間は、有効にしても通信しません。",
+        ];
+  return new ContainerBuilder()
+    .addTextDisplayComponents((text) =>
+      text.setContent(
+        `### ${label}を有効にしますか\n${lines.map((line) => `- ${line}`).join("\n")}`,
+      ),
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(configCustomId({ action: "confirm", page, key }))
+          .setLabel("有効にする")
+          .setStyle(ButtonStyle.Primary),
+      ),
+    );
+}
+
 export function buildConfigPanel(
   page: ConfigPage,
   settings: GuildSettings,
@@ -341,10 +412,16 @@ export function buildConfigPanel(
   for (const [key, entry] of visibleSwitches(options.hiddenSwitches)) {
     if (entry.page !== page) continue;
     const enabled = settings[entry.field];
+    const idleNote =
+      enabled && !isSwitchEffective(key, settings)
+        ? "\n-# 保存値は有効ですが、コード実行が無効なので、実効値は無効です。"
+        : "";
     container.addSectionComponents((section) =>
       section
         .addTextDisplayComponents((text) =>
-          text.setContent(`**${entry.label}: ${enabled ? "有効" : "無効"}**\n${entry.description}`),
+          text.setContent(
+            `**${entry.label}: ${enabled ? "有効" : "無効"}**\n${entry.description}${idleNote}`,
+          ),
         )
         .setButtonAccessory(
           new ButtonBuilder()

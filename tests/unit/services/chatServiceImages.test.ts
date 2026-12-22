@@ -126,6 +126,8 @@ async function run(options: Options = {}): Promise<{
     abortTurn: () => {},
     beginToolBlock: () => {},
     endToolBlock: () => {},
+    beginServerToolBlock: () => {},
+    endServerToolBlock: () => {},
   };
   const result = await service.generateChatResponse(
     "guild",

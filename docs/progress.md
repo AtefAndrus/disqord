@@ -11,7 +11,7 @@
 | ---- | ------ | ---------- | ---- |
 | [自動応答の返答判定の再調整](changes/reply-gate-retuning/design.md) | 高 | implemented | v1.16.0 の調整後も残る、人どうしの会話への割り込みと、調べれば答えの出る疑問の取りこぼしを、判定の問いの基準で直す |
 | [音声メッセージの文字起こしと動画の入力](changes/audio-video-input/design.md) | 中 | in-progress | Discord の音声メッセージと音声ファイルを OpenRouter の文字起こしでテキストにしてモデルに渡し、動画の添付は動画に対応したモデルに渡す |
-| [コード実行（OpenRouter shell server tool）](changes/code-execution/design.md) | 中 | planned | OpenRouter の shell server tool による hosted サンドボックスでのコード実行と、その結果の Discord 表示 |
+| [コード実行（OpenRouter shell server tool）](changes/code-execution/design.md) | 中 | in-progress | OpenRouter の shell server tool による hosted サンドボックスでのコード実行と、その結果の Discord 表示 |
 | [回答の再生成](changes/conversation-regeneration/design.md) | 中 | in-progress | 最後の返答に付くボタンで、返答のページを書き換えて同じ発言に答え直す |
 | [判定とツール選択の評価を分割し、1 変更ずつ改善する](changes/eval-hillclimbing/design.md) | 中 | in-progress | 返答判定と反応判定の評価の例を train と test に分け、ツール選択の評価を足し、1 回に 1 つの変更を両方の集合で測って採否を決める手順を定める |
 | [画像生成](changes/image-generation/design.md) | 中 | in-progress | OpenRouter で画像を生成し、生成画像と生成ファイルを Discord の MediaGallery / File で表示する |

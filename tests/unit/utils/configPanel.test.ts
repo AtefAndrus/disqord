@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ComponentType, MessageFlags } from "discord.js";
 import {
   buildConfigPanel,
+  buildSwitchConfirmation,
   CONFIG_PAGES,
   CONFIG_SWITCHES,
   type ConfigAction,
@@ -110,8 +111,63 @@ describe("config pages", () => {
       { id: "discord_tools:on", label: "有効にする", style: 2 },
       { id: "cron:on", label: "有効にする", style: 2 },
       { id: "image_generation:on", label: "有効にする", style: 2 },
+      { id: "code_execution:on", label: "有効にする", style: 2 },
+      { id: "code_execution_network:on", label: "有効にする", style: 2 },
       { id: "transcription:on", label: "有効にする", style: 2 },
     ]);
+  });
+  test("hiddenSwitches leaves exactly those switches out", () => {
+    const settings = createMockGuildSettings({
+      codeExecutionEnabled: true,
+      codeExecutionNetworkEnabled: true,
+    });
+    const json = JSON.stringify(
+      buildConfigPanel("features", settings, {
+        hiddenSwitches: new Set<ConfigSwitch>(["code_execution", "code_execution_network"]),
+      }),
+    );
+    expect(json).not.toContain("コード実行");
+    expect(json).not.toContain("code_execution");
+    expect(json).toContain("cfg:features:set:cron:on");
+  });
+  test.each([
+    { codeExecutionEnabled: false, codeExecutionNetworkEnabled: true, idle: true },
+    { codeExecutionEnabled: true, codeExecutionNetworkEnabled: true, idle: false },
+    { codeExecutionEnabled: false, codeExecutionNetworkEnabled: false, idle: false },
+  ])("shows the stored network value and whether it takes effect: %j", ({ idle, ...stored }) => {
+    const json = JSON.stringify(buildConfigPanel("features", createMockGuildSettings(stored)));
+    expect(json).toContain(
+      `**コード実行からの通信: ${stored.codeExecutionNetworkEnabled ? "有効" : "無効"}**`,
+    );
+    expect(json.includes("実効値は無効です")).toBe(idle);
+  });
+  test("a confirmation ID names only a switch that needs one", () => {
+    const action = {
+      action: "confirm",
+      page: "features",
+      key: "code_execution_network",
+    } as const;
+    expect(configCustomId(action)).toBe("cfg:features:confirm:code_execution_network");
+    expect(parseConfigCustomId(configCustomId(action))).toEqual(action);
+    for (const id of [
+      "cfg:features:confirm:web_search",
+      "cfg:features:confirm:unknown",
+      "cfg:response:confirm:code_execution",
+      "cfg:features:confirm:code_execution:on",
+    ]) {
+      expect(parseConfigCustomId(id)).toBeUndefined();
+    }
+  });
+  test("the confirmations say what turning the switch on means", () => {
+    const execution = JSON.stringify(buildSwitchConfirmation("code_execution", []));
+    expect(execution).toContain("OpenRouter のサンドボックスに渡ります");
+    expect(execution).toContain("30 日間");
+    expect(execution).toContain("費用");
+    const network = JSON.stringify(
+      buildSwitchConfirmation("code_execution_network", ["a.example", "b.example"]),
+    );
+    expect(network).toContain("`a.example`、`b.example`");
+    expect(network).toContain("用途は制限できません");
   });
 
   test("a switch the deployment turned off is left out even while its stored value is on", () => {

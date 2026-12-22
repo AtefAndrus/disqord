@@ -12,8 +12,18 @@ import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import { buildStatsContainers } from "../../src/bot/commands/stats";
 import { buildConnectionNotice } from "../../src/bot/events/connectHandler";
 import { buildReportedNotice, buildReportPanel } from "../../src/bot/events/reportReplyCommand";
-import { layoutFinalMessages } from "../../src/bot/events/streamingUpdater";
+import {
+  describeServerToolOutcome,
+  formatShellProgress,
+  layoutFinalMessages,
+  SHELL_RUNNING,
+} from "../../src/bot/events/streamingUpdater";
+import {
+  buildAttachmentMessages,
+  buildShellRunContainer,
+} from "../../src/bot/shellResultPublisher";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
+import type { ShellCommandOutput, ShellItem } from "../../src/llm/serverTools/shell";
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
@@ -88,6 +98,8 @@ const settings: GuildSettings = {
   cronEnabled: true,
   replyGateEnabled: false,
   imageGenerationEnabled: false,
+  codeExecutionEnabled: false,
+  codeExecutionNetworkEnabled: false,
   transcriptionEnabled: false,
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
@@ -165,6 +177,28 @@ function demoImages(count: number): ResponseArtifact[] {
     filename: `img_${TRIGGER_MESSAGE_ID}_${i + 1}.png`,
     description: "夕焼けの海辺を歩く柴犬の水彩画",
   }));
+}
+
+function shellRun(commands: string[], output: ShellCommandOutput[]): ShellItem {
+  return {
+    type: "openrouter:shell",
+    status: "completed",
+    container_id: "run_preview",
+    action: { commands },
+    output,
+  };
+}
+
+function shellProgress(statuses: string[]): ContainerBuilder {
+  return buildStreamingContainer({
+    text: "1 から 100 までの素数を数えます。",
+    modelName: DEMO_MODEL,
+    color: DEMO_COLOR,
+    isFirst: true,
+    isLast: true,
+    triggerMessageId: TRIGGER_MESSAGE_ID,
+    label: `${STREAMING_LABEL}${formatShellProgress(statuses)}`,
+  });
 }
 
 /** 別行立ての 3 式、文中の数式、描けない式（色の指定）、区切り線を 1 つの返答に入れる */
@@ -787,6 +821,120 @@ export async function buildFixtures(): Promise<IFixture[]> {
       { ...mathMetadata, imageCount: 1 },
       { artifacts: demoImages(1) },
     ),
+  });
+
+  const shellSuccess = shellRun(
+    ['python3 -c "print(sum(1 for n in range(2, 101) if all(n % d for d in range(2, n))))"'],
+    [{ stdout: "25\n", stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+  );
+  const shellDone = describeServerToolOutcome({ kind: "shell", commands: 1, failed: 0 });
+  fixtures.push({
+    id: "shell-running",
+    title: "コード実行: 実行中",
+    note: "停止ボタンの横に、実行ごとの進捗を直近 3 件まで出す",
+    messages: packContainers([shellProgress([shellDone, SHELL_RUNNING])]),
+  });
+  fixtures.push({
+    id: "shell-aborted",
+    title: "コード実行: 中断",
+    note: "完了しないままターンが終わった実行",
+    messages: packContainers([
+      shellProgress([shellDone, describeServerToolOutcome({ kind: "aborted" })]),
+    ]),
+  });
+  fixtures.push({
+    id: "shell-success",
+    title: "コード実行: 成功",
+    note: "緑の Container に、コマンドと出力",
+    messages: packContainers([buildShellRunContainer(shellSuccess, 1).container]),
+  });
+  fixtures.push({
+    id: "shell-failure",
+    title: "コード実行: 失敗",
+    note: "赤の Container。コマンドごとの終了コードと、出力に含まれるコードブロックの区切り",
+    messages: packContainers([
+      buildShellRunContainer(
+        shellRun(
+          ["cat README.md", "python3 analyze.py", "mkdir -p out"],
+          [
+            {
+              stdout: "使い方\n```\npython3 analyze.py\n```\n@everyone",
+              stderr: "",
+              outcome: { type: "exit", exit_code: 0 },
+            },
+            {
+              stdout: "",
+              stderr:
+                "Traceback (most recent call last):\n  File \"analyze.py\", line 3, in <module>\nModuleNotFoundError: No module named 'polars'",
+              outcome: { type: "exit", exit_code: 1 },
+            },
+            { stdout: "", stderr: "", outcome: { type: "exit", exit_code: 0 } },
+          ],
+        ),
+        1,
+      ).container,
+      buildShellRunContainer(
+        {
+          type: "openrouter:shell",
+          status: "failed",
+          action: { commands: ["python3 retry.py"] },
+          error: "Container limit reached",
+        },
+        2,
+      ).container,
+    ]),
+  });
+  fixtures.push({
+    id: "shell-timeout",
+    title: "コード実行: タイムアウト",
+    note: "オレンジの Container",
+    messages: packContainers([
+      buildShellRunContainer(
+        shellRun(
+          ["python3 simulate.py --steps 1000000"],
+          [{ stdout: "step 1\nstep 2", stderr: "", outcome: { type: "timeout" } }],
+        ),
+        1,
+      ).container,
+    ]),
+  });
+  const longRun = buildShellRunContainer(
+    shellRun(
+      ["python3 plot.py && cat out/data.csv"],
+      [
+        {
+          stdout: Array.from({ length: 900 }, (_, i) => `${i},${i * i}`).join("\n"),
+          stderr: "",
+          outcome: { type: "exit", exit_code: 0 },
+        },
+      ],
+    ),
+    1,
+  );
+  const shellFile = (kind: ResponseArtifact["kind"], filename: string): ResponseArtifact => ({
+    kind,
+    bytes: new Uint8Array(1),
+    filename,
+  });
+  fixtures.push({
+    id: "shell-attachments",
+    title: "コード実行: 添付あり",
+    note: "省いた出力の全文、画像、その他のファイル、表示しなかったファイルの警告",
+    messages: packContainers([
+      longRun.container,
+      ...buildAttachmentMessages(
+        [
+          shellFile("file", "shell-output.txt"),
+          shellFile("image", "plot.png"),
+          shellFile("file", "data.csv"),
+        ],
+        [
+          "`out/broken.csv` の取得に失敗しました",
+          "`out/empty.txt` は空のファイルです",
+          "件数や大きさの上限を超えるファイル 2 件は表示していません",
+        ],
+      ).map(({ container }) => container),
+    ]),
   });
 
   // 12. チャット返信・停止（🛑 Stopped フッター、停止ボタンなし）

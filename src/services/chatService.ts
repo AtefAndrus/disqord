@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import packageJson from "../../package.json";
 import { commandDefinitions } from "../bot/commands";
 import type { CronJob } from "../db/repositories/cronRepository";
@@ -16,13 +16,14 @@ import {
 import { computeMaxOutputTokens, estimateToolResultTokens } from "../llm/contextBudget";
 import { type ChatResponse, type ILLMClient, toResponsesContentPart } from "../llm/openrouter";
 import { buildParameterRequestFields, mergeLlmParameterLayer } from "../llm/parameters";
+import { buildShellSystemMessage, buildShellTool } from "../llm/serverTools/shell";
 import type {
   IToolLoopUpdater,
   ToolLoopOutcome,
   ToolLoopRequestFields,
   ToolLoopResult,
 } from "../llm/toolLoop";
-import { addUsage, runToolLoop } from "../llm/toolLoop";
+import { addUsage, runToolLoop, SERVER_TOOL_CALL_BUDGET } from "../llm/toolLoop";
 import type {
   CronToolContext,
   DiscordInfoContext,
@@ -77,7 +78,6 @@ import {
 } from "./tweetService";
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
-const IMAGE_SWITCH: HiddenSwitches = new Set(["image_generation"]);
 const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 function configuredRequestFields(
@@ -155,7 +155,7 @@ export interface IChatService {
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
-  /** Aborted once `isClosing` is true, for work that runs before a request is made here. */
+  /** Aborted once `isClosing` is true, for work that runs outside a request made here. */
   readonly closingSignal: AbortSignal;
 }
 
@@ -167,7 +167,7 @@ function pickDefaultPrompt(parts: ChatMessageContent[]): string {
   return "添付された文書を要約してください。";
 }
 
-function raceWithAbort<T>(
+export function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
@@ -372,6 +372,9 @@ export class ChatService implements IChatService {
     private readonly safetyIdentifierKey?: string,
     /** Undefined while the deployment has image generation off. */
     private readonly imageModel?: string,
+    /** Undefined when the deployment has code execution off, whatever a guild has set. */
+    private readonly codeExecution?: { allowedDomains: readonly string[] },
+    private readonly hiddenSwitches?: HiddenSwitches,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -757,7 +760,12 @@ export class ChatService implements IChatService {
         settings.cronEnabled ||
         imagesEnabled ||
         settings.reasoningDisplayEnabled;
-      if (needsContextBudget || Object.keys(resolved.llmParams).length > 0) {
+      // Not offered when the caller brings its own instructions (/解説), which
+      // ask for an explanation of messages and nothing to compute.
+      const shellWanted = Boolean(
+        this.codeExecution && settings.codeExecutionEnabled && !input.systemPrompt,
+      );
+      if (needsContextBudget || shellWanted || Object.keys(resolved.llmParams).length > 0) {
         try {
           const detailsResult = await raceWithAbort(
             this.modelService.getModelDetails(selectedModel),
@@ -777,7 +785,11 @@ export class ChatService implements IChatService {
           details.maxCompletionTokens,
         );
       const supportsTools = Boolean(
-        (conversation || settings.discordToolsEnabled || settings.cronEnabled || imagesEnabled) &&
+        (conversation ||
+          settings.discordToolsEnabled ||
+          settings.cronEnabled ||
+          imagesEnabled ||
+          shellWanted) &&
           details?.supportsTools,
       );
       if (imagesEnabled && this.imageModel && supportsTools)
@@ -815,7 +827,7 @@ export class ChatService implements IChatService {
               autoReply: this.getAutoReplyAvailability(settings, ctx),
               supportsTools,
               model: selectedModel,
-              ...(!this.imageModel && { hiddenSwitches: IMAGE_SWITCH }),
+              hiddenSwitches: this.hiddenSwitches,
             },
             packageJson.version,
             COMMAND_DEFINITIONS,
@@ -823,6 +835,18 @@ export class ChatService implements IChatService {
         });
       }
       if (webSearchInstruction) commonSystemMessages.push(webSearchInstruction);
+      // OpenRouter answers 404 when a model without tool support is sent the shell.
+      const shellNetwork =
+        this.codeExecution && shellWanted && supportsTools
+          ? {
+              enabled: settings.codeExecutionNetworkEnabled,
+              allowedDomains: this.codeExecution.allowedDomains,
+            }
+          : undefined;
+      const shellInstruction = shellNetwork
+        ? buildShellSystemMessage(shellNetwork.enabled, shellNetwork.allowedDomains)
+        : undefined;
+      if (shellInstruction) commonSystemMessages.push(shellInstruction);
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
@@ -871,15 +895,21 @@ export class ChatService implements IChatService {
       // the page fetch tool, or the web search tool on the query the model
       // chose) is answered again without that input, each at most once, and
       // only while nothing has been shown and no client tool has run: a retry
-      // would repeat both.
+      // would repeat both. A retry also leaves the shell out, because the
+      // failed request may have run its commands already.
       const requestWithout = (
         images: boolean,
         search: boolean,
         fetch: boolean,
+        shell: boolean,
       ): ChatCompletionRequest => {
-        if (!images && !search && !fetch) return request;
+        if (!images && !search && !fetch && !shell) return request;
         const messages = request.messages
-          .filter((message) => !search || message !== webSearchInstruction)
+          .filter(
+            (message) =>
+              (!shell || message !== shellInstruction) &&
+              (!search || message !== webSearchInstruction),
+          )
           .map((message) =>
             fetch && message === webSearchInstruction
               ? buildWebSearchStaticSystemMessage(false)
@@ -900,6 +930,9 @@ export class ChatService implements IChatService {
 
       let dropTweetImages = false;
       let dropWebSearch = false;
+      // One budget for the whole reply, so a retry gets what the failed attempt left.
+      let serverToolCallsLeft = shellNetwork && SERVER_TOOL_CALL_BUDGET;
+      let dropShell = false;
       // The message handlers have just looked the model up, so a miss here is a
       // lookup that failed, and is not repeated.
       let dropWebFetch = settings.webSearchEnabled && !this.modelHasRoomForWebFetch(selectedModel);
@@ -1009,11 +1042,12 @@ export class ChatService implements IChatService {
         const {
           turnCount: attemptTurns,
           costReportedTurnCount: attemptCostReportedTurns,
+          serverToolCallsLeft: attemptCallsLeft,
           cacheWritesUnknown: attemptCacheWritesUnknown,
           webFetches: attemptWebFetches = [],
           ...result
         } = await this.runChatLoop(
-          requestWithout(dropTweetImages, dropWebSearch, dropWebFetch),
+          requestWithout(dropTweetImages, dropWebSearch, dropWebFetch, dropShell),
           settings.webSearchEnabled && !dropWebSearch ? this.buildWebTools(!dropWebFetch) : [],
           guildId,
           ctx,
@@ -1031,15 +1065,18 @@ export class ChatService implements IChatService {
           supportsTools,
           contextLength,
           requestFields,
+          dropShell ? undefined : shellNetwork,
+          serverToolCallsLeft,
           llmClient,
         );
+        serverToolCallsLeft = attemptCallsLeft;
         usage = addUsage(usage, result.usage);
         model = result.model ?? model;
         turnCount += attemptTurns;
         costReportedTurnCount += attemptCostReportedTurns;
         cacheWritesUnknown ||= attemptCacheWritesUnknown === true;
         webFetches.push(...attemptWebFetches);
-        const untouched = !tracked.stagedNonEmpty && !clientToolInvoked;
+        const untouched = !tracked.shown && !clientToolInvoked;
         if (result.status === "error" && untouched) {
           if (
             result.error instanceof BadRequestError &&
@@ -1048,21 +1085,28 @@ export class ChatService implements IChatService {
           ) {
             console.warn("[chatService] retrying after removing tweet images");
             dropTweetImages = true;
+            dropShell = true;
             if (countFetchedPages(webFetches) > 0) dropWebFetch = true;
+            // Without a call left the retry has no search, so it must not be
+            // told to search, and its answer has to say that it did not.
+            if (serverToolCallsLeft === 0) dropWebSearch = settings.webSearchEnabled;
             continue;
           }
           // A workspace that does not allow the fetch engine answers every
           // request offering it with 403, which would fail replies that need no
-          // page. Any 403 is retried, because how that one differs from a
-          // moderation refusal is unverified; a refusal is only repeated once.
+          // page, and so does one that blocks the shell. Any 403 is retried,
+          // because how those differ from a moderation refusal is unverified; a
+          // refusal is only repeated once.
+          const offeredFetch = settings.webSearchEnabled && !dropWebSearch && !dropWebFetch;
           if (
             result.error instanceof ModerationError &&
-            settings.webSearchEnabled &&
-            !dropWebFetch &&
+            (offeredFetch || (shellNetwork && !dropShell)) &&
             countFetchedPages(webFetches) === 0
           ) {
-            console.warn("[chatService] retrying without page fetches after a 403");
+            console.warn("[chatService] retrying without the shell and page fetches after a 403");
+            dropShell = true;
             dropWebFetch = true;
+            if (serverToolCallsLeft === 0) dropWebSearch = settings.webSearchEnabled;
             continue;
           }
           if (
@@ -1071,6 +1115,7 @@ export class ChatService implements IChatService {
             settings.webSearchEnabled
           ) {
             console.warn("[chatService] retrying without web search after it failed");
+            dropShell = true;
             dropWebSearch = true;
             dropWebFetch = true;
             continue;
@@ -1197,8 +1242,29 @@ export class ChatService implements IChatService {
     toolsAllowed: boolean,
     contextLength: number | null,
     requestFields: ToolLoopRequestFields,
+    shellNetwork: { enabled: boolean; allowedDomains: readonly string[] } | undefined,
+    serverToolCallBudget: number | undefined,
     llmClient: ILLMClient = this.llmClient,
   ): Promise<ToolLoopResult> {
+    const serverTools = [...webTools];
+    // With a budget also next to the web tools, which leave the requests once it
+    // is spent: a turn after an image would then hold no server tool.
+    if (
+      (webTools.length === 0 || serverToolCallBudget !== undefined) &&
+      conversation &&
+      toolsAllowed &&
+      !request.model.startsWith("anthropic/")
+    ) {
+      serverTools.push(DATETIME_SERVER_TOOL);
+    }
+    // Random as well as derived from the message: a second generation for the
+    // same message must not find the files or the network policy of the first.
+    const shellContainerId = shellNetwork && `run_${requestId}_${randomBytes(4).toString("hex")}`;
+    if (shellContainerId) {
+      serverTools.push(
+        buildShellTool(shellContainerId, shellNetwork.enabled, shellNetwork.allowedDomains),
+      );
+    }
     return runToolLoop({
       llmClient,
       model: request.model,
@@ -1213,11 +1279,9 @@ export class ChatService implements IChatService {
       },
       contextLength,
       registry: this.toolRegistry,
-      ...(webTools.length > 0
-        ? { serverTools: webTools }
-        : conversation &&
-          toolsAllowed &&
-          !request.model.startsWith("anthropic/") && { serverTools: [DATETIME_SERVER_TOOL] }),
+      ...(serverTools.length > 0 && { serverTools }),
+      ...(shellContainerId && { shellContainerId }),
+      serverToolCallBudget,
       ctx: {
         guildId,
         channelId: ctx.channelId,
@@ -1303,11 +1367,11 @@ function buildDateTimeSystemMessage(now: Date, webSearchEnabled: boolean): ChatM
 }
 
 /**
- * Sent alongside the client tools when web search is off, for what it changes
- * on OpenRouter's side rather than for the date. With no server tool in the
- * request, google/gemini-3.8-flash answered every turn that followed an image
- * from `view_attachment` with HTTP 400 ("Corrupted thought signature"),
- * whether the image came back in the tool output or in a user message. With
+ * Sent alongside the client tools when web search is off or can run out, for
+ * what it changes on OpenRouter's side rather than for the date. With no
+ * server tool in the request, google/gemini-3.8-flash answered every turn that
+ * followed an image from `view_attachment` with HTTP 400 ("Corrupted thought
+ * signature"), whether the image came back in the tool output or in a user message. With
  * `openrouter:web_search` or this tool in the request the same turn succeeded
  * (2026-09-24, 3 of 3 each, against 0 of 3 without a server tool).
  * The tool has no charge beyond token usage, and with the date already in the
@@ -1379,23 +1443,29 @@ function buildConversationSafetyMessage(): ChatMessage {
 
 function createTrackingUpdater(updater: IToolLoopUpdater): {
   updater: IToolLoopUpdater;
-  stagedNonEmpty: boolean;
+  /** Text or the progress of a shell run has reached the updater. */
+  shown: boolean;
 } {
-  const state = { stagedNonEmpty: false };
+  const state = { shown: false };
   return {
-    get stagedNonEmpty(): boolean {
-      return state.stagedNonEmpty;
+    get shown(): boolean {
+      return state.shown;
     },
     updater: {
       beginTurn: () => updater.beginTurn(),
       stageContent: (text: string) => {
-        if (text.length > 0) state.stagedNonEmpty = true;
+        if (text.length > 0) state.shown = true;
         return updater.stageContent(text);
       },
       commitTurn: (kind) => updater.commitTurn(kind),
       abortTurn: (reason) => updater.abortTurn(reason),
       beginToolBlock: (name) => updater.beginToolBlock(name),
       endToolBlock: (name, render) => updater.endToolBlock(name, render),
+      beginServerToolBlock: (key, type) => {
+        state.shown = true;
+        return updater.beginServerToolBlock(key, type);
+      },
+      endServerToolBlock: (key, type, outcome) => updater.endServerToolBlock(key, type, outcome),
     },
   };
 }

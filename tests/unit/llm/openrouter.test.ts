@@ -19,6 +19,7 @@ import {
   type ChatResponse,
   MAX_IMAGE_RESPONSE_BYTES,
   MAX_SSE_FRAME_BYTES,
+  MAX_STREAMED_SHELL_ITEMS,
   MAX_TOOL_CALL_INDEX,
   OpenRouterClient,
   SSE_CARRY_FRAGMENT_OVERHEAD_BYTES,
@@ -33,6 +34,11 @@ import type {
   StreamToolCallChunk,
 } from "../../../src/types";
 import { metrics } from "../../../src/utils/metrics";
+import {
+  capturedShellItem,
+  SERVER_TOOL_REASONING_ITEM,
+  shellItemWithOutput,
+} from "../../helpers/shellFixtures";
 
 /** Builds an SSE `data:` event line (including the trailing blank-line terminator). */
 function sseData(payload: unknown): string {
@@ -1878,7 +1884,7 @@ describe("OpenRouterClient", () => {
         },
       );
 
-      test("function_call 以外の item（message / reasoning / server tool）は heartbeat になり tool call を生まない", async () => {
+      test("function_call 以外の item（message / reasoning / server tool）は tool call を生まない", async () => {
         respondWithEvents([
           { type: "response.output_item.added", output_index: 0, item: { type: "reasoning" } },
           {
@@ -1894,9 +1900,250 @@ describe("OpenRouterClient", () => {
         const results = await drain(client.chatStream(REQUEST));
 
         expect(results.filter(isToolCallChunk)).toEqual([]);
-        // 3 つの item イベントと、終端の response.completed。
-        expect(results.filter(isHeartbeatChunk)).toHaveLength(4);
+        expect(results.slice(0, 3)).toEqual([
+          { heartbeat: true, done: false },
+          { serverTool: { phase: "seen", type: "openrouter:datetime" }, done: false },
+          { heartbeat: true, done: false },
+        ]);
         expect((results.find(isFinalResult) as StreamFinalResult).finishReason).toBe("stop");
+      });
+    });
+
+    describe("shell の item", () => {
+      function shellEvent(
+        phase: "added" | "done",
+        outputIndex: unknown,
+        item: Record<string, unknown> = {},
+      ): Record<string, unknown> {
+        return {
+          type: `response.output_item.${phase}`,
+          output_index: outputIndex,
+          item: { type: "openrouter:shell", status: "in_progress", ...item },
+        };
+      }
+
+      test("added と done を、item を付けたチャンクに写す", async () => {
+        const item = capturedShellItem();
+        respondWithEvents([
+          shellEvent("added", 1),
+          shellEvent("done", 1, item),
+          textDelta("hi"),
+          completed(),
+        ]);
+
+        const results = await drain(client.chatStream(REQUEST));
+
+        expect(
+          results.flatMap((chunk) => ("serverTool" in chunk ? [chunk.serverTool] : [])),
+        ).toEqual([
+          { phase: "started", index: 1, type: "openrouter:shell" },
+          { phase: "finished", index: 1, type: "openrouter:shell", item },
+        ]);
+        expect(results.filter(isToolCallChunk)).toEqual([]);
+        expect(results.find(isFinalResult)).toMatchObject({ finishReason: "stop", fullText: "hi" });
+      });
+
+      test("reasoning と function call は、間に挟まっても従来どおり届く", async () => {
+        respondWithEvents([
+          shellEvent("added", 0),
+          functionCallItem("added", 2, { call_id: "call_1", name: "ping" }),
+          shellEvent("done", 0, capturedShellItem()),
+          {
+            type: "response.output_item.done",
+            output_index: 1,
+            item: SERVER_TOOL_REASONING_ITEM,
+          },
+          argumentsDelta(2, "{}"),
+          functionCallItem("done", 2, { call_id: "call_1", name: "ping", arguments: "{}" }),
+          completed(),
+        ]);
+
+        const results = await drain(client.chatStream(REQUEST));
+
+        expect(results.filter((chunk) => "reasoningItem" in chunk)).toEqual([
+          { reasoningItem: SERVER_TOOL_REASONING_ITEM, done: false },
+        ]);
+        expect(results.filter(isToolCallChunk).map(({ toolCall }) => toolCall.index)).toEqual([
+          2, 2, 2,
+        ]);
+        expect(results.find(isFinalResult)).toMatchObject({ finishReason: "tool_calls" });
+      });
+
+      test("done が来ないまま応答が終わっても本文は返る", async () => {
+        respondWithEvents([shellEvent("added", 0), textDelta("hi"), completed()]);
+
+        const results = await drain(client.chatStream(REQUEST));
+
+        expect(results.find(isFinalResult)).toMatchObject({ fullText: "hi" });
+      });
+
+      test.each<[string, string, Record<string, unknown>[]]>([
+        ["added の無い done", "finished without being added", [shellEvent("done", 0)]],
+        [
+          "別の type で終わる item",
+          "changed its type",
+          [shellEvent("added", 0), shellEvent("done", 0, { type: "openrouter:web_search" })],
+        ],
+        ["二重の added", "added twice", [shellEvent("added", 0), shellEvent("added", 0)]],
+        [
+          "二重の done",
+          "finished twice",
+          [shellEvent("added", 0), shellEvent("done", 0), shellEvent("done", 0)],
+        ],
+        [
+          "完了した index の再利用",
+          "added twice",
+          [shellEvent("added", 0), shellEvent("done", 0), shellEvent("added", 0)],
+        ],
+        ...["function_call", "message", "reasoning", "openrouter:datetime"].map(
+          (type): [string, string, Record<string, unknown>[]] => [
+            `完了した index の ${type} による再利用`,
+            "changed its type",
+            [
+              shellEvent("added", 0),
+              shellEvent("done", 0),
+              shellEvent("added", 0, { type, call_id: "call_1", name: "f" }),
+            ],
+          ],
+        ),
+        ...["function_call", "message", "reasoning", "openrouter:datetime"].map(
+          (type): [string, string, Record<string, unknown>[]] => {
+            const item = { type, id: "i", call_id: "c", name: "f", arguments: "", summary: [] };
+            return [
+              `${type} が使った index の shell による再利用`,
+              "became a shell item",
+              [
+                { type: "response.output_item.added", output_index: 0, item },
+                { type: "response.output_item.done", output_index: 0, item },
+                shellEvent("added", 0),
+              ],
+            ];
+          },
+        ),
+        [
+          "引数の差分だけが届いた index の shell による再利用",
+          "became a shell item",
+          [argumentsDelta(0, "{}"), shellEvent("added", 0)],
+        ],
+        ["範囲外の output_index", "output_index", [shellEvent("added", -1)]],
+        ["output_index の欠落", "output_index", [shellEvent("added", undefined)]],
+        [
+          "上限を超える数の item",
+          "too many shell items",
+          Array.from({ length: MAX_STREAMED_SHELL_ITEMS + 1 }, (_, index) =>
+            shellEvent("added", index),
+          ),
+        ],
+      ])("%s は protocol error になる", async (_label, reason, events) => {
+        respondWithEvents([...events, completed()]);
+
+        const error = await drain(client.chatStream(REQUEST)).then(
+          () => undefined,
+          (thrown: unknown) => thrown,
+        );
+        expect(error).toBeInstanceOf(StreamProtocolError);
+        expect((error as Error).message).toContain(reason);
+      });
+
+      test("上限ちょうどの数の item は受け付ける", async () => {
+        respondWithEvents([
+          ...Array.from({ length: MAX_STREAMED_SHELL_ITEMS }, (_, index) =>
+            shellEvent("added", index),
+          ),
+          completed(),
+        ]);
+
+        const results = await drain(client.chatStream(REQUEST));
+
+        expect(results.filter((chunk) => "serverTool" in chunk)).toHaveLength(
+          MAX_STREAMED_SHELL_ITEMS,
+        );
+      });
+
+      test.each(["openrouter:datetime", "openrouter:web_search"])(
+        "%s は、added が無くても、二度終わっても、output_index が無くても応答を失敗させない",
+        async (type) => {
+          respondWithEvents([
+            shellEvent("done", 0, { type }),
+            shellEvent("done", 0, { type }),
+            shellEvent("done", undefined, { type }),
+            textDelta("hi"),
+            completed(),
+          ]);
+
+          const results = await drain(client.chatStream(REQUEST));
+
+          expect(results.filter((chunk) => "serverTool" in chunk)).toEqual(
+            Array.from({ length: 3 }, () => ({ serverTool: { phase: "seen", type }, done: false })),
+          );
+          expect(results.find(isFinalResult)).toMatchObject({ fullText: "hi" });
+        },
+      );
+
+      test.each(["openrouter:datetime", "openrouter:web_search", "web_search_call"])(
+        "%s の added だけでも、届いたことを知らせる",
+        async (type) => {
+          respondWithEvents([shellEvent("added", 0, { type }), textDelta("hi"), completed()]);
+
+          const results = await drain(client.chatStream(REQUEST));
+
+          expect(results[0]).toEqual({ serverTool: { phase: "seen", type }, done: false });
+        },
+      );
+
+      const failure = { code: 400, message: "too long" };
+      const failed = { type: "response.failed", response: { status: "failed", error: failure } };
+      test.each<[string, Record<string, unknown>[]]>([
+        ["最初の response.failed", [failed]],
+        ["最初の error イベント", [{ type: "error", ...failure }]],
+        [
+          "開始のイベントの後の response.failed",
+          [{ type: "response.created", response: {} }, failed],
+        ],
+      ])(
+        "%s による失敗は、ストリームが始まる前の拒否と区別できるよう、先に chunk を 1 つ以上渡す",
+        async (_label, events) => {
+          respondWithEvents(events);
+          const chunks: unknown[] = [];
+          const reading = (async () => {
+            for await (const chunk of client.chatStream(REQUEST)) chunks.push(chunk);
+          })();
+
+          await expect(reading).rejects.toBeInstanceOf(BadRequestError);
+          expect(chunks.length).toBeGreaterThanOrEqual(events.length);
+        },
+      );
+
+      test("1 MiB を超える shell の item を受け取り、上限を超えるものは protocol error になる", async () => {
+        const big = shellItemWithOutput("a".repeat(2 * 1024 * 1024));
+        respondWithEvents([shellEvent("added", 0), shellEvent("done", 0, big), completed()]);
+        const results = await drain(client.chatStream(REQUEST));
+        expect(results).toContainEqual({
+          serverTool: { phase: "finished", index: 0, type: "openrouter:shell", item: big },
+          done: false,
+        });
+
+        respondWithEvents([
+          shellEvent("added", 0),
+          shellEvent("done", 0, shellItemWithOutput("a".repeat(MAX_SSE_FRAME_BYTES))),
+          completed(),
+        ]);
+        await expect(drain(client.chatStream(REQUEST))).rejects.toBeInstanceOf(StreamProtocolError);
+      });
+
+      test("server_tool_item のメッセージを input にそのまま写す", async () => {
+        respondWithEvents([textDelta("ok"), completed()]);
+        const item = { type: "openrouter:shell", status: "completed" };
+
+        await drain(
+          client.chatStream({
+            ...REQUEST,
+            messages: [...REQUEST.messages, { role: "server_tool_item", item }],
+          }),
+        );
+
+        const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+        expect(JSON.parse(init.body as string).input.at(-1)).toEqual(item);
       });
     });
 
@@ -2301,8 +2548,6 @@ describe("OpenRouterClient", () => {
 
     describe("呼び出し側へ渡すものが無いイベントは heartbeat になる（idle timeout の誤発火防止）", () => {
       test.each([
-        "response.created",
-        "response.in_progress",
         "response.content_part.added",
         "response.output_text.done",
         "response.content_part.done",
@@ -2313,6 +2558,29 @@ describe("OpenRouterClient", () => {
         const results = await drain(client.chatStream(REQUEST));
 
         expect(results.filter(isHeartbeatChunk)).toEqual([{ heartbeat: true, done: false }]);
+      });
+
+      test.each(["response.created", "response.in_progress"])(
+        "%s は、まだ何も動いていないことを示す heartbeat になる",
+        async (type) => {
+          respondWithEvents([{ type, response: {} }]);
+
+          const results = await drain(client.chatStream(REQUEST));
+
+          expect(results.filter(isHeartbeatChunk)).toEqual([{ heartbeat: true, done: false }]);
+        },
+      );
+
+      test("error イベントは、何が動いたか分からないものとして失敗する", async () => {
+        respondWithEvents([{ type: "error", code: 400, message: "too long" }]);
+        const chunks: unknown[] = [];
+
+        const reading = (async () => {
+          for await (const chunk of client.chatStream(REQUEST)) chunks.push(chunk);
+        })();
+
+        await expect(reading).rejects.toBeInstanceOf(BadRequestError);
+        expect(chunks).toEqual([{ heartbeat: true, done: false }]);
       });
 
       test.each(["response.reasoning_text.delta", "response.reasoning_summary_text.delta"])(
@@ -2762,15 +3030,15 @@ describe("OpenRouterClient", () => {
       });
 
       test(
-        "改行のない 1byte chunk が大量に続くと、実ペイロード合計は 1MiB 未満でも" +
+        "改行のない 1byte chunk が大量に続くと、実ペイロード合計は上限未満でも" +
           "断片オーバーヘッド込みで上限エラーになる（carryParts の断片数自体を bound する）",
         async () => {
           // 各 chunk は SSE_CARRY_FRAGMENT_OVERHEAD_BYTES 分の構造オーバーヘッドを
           // carryBytes に課金される。実際に運ばれるバイト数（chunkCount 相当）は
-          // 1 MiB を大きく下回るまま、断片数だけで上限を超えさせる。
+          // 上限を大きく下回るまま、断片数だけで上限を超えさせる。
           const chunkCount =
             Math.floor(MAX_SSE_FRAME_BYTES / (1 + SSE_CARRY_FRAGMENT_OVERHEAD_BYTES)) + 100;
-          expect(chunkCount).toBeLessThan(MAX_SSE_FRAME_BYTES / 4); // 実ペイロードは 1MiB を大きく下回る
+          expect(chunkCount).toBeLessThan(MAX_SSE_FRAME_BYTES / 4); // 実ペイロードは上限を大きく下回る
 
           const chunks = Array.from({ length: chunkCount }, () => "A");
           mockFetch.mockResolvedValueOnce(sseResponse(chunks));

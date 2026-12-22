@@ -79,6 +79,8 @@ function createUpdater(): IToolLoopUpdater {
     abortTurn: mock(() => {}),
     beginToolBlock: mock(() => {}),
     endToolBlock: mock(() => {}),
+    beginServerToolBlock: mock(() => {}),
+    endServerToolBlock: mock(() => {}),
   };
 }
 

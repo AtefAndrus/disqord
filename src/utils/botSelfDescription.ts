@@ -1,7 +1,12 @@
 import type { RESTPostAPIApplicationCommandsJSONBody } from "discord.js";
 import { flattenCommandDefinitions } from "../bot/commands/commandRows";
 import type { GuildSettings } from "../types";
-import { type HiddenSwitches, visibleSwitches } from "./configPanel";
+import {
+  type ConfigSwitch,
+  type HiddenSwitches,
+  isSwitchEffective,
+  visibleSwitches,
+} from "./configPanel";
 
 export type AutoReplyAvailability = "off" | "available" | "missing-payer";
 
@@ -12,6 +17,14 @@ const AUTO_REPLY_INSTRUCTIONS: Record<AutoReplyAvailability, string> = {
   "missing-payer":
     "このチャンネルは自動応答の対象である。支払い先が無いため、今はメンションの無い発言には返答しない。",
 };
+
+const NEEDS_TOOL_SUPPORT: ReadonlySet<ConfigSwitch> = new Set([
+  "discord_tools",
+  "image_generation",
+  "message_search",
+  "code_execution",
+  "code_execution_network",
+] as const);
 
 export function buildBotSelfDescription(
   settings: GuildSettings,
@@ -32,20 +45,18 @@ export function buildBotSelfDescription(
   const enabled: string[] = [];
   const disabled: string[] = [];
   const unavailable: string[] = [];
-  for (const [, { field, label, description }] of visibleSwitches(hiddenSwitches)) {
+  for (const [key, { label, description }] of visibleSwitches(hiddenSwitches)) {
     const feature = `${label}（${description}）`;
-    if (!settings[field] || (field === "messageSearchEnabled" && !settings.historyEnabled)) {
-      disabled.push(feature);
-    } else if (field === "transcriptionEnabled" && settings.freeModelsOnly) {
-      disabled.push(`${label}（無料モデル限定のため停止中）`);
-    } else if (
-      !supportsTools &&
-      (field === "discordToolsEnabled" ||
-        field === "messageSearchEnabled" ||
-        field === "imageGenerationEnabled")
+    if (
+      !isSwitchEffective(key, settings) ||
+      (key === "message_search" && !settings.historyEnabled)
     ) {
+      disabled.push(feature);
+    } else if (key === "transcription" && settings.freeModelsOnly) {
+      disabled.push(`${label}（無料モデル限定のため停止中）`);
+    } else if (!supportsTools && NEEDS_TOOL_SUPPORT.has(key)) {
       unavailable.push(feature);
-    } else if (!supportsTools && field === "cronEnabled") {
+    } else if (!supportsTools && key === "cron") {
       unavailable.push(`${label}の提案（権限のある利用者は /cron から登録できる。）`);
     } else {
       enabled.push(feature);

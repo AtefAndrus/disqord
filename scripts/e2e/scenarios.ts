@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { MessageFlags } from "discord.js";
+import { ATTACHMENTS_HEADING, RUN_HEADING } from "../../src/bot/shellResultPublisher";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
 import { EmbedColors } from "../../src/types/embed";
 import { REGENERATE_BUTTON_PREFIX } from "../../src/utils/buttonBuilder";
-import { REASONING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
+import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
 import { GUILD_EMOJI_LIST_LIMIT } from "../../src/utils/customEmoji";
 import {
   extractComponentsV2Footer,
@@ -502,6 +503,7 @@ export async function inputPreconditions(
     images?: boolean;
     search?: boolean;
     audio?: boolean;
+    code?: boolean;
   },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
@@ -543,6 +545,14 @@ export async function inputPreconditions(
           `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
         ]
       : []),
+    ...(requirements.code && !env.codeExecutionEnabled
+      ? ["code execution is off for this deployment: set CODE_EXECUTION_ENABLED=true in .env"]
+      : []),
+    ...(requirements.code && !settings?.code_execution_enabled
+      ? [
+          `コード実行 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → コード実行`,
+        ]
+      : []),
     ...(requirements.audio && !settings?.transcription_enabled
       ? [
           `音声の文字起こし is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 音声の文字起こし`,
@@ -559,6 +569,88 @@ export async function inputPreconditions(
         ]
       : []),
   ];
+}
+
+const CODE_INPUT = `e2e-${crypto.randomUUID()}`;
+/** A digest of a fresh text: no model can answer it without running code. */
+export const CODE_ANSWER = new Bun.CryptoHasher("sha256").update(CODE_INPUT).digest("hex");
+/** Longer than the bot's own limit on publishing. */
+const CODE_RESULTS_TIMEOUT_MS = 75_000;
+
+/** The messages after an answer that show shell runs, their files, or warnings about them. */
+export function isShellResult(message: DiscordMessage): boolean {
+  const [first] = childrenOf(containerOf(message));
+  return (
+    first?.type === TEXT_DISPLAY &&
+    (first.id === WARNING_COMPONENT_ID ||
+      (typeof first.content === "string" && first.content.startsWith(RUN_HEADING)))
+  );
+}
+
+/** Whether a bot message is not a page of the reply. A model may run code in any scenario. */
+export function isApart(
+  scenario: Pick<Scenario, "excludeFromReply">,
+  message: DiscordMessage,
+): boolean {
+  return isShellResult(message) || scenario.excludeFromReply?.(message) === true;
+}
+
+function hasShellAttachments(message: DiscordMessage): boolean {
+  const [first] = childrenOf(containerOf(message));
+  return typeof first?.content === "string" && first.content.startsWith(ATTACHMENTS_HEADING);
+}
+
+/** Files shown by a File component, which Discord leaves out of the message's `attachments`. */
+function shownFiles(message: DiscordMessage): { name: string; url: string }[] {
+  return childrenOf(containerOf(message)).flatMap(({ type, name, file }) =>
+    type === FILE && typeof name === "string" && isComponent(file) && typeof file.url === "string"
+      ? [{ name, url: file.url }]
+      : [],
+  );
+}
+
+export async function shellResultProblems(messages: DiscordMessage[]): Promise<string[]> {
+  const texts: string[] = [];
+  collectText(
+    messages.filter((message) => !hasShellAttachments(message)).map(({ components }) => components),
+    texts,
+  );
+  const shown = texts.join("\n");
+  const csv = messages.flatMap(shownFiles).find(({ name }) => name.endsWith(".csv"));
+  const content = csv
+    ? await fetch(csv.url, { signal: AbortSignal.timeout(10_000) }).then((response) =>
+        response.ok ? response.text() : `HTTP ${response.status}`,
+      )
+    : "";
+  return [
+    ...(shown.includes("```sh\n") && shown.includes(CODE_INPUT)
+      ? []
+      : ["no message shows the command that was run"]),
+    ...(csv ? [] : ["the results show no CSV file"]),
+    ...(csv && !content.includes(CODE_ANSWER)
+      ? ["the attached CSV does not hold the digest the code had to write"]
+      : []),
+  ];
+}
+
+/** The results follow the answer, so they are awaited here, after its footer ended the wait for it. */
+async function verifyShellResults(
+  triggerId: string,
+  channelId: string,
+  request: (path: string, init?: RequestInit) => Promise<Response>,
+  botId: string,
+): Promise<string[]> {
+  const giveUpAt = Date.now() + CODE_RESULTS_TIMEOUT_MS;
+  while (true) {
+    const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+    if (!response.ok) return [`cannot read the results: HTTP ${response.status}`];
+    const results = ((await response.json()) as DiscordMessage[]).filter(
+      (message) => message.author.id === botId && isShellResult(message),
+    );
+    if (results.some(hasShellAttachments) || Date.now() >= giveUpAt)
+      return shellResultProblems(results);
+    await Bun.sleep(2_500);
+  }
 }
 
 const RECORDING = { name: "voice-message.ogg", type: "audio/ogg", data: SPEECH_OGG };
@@ -1386,6 +1478,23 @@ export const SCENARIOS: Scenario[] = [
           : ["the last page has no usage footer with Tokens or Cost"]),
       ];
     },
+  },
+  {
+    // Named-only: every run pays for sandbox time.
+    name: "code-execution",
+    manual: true,
+    timeoutMs: 360_000,
+    prompt: `[e2e] シェルのツールでコマンドを実行して、文字列 ${CODE_INPUT} （改行は含めない）の SHA-256 を計算して。結果の 16 進数 64 文字だけを 1 行書いた result.csv を、最初の作業ディレクトリに作って。返信の本文には「ハッシュ: 」に続けて、計算した 16 進数を省略せずに書いて。`,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { code: true }),
+    check: (reply) => [
+      ...(reply.body.includes(CODE_ANSWER) ? [] : ["the answer lacks the digest"]),
+      ...(/Server tools: \$\d/u.test(reply.footers.at(-1) ?? "")
+        ? []
+        : ["the footer has no Server tools cost"]),
+      ...hasUsageFooter(reply),
+    ],
+    verify: verifyShellResults,
   },
   {
     // A thematic break must reach Discord as a Separator with a divider (the

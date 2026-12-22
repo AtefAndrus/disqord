@@ -557,6 +557,18 @@ describe("chatContainerBuilder", () => {
       ).not.toContain("Searches");
     });
 
+    test("server tool の料金は、報告された応答だけ合計として含む", () => {
+      const withCost = (server_tool_cost?: number): string | undefined =>
+        buildUsageDetailsText({
+          showDetails: true,
+          usage: { ...usage, cost_details: { server_tool_cost } },
+        });
+      expect(withCost(0.003)).toContain("Server tools: $0.003000");
+      expect(withCost(0)).toContain("Server tools: $0.000000");
+      expect(withCost(undefined)).not.toContain("Server tools");
+      expect(buildUsageDetailsText({ showDetails: true, usage })).not.toContain("Server tools");
+    });
+
     test("ページを読んだ応答だけ取得回数を含む", () => {
       expect(buildUsageDetailsText({ showDetails: true, usage, fetchCount: 2 })).toContain(
         "Fetches: 2",

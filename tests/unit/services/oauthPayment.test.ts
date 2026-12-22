@@ -217,6 +217,8 @@ describe("BYOK payment", () => {
         abortTurn: mock(async () => {}),
         beginToolBlock: mock(() => {}),
         endToolBlock: mock(() => {}),
+        beginServerToolBlock: mock(() => {}),
+        endServerToolBlock: mock(() => {}),
       },
       { channelId: "channel", userId: "actor", payer },
     );

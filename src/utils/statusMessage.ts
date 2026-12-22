@@ -9,7 +9,7 @@ import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
 import type { ScopedSettings } from "../types/settings";
 import { getChannelResponseMode } from "./autoReplyChannel";
-import { type HiddenSwitches, visibleSwitches } from "./configPanel";
+import { type HiddenSwitches, isSwitchEffective, visibleSwitches } from "./configPanel";
 
 export type GuildPayer = "guild" | "unreadable" | "default" | "none";
 
@@ -64,12 +64,16 @@ export function buildStatusMessage(data: StatusMessageData): {
     const { settings, payer, channelOverride } = guild;
     const features = visibleSwitches(guild.hiddenSwitches)
       .filter(([, { field }]) => field !== "cronEnabled" && settings[field])
-      .map(([, { field, label }]) =>
-        (field === "replyGateEnabled" || field === "transcriptionEnabled") &&
-        settings.freeModelsOnly
-          ? `${label}（無料モデル限定のため停止中）`
-          : label,
-      );
+      .map(([key, { field, label }]) => {
+        if (
+          (field === "replyGateEnabled" || field === "transcriptionEnabled") &&
+          settings.freeModelsOnly
+        )
+          return `${label}（無料モデル限定のため停止中）`;
+        return isSwitchEffective(key, settings)
+          ? label
+          : `${label}（コード実行が無効のため停止中）`;
+      });
     container.addTextDisplayComponents(
       (text) => text.setContent(`**サーバーのモデル**\n\`${settings.defaultModel}\``),
       (text) => text.setContent(`**このチャンネルでの応答**\n${describeResponse(guild)}`),

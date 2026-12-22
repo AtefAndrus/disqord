@@ -443,7 +443,7 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Fetches/Images/Audio/TPS）の " | " 区切り文字列。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Cache write/Reasoning/Searches/Fetches/Images/Server tools/Audio/TPS）の " | " 区切り文字列。
  * showDetails=false の場合と、usage 未取得で取得したページも無い場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
@@ -489,6 +489,11 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   if (fetches) details.push(fetches);
   if (metadata.imageCount) {
     details.push(`Images: ${metadata.imageCount}`);
+  }
+  // The total of every metered server tool, already part of `Cost`. Which tool
+  // it went to is not reported, so it is not labelled as the shell's.
+  if (usage.cost_details?.server_tool_cost !== undefined) {
+    details.push(`Server tools: $${usage.cost_details.server_tool_cost.toFixed(6)}`);
   }
   if (metadata.audioSeconds) {
     details.push(`Audio: ${Math.ceil(metadata.audioSeconds)}s`);
@@ -779,7 +784,10 @@ function addRegenerateButton(
 }
 
 /** One gallery for the images, then each file on its own. The caller sends the files under the same names. */
-function addArtifacts(container: ContainerBuilder, artifacts: readonly ResponseArtifact[]): void {
+export function addArtifacts(
+  container: ContainerBuilder,
+  artifacts: readonly ResponseArtifact[],
+): void {
   const images = artifacts.filter(({ kind }) => kind === "image");
   if (images.length > 0) {
     container.addMediaGalleryComponents((gallery) =>
@@ -800,6 +808,8 @@ function addArtifacts(container: ContainerBuilder, artifacts: readonly ResponseA
 export interface StreamingContainerParams extends ChatContainerBaseParams {
   /** 停止ボタンの custom_id に埋め込む、トリガーとなったユーザー入力メッセージの ID */
   triggerMessageId: MessageId;
+  /** 停止ボタンの横に出す文字列。省略時は `STREAMING_LABEL` */
+  label?: string;
 }
 
 /**
@@ -816,7 +826,7 @@ export function buildStreamingContainer(params: StreamingContainerParams): Conta
     );
     container.addSectionComponents((section) =>
       section
-        .addTextDisplayComponents((td) => td.setContent(STREAMING_LABEL))
+        .addTextDisplayComponents((td) => td.setContent(params.label ?? STREAMING_LABEL))
         .setButtonAccessory(createStopButton(params.triggerMessageId)),
     );
   }

@@ -2,8 +2,11 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { type Message, MessageType } from "discord.js";
 import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
+import { deleteShellResults } from "../../../../src/bot/shellResultPublisher";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
+import { ReplyResultRepository } from "../../../../src/db/repositories/replyResult";
 import { applyMigrations } from "../../../../src/db/schema";
+import type { ShellRunRecord } from "../../../../src/llm/toolLoop";
 import type { ChatUserInput, IChatService } from "../../../../src/services/chatService";
 import type {
   BuildConversationWindowInput,
@@ -53,6 +56,7 @@ describe("a message recovered after the bot was down", () => {
       /** Shutdown begins while the conversation window is being built. */
       closesDuringWindow?: boolean;
       stopped?: boolean;
+      shellRuns?: ShellRunRecord;
       /** The answer is not finished before this resolves. */
       hold?: Promise<void>;
     } = {},
@@ -88,7 +92,10 @@ describe("a message recovered after the bot was down", () => {
       reply,
       ...options.message,
     } as unknown as Message;
-    const chat = { isClosing: options.closing ?? false };
+    const chat = {
+      isClosing: options.closing ?? false,
+      closingSignal: new AbortController().signal,
+    };
     const generate = mock(async (_guildId: string, _input: ChatUserInput) => {
       await options.hold;
       return {
@@ -97,6 +104,7 @@ describe("a message recovered after the bot was down", () => {
         finishReason: "stop",
         history: [],
         generations: [],
+        shellRuns: options.shellRuns,
       };
     });
     const judge = mock<IReplyGateService["judge"]>(async () => options.decision ?? "reply");
@@ -148,6 +156,7 @@ describe("a message recovered after the bot was down", () => {
       apiKeys,
       {
         replyRecordService: new ReplyRecordService(records),
+        replyResults: new ReplyResultRepository(database),
         conversationWindow: { build } as unknown as ConversationWindowService,
         replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
         reactionGate: {
@@ -177,6 +186,44 @@ describe("a message recovered after the bot was down", () => {
     expect(fixture.generate.mock.calls[0]?.[1].missedAt).toBe(POSTED_AT);
     expect(records.findByTrigger("trigger")?.status).toBe("completed");
     expect(records.listPages("trigger")).toHaveLength(1);
+  });
+
+  test("is followed by the results of its shell runs, which go when it is deleted", async () => {
+    const send = mock(async () => ({ id: "result" }));
+    const deleteMessage = mock(async (_id: string) => {});
+    const fixture = setup({
+      message: {
+        channel: {
+          id: "channel",
+          send,
+          isThread: () => false,
+          messages: { fetch: mock(async () => ({})), delete: deleteMessage },
+        },
+      },
+      shellRuns: {
+        containerId: "run",
+        items: [
+          {
+            type: "openrouter:shell",
+            status: "completed",
+            container_id: "run",
+            action: { commands: ["date"] },
+            output: [{ stdout: "ok", stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+          },
+        ],
+        unreadableCount: 0,
+        omittedCount: 0,
+        aborted: false,
+      },
+    });
+    const results = new ReplyResultRepository(database);
+    await fixture.recover();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(results.list("trigger")).toEqual(["result"]);
+    expect(records.listPages("trigger")).toHaveLength(1);
+    expect(deleteMessage).not.toHaveBeenCalled();
+    await deleteShellResults(fixture.message.id, results, () => fixture.message.channel.messages);
+    expect(deleteMessage.mock.calls).toEqual([["result"]]);
   });
 
   test("differs from the same message arriving normally", async () => {

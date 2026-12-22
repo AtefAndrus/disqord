@@ -24,6 +24,7 @@ import {
   withoutRegenerateButton,
 } from "../../../../src/bot/events/regenerateButton";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
+import { ReplyResultRepository } from "../../../../src/db/repositories/replyResult";
 import { applyMigrations } from "../../../../src/db/schema";
 import { AppError } from "../../../../src/errors";
 import type { IToolLoopUpdater } from "../../../../src/llm/toolLoop";
@@ -88,6 +89,7 @@ describe("regenerate button", () => {
   let generate: Generate;
   let members: Set<string>;
   let send: ReturnType<typeof mock>;
+  let replyResults: ReplyResultRepository;
   const apiKeys = createMockApiKeyService();
   const judgeReply = mock(async () => "silent" as const);
   let chatService: IChatService;
@@ -110,6 +112,9 @@ describe("regenerate button", () => {
         const found = messages.get(message);
         if (!found) throw unknown(RESTJSONErrorCodes.UnknownMessage);
         return found;
+      }),
+      delete: mock(async (id: string) => {
+        messages.delete(id);
       }),
     },
     get send() {
@@ -221,6 +226,7 @@ describe("regenerate button", () => {
     applyMigrations(database);
     repository = new ReplyRecordRepository(database);
     records = new ReplyRecordService(repository);
+    replyResults = new ReplyResultRepository(database);
     messages = new Map();
     nextId = 1000;
     askerPermissions = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages;
@@ -251,6 +257,7 @@ describe("regenerate button", () => {
           wasSilenced: () => false,
           wasAnswered: () => false,
         } as unknown as IReplyGateService,
+        replyResults,
       },
     );
     const respond = (message: Message, regeneration: ReplyRegeneration): Promise<void> =>
@@ -259,6 +266,18 @@ describe("regenerate button", () => {
   });
 
   afterEach(() => database.close());
+
+  test("the old answer's shell results go, and stay when the press is refused", async () => {
+    const trigger = await reply();
+    const result = addPage({ components: [] });
+    replyResults.append(trigger.id, result.id);
+    await onPress(press(trigger.id, { user: OTHER }).interaction);
+    expect(messages.has(result.id)).toBe(true);
+    generate = answer("二度目の回答");
+    await onPress(press(trigger.id).interaction);
+    expect(messages.has(result.id)).toBe(false);
+    expect(shown().join()).toContain("二度目の回答");
+  });
 
   test("a new reply takes the button from the one before it", async () => {
     await reply("一つ目");

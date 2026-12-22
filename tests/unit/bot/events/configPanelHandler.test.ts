@@ -26,6 +26,7 @@ import {
   CONFIG_SWITCHES,
   type ConfigSwitch,
   configCustomId,
+  needsConfirmation,
   scopedEditId,
 } from "../../../../src/utils/configPanel";
 import { createMockApiKeyService } from "../../../helpers/mockFactories";
@@ -344,7 +345,9 @@ describe("config panel interactions", () => {
   });
   test.each(
     (Object.keys(CONFIG_SWITCHES) as ConfigSwitch[]).flatMap((key) =>
-      [true, false].map((enabled) => ({ key, enabled })),
+      [true, false]
+        .filter((enabled) => !(enabled && needsConfirmation(key)))
+        .map((enabled) => ({ key, enabled })),
     ),
   )("sets explicit value %j and records actor", async ({ key, enabled }) => {
     const action = { action: "set" as const, page: CONFIG_SWITCHES[key].page, key, enabled };
@@ -360,6 +363,102 @@ describe("config panel interactions", () => {
     await handler(second as unknown as Interaction);
     expect((await service.getGuildSettings("guild"))[CONFIG_SWITCHES[key].field]).toBe(enabled);
     expect((await service.getGuildSettings("guild")).settingsVersion).toBe(2);
+  });
+  describe.each(["code_execution", "code_execution_network"] as const)("%s", (key) => {
+    const { field } = CONFIG_SWITCHES[key];
+    const on = `cfg:features:set:${key}:on`;
+    const off = `cfg:features:set:${key}:off`;
+    const confirm = `cfg:features:confirm:${key}`;
+    async function press(
+      customId: string,
+      options: { manage?: boolean; roles?: string[] } = {},
+      handle = handler,
+    ): Promise<ReturnType<typeof interaction>> {
+      const value = interaction(
+        customId,
+        "button",
+        [],
+        options.manage ?? true,
+        options.roles ?? [],
+      );
+      await handle(value as unknown as Interaction);
+      return value;
+    }
+
+    test("takes a private confirmation to turn on and one press to turn off", async () => {
+      const first = await press(on);
+      expect((await service.getGuildSettings("guild"))[field]).toBe(false);
+      expect(first.update).not.toHaveBeenCalled();
+      const reply = first.reply.mock.calls[0][0];
+      expect(flags(reply) & MessageFlags.Ephemeral).toBeTruthy();
+      expect(JSON.stringify(reply)).toContain(confirm);
+
+      const second = await press(confirm);
+      const enabled = await service.getGuildSettings("guild");
+      expect(enabled[field]).toBe(true);
+      expect(enabled.updatedBy).toBe("actor");
+      expect(second.update).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(second.update.mock.calls[0][0])).not.toContain(confirm);
+
+      await press(off);
+      expect((await service.getGuildSettings("guild"))[field]).toBe(false);
+    });
+
+    test("refuses both presses to someone who cannot manage the settings", async () => {
+      await service.setAdminRoleId("guild", "admin");
+      const first = await press(on, { manage: false, roles: ["admin"] });
+      expect(JSON.stringify(first.reply.mock.calls[0][0])).toContain(confirm);
+      await service.setAdminRoleId("guild", "replacement");
+      const before = await service.getGuildSettings("guild");
+      for (const customId of [on, confirm]) {
+        const refused = await press(customId, { manage: false, roles: ["admin"] });
+        expect(refused.update).not.toHaveBeenCalled();
+        const reply = JSON.stringify(refused.reply.mock.calls[0][0]);
+        expect(reply).toContain(
+          JSON.stringify(settingsPermissionDeniedMessage(before)).slice(1, -1),
+        );
+        expect(reply).not.toContain(confirm);
+      }
+      expect(await service.getGuildSettings("guild")).toEqual(before);
+    });
+
+    test("refuses the presses of a panel older than the deployment turning it off", async () => {
+      const hidden = createInteractionCreateHandler(
+        {} as CommandHandlers,
+        service,
+        model,
+        { cancelAll: mock(() => {}), isClosing: false } as unknown as IChatService,
+        "perplexity",
+        {} as ICronService,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        new Set([key]),
+      );
+      const before = await service.getGuildSettings("guild");
+      for (const customId of [on, off, confirm]) {
+        const refused = await press(customId, {}, hidden);
+        expect(refused.update).not.toHaveBeenCalled();
+        expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("無効です");
+      }
+      expect(await service.getGuildSettings("guild")).toEqual(before);
+      const page = interaction("cfg:page", "string", ["features"]);
+      await hidden(page as unknown as Interaction);
+      expect(JSON.stringify(page.update.mock.calls[0][0])).not.toContain(`:${key}:`);
+    });
+  });
+  test("turning code execution off keeps the stored network value", async () => {
+    await service.setCodeExecutionEnabled("guild", true);
+    await service.setCodeExecutionNetworkEnabled("guild", true);
+    const press = interaction("cfg:features:set:code_execution:off");
+    await handler(press as unknown as Interaction);
+    expect(await service.getGuildSettings("guild")).toMatchObject({
+      codeExecutionEnabled: false,
+      codeExecutionNetworkEnabled: true,
+    });
+    expect(JSON.stringify(press.update.mock.calls[0][0])).toContain("実効値は無効です");
   });
   test("reads authorization on each press after the delegated role changes", async () => {
     await service.setAdminRoleId("guild", "admin");

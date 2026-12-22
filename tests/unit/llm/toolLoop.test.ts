@@ -3,17 +3,32 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DiscordAPIError, HTTPError } from "discord.js";
-import { ModelNotServedError, StreamProtocolError, ToolProtocolError } from "../../../src/errors";
+import {
+  BadRequestError,
+  ContextLengthExceededError,
+  ModelNotServedError,
+  StreamProtocolError,
+  ToolProtocolError,
+} from "../../../src/errors";
 import type { ILLMClient } from "../../../src/llm/openrouter";
 import { MAX_TOOL_CALL_INDEX, OpenRouterClient } from "../../../src/llm/openrouter";
-import type { IToolLoopParams, IToolLoopUpdater, ToolLoopResult } from "../../../src/llm/toolLoop";
+import type {
+  IToolLoopParams,
+  IToolLoopUpdater,
+  ServerToolOutcome,
+  ToolLoopRequestFields,
+  ToolLoopResult,
+} from "../../../src/llm/toolLoop";
 import {
   ITERATOR_CLEANUP_TIMEOUT_MS,
   MAX_DISTINCT_TOOL_CALLS_HARD_CAP,
+  MAX_SHELL_ITEMS,
+  MAX_SHELL_ITEMS_BYTES,
   MAX_TOOL_CALLS_PER_TURN,
   MAX_TURN_ACCUM_BYTES,
   MAX_TURNS,
   runToolLoop,
+  SERVER_TOOL_CALL_BUDGET,
   TOOL_CALL_FRAGMENT_OVERHEAD_BYTES,
 } from "../../../src/llm/toolLoop";
 import type { IClientTool, IToolContext } from "../../../src/llm/tools/registry";
@@ -32,6 +47,13 @@ import type {
 } from "../../../src/types";
 import { createLogFileWriter } from "../../../src/utils/logFile";
 import { logger, setLogFileWriter } from "../../../src/utils/logger";
+import {
+  capturedShellItem,
+  failedShellItem,
+  SERVER_TOOL_REASONING_ITEM,
+  SHELL_CONTAINER_ID,
+  shellItemWithOutput,
+} from "../../helpers/shellFixtures";
 
 type StreamYield =
   | StreamChunk
@@ -208,6 +230,14 @@ class RecordedUpdater implements IToolLoopUpdater {
   endToolBlock(name: string): void {
     this.events.push(`endToolBlock:${name}`);
     this.maybeThrow("endToolBlock");
+  }
+  beginServerToolBlock(key: string, type: string): void {
+    this.events.push(`beginServerToolBlock:${key}:${type}`);
+    this.maybeThrow("beginServerToolBlock");
+  }
+  endServerToolBlock(key: string, type: string, outcome: ServerToolOutcome): void {
+    this.events.push(`endServerToolBlock:${key}:${type}:${JSON.stringify(outcome)}`);
+    this.maybeThrow("endServerToolBlock");
   }
 }
 
@@ -679,6 +709,760 @@ describe("runToolLoop: server tool only", () => {
     expectError(result);
     expect((result.error as Error).message).toContain("no tools were offered");
     expect(callCount()).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Server tool runs: progress, budget, shell items
+// ---------------------------------------------------------------------------
+
+function serverToolStarted(index: number, type = "openrouter:shell"): StreamServerToolChunk {
+  return { serverTool: { phase: "started", index, type }, done: false };
+}
+
+function serverToolFinished(
+  index: number,
+  item: Record<string, unknown> = capturedShellItem(),
+): StreamServerToolChunk {
+  return {
+    serverTool: { phase: "finished", index, type: String(item.type), item },
+    done: false,
+  };
+}
+
+function serverToolSeen(type: string): StreamServerToolChunk {
+  return { serverTool: { phase: "seen", type }, done: false };
+}
+
+function shellRun(index: number, item?: Record<string, unknown>): StreamServerToolChunk[] {
+  return [serverToolStarted(index), serverToolFinished(index, item)];
+}
+
+function usageWithCalls(calls?: number): NonNullable<ChatCompletionResponse["usage"]> {
+  return {
+    ...usage1(1),
+    ...(calls !== undefined && { server_tool_use_details: { tool_calls_requested: calls } }),
+  };
+}
+
+const answer = (usage = usageWithCalls()): StreamYield[] => [
+  content("done"),
+  final({ fullText: "done", finishReason: "stop", usage }),
+];
+
+const callsEcho = (id: string, usage = usageWithCalls()): StreamYield[] => [
+  toolCall({ index: 9, id, name: "echo_tool", argumentsDelta: "{}" }),
+  final({ finishReason: "tool_calls", usage }),
+];
+
+function shellParams(
+  client: ILLMClient,
+  overrides: Partial<IToolLoopParams> = {},
+): IToolLoopParams {
+  const registry = new ToolRegistry();
+  registry.register(makeEchoTool());
+  return baseParams({
+    llmClient: client,
+    registry,
+    serverTools: [{ type: "openrouter:shell" }],
+    shellContainerId: SHELL_CONTAINER_ID,
+    serverToolCallBudget: SERVER_TOOL_CALL_BUDGET,
+    ...overrides,
+  });
+}
+
+const sentShellItems = (request: ChatCompletionRequest | undefined): Record<string, unknown>[] =>
+  (request?.messages ?? []).flatMap((message) =>
+    message.role === "server_tool_item" ? [message.item] : [],
+  );
+
+describe("runToolLoop: server tool progress", () => {
+  test("brackets each run with a key that stays unique across turns", async () => {
+    const updater = new RecordedUpdater();
+    const { client } = makeClient([
+      scripted(...shellRun(0), ...callsEcho("call_1")),
+      scripted(...shellRun(0), ...answer()),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client, { updater })));
+    const outcome = JSON.stringify({ kind: "shell", commands: 1, failed: 0 });
+    expect(updater.events.filter((event) => event.includes("ServerToolBlock"))).toEqual([
+      "beginServerToolBlock:1:0:openrouter:shell",
+      `endServerToolBlock:1:0:openrouter:shell:${outcome}`,
+      "beginServerToolBlock:2:0:openrouter:shell",
+      `endServerToolBlock:2:0:openrouter:shell:${outcome}`,
+    ]);
+  });
+
+  test.each<[string, TurnScript, string]>([
+    ["completes", scripted(serverToolStarted(3), ...answer()), "commitTurn:final"],
+    [
+      "fails",
+      async function* () {
+        yield serverToolStarted(3);
+        throw new Error("connection lost");
+      },
+      "abortTurn:",
+    ],
+  ])("closes a run left open as aborted when the turn %s", async (_label, script, closing) => {
+    const updater = new RecordedUpdater();
+    const { client } = makeClient([script]);
+    const result = await runToolLoop(shellParams(client, { updater }));
+    const closed = updater.events.indexOf(
+      `endServerToolBlock:1:3:openrouter:shell:${JSON.stringify({ kind: "aborted" })}`,
+    );
+    expect(closed).toBeGreaterThan(-1);
+    expect(updater.events.findIndex((event) => event.startsWith(closing))).toBeGreaterThan(closed);
+    expect(result.shellRuns).toMatchObject({ aborted: true, items: [] });
+  });
+
+  test("closes an open run as aborted when the user stops the response", async () => {
+    const controller = new AbortController();
+    const updater = new RecordedUpdater();
+    const { client } = makeClient([
+      async function* (_request, signal) {
+        yield serverToolStarted(0);
+        controller.abort();
+        await hangUntilAborted(signal);
+      },
+    ]);
+    const result = await runToolLoop(shellParams(client, { updater, signal: controller.signal }));
+    expectCancelled(result);
+    expect(result.shellRuns?.aborted).toBe(true);
+    expect(updater.events.some((event) => event.startsWith("endServerToolBlock"))).toBe(false);
+  });
+
+  test("a throwing updater does not lose the run or the answer", async () => {
+    const updater = new RecordedUpdater(new Set(["beginServerToolBlock", "endServerToolBlock"]));
+    const { client } = makeClient([scripted(...shellRun(0), ...answer())]);
+    const result = await runToolLoop(shellParams(client, { updater }));
+    expectFinal(result);
+    expect(result.shellRuns?.items).toHaveLength(1);
+  });
+});
+
+describe("runToolLoop: server tool budget", () => {
+  const limits = (requests: ChatCompletionRequest[]): (number | undefined)[] =>
+    requests.map((request) => request.max_tool_calls);
+  const offers = (requests: ChatCompletionRequest[]): boolean[] =>
+    requests.map(
+      (request) => request.tools?.some((tool) => tool.type === "openrouter:shell") ?? false,
+    );
+
+  test("sends what is left and stops offering server tools once it is spent", async () => {
+    const { client, requests } = makeClient([
+      scripted(...callsEcho("call_1", usageWithCalls(3))),
+      scripted(...callsEcho("call_2", usageWithCalls(5))),
+      scripted(...answer()),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client)));
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, 5, undefined]);
+    expect(offers(requests)).toEqual([true, true, false]);
+    expect(requests[2]?.tools).toHaveLength(1);
+    expect(requests[2]).not.toHaveProperty("max_tool_calls");
+  });
+
+  test("a turn that reports usage, ran no server tool, and names no count spends nothing", async () => {
+    const { client, requests } = makeClient([
+      scripted(...callsEcho("call_1")),
+      scripted(...answer()),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client)));
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, SERVER_TOOL_CALL_BUDGET]);
+  });
+
+  test.each<[string, StreamYield[]]>([
+    ["no usage", [...callsEcho("call_1").slice(0, 1), final({ finishReason: "tool_calls" })]],
+    [
+      "usage whose details hold no count",
+      callsEcho("call_1", { ...usage1(1), server_tool_use_details: {} }),
+    ],
+    ["usage without details although a run was seen", [...shellRun(0), ...callsEcho("call_1")]],
+    [
+      "usage without details although another server tool was seen",
+      [serverToolSeen("openrouter:datetime"), ...callsEcho("call_1")],
+    ],
+  ])("a turn with %s spends all it was allowed", async (_label, chunks) => {
+    const { client, requests } = makeClient([scripted(...chunks), scripted(...answer())]);
+    expectFinal(await runToolLoop(shellParams(client)));
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, undefined]);
+    expect(offers(requests)).toEqual([true, false]);
+  });
+
+  test("a turn resent after a failure no longer offers the shell", async () => {
+    const reasoning = reasoningItem({
+      type: "reasoning",
+      id: "rs",
+      summary: [],
+      encrypted_content: "x",
+    });
+    const { client, requests } = makeClient([
+      scripted(reasoning, ...callsEcho("call_1")),
+      async function* () {
+        yield heartbeat();
+        throw new ModelNotServedError("no endpoint");
+      },
+      scripted(...answer()),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client)));
+    expect(offers(requests)).toEqual([true, true, false]);
+  });
+
+  const search = (engine: string) => ({ type: "openrouter:web_search", parameters: { engine } });
+  const failing = (error: Error, ...before: StreamYield[]): TurnScript =>
+    async function* () {
+      yield { heartbeat: true, done: false };
+      yield* before;
+      throw error;
+    };
+  const OUTPUT: [string, StreamYield[]][] = [
+    ["a finished shell run", shellRun(0)],
+    ["a started shell run", [serverToolStarted(0)]],
+    ["a web search", [serverToolSeen("openrouter:web_search")]],
+    ["a datetime call", [serverToolSeen("openrouter:datetime")]],
+    ["reasoning, or a failure that does not say what ran", [{ heartbeat: true, done: false }]],
+    ["a reasoning item", [reasoningItem({ type: "reasoning", id: "rs", summary: [] })]],
+  ];
+
+  const refusing = (error: Error): TurnScript =>
+    // biome-ignore lint/correctness/useYield: the request is refused before the stream begins
+    async function* () {
+      throw error;
+    };
+
+  test("a request refused before its stream leaves the budget as it was", async () => {
+    const { client } = makeClient([refusing(new BadRequestError("rejected"))]);
+    const result = await runToolLoop(shellParams(client));
+    expect(result.status).toBe("error");
+    expect(result.serverToolCallsLeft).toBe(SERVER_TOOL_CALL_BUDGET);
+  });
+
+  test.each<[string, Error, StreamYield[]]>([
+    ...OUTPUT.map(([label, before]): [string, Error, StreamYield[]] => [
+      `after ${label}`,
+      new BadRequestError("rejected"),
+      before,
+    ]),
+    ["before any output", new BadRequestError("rejected"), []],
+    ["after text", new BadRequestError("rejected"), [content("par")]],
+    ["for another reason", new Error("connection lost"), []],
+  ])("a request that fails %s spends all it was allowed", async (_label, error, before) => {
+    const { client } = makeClient([failing(error, ...before)]);
+    const result = await runToolLoop(shellParams(client));
+    expect(result.status).toBe("error");
+    expect(result.serverToolCallsLeft).toBe(0);
+  });
+
+  test.each<[string, (error: Error) => TurnScript, boolean]>([
+    ["in its stream may have changed the files of an earlier run", failing, true],
+    ["before its stream leaves the earlier runs as they were", refusing, false],
+  ])("a turn that fails %s", async (_label, script, aborted) => {
+    const { client } = makeClient([
+      scripted(...shellRun(0), ...callsEcho("call_1", usageWithCalls(1))),
+      script(new ContextLengthExceededError("too long")),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client));
+    expectFinal(result);
+    expect(result.shellRuns).toMatchObject({ aborted });
+    expect(result.shellRuns?.items).toHaveLength(1);
+  });
+
+  // The turn whose request each kind of resend repeats, after the turns that lead to it.
+  const RESENDS: [string, StreamYield[][], Error][] = [
+    ["a context overflow", [callsEcho("call_1")], new ContextLengthExceededError("too long")],
+    [
+      'a rejected tool_choice "none"',
+      [1, 2, 3, 4].map((turn) => callsEcho(`call_${turn}`)),
+      new BadRequestError("tool_choice none is not supported"),
+    ],
+    [
+      "a turn no endpoint can serve",
+      [
+        [
+          reasoningItem({ type: "reasoning", id: "rs", summary: [], encrypted_content: "x" }),
+          ...callsEcho("call_1"),
+        ],
+      ],
+      new ModelNotServedError("no endpoint"),
+    ],
+  ];
+
+  test.each(
+    RESENDS.flatMap(([resend, turns, error]) =>
+      OUTPUT.map(([label, before]) => ({ resend, turns, error, label, before })),
+    ),
+  )(
+    "after $label, the resend for $resend offers no shell and no search",
+    async ({ turns, error, before }) => {
+      const { client, requests } = makeClient([
+        ...turns.map((chunks) => scripted(...chunks)),
+        failing(error, ...before),
+        scripted(...answer()),
+      ]);
+      const datetime = { type: "openrouter:datetime" };
+      expectFinal(
+        await runToolLoop(
+          shellParams(client, {
+            serverTools: [datetime, search("perplexity"), { type: "openrouter:shell" }],
+          }),
+        ),
+      );
+      expect(requests).toHaveLength(turns.length + 2);
+      expect(offers(requests)).toEqual([...turns.map(() => true), true, false]);
+      expect(requests.at(-1)?.tools?.slice(1)).toEqual([datetime]);
+      expect(requests.at(-1)).not.toHaveProperty("max_tool_calls");
+    },
+  );
+
+  test.each<[string, number | undefined]>([
+    ["a context overflow", SERVER_TOOL_CALL_BUDGET],
+    ['a rejected tool_choice "none"', SERVER_TOOL_CALL_BUDGET],
+    ["a turn no endpoint can serve", undefined],
+  ])(
+    "after a refusal before the stream, the resend for %s offers the shell with a limit of %p",
+    async (resend, limit) => {
+      const [, turns, error] = RESENDS.find(([label]) => label === resend) ?? [];
+      if (!turns || !error) throw new Error(`no resend case named ${resend}`);
+      const { client, requests } = makeClient([
+        ...turns.map((chunks) => scripted(...chunks)),
+        refusing(error),
+        scripted(...answer()),
+      ]);
+      expectFinal(await runToolLoop(shellParams(client)));
+      expect(offers(requests).at(-1)).toBe(limit !== undefined);
+      expect(limits(requests).at(-1)).toBe(limit);
+    },
+  );
+
+  test("a failed response is resent without the shell, also when it reports no output", async () => {
+    const real = new OpenRouterClient("test-key");
+    const originalFetch = globalThis.fetch;
+    const failed = {
+      type: "response.failed",
+      response: {
+        status: "failed",
+        error_type: "context_length_exceeded",
+        error: { code: "invalid_prompt", message: "too long" },
+        output: [],
+        usage: null,
+      },
+    };
+    globalThis.fetch = mock(
+      async () => new Response(`data: ${JSON.stringify(failed)}\n\n`),
+    ) as unknown as typeof fetch;
+    try {
+      const { client, requests } = makeClient([
+        scripted(...callsEcho("call_1")),
+        (request, signal) => real.chatStream(request, signal) as ReturnType<TurnScript>,
+        scripted(...answer()),
+      ]);
+      expectFinal(await runToolLoop(shellParams(client)));
+      expect(offers(requests)).toEqual([true, true, false]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("the datetime tool stays, without a limit, once the budget is spent", async () => {
+    const datetime = { type: "openrouter:datetime", parameters: { timezone: "Asia/Tokyo" } };
+    const { client, requests } = makeClient([
+      scripted(...callsEcho("call_1", usageWithCalls(8))),
+      scripted(...callsEcho("call_2", usageWithCalls(1))),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(
+      shellParams(client, { serverTools: [datetime, { type: "openrouter:shell" }] }),
+    );
+    expectFinal(result);
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, undefined, undefined]);
+    expect(offers(requests)).toEqual([true, false, false]);
+    expect(requests.map((request) => request.tools?.at(1))).toEqual([datetime, datetime, datetime]);
+    expect(result.serverToolCallsLeft).toBe(0);
+  });
+
+  test("page fetches spend the budget, leave the requests with it, and are not shown as progress", async () => {
+    const updater = new RecordedUpdater();
+    const { client, requests } = makeClient([
+      scripted(webFetch("https://a.test/"), ...callsEcho("call_1", usageWithCalls(1))),
+      scripted(webFetch("https://b.test/"), ...callsEcho("call_2", usageWithCalls(7))),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(
+      shellParams(client, {
+        updater,
+        serverTools: [{ type: "openrouter:web_fetch" }, { type: "openrouter:shell" }],
+      }),
+    );
+    expectFinal(result);
+    expect(limits(requests)).toEqual([8, 7, undefined]);
+    expect(requests.map((request) => request.tools?.map(({ type }) => type))).toEqual([
+      ["function", "openrouter:web_fetch", "openrouter:shell"],
+      ["function", "openrouter:web_fetch", "openrouter:shell"],
+      ["function"],
+    ]);
+    expect(result.webFetches?.map(({ host }) => host)).toEqual(["a.test", "b.test"]);
+    expect(updater.events.filter((event) => event.includes("ServerToolBlock"))).toEqual([]);
+  });
+
+  test("another server tool's item alone does not count a failed turn as one of unknown cost", async () => {
+    const { client } = makeClient([
+      failing(new BadRequestError("rejected"), serverToolSeen("openrouter:datetime")),
+    ]);
+    expect((await runToolLoop(shellParams(client))).turnCount).toBe(0);
+  });
+
+  test("the caller cannot set the fields that would lift the limit", async () => {
+    const { client, requests } = makeClient([scripted(...answer())]);
+    const requestFields = {
+      max_tool_calls: 30,
+      stop_server_tools_when: [],
+    } as ToolLoopRequestFields;
+    expectFinal(await runToolLoop(shellParams(client, { requestFields })));
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET]);
+    expect(requests[0]).not.toHaveProperty("stop_server_tools_when");
+  });
+
+  test.each<[string, string, Record<string, number>, number | undefined]>([
+    ["a provider's searches, reported alone", "native", { web_search_requests: 3 }, 5],
+    [
+      "a provider's searches beside other calls",
+      "auto",
+      { tool_calls_requested: 2, web_search_requests: 3 },
+      3,
+    ],
+    [
+      "searches OpenRouter ran, which are in both counts",
+      "perplexity",
+      { tool_calls_requested: 3, web_search_requests: 3 },
+      5,
+    ],
+    ["more searches than are left", "native", { web_search_requests: 9 }, undefined],
+    ["no search count to go by", "native", {}, undefined],
+    [
+      "calls that ran without a count of those requested",
+      "native",
+      { tool_calls_executed: 7, web_search_requests: 1 },
+      undefined,
+    ],
+    ["other calls when no search was seen", "native", { tool_calls_requested: 2 }, 6],
+  ])("counts %s", async (_label, engine, details, left) => {
+    const { client, requests } = makeClient([
+      scripted(...callsEcho("call_1", { ...usage1(1), server_tool_use_details: details })),
+      scripted(...answer()),
+    ]);
+    expectFinal(
+      await runToolLoop(
+        shellParams(client, { serverTools: [search(engine), { type: "openrouter:shell" }] }),
+      ),
+    );
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, left]);
+  });
+
+  test.each<[string, string, StreamYield[], Partial<StreamFinalResult>]>([
+    ["native", "its item", [serverToolSeen("web_search_call")], {}],
+    ["auto", "its item", [serverToolSeen("openrouter:web_search")], {}],
+    ["native", "its citations", [], { webSearch: { calls: [], results: [{ url: "https://a" }] } }],
+  ])(
+    "a search of the %s engine known from %s spends all when only other calls are counted",
+    async (engine, _label, seen, extra) => {
+      const usage = usageWithCalls(2);
+      const { client, requests } = makeClient([
+        scripted(
+          ...seen,
+          ...callsEcho("call_1").slice(0, 1),
+          final({ finishReason: "tool_calls", usage, ...extra }),
+        ),
+        scripted(...answer()),
+      ]);
+      expectFinal(
+        await runToolLoop(
+          shellParams(client, { serverTools: [search(engine), { type: "openrouter:shell" }] }),
+        ),
+      );
+      expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, undefined]);
+    },
+  );
+
+  test.each([
+    ["shell run", shellRun(0)],
+    ["page fetch", [webFetch("https://a.test/")]],
+    ["datetime call", [serverToolSeen("openrouter:datetime")]],
+  ])("a native search count says nothing about a %s that goes uncounted", async (_name, run) => {
+    const usage = { ...usage1(1), server_tool_use_details: { web_search_requests: 1 } };
+    const { client, requests } = makeClient([
+      scripted(...run, ...callsEcho("call_1", usage)),
+      scripted(...answer()),
+    ]);
+    expectFinal(
+      await runToolLoop(
+        shellParams(client, { serverTools: [search("native"), { type: "openrouter:shell" }] }),
+      ),
+    );
+    expect(limits(requests)).toEqual([SERVER_TOOL_CALL_BUDGET, undefined]);
+  });
+
+  test("starts from what the caller gives and reports what is left", async () => {
+    const { client, requests } = makeClient([
+      scripted(...callsEcho("call_1", usageWithCalls(1))),
+      scripted(...answer(usageWithCalls(1))),
+    ]);
+    const result = await runToolLoop(shellParams(client, { serverToolCallBudget: 3 }));
+    expect(limits(requests)).toEqual([3, 2]);
+    expect(result.serverToolCallsLeft).toBe(1);
+  });
+
+  test("without a budget every request keeps its server tools and carries no limit, also after a failure", async () => {
+    const { client, requests } = makeClient([
+      scripted(
+        reasoningItem({ type: "reasoning", id: "rs", summary: [], encrypted_content: "x" }),
+        ...callsEcho("call_1", { ...usage1(1), server_tool_use_details: {} }),
+      ),
+      async function* () {
+        yield heartbeat();
+        throw new ModelNotServedError("no endpoint");
+      },
+      scripted(...callsEcho("call_2")),
+      async function* () {
+        yield heartbeat();
+        throw new ContextLengthExceededError("too long");
+      },
+      async function* () {
+        yield heartbeat();
+        throw new BadRequestError("tool_choice none is not supported");
+      },
+      scripted(...answer()),
+    ]);
+    const datetime = { type: "openrouter:datetime", parameters: { timezone: "Asia/Tokyo" } };
+    expectFinal(
+      await runToolLoop(
+        shellParams(client, {
+          serverTools: [datetime],
+          shellContainerId: undefined,
+          serverToolCallBudget: undefined,
+        }),
+      ),
+    );
+    expect(requests).toHaveLength(6);
+    for (const request of requests) {
+      expect(Object.keys(request).sort()).toEqual(["messages", "model", "tool_choice", "tools"]);
+      expect(request.tools).toHaveLength(2);
+      expect(request.tools?.at(-1)).toEqual(datetime);
+    }
+    expect(requests.map((request) => request.tool_choice)).toEqual([
+      "auto",
+      "auto",
+      "auto",
+      "auto",
+      "none",
+      "auto",
+    ]);
+  });
+
+  test("a request without server tools carries no limit", async () => {
+    const { client, requests } = makeClient([scripted(...answer())]);
+    expectFinal(await runToolLoop(shellParams(client, { serverTools: [] })));
+    expect(requests[0]).not.toHaveProperty("max_tool_calls");
+  });
+});
+
+describe("runToolLoop: shell items", () => {
+  test("resends a run between the turn's reasoning and its function calls, and keeps it out of the history", async () => {
+    const { client, requests } = makeClient([
+      scripted(
+        ...shellRun(0),
+        reasoningItem(SERVER_TOOL_REASONING_ITEM),
+        ...callsEcho("call_1", usageWithCalls(1)),
+      ),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client));
+
+    expectFinal(result);
+    const { arguments: _arguments, action, ...known } = capturedShellItem();
+    const item = { ...known, action: { commands: (action as { commands: string[] }).commands } };
+    expect(requests[1]?.messages.slice(1)).toMatchObject([
+      { role: "assistant", reasoningItems: [SERVER_TOOL_REASONING_ITEM] },
+      { role: "server_tool_item", item },
+      { role: "assistant", tool_calls: [{ id: "call_1" }] },
+      { role: "tool", tool_call_id: "call_1" },
+    ]);
+    expect(sentShellItems(requests[1])).toEqual([item]);
+    expect(result.history.map(({ role }) => role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+    ]);
+    expect(result.shellRuns).toEqual({
+      containerId: SHELL_CONTAINER_ID,
+      items: [item as never],
+      unreadableCount: 0,
+      omittedCount: 0,
+      aborted: false,
+    });
+  });
+
+  test("keeps every earlier turn's run in later requests", async () => {
+    const { client, requests } = makeClient([
+      scripted(
+        ...shellRun(0, capturedShellItem({ call_id: "a" })),
+        ...callsEcho("1", usageWithCalls(1)),
+      ),
+      scripted(
+        ...shellRun(0, capturedShellItem({ call_id: "b" })),
+        ...callsEcho("2", usageWithCalls(1)),
+      ),
+      scripted(...answer()),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client)));
+    expect(requests.map((request) => sentShellItems(request).map((item) => item.call_id))).toEqual([
+      [],
+      ["a"],
+      ["a", "b"],
+    ]);
+  });
+
+  test("neither resends nor keeps an item that names another container, and still answers", async () => {
+    const updater = new RecordedUpdater();
+    const { client, requests } = makeClient([
+      scripted(
+        ...shellRun(0, capturedShellItem({ container_id: "run_1399999999999999999_00000000" })),
+        ...callsEcho("call_1", usageWithCalls(1)),
+      ),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client, { updater }));
+    expectFinal(result);
+    expect(result.shellRuns).toMatchObject({ items: [], unreadableCount: 1 });
+    expect(sentShellItems(requests[1])).toEqual([]);
+    expect(updater.events).toContain(
+      `endServerToolBlock:1:0:openrouter:shell:${JSON.stringify({ kind: "unreadable" })}`,
+    );
+  });
+
+  test("keeps and resends a run the sandbox failed before executing", async () => {
+    const updater = new RecordedUpdater();
+    const { client, requests } = makeClient([
+      scripted(...shellRun(0, failedShellItem()), ...callsEcho("call_1", usageWithCalls(1))),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client, { updater }));
+    expect(result.shellRuns?.items).toHaveLength(1);
+    expect(sentShellItems(requests[1])).toMatchObject([{ error: "Container limit reached" }]);
+    expect(updater.events).toContain(
+      `endServerToolBlock:1:0:openrouter:shell:${JSON.stringify({ kind: "sandbox-failed" })}`,
+    );
+  });
+
+  test("keeps at most 16 items and counts the rest", async () => {
+    const { client } = makeClient([
+      scripted(
+        ...Array.from({ length: MAX_SHELL_ITEMS + 2 }, (_, index) => shellRun(index)).flat(),
+        ...answer(),
+      ),
+    ]);
+    const result = await runToolLoop(shellParams(client));
+    expect(result.shellRuns?.items).toHaveLength(MAX_SHELL_ITEMS);
+    expect(result.shellRuns?.omittedCount).toBe(2);
+  });
+
+  test("keeps at most 1 MiB of items, across turns", async () => {
+    const big = shellItemWithOutput("x".repeat(MAX_SHELL_ITEMS_BYTES * 0.6));
+    const { client } = makeClient([
+      scripted(...shellRun(0, big), ...callsEcho("call_1", usageWithCalls(1))),
+      scripted(...shellRun(0, big), ...shellRun(1), ...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client));
+    expectFinal(result);
+    expect(result.shellRuns?.items).toHaveLength(2);
+    expect(result.shellRuns?.omittedCount).toBe(1);
+  });
+
+  test("resends at most 64 KB of items", async () => {
+    const { client, requests } = makeClient([
+      scripted(
+        ...[0, 1, 2].flatMap((index) => shellRun(index, shellItemWithOutput("あ".repeat(10_000)))),
+        ...callsEcho("call_1", usageWithCalls(3)),
+      ),
+      scripted(...answer()),
+    ]);
+    const result = await runToolLoop(shellParams(client));
+    const sent = sentShellItems(requests[1]);
+    expect(sent).toHaveLength(3);
+    const bytes = sent.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0);
+    expect(bytes).toBeLessThanOrEqual(64 * 1024);
+    const [kept] = result.shellRuns?.items ?? [];
+    expect(kept && "output" in kept && kept.output[0]?.stdout).toHaveLength(10_000);
+  });
+
+  test("a long output does not fail the turn for its size", async () => {
+    const { client } = makeClient([
+      scripted(
+        ...shellRun(0, shellItemWithOutput("x".repeat(MAX_TURN_ACCUM_BYTES + 1))),
+        ...answer(),
+      ),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client)));
+  });
+
+  test("resends only the commands and outcomes after a context overflow", async () => {
+    const { client, requests } = makeClient([
+      scripted(...shellRun(0), ...callsEcho("call_1", usageWithCalls(1))),
+      async function* () {
+        yield heartbeat();
+        throw new ContextLengthExceededError("too long");
+      },
+      scripted(...answer()),
+    ]);
+    expectFinal(await runToolLoop(shellParams(client)));
+    expect(sentShellItems(requests[1])).toMatchObject([{ output: [{ stdout: "40672999" }] }]);
+    expect(sentShellItems(requests[2])).toMatchObject([
+      { output: [{ stdout: "[8 characters omitted]", outcome: { exit_code: 0 } }] },
+    ]);
+  });
+
+  test.each([
+    ["an executed item", capturedShellItem({ status: "leaked command" })],
+    ["a failed item", failedShellItem({ status: "leaked command" })],
+  ])("logs a fixed word for an unknown status of %s, and drops the item", async (_label, item) => {
+    const info = spyOn(logger, "info").mockImplementation(() => {});
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const { client } = makeClient([scripted(...shellRun(0, item), ...answer(usageWithCalls(1)))]);
+      const result = await runToolLoop(shellParams(client));
+      expectFinal(result);
+      expect(result.shellRuns).toMatchObject({ items: [], unreadableCount: 1 });
+      const logged = JSON.stringify([...info.mock.calls, ...warn.mock.calls]);
+      expect(logged).toContain('"status":"unrecognized"');
+      expect(logged).not.toContain("leaked");
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  test("logs counts and exit codes but neither the commands nor their output", async () => {
+    const info = spyOn(logger, "info").mockImplementation(() => {});
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const { client } = makeClient([
+        scripted(
+          ...shellRun(0),
+          ...shellRun(1, capturedShellItem({ container_id: "other" })),
+          ...answer({ ...usageWithCalls(2), cost_details: { server_tool_cost: 0.003 } }),
+        ),
+      ]);
+      expectFinal(await runToolLoop(shellParams(client)));
+      const logged = JSON.stringify([...info.mock.calls, ...warn.mock.calls]);
+      expect(logged).toContain('"exitCodes":[0]');
+      expect(logged).toContain('"outputBytes":8');
+      expect(logged).toContain('"serverToolCost":0.003');
+      expect(logged).not.toContain("40672999");
+      expect(logged).not.toContain("secret.txt");
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
   });
 });
 
@@ -2134,6 +2918,14 @@ class HangingUpdater implements IToolLoopUpdater {
     this.calls.push(`endToolBlock:${name}`);
     return new Promise(() => {});
   }
+  beginServerToolBlock(key: string): Promise<void> {
+    this.calls.push(`beginServerToolBlock:${key}`);
+    return new Promise(() => {});
+  }
+  endServerToolBlock(key: string): Promise<void> {
+    this.calls.push(`endServerToolBlock:${key}`);
+    return new Promise(() => {});
+  }
 }
 
 describe("runToolLoop: updater call bounded wait", () => {
@@ -2506,6 +3298,8 @@ describe("runToolLoop: cancel while beginTurn()'s bounded wait is pending", () =
       }
       beginToolBlock(): void {}
       endToolBlock(): void {}
+      beginServerToolBlock(): void {}
+      endServerToolBlock(): void {}
     }
     const updater = new DeferredBeginUpdater();
 
@@ -2559,6 +3353,8 @@ describe('runToolLoop: cancel while commitTurn("final")\'s bounded wait is pendi
       }
       beginToolBlock(): void {}
       endToolBlock(): void {}
+      beginServerToolBlock(): void {}
+      endServerToolBlock(): void {}
     }
     const updater = new DeferredCommitUpdater();
 
@@ -2614,6 +3410,8 @@ describe("runToolLoop: cancel while an error-branch's abortTurn() is pending", (
     }
     beginToolBlock(): void {}
     endToolBlock(): void {}
+    beginServerToolBlock(): void {}
+    endServerToolBlock(): void {}
   }
 
   test("timeout 分岐: abortTurn 待機中に abort されると status:error ではなく cancelled になる", async () => {
