@@ -125,6 +125,8 @@ const configSchema = z.object({
   // The values of OpenRouter's WebSearchEngineEnum. A typo fails at startup
   // instead of as an HTTP 400 on every search-enabled reply.
   webSearchEngine: z.enum(["perplexity", "exa", "parallel", "native", "auto", "firecrawl"]),
+  imageGenerationEnabled: z.enum(["true", "false"]).transform((value) => value === "true"),
+  imageGenerationModel: z.string().min(1),
   codeExecutionEnabled: z.enum(["true", "false"]).transform((value) => value === "true"),
   codeExecutionAllowedDomains: z
     .string()
@@ -175,6 +177,10 @@ export function loadConfig(): AppConfig {
     codeExecutionAllowedDomains:
       process.env.CODE_EXECUTION_ALLOWED_DOMAINS || envDefault("CODE_EXECUTION_ALLOWED_DOMAINS"),
     replyGateThreshold: process.env.REPLY_GATE_THRESHOLD || envDefault("REPLY_GATE_THRESHOLD"),
+    imageGenerationEnabled:
+      process.env.IMAGE_GENERATION_ENABLED || envDefault("IMAGE_GENERATION_ENABLED"),
+    imageGenerationModel:
+      process.env.IMAGE_GENERATION_MODEL || envDefault("IMAGE_GENERATION_MODEL"),
     fxtwitterApiBase: process.env.FXTWITTER_API_BASE || envDefault("FXTWITTER_API_BASE"),
     // Dropped before validation rather than checked by each reader: a
     // production bot must never answer another bot, and a malformed value of

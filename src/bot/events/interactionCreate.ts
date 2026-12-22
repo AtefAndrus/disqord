@@ -18,13 +18,14 @@ import {
   toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
+import type { HiddenSwitches } from "../../utils/configPanel";
 import type { IInFlightTracker } from "../../utils/inFlight";
 import { logger } from "../../utils/logger";
 import { metrics } from "../../utils/metrics";
 import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
-import { createConfigPanelHandler, type DeploymentFeatures } from "./configPanelHandler";
+import { createConfigPanelHandler } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
@@ -63,7 +64,8 @@ export function createInteractionCreateHandler(
   apiKeyService?: IApiKeyService,
   tracker?: IInFlightTracker,
   explainConversation?: IExplainConversation,
-  deploymentFeatures?: DeploymentFeatures,
+  hiddenSwitches?: HiddenSwitches,
+  codeExecutionAllowedDomains?: readonly string[],
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -71,8 +73,9 @@ export function createInteractionCreateHandler(
     modelService,
     webSearchEngine,
     apiKeyService,
-    Date.now,
-    deploymentFeatures,
+    undefined,
+    hiddenSwitches,
+    codeExecutionAllowedDomains,
   );
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (

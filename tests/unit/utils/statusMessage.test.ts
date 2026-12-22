@@ -78,8 +78,7 @@ describe("buildStatusMessage", () => {
     expect(statusText(buildStatusMessage({ version: "1.3.2", guild }))).toContain(expected);
     const hidden = buildStatusMessage({
       version: "1.3.2",
-      guild,
-      hiddenSwitches: new Set(["code_execution", "code_execution_network"]),
+      guild: { ...guild, hiddenSwitches: new Set(["code_execution", "code_execution_network"]) },
     });
     expect(statusText(hidden)).not.toContain("コード実行");
   });

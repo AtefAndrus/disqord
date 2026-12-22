@@ -78,6 +78,19 @@ export const envVarDefinitions: EnvVarDefinition[] = [
     default: "perplexity",
   },
   {
+    name: "IMAGE_GENERATION_ENABLED",
+    required: false,
+    description:
+      "画像生成を使えるようにする（true / false）。使うサーバーは /config でも有効にする",
+    default: "false",
+  },
+  {
+    name: "IMAGE_GENERATION_MODEL",
+    required: false,
+    description: "画像生成に使うモデル。1 枚あたりの費用はモデルごとに異なる",
+    default: "meta/muse-image-2",
+  },
+  {
     name: "CODE_EXECUTION_ENABLED",
     required: false,
     description:

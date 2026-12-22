@@ -109,6 +109,7 @@ describe("config pages", () => {
       { id: "history:on", label: "有効にする", style: 2 },
       { id: "discord_tools:on", label: "有効にする", style: 2 },
       { id: "cron:on", label: "有効にする", style: 2 },
+      { id: "image_generation:on", label: "有効にする", style: 2 },
       { id: "code_execution:on", label: "有効にする", style: 2 },
       { id: "code_execution_network:on", label: "有効にする", style: 2 },
     ]);
@@ -165,6 +166,16 @@ describe("config pages", () => {
     );
     expect(network).toContain("`a.example`、`b.example`");
     expect(network).toContain("用途は制限できません");
+  });
+
+  test("a switch the deployment turned off is left out even while its stored value is on", () => {
+    const settings = createMockGuildSettings({ imageGenerationEnabled: true });
+    expect(JSON.stringify(buildConfigPanel("features", settings))).toContain("画像生成");
+    const hidden = JSON.stringify(
+      buildConfigPanel("features", settings, { hiddenSwitches: new Set(["image_generation"]) }),
+    );
+    expect(hidden).not.toContain("画像生成");
+    expect(hidden).toContain("定期実行");
   });
 
   test("the Discord 操作 switch names every action it enables, event creation included", () => {

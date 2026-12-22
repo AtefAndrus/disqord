@@ -1932,7 +1932,7 @@ async function runTurns(
           new ToolProtocolError('Received tool_call fragments with finish_reason "stop".'),
         );
       }
-      if (content.length === 0) {
+      if (content.length === 0 && !ctx.images?.hasImages()) {
         return await abortToErrorOrCancelled(
           updater,
           "empty response",
@@ -1980,7 +1980,7 @@ async function runTurns(
           ),
         );
       }
-      if (content.length === 0) {
+      if (content.length === 0 && !ctx.images?.hasImages()) {
         return await abortToErrorOrCancelled(
           updater,
           "empty response",

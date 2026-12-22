@@ -434,7 +434,7 @@ describe("config panel interactions", () => {
         undefined,
         undefined,
         undefined,
-        { hiddenSwitches: new Set([key]), codeExecutionAllowedDomains: [] },
+        new Set([key]),
       );
       const before = await service.getGuildSettings("guild");
       for (const customId of [on, off, confirm]) {

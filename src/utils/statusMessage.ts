@@ -9,7 +9,7 @@ import type { GuildSettings } from "../types";
 import { EmbedColors } from "../types/embed";
 import type { ScopedSettings } from "../types/settings";
 import { getChannelResponseMode } from "./autoReplyChannel";
-import { CONFIG_SWITCHES, type ConfigSwitch, isSwitchEffective } from "./configPanel";
+import { type HiddenSwitches, isSwitchEffective, visibleSwitches } from "./configPanel";
 
 export type GuildPayer = "guild" | "unreadable" | "default" | "none";
 
@@ -21,8 +21,8 @@ interface StatusMessageData {
     parentChannelId?: string | null;
     payer: GuildPayer;
     channelOverride?: ScopedSettings;
+    hiddenSwitches?: HiddenSwitches;
   };
-  hiddenSwitches?: ReadonlySet<ConfigSwitch>;
 }
 
 const PAYER_TEXT: Record<GuildPayer, string> = {
@@ -62,14 +62,10 @@ export function buildStatusMessage(data: StatusMessageData): {
   const guild = data.guild;
   if (guild) {
     const { settings, payer, channelOverride } = guild;
-    const features = (Object.keys(CONFIG_SWITCHES) as ConfigSwitch[])
-      .filter(
-        (key) =>
-          key !== "cron" && !data.hiddenSwitches?.has(key) && settings[CONFIG_SWITCHES[key].field],
-      )
-      .map((key) => {
-        const { label } = CONFIG_SWITCHES[key];
-        if (key === "reply_gate" && settings.freeModelsOnly)
+    const features = visibleSwitches(guild.hiddenSwitches)
+      .filter(([, { field }]) => field !== "cronEnabled" && settings[field])
+      .map(([key, { field, label }]) => {
+        if (field === "replyGateEnabled" && settings.freeModelsOnly)
           return `${label}（無料モデル限定のため停止中）`;
         return isSwitchEffective(key, settings)
           ? label

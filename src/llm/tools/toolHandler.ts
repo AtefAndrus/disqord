@@ -272,7 +272,9 @@ export class ToolDispatcher {
         name: call.name,
         status: outcome.status,
         elapsed: elapsedMs,
-        args: clipLogText(call.rawArguments),
+        args: this.registry.get(call.name)?.privateArguments
+          ? { chars: call.rawArguments.length }
+          : clipLogText(call.rawArguments),
         result: summarizeToolResult(outcome),
       });
     } catch {

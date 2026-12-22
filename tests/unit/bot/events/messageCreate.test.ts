@@ -367,6 +367,7 @@ describe("createMessageCreateHandler", () => {
       discordToolsEnabled: false,
       cronEnabled: false,
       replyGateEnabled: false,
+      imageGenerationEnabled: false,
       codeExecutionEnabled: false,
       codeExecutionNetworkEnabled: false,
       createdAt: new Date().toISOString(),
@@ -1249,6 +1250,7 @@ describe("createMessageCreateHandler", () => {
             discordToolsEnabled: false,
             cronEnabled: false,
             replyGateEnabled: false,
+            imageGenerationEnabled: false,
             codeExecutionEnabled: false,
             codeExecutionNetworkEnabled: false,
             createdAt: "",
@@ -1426,7 +1428,7 @@ describe("createMessageCreateHandler", () => {
     // generateChatResponseが呼ばれる（parts は空配列）
     expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
       "guild-123",
-      { text: "Hello", parts: [], authorLabel: "author-123 (@author-123)" },
+      { text: "Hello", parts: [], authorLabel: "author-123 (@author-123)", rendersArtifacts: true },
       "msg-123",
       expect.anything(),
       expect.objectContaining({
@@ -1965,6 +1967,7 @@ describe("createMessageCreateHandler", () => {
           text: "Hello",
           parts: [{ type: "image_url", image_url: { url: "https://cdn.discord.test/photo.png" } }],
           authorLabel: "author-123 (@author-123)",
+          rendersArtifacts: true,
         },
         "msg-123",
         expect.anything(),
@@ -2068,6 +2071,7 @@ describe("createMessageCreateHandler", () => {
             },
           ],
           authorLabel: "author-123 (@author-123)",
+          rendersArtifacts: true,
         },
         "msg-123",
         expect.anything(),
@@ -2220,6 +2224,7 @@ describe("createMessageCreateHandler", () => {
           text: "",
           parts: [{ type: "image_url", image_url: { url: "https://cdn.discord.test/photo.png" } }],
           authorLabel: "author-123 (@author-123)",
+          rendersArtifacts: true,
         },
         "msg-123",
         expect.anything(),
@@ -3167,6 +3172,29 @@ describe("createMessageCreateHandler", () => {
     expect(lastEditArg.flags).toBe(MessageFlags.IsComponentsV2);
     const container = toContainerJSON(lastEditArg);
     expect(extractTextContents(container).join("\n")).toContain("（応答なし）");
+  });
+
+  test("画像だけの返答は「（応答なし）」を出さず、画像と警告を付ける", async () => {
+    (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
+      async (...args: Parameters<ChatResponseFn>) => ({
+        ...(await createMockChatResponseFn("")(...args)),
+        artifacts: [{ kind: "image", bytes: new Uint8Array([1]), filename: "img_1_1.png" }],
+        warnings: ["画像を 1 枚生成できませんでした"],
+      }),
+    );
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+    );
+    await handler(mockMessage as never);
+
+    const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
+    const text = JSON.stringify(toContainerJSON(lastEditArg));
+    expect(text).not.toContain("（応答なし）");
+    expect(text).toContain("attachment://img_1_1.png");
+    expect(text).toContain("画像を 1 枚生成できませんでした");
   });
 
   describe("致命的エラー時のクリーンアップ（コードレビュー指摘 1・4）", () => {

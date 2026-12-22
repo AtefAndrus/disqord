@@ -263,19 +263,15 @@ export class ReplyRecordRepository implements IReplyRecordRepository {
   private deleteWhere(condition: string, params: readonly string[]): number {
     return this.db
       .transaction((): number => {
-        // foreign_keys が無効な接続でもページの行を残さないよう、ON DELETE CASCADE に頼らず先に消す。
-        this.db
-          .query(
-            `DELETE FROM reply_pages WHERE trigger_msg_id IN
-               (SELECT trigger_msg_id FROM reply_records WHERE ${condition})`,
-          )
-          .run(...params);
-        this.db
-          .query(
-            `DELETE FROM reply_generations WHERE trigger_msg_id IN
-               (SELECT trigger_msg_id FROM reply_records WHERE ${condition})`,
-          )
-          .run(...params);
+        // foreign_keys が無効な接続でも子の行を残さないよう、ON DELETE CASCADE に頼らず先に消す。
+        for (const table of ["reply_pages", "reply_generations", "reply_results"]) {
+          this.db
+            .query(
+              `DELETE FROM ${table} WHERE trigger_msg_id IN
+                 (SELECT trigger_msg_id FROM reply_records WHERE ${condition})`,
+            )
+            .run(...params);
+        }
         return this.db.query(`DELETE FROM reply_records WHERE ${condition}`).run(...params).changes;
       })
       .immediate();

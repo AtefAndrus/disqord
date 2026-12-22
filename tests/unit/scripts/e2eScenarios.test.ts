@@ -6,20 +6,27 @@ import { join } from "node:path";
 import { PermissionFlagsBits } from "discord.js";
 import { cronPreconditions, isProposalCard, type ScenarioEnv } from "../../../scripts/e2e/cron";
 import {
+  CODE_ANSWER,
   costOf,
   type DiscordMessage,
   IMAGE_TOKEN,
   isFinished,
+  isShellResult,
   isStreaming,
   LONG_NUMBER_COUNT,
   LONG_NUMBERS_PER_LINE,
   modelOf,
   SCENARIOS,
   type ScenarioPost,
+  shellResultProblems,
   snapshotKey,
   toReply,
 } from "../../../scripts/e2e/scenarios";
 import { sendScenario } from "../../../scripts/e2e/send";
+import {
+  buildAttachmentMessages,
+  buildShellRunContainer,
+} from "../../../src/bot/shellResultPublisher";
 import { applyMigrations } from "../../../src/db/schema";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../../src/services/conversationWindow";
 import { EmbedColors } from "../../../src/types/embed";
@@ -637,9 +644,9 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   const databasePath = join(directory, "settings.db");
   const db = new Database(databasePath);
   db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER)",
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER)",
   );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1)");
+  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {
@@ -717,4 +724,105 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
     db.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+describe("code-execution", () => {
+  const scenario = SCENARIOS.find((item) => item.name === "code-execution");
+  if (!scenario?.before) throw new Error("missing code-execution scenario");
+  const input = /文字列 (\S+) /u.exec(scenario.prompt)?.[1] ?? "";
+  const message = (id: string, container: { toJSON(): unknown }): DiscordMessage => ({
+    ...page(id, []),
+    components: [JSON.parse(JSON.stringify(container.toJSON()))],
+  });
+  const runMessage = message(
+    "run",
+    buildShellRunContainer(
+      {
+        type: "openrouter:shell",
+        status: "completed",
+        container_id: "run_1",
+        action: { commands: [`printf ${input} | sha256sum`] },
+        output: [{ stdout: CODE_ANSWER, stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+      },
+      1,
+    ).container,
+  );
+  const [attached] = buildAttachmentMessages(
+    [{ kind: "file", bytes: new Uint8Array(1), filename: "result.csv" }],
+    [],
+  );
+  const fileMessage: DiscordMessage = {
+    ...message("files", attached.container),
+    attachments: [{ filename: "result.csv", url: "https://cdn.example/result.csv" }],
+  };
+  const answer = page("answer", [CODE_ANSWER], `${USAGE} | Server tools: $0.003000`);
+
+  test("asks for a digest that the prompt does not give away, and runs only when named", () => {
+    expect(scenario.manual).toBe(true);
+    expect(new Bun.CryptoHasher("sha256").update(input).digest("hex")).toBe(CODE_ANSWER);
+    expect(scenario.prompt).not.toContain(CODE_ANSWER);
+  });
+
+  test("tells the results from the answer by what the bot renders", () => {
+    const [warned] = buildAttachmentMessages([], ["1 件の実行結果を表示できませんでした"]);
+    expect(
+      [answer, runMessage, fileMessage, message("w", warned.container)].map(isShellResult),
+    ).toEqual([false, true, true, true]);
+  });
+
+  test("requires the digest and the server tool cost in the answer", () => {
+    expect(scenario.check(toReply([answer]))).toEqual([]);
+    expect(scenario.check(toReply([page("a", ["unknown"], USAGE)]))).toEqual([
+      "the answer lacks the digest",
+      "the footer has no Server tools cost",
+    ]);
+  });
+
+  test("requires the command, the CSV, and the digest inside it", async () => {
+    const originalFetch = globalThis.fetch;
+    let csv = `${CODE_ANSWER}\n`;
+    globalThis.fetch = mock(async () => new Response(csv)) as unknown as typeof fetch;
+    try {
+      expect(await shellResultProblems([runMessage, fileMessage])).toEqual([]);
+      expect(await shellResultProblems([runMessage])).toEqual([
+        "the results carry no CSV attachment",
+      ]);
+      expect(await shellResultProblems([fileMessage])).toEqual([
+        "no message shows the command that was run",
+      ]);
+      csv = "0000";
+      expect(await shellResultProblems([runMessage, fileMessage])).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("stops with the reason for each setting that is off", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "disqord-code-"));
+    const databasePath = join(directory, "settings.db");
+    const db = new Database(databasePath);
+    applyMigrations(db);
+    db.run(
+      "INSERT INTO guild_settings (guild_id, default_model, show_llm_details) VALUES ('guild', 'm', 0)",
+    );
+    const before = scenario.before;
+    const problems = (codeExecutionEnabled: boolean): Promise<string[]> | undefined =>
+      before?.("channel", async () => Response.json({ guild_id: "guild" }), {
+        databasePath,
+        testerBotId: "tester",
+        codeExecutionEnabled,
+      });
+    try {
+      expect(await problems(false)).toEqual([
+        expect.stringContaining("CODE_EXECUTION_ENABLED=true"),
+        expect.stringContaining("コード実行 is off"),
+        expect.stringContaining("LLM 詳細表示 is off"),
+      ]);
+      db.run("UPDATE guild_settings SET code_execution_enabled=1, show_llm_details=1");
+      expect(await problems(true)).toEqual([]);
+    } finally {
+      db.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

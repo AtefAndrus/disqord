@@ -30,7 +30,7 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 - 連携: [画像生成](../image-generation/design.md) — 添付、component 数、合計バイト数の予算をまとめて配分する planner（`ResponseLayoutPlanner`）と、検証済みのバイト列を渡す生成物の型を同 change が定義し、本 change はそれを再利用する
 - 先行: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) — 2 つのトグルの変更は、同 change の共通認可関数で判定する
 - 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 2 つのトグルは同 change の「機能」ページの項目として足す。有効化には確認の 1 段を足す（Decisions「トグルの置き場所と確認」）
-- 連携: [回答の再生成](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。生成が失効したときの公開の停止と、結果メッセージの扱いは同 change に従う（後述）
+- 連携: [回答の再生成](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。再生成で置き換えられる結果メッセージの削除は同 change が行う（後述）
 - 連携: [使用統計](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/usage-stats/design.md) — サンドボックス課金（`server_tool_cost`）を保存対象に含める
 - 関連: [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) — コンテナは API キーの workspace に scope されるので、利用者の鍵で生成した場合のファイル取得は、生成に使ったのと同じ鍵で行う必要がある
 
@@ -85,9 +85,9 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 | 進捗表示と結果の公開 | 生成中は進捗だけを表示する。updater に `beginServerToolBlock(key, type)` と `endServerToolBlock(key, type, outcome)` を足し、停止ボタンの横の「生成中...」の下に、実行ごとの 1 行（`コード実行 1: 実行中`）を直近 3 件まで出す。`added` で行を足し、`done` で「完了（n コマンド、うち失敗 m）」に変える。本文には混ぜず、最終表示には残さない。進捗の更新では新しいページを送らず、進捗の行が最後のページに収まらないときは行を出さない。`key` は `<ターン番号>:<output_index>`。コマンド、出力、ファイルを含む実行結果は、`runToolLoop()` が返ったあとにまとめて公開する | 実行結果を生成と並行して公開すると、ファイルの取得と Discord への送信が、本文の確定（finalization）やキャンセルと競合する。短い回答では取得が終わる前に生成が終わり、結果が出るかどうかが取得の速さで決まってしまう。生成のあとに順に公開すれば、この競合は起きない。結果が出るのが回答の完了後になる点は受け入れる。既存の `beginToolBlock(name)` / `endToolBlock(name, render)` は tool 名しか受け取らず、同じ生成の中の複数の実行を区別できないので、client tool 用にそのまま残し、server tool 用の hook を別に足す。進捗を本文に混ぜると、確定する本文から取り除く処理が要る。待っている間に見る場所は停止ボタンの横なので、そこに出す。進捗のためにページを増やすと、送信中に本文が確定した場合、停止ボタンの付いたページが最終表示の下に一時的に現れる |
 | idle timeout | 変更しない | 実測で、コマンド実行中は約 0.4 秒間隔で SSE コメント行が流れ、最大の空白は約 4 秒だった。client はコメント行を heartbeat として yield するので、100 秒のコマンドでも `STREAM_IDLE_TIMEOUT_MS`（90 秒）は発火しない |
 | 生成ファイルの扱い | ファイルは個々の shell call の成果物ではなく、公開の時点でコンテナから取得できた内容として扱う。全 call の `files[]` をパスで重複排除し、すべての shell の実行が検証済みの結果で終わった生成（`finishReason` が `stop` で、`aborted` で閉じた block も、検証に失敗した実行も無い）でだけ、`GET /api/v1/containers/{container_id}/files/{file_id}/content` で一度ずつ取得する。それ以外の生成では、コマンドと出力は公開するがファイルは公開しない | `file_id` はパスを符号化したもので、内容のバージョンを指さない。ある call が作ったファイルを後の call が上書きすると、前の call の参照からも新しい内容が返る。call ごとの表示にファイルを付けると、表示と中身が食い違いうる。`error` で終わった生成（timeout や中断）と、`response.incomplete` で打ち切られた生成では、コンテナ側でコマンドがまだ動いている可能性があり、書き込み中のファイルを取得しうるので、ファイルの公開を省く。loop の `status: "final"` は `finishReason` が `length` や `content_filter` の場合も含むので、`final` であることだけを実行完了の根拠にしない。検証に失敗した実行は、何をどう終えたかが分からない。1 つの返答の実行はすべて同じコンテナを使うので、検証に失敗した実行が 1 件でもあれば、成功した実行のファイルもその実行に書き換えられている可能性があり、ファイルを実行ごとに選び分けることはできない。バージョンを指定する取得手段は API に無い |
-| 公開するファイルの候補 | 各 call の `files[]` だけを候補にし、コンテナのファイル一覧（`GET /api/v1/containers/{container_id}/files`）は使わない | 一覧はコンテナ内の全ファイルを辞書順に返し、生成物とインストールしたパッケージなどを区別できない。`files[]` は OpenAPI 定義上、その call が作成または変更したファイルを新しい順に最大 10 件までしか挙げないので、1 call で多数のファイルに触れると先に書いたファイルが候補から漏れる（Open Questions） |
-| 表示の割り付け | 2 段階で行う。取得の前に、`GET /api/v1/containers/{container_id}/files/{file_id}` のメタデータでサイズを調べ、添付 10 件と合計バイト数の枠に収まるファイルを選ぶ。取得と検証のあと、[画像生成](../image-generation/design.md) の planner に検証済みのバイト列を渡して、Container とメッセージの列を確定する。PNG / JPEG は `MediaGallery`、それ以外は `File`。枠から漏れた分は件数だけを本文に示す | 同 change の planner は取得と検証が済んだバイト列を入力にする契約で、`files[]` の参照にはサイズが含まれない。取得の前に選ばないと、表示しないファイルまで取得することになる。添付 10 件と文字数の splitter だけでは、1 つの Container が有効になることも保証できない。SVG は client の inline 描画が安定しないので `File` にする |
-| コマンドと出力の表示 | コマンド、stdout、stderr をそれぞれコードブロックで表示し、長いものは `File` 添付へ逃がす。フェンスを壊さないための加工は publisher が行う: 表示用の文字列では、3 個以上連続するバッククォートの間にゼロ幅スペース（U+200B）を挟む。加工していない全文は `File` 添付で取得できる | 既存の splitter は 3 連バッククォートのフェンスをチャンク境界で閉じて開き直すだけで、任意の出力に含まれるバッククォートからフェンスを守る機能は無い |
+| 公開するファイルの候補 | 各 call の `files[]` だけを候補にし、コンテナのファイル一覧（`GET /api/v1/containers/{container_id}/files`）は使わない。`.` で始まる名前と、`__pycache__`、`node_modules` を途中に含むパスは候補から外す。画像を先に、その中では後の実行のファイルを先に選ぶ | 一覧はコンテナ内の全ファイルを辞書順に返し、生成物とインストールしたパッケージなどを区別できない。`files[]` は OpenAPI 定義上、その call が作成または変更したファイルを新しい順に最大 10 件までしか挙げないので、1 call で多数のファイルに触れると先に書いたファイルが候補から漏れる（Open Questions）。home の下の `.cache` や `.config` には、`matplotlib` のフォントの一覧のような、道具が置くキャッシュが入る |
+| 表示の割り付け | 候補を 1 件ずつ、`GET /api/v1/containers/{container_id}/files/{file_id}` のメタデータで大きさを調べ、残りの枠に収まるときだけ取得する。添付が 10 件になったら、残りの候補は調べない。取得したバイト列は [画像生成](../image-generation/design.md) の planner の、続くメッセージを作る関数（`groupArtifacts`）に渡し、メッセージの列を確定する。中身が名前の拡張子と一致する PNG / JPEG は `MediaGallery`、それ以外は `File`。枠から漏れた分と空のファイルは件数だけを示す | 同 change の planner は取得と検証が済んだバイト列を入力にする契約で、`files[]` の参照には大きさが含まれない。取得の前に調べないと、表示しないファイルまで取得することになる。先に全件を選ぶと、取得に失敗した 1 件の枠が空いたまま残る。Discord は、名前と中身が一致しない画像を壊れた画像として表示する。SVG は client の inline 描画が安定しないので `File` にする |
+| コマンドと出力の表示 | コマンド、stdout、stderr をそれぞれコードブロックで表示する。実行 1 回を 1 通に収め、それぞれ 20 行まで、かつ 1,500 文字まで（収まらなければ 500 文字、150 文字）の先頭と末尾を表示する。それでも収まらないコマンドは件数だけを示す。省いた実行の全文は、まとめて 1 つの `shell-output.txt` に入れて添付する。フェンスを壊さないための加工は publisher が行う: 表示用の文字列では、3 個以上連続するバッククォートの間にゼロ幅スペース（U+200B）を挟む。`shell-output.txt` の内容は加工しない | 既存の splitter は 3 連バッククォートのフェンスをチャンク境界で閉じて開き直すだけで、任意の出力に含まれるバッククォートからフェンスを守る機能は無い。1 call は最大 100 コマンドを含むので、上限が無いと結果だけで何十通にもなる。短い行の多い出力は、文字数の上限に届く前にチャンネルを縦に埋める。全文をストリームごとに分けて添付すると、10 件の枠を出力だけで使い切る |
 | mention の抑止 | 実行結果を含むメッセージも、既存の payload builder（`chatContainerBuilder.ts` の `toComponentsV2Payload` などで、`allowedMentions: { parse: [] }` を常に含む）を通して送る | サンドボックスの出力に `@everyone` やロール mention を書かせて ping を発火させる経路を塞ぐ。`TextDisplay` は embed の description と違い mention を発火する。結果メッセージだけを別経路で組み立てると、この抑止が漏れうる |
 | キャンセル | 停止ボタンは既存どおり `AbortSignal` で HTTP リクエストを中断する。キャンセルされた生成では実行結果を公開しない | Bot から実行中のコマンドを直接止める API は無い。中断後にコンテナ側のコマンドが止まるか、課金がいつ止まるかは未検証（Open Questions）。結果の公開は生成が返ったあとに行うので、停止ボタンの対象にはならない。公開には全体の期限を置く（後述） |
 | 生成の途中の文脈 | 同じ生成の後続ターンへは、shell の item を正規化したものを `input` に再送する。`runToolLoop()` は、loop の中の履歴（`ChatMessage[]`、`ToolLoopResult.history` として返る）とは別に、その生成の間だけ保持する item の列を持つ | shell の実行のあとにモデルが client tool を呼ぶと、loop は assistant の tool call と tool の結果だけを履歴に足して再リクエストする。shell のコマンド、出力、終了状態は次のリクエストに含まれず、コンテナにファイルは残っているのに、モデルは自分が何を実行したかを知らない状態になる。Containers のドキュメントは「再送された会話の中の直近の `container_id`」に言及しており、OpenAPI 定義の入力の union（`Inputs`）も `OutputShellServerToolItem` を含むので、shell の item を `input` に再送することはスキーマ上正しく、実 API でも受け付けられた（「実測で確認した事実」） |
@@ -361,20 +361,24 @@ function calling に対応しないモデルで shell が実際に動くかは�
 公開は `shellResultPublisher` が所有し、本文のメッセージに続く別のメッセージとして、実行の順に送る。
 
 ```text
-実行ごとに:
-  見出し（### コード実行 n）と成否（成功 GREEN / 失敗あり RED / timeout あり ORANGE）
-  コマンドごとに: コマンド、stdout、stderr（あれば）、exit code が 0 以外または timeout ならその旨
-最後に 1 回:
-  生成ファイル（MediaGallery に PNG / JPEG、File にその他）
-  本文に収まらなかった stdout / stderr の全文（File）
+実行ごとに 1 通:
+  見出し（### コード実行 n: 成功 など）と成否の色（成功 GREEN / 失敗あり RED / タイムアウトあり ORANGE）
+  コマンドごとに: コマンド、stdout、stderr（あれば）、終了コードが 0 以外またはタイムアウトならその旨
+最後に 1 通（添付か警告があるときだけ）:
+  画像（MediaGallery に PNG / JPEG）
+  その他のファイルと、省いた出力の全文 shell-output.txt（File）
+  表示できなかったものの警告
 ```
 
-- 成否は `outcome` で判定する。`{type:"exit", exit_code:0}` だけが成功で、0 以外の exit code と `{type:"timeout"}` は失敗として色と文言を変える
-- コマンド、stdout、stderr はコードブロックで表示する。表示用の文字列では、3 個以上連続するバッククォートの間にゼロ幅スペース（U+200B）を挟み、出力の中身でフェンスが閉じないようにする。加工していない全文は `File` 添付に入れる
+- 成否は `outcome` で判定する。`{type:"exit", exit_code:0}` だけが成功で、0 以外の終了コード、`{type:"timeout"}`、結果の無いコマンドは失敗として色と文言を変える。タイムアウトとほかの失敗が両方あるときは、タイムアウトの色にする
+- 実行の番号は、表示できる実行だけに、完了した順に振る
 - 生成ファイルは、全実行の `files[]` をパスで重複排除したものを 1 回ずつ取得する。内容は取得した時点のものであり、どの実行が作ったファイルかは表示しない
 - 1 ファイルの上限と合計の上限は、メタデータのサイズではなく、実際に読み取ったバイト数で強制する。メタデータを調べたあとにファイルが大きくなっている場合があるためである
-- 添付の枠（1 回の生成で 10 件、合計 `MAX_ATTACHMENT_TOTAL_BYTES`）は、stdout / stderr の全文、画像、その他のファイルの順に使う。メッセージを分けても枠は増やさない
-- ファイルの取得に失敗した場合は、ファイル名と「取得に失敗しました」を本文に出し、結果の表示は続ける
+- 添付の枠（1 回の生成で 10 件、合計 `MAX_ATTACHMENT_TOTAL_BYTES`）は、出力の全文、画像、その他のファイルの順に使う
+- 添付の名前は、パスの最後の部分を ASCII の英数字と `.` `_` `-` に直し、重なれば番号を付ける。Discord が名前を変えると `attachment://` の参照が切れるためである
+- ファイルの取得に失敗した場合は、ファイル名と「取得に失敗しました」を 5 件まで示し、残りは件数だけにして、結果の表示は続ける
+- 添付を Discord が 4xx で断った場合は、添付を外して「ファイルを添付できませんでした」と示す
+- 取得には、生成の支払いに使ったキーを使う。コンテナはそのキーの workspace に属するためである
 
 公開の条件と上限は次のとおりである。
 
@@ -382,10 +386,14 @@ function calling に対応しないモデルで shell が実際に動くかは�
 - `stop` で終わった生成に検証に失敗した実行が混ざる場合は、成功した実行のコマンドと出力だけを公開し、ファイルは公開しない。「n 件の実行結果を確認できなかったため、生成されたファイルは表示しません」という警告を添える
 - 保持の上限を超えて残さなかった実行（`omittedCount`）は、検証には成功しているので、ファイルの公開を止める理由にしない。残した実行の `files[]` だけを候補にする
 - `cancelled` で終わった場合は何も公開しない（ユーザが止めた生成の続きを出さない）
-- ファイルの取得は 1 件ずつ順に行い、1 件あたりの期限（`CONTAINER_FILE_DEADLINE_MS`）と、公開全体の期限（`PUBLISH_DEADLINE_MS`）を置く。全体の期限に達したら、送信済みのメッセージを残し、残りは「表示を打ち切りました」と示して終える
-- 公開は本文の確定のあとに始まるので、finalization が結果メッセージを書き換えたり削除したりすることは無い。結果メッセージは updater の本文の列（`messages`）には入れない
-- 結果メッセージは、回答と同じ生成に属するものとして、送信のたびにメッセージ ID を生成の記録へ足す。publisher は 1 メッセージを送る前ごとに、その生成がまだ有効かを確認し、失効していれば残りを送らずに終える
-- 元の発言の削除では、結果メッセージを削除する。[回答の再生成](../conversation-regeneration/design.md) でも、置き換えられる生成の結果メッセージを回答のページと同じく削除する。実行結果はコンテナのファイルを取り直しても公開時と同じ内容になる保証が無いので、一度削除した結果を復元する操作は提供しない。同 change が未実装の間に失効させうるのは元の発言の削除だけであり、その場合の削除は本 change が実装する。送信の途中で失効した場合、送信が完了したメッセージは完了の時点でもう一度有効性を確認し、失効していれば削除する（一時的に見えることまでは防げない）
+- ファイルの取得は 1 件ずつ順に行い、1 件あたりの期限（`CONTAINER_FILE_DEADLINE_MS`）と、公開全体の期限（`PUBLISH_DEADLINE_MS`）を置く。全体の期限は、取得を打ち切り、次のメッセージの送信を止める。送信中のメッセージは、送れたかどうかが分からなくなるので待つ。期限に達したら、送信済みのメッセージを残し、「表示を打ち切りました」と示して終える
+- 公開は返答の記録の確定（`finalize`）のあとに始まるので、本文の確定を遅らせず、本文の確定が結果メッセージを書き換えたり削除したりすることも無い。結果メッセージは updater の本文の列（`messages`）には入れない。`error` で終わった場合は、エラーの通知のあとに公開する
+- 公開の途中の失敗は、ログに書いて公開だけを終える。確定した回答をエラーとして扱わない
+- Bot が停止を始めたら、残りを送らずに終える
+- 結果メッセージの ID は、送信のたびに `reply_results` 表へ元の発言の ID と組にして記録する。`reply_pages` には入れない。会話の窓は、登録されたページをすべて回答の本文として読み、1 つでも見つからなければそのやり取りを外すためである
+- publisher は、1 通を送る前ごとと、最後の 1 通を送ったあとに、元の発言がまだあるかを Discord から読んで確認する。削除されていれば（`Unknown Message`）、残りを送らず、送信済みの結果メッセージを削除する。ほかの理由で読めないときは、削除されたとは見なさない。一時的に見えることまでは防げない
+- 公開が終わったあとに元の発言が削除されたら、`messageDelete` と `messageDeleteBulk` のイベントで `reply_results` を引き、結果メッセージを削除する。起動の前に投稿された発言の削除も受け取れるように、Client に `Partials.Message` を渡す。Bot の停止中の削除は受け取れないので、その結果メッセージは残る
+- [回答の再生成](../conversation-regeneration/design.md) では、置き換えられる生成の結果メッセージを `reply_results` から引いて削除する。一度削除した結果を復元する操作は提供しない。コンテナのファイルを取り直しても、公開時と同じ内容になる保証が無いためである
 
 ### 環境変数
 
@@ -418,6 +426,16 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_enabled INTEGER NOT NULL DE
 ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT NULL DEFAULT 0;
 ```
 
+結果メッセージの記録には、`reply_results` 表を足す。
+返答の記録が消えるときに、一緒に消す。
+
+```sql
+CREATE TABLE reply_results (
+  result_msg_id   TEXT PRIMARY KEY,
+  trigger_msg_id  TEXT NOT NULL REFERENCES reply_records(trigger_msg_id) ON DELETE CASCADE
+);
+```
+
 切り替えは [設定パネル](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) の「機能」ページで行う（Decisions「トグルの置き場所と確認」）。
 どちらも Decisions「トグルの認可」の権限を要求し、権限の無い操作は設定を変えずに拒否する。
 
@@ -436,16 +454,18 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 - 修正: `src/llm/toolLoop.ts` — `StreamServerToolChunk` を updater の server tool block hook へ渡す。server tool の実行回数の予算、item の保持の上限、生成の途中の文脈、閉じられなかった block の後始末。`ToolLoopResult` に `shellRuns` を足す
 - 修正: `src/llm/contextBudget.ts` — 再送する item の大きさの見積もり
 - 新規: `src/llm/serverTools/shell.ts` — `buildShellTool()`、shell の system メッセージ、`normalizeShellItem`（item の中身の検証と正規化）、再送する item の切り詰め
-- 新規: `src/bot/shellResultPublisher.ts` — 実行結果の表示用の要素への変換、ファイルの選択と取得、結果メッセージの送信、期限
+- 新規: `src/bot/shellResultPublisher.ts` — 実行結果の表示用の要素への変換、ファイルの選択と取得、結果メッセージの送信、期限、元の発言が削除されたときの削除
+- 新規: `src/db/repositories/replyResult.ts` — 結果メッセージの記録
 - 新規: `src/llm/containerFileClient.ts` — コンテナのファイル取得（サイズ上限つきの bounded read）
 - 修正: `src/services/chatService.ts` — guild 設定に応じてコンテナ ID を採番し、`serverTools` と system メッセージを組み立てる。再試行で shell を外し、残りの予算を引き継ぐ
 - 修正: `src/bot/events/streamingUpdater.ts` と `src/utils/chatContainerBuilder.ts` — `beginServerToolBlock` / `endServerToolBlock` による進捗表示、footer の `Server tools:` 表示
 - 修正: `src/bot/events/messageCreate.ts` — 本文の確定のあとに、生成の結果に応じて実行結果を公開する
 - 修正: `src/utils/configPanel.ts` と `src/bot/events/configPanelHandler.ts` — 「機能」ページの 2 つの項目、確認文、その認可
 - 修正: `src/utils/statusMessage.ts` と `src/utils/botSelfDescription.ts` — 2 つのトグルの実効値の表示。環境変数で無効なら項目を出さない
+- 修正: `src/bot/client.ts` — `Partials.Message`
 - 修正: `src/services/settingsService.ts` と `src/db/` — 2 つのトグルの保存、migration、repository
 - 修正: `src/config/envVars.ts` と `src/config/index.ts` — 上表の環境変数とその検証
-- 修正: `src/index.ts`、`src/bot/commands/handlers.ts`、`src/bot/events/interactionCreate.ts` — 環境変数で決まる、出さない項目と許可するホストの受け渡し
+- 修正: `src/index.ts`、`src/bot/commands/handlers.ts`、`src/bot/events/interactionCreate.ts` — 環境変数で決まる、出さない項目と許可するホストの受け渡し、発言の削除のイベント
 
 ### セキュリティとプライバシー
 
@@ -476,20 +496,26 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 ### Phase C: 結果の表示
 
 - [x] updater の進捗表示（実行中、完了、中断）
-- [ ] `shellResultPublisher` の表示（成否の判定、表示用の要素への変換、バッククォートの加工）
-- [ ] `containerFileClient`（メタデータの取得、サイズ上限、期限）と、取得前のファイルの選択
-- [ ] planner による割り付け（[画像生成](../image-generation/design.md) の、続くメッセージを作る関数を使う）
-- [ ] `messageCreate` での公開。すべての実行が完了した `stop` の生成ではファイルまで、`length` / `content_filter` / 未完了の実行あり / `error` ではコマンドと出力だけが公開され、`cancelled` では公開されないこと、公開全体の期限で打ち切られること、本文の確定が結果メッセージに触れないこと、生成が失効したら残りを送らず送信済みの結果メッセージを削除することをテストで固定
-- [ ] 結果メッセージを既存の payload builder で組み立て、`allowedMentions: { parse: [] }` が付くことをテストで固定
+- [x] `shellResultPublisher` の表示（成否の判定、表示用の要素への変換、バッククォートの加工）
+- [x] `containerFileClient`（メタデータの取得、サイズ上限、期限）と、取得前のファイルの選択
+- [x] planner による割り付け（[画像生成](../image-generation/design.md) の、続くメッセージを作る関数を使う）
+- [x] `messageCreate` での公開。すべての実行が完了した `stop` の生成ではファイルまで、`length` / `content_filter` / 未完了の実行あり / `error` ではコマンドと出力だけが公開され、`cancelled` では公開されないこと、公開全体の期限で打ち切られること、本文の確定が結果メッセージに触れないこと、元の発言が削除されたら残りを送らず送信済みの結果メッセージを削除することをテストで固定
+- [x] 結果メッセージを既存の payload builder で組み立て、`allowedMentions: { parse: [] }` が付くことをテストで固定
 - [x] footer の `Server tools:` 表示
-- [ ] `bun run preview` に実行中、成功、失敗、timeout、中断、添付ありの fixture を追加
+- [x] `bun run preview` に実行中、成功、失敗、timeout、中断、添付ありの fixture を追加
 
 ### Phase D: 検証とリリース
 
 - [ ] 実 API で確認する: function calling に対応しないモデルで shell が動くか、返る `container_id` が採番した ID と同じ文字列であること、許可時に `python3 -m pip install` が通ること、`max_tool_calls` が全 server tool の合計に効くこと
 - [ ] 停止ボタンで中断したあとのコンテナ側の挙動と課金を確認する（Open Questions）
-- [ ] Discord 上で確認する: 計算、`matplotlib` による画像生成、長い出力の添付化、失敗するコマンド、timeout、実行中の停止
-- [ ] README に、課金とデータの取り扱いを追記
+- [x] e2e のシナリオ `code-execution`（計算、コマンドの表示、CSV の添付、footer の `Server tools:`）を追加
+- [ ] `bun run e2e code-execution` を実行して通す
+- [ ] 手動確認: 設定パネルの「コード実行」で「有効にする」を押し、確認文を読んで有効にできること
+- [ ] 手動確認: `matplotlib` で折れ線グラフを作るよう頼み、画像が結果メッセージに表示され、余分なファイルが付かないこと
+- [ ] 手動確認: 1 から 5000 までを 1 行ずつ出力するコマンドと、失敗するコマンドと、`sleep 30` を 5 秒の timeout で実行するコマンドを頼み、省いた表示、`shell-output.txt`、失敗とタイムアウトの色が見やすいこと
+- [ ] 手動確認: `sleep 60` の実行中に停止を押し、停止の表示になり、結果メッセージが出ないこと
+- [ ] 手動確認: 結果が表示されたあとに元の発言を削除し、結果メッセージが消えること
+- [x] README に、課金とデータの取り扱いを追記
 - [ ] `docs/changes/code-execution/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
@@ -507,7 +533,8 @@ ALTER TABLE guild_settings ADD COLUMN code_execution_network_enabled INTEGER NOT
 - **コンテナの sleep**: コンテナは 5 分の idle で sleep し、再開時に復元されるのは home 配下のファイルだけである。1 発言の途中で client tool が 5 分以上かかった場合、インストール済みのパッケージやプロセスは失われる
 - **生成ファイルは取得した時点の内容になる**: ある実行が作ったファイルを後の実行が上書きした場合、表示されるのは上書き後の内容だけである。実行ごとのバージョンを取得する手段は API に無い
 - **実行結果は回答のあとに出る**: 生成中に見えるのは進捗だけで、コマンドや出力は回答が完了してから表示される。長い実行では、ユーザは結果を見ないまま回答を読み始めることになる
-- **再生成との対応づけ**: 結果メッセージを回答と同じ生成に属するものとして記録する方法は、[回答の再生成](../conversation-regeneration/design.md) の設計と合わせて決める。窓の判定は、記録に登録されたページが見つからないやり取りを外部削除として外すので、再生成で削除した結果メッセージの ID が記録に残ると、答え直したやり取りまで窓から外れる。削除と記録の更新を合わせる形にする
+- **停止中に削除された発言の結果が残る**: Bot の停止中に元の発言が削除されると、削除のイベントが届かず、結果メッセージが残る。モデレータは結果メッセージを直接削除できる
+- **空のファイルの扱い**: 空のファイルを添付すると Discord がメッセージごと断る可能性があり、確認していないので、添付せずに件数へ数える
 - **履歴に実行結果が残らない**: 次の発言でモデルが参照できるのは前回の本文だけである。「さっきのスクリプトを直して」のような依頼では、モデルは本文に書かれた範囲でしか前回を知らない。会話単位の持続コンテナ（将来別 change）と合わせて扱う
 
 ## 参照

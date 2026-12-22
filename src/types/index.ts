@@ -30,10 +30,25 @@ export interface GuildSettings {
   discordToolsEnabled: boolean;
   cronEnabled: boolean;
   replyGateEnabled: boolean;
+  imageGenerationEnabled: boolean;
   codeExecutionEnabled: boolean;
   codeExecutionNetworkEnabled: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Something the bot attaches to a reply. Only checked bytes become one: the
+ * layout and rendering code never sees a URL, a data URL, or base64, for which
+ * it could not apply the producer's own checks.
+ */
+export interface ResponseArtifact {
+  kind: "image" | "file";
+  bytes: Uint8Array;
+  /** An ASCII name, unique within the reply. */
+  filename: string;
+  /** Alternative text, at most 1024 UTF-16 code units. */
+  description?: string;
 }
 
 export interface OpenRouterModel {

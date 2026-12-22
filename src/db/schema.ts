@@ -163,6 +163,16 @@ export function applyMigrations(db: Database): void {
   ) {
     db.run("ALTER TABLE guild_settings ADD COLUMN reply_gate_enabled INTEGER NOT NULL DEFAULT 0");
   }
+  if (
+    !db
+      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
+      .all()
+      .some((column) => column.name === "image_generation_enabled")
+  ) {
+    db.run(
+      "ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL DEFAULT 0",
+    );
+  }
 
   // Migration: Add the optional guild settings administrator role
   const columnsAfterHistory = db
@@ -261,6 +271,15 @@ export function applyMigrations(db: Database): void {
       PRIMARY KEY (trigger_msg_id, seq)
     )
   `);
+  // reply_pages には入れない。会話の窓は、登録されたページをすべて返答の本文として読み、
+  // 1 つでも見つからなければそのやり取りを外すからである。
+  db.run(`
+    CREATE TABLE IF NOT EXISTS reply_results (
+      result_msg_id   TEXT PRIMARY KEY,         -- コード実行の結果を載せたメッセージ
+      trigger_msg_id  TEXT NOT NULL REFERENCES reply_records(trigger_msg_id) ON DELETE CASCADE
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS idx_reply_results_trigger ON reply_results(trigger_msg_id)");
   const generationColumns = db
     .query<{ name: string }, []>("PRAGMA table_info(reply_generations)")
     .all();

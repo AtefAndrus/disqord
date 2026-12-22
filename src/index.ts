@@ -8,6 +8,7 @@ import { createInteractionCreateHandler } from "./bot/events/interactionCreate";
 import { createMessageCreateHandler } from "./bot/events/messageCreate";
 import { onReady } from "./bot/events/ready";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
+import { deleteShellResults } from "./bot/shellResultPublisher";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
@@ -15,6 +16,7 @@ import { BotStateRepository } from "./db/repositories/botState";
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
+import { ReplyResultRepository } from "./db/repositories/replyResult";
 import { UsageRepository } from "./db/repositories/usageRepository";
 import { assertEncryptionKeyConfigured } from "./db/schema";
 import { startHttpServer, trackGatewayConnection } from "./health";
@@ -29,6 +31,7 @@ import { createGetChannelInfoTool } from "./llm/tools/discord/getChannelInfo";
 import { createListEventsTool } from "./llm/tools/discord/listEvents";
 import { createListPinsTool } from "./llm/tools/discord/listPins";
 import { createPinMessageTool } from "./llm/tools/discord/pinMessage";
+import { createGenerateImageTool } from "./llm/tools/generateImage";
 import { createProposeCronJobTool } from "./llm/tools/proposeCronJob";
 import { createReadEarlierMessagesTool } from "./llm/tools/readEarlierMessages";
 import { createReadXPostTool } from "./llm/tools/readXPost";
@@ -53,7 +56,7 @@ import { ReplyRecordService } from "./services/replyRecordService";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
-import type { ConfigSwitch } from "./utils/configPanel";
+import type { HiddenSwitches } from "./utils/configPanel";
 import { createInFlightTracker } from "./utils/inFlight";
 import { createLogFileWriter } from "./utils/logFile";
 import { logger, setLogFileWriter } from "./utils/logger";
@@ -85,6 +88,7 @@ async function bootstrap(): Promise<void> {
   const guildSettingsRepo = new GuildSettingsRepository(db, config.defaultModel);
   const cronRepository = new CronRepository(db);
   const replyRecordRepository = new ReplyRecordRepository(db);
+  const replyResults = new ReplyResultRepository(db);
   const usageRepository = new UsageRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
@@ -117,9 +121,11 @@ async function bootstrap(): Promise<void> {
   toolRegistry.register(createGetChannelInfoTool());
   toolRegistry.register(createListEventsTool());
   toolRegistry.register(createProposeCronJobTool());
-  const hiddenSwitches: ReadonlySet<ConfigSwitch> = new Set(
-    config.codeExecutionEnabled ? [] : (["code_execution", "code_execution_network"] as const),
-  );
+  toolRegistry.register(createGenerateImageTool());
+  const hiddenSwitches: HiddenSwitches = new Set([
+    ...(config.imageGenerationEnabled ? [] : (["image_generation"] as const)),
+    ...(config.codeExecutionEnabled ? [] : (["code_execution", "code_execution_network"] as const)),
+  ]);
   const chatService = new ChatService(
     llmClient,
     settingsService,
@@ -131,6 +137,7 @@ async function bootstrap(): Promise<void> {
     usageRepository,
     // A secret of this deployment that OpenRouter never receives, unlike the API keys.
     config.discordToken,
+    config.imageGenerationEnabled ? config.imageGenerationModel : undefined,
     config.codeExecutionEnabled
       ? { allowedDomains: config.codeExecutionAllowedDomains }
       : undefined,
@@ -201,6 +208,7 @@ async function bootstrap(): Promise<void> {
       webSearchEngine: config.webSearchEngine,
       conversationWindow,
       replyRecordService,
+      replyResults,
       cronService,
       replyGate: new ReplyGateService(llmClient, config.replyGateThreshold),
       reactionGate: new ReactionGateService(),
@@ -224,7 +232,8 @@ async function bootstrap(): Promise<void> {
     apiKeyService,
     tracker,
     { window: conversationWindow, e2eTesterBotId: config.e2eTesterBotId },
-    { hiddenSwitches, codeExecutionAllowedDomains: config.codeExecutionAllowedDomains },
+    hiddenSwitches,
+    config.codeExecutionAllowedDomains,
   );
 
   const releaseAnnouncer = new ReleaseAnnouncer(
@@ -244,6 +253,10 @@ async function bootstrap(): Promise<void> {
       replyRecordCleanup.reconcileGuilds(client.guilds.cache.keys()),
     );
     void releaseAnnouncer.announce(packageJson.version, releaseNotes);
+  });
+  client.on(Events.MessageDelete, (message) => void deleteShellResults(message, replyResults));
+  client.on(Events.MessageBulkDelete, (messages) => {
+    for (const message of messages.values()) void deleteShellResults(message, replyResults);
   });
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));

@@ -155,6 +155,7 @@ function createRetryFixture(
     createMockApiKeyService(llmClient),
     undefined,
     undefined,
+    undefined,
     codeExecution,
   );
   return { chatService, llmClient, requests, readEarlier, registry, settingsService };

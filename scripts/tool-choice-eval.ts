@@ -228,6 +228,7 @@ function settingsFor(model: string): GuildSettings {
     discordToolsEnabled: true,
     cronEnabled: true,
     replyGateEnabled: false,
+    imageGenerationEnabled: false,
     codeExecutionEnabled: false,
     codeExecutionNetworkEnabled: false,
     llmParams: null,

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, mock, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import {
   type APIContainerComponent,
   ComponentType,
   ContainerBuilder,
+  DiscordAPIError,
   type Message,
   type MessageCreateOptions,
   type MessageEditOptions,
@@ -12,6 +13,7 @@ import {
   type DeleteOwnMessage,
   DiscordStreamingUpdater,
   type OnBotMessageSent,
+  updateFinalMessages,
 } from "../../../../src/bot/events/streamingUpdater";
 import type { ServerToolOutcome } from "../../../../src/llm/toolLoop";
 import {
@@ -21,6 +23,7 @@ import {
   STREAMING_LABEL,
   splitTextIntoMessages,
 } from "../../../../src/utils/chatContainerBuilder";
+import { logger } from "../../../../src/utils/logger";
 import {
   type LinkedMessageText,
   linkMessageRefsWithPositions,
@@ -971,4 +974,82 @@ describe("DiscordStreamingUpdater — markFinalized", () => {
       expect(JSON.stringify(calls[1]?.[0])).toContain("preamble");
     },
   );
+});
+
+describe("updateFinalMessages — artifacts", () => {
+  const image = { kind: "image" as const, bytes: new Uint8Array([1]), filename: "img_1_1.png" };
+  const details = { showDetails: false };
+
+  function apiError(status: number): DiscordAPIError {
+    return new DiscordAPIError(
+      { code: 50035, message: "Invalid Form Body" },
+      50035,
+      status,
+      "PATCH",
+      "https://discord.test",
+      { body: { secret: "REQUEST-BODY" }, files: undefined },
+    );
+  }
+
+  function replyWith(edit: (payload: MessageEditOptions) => Promise<Message>): {
+    destination: ChannelReplyDestination;
+    edits: MessageEditOptions[];
+  } {
+    const edits: MessageEditOptions[] = [];
+    const page = {
+      id: "page",
+      edit: mock(async (payload: MessageEditOptions) => {
+        edits.push(payload);
+        return edit(payload);
+      }),
+    } as unknown as Message;
+    const original = { id: "1", channel: { send: mock(async () => page) } } as unknown as Message;
+    return { destination: new ChannelReplyDestination(original, page), edits };
+  }
+
+  test("a page Discord refuses is written again without the image and with a warning", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { destination, edits } = replyWith(async (payload) => {
+      if (payload.files?.length) throw apiError(400);
+      return {} as Message;
+    });
+    await updateFinalMessages(destination, "本文", "model", 0, details, undefined, undefined, {
+      artifacts: [image],
+    });
+    expect(edits).toHaveLength(2);
+    expect(JSON.stringify(componentsOf(edits[0] ?? {}))).toContain("attachment://img_1_1.png");
+    const rebuilt = JSON.stringify(componentsOf(edits[1] ?? {}));
+    expect(rebuilt).toContain("本文");
+    expect(rebuilt).toContain("画像を表示できませんでした");
+    expect(rebuilt).not.toContain("attachment://");
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain("Discord refused a page with artifacts");
+    expect(logged).not.toContain("REQUEST-BODY");
+    warn.mockRestore();
+  });
+
+  test.each([
+    ["a server error", () => apiError(500)] as const,
+    ["a lost connection", () => new TypeError("socket closed")] as const,
+  ])("%s is not retried, because the page may have been written", async (_name, failure) => {
+    const error = failure();
+    const { destination, edits } = replyWith(async () => {
+      throw error;
+    });
+    await expect(
+      updateFinalMessages(destination, "本文", "model", 0, details, undefined, undefined, {
+        artifacts: [image],
+      }),
+    ).rejects.toBe(error);
+    expect(edits).toHaveLength(1);
+  });
+
+  test("a refusal of a page without artifacts is thrown", async () => {
+    const error = apiError(400);
+    const { destination, edits } = replyWith(async () => {
+      throw error;
+    });
+    await expect(updateFinalMessages(destination, "本文", "model", 0, details)).rejects.toBe(error);
+    expect(edits).toHaveLength(1);
+  });
 });

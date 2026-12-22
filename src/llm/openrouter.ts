@@ -95,6 +95,46 @@ export interface IDecisionsAnswersClient {
   decide(request: DecisionsRequest, signal?: AbortSignal): Promise<DecisionsResult>;
 }
 
+export interface ImageRequest {
+  model: string;
+  prompt: string;
+  aspect_ratio?: string;
+}
+
+export interface ImageResult {
+  /** Absent when the response carried no image; unchecked otherwise. */
+  base64?: string;
+  cost?: number;
+}
+
+export interface IImageClient {
+  generateImage(request: ImageRequest, signal?: AbortSignal): Promise<ImageResult>;
+}
+
+/**
+ * Room for the image and for `image_edit_details`, provider state sent along
+ * with it that can be larger than the image itself.
+ */
+export const MAX_IMAGE_RESPONSE_BYTES = 32 * 1024 * 1024;
+export const MAX_IMAGE_ERROR_BYTES = 1024 * 1024;
+
+/** Reads a body without ever holding more than `maxBytes` of it, whatever `Content-Length` says. */
+export async function readBodyBytes(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    total += chunk.byteLength;
+    if (total > maxBytes) throw new Error(`Response body exceeds ${maxBytes} bytes`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readBodyText(response: Response, maxBytes: number): Promise<string> {
+  return (await readBodyBytes(response, maxBytes)).toString("utf8");
+}
+
 /**
  * Maximum UTF-8 byte length for a single SSE line (either a completed
  * `data:`/comment/field line, or the unterminated carry buffer held across
@@ -760,7 +800,9 @@ function readMaxCompletionTokens(
   return Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : null;
 }
 
-export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecisionsAnswersClient {
+export class OpenRouterClient
+  implements ILLMClient, IDecisionsClient, IDecisionsAnswersClient, IImageClient
+{
   private rateLimitResetAt: number | null = null;
 
   constructor(
@@ -914,6 +956,56 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     }
   }
 
+  /** Generates one image. The prompt never reaches the log, nor does an error text that may quote it. */
+  async generateImage(request: ImageRequest, signal?: AbortSignal): Promise<ImageResult> {
+    if (signal?.aborted) throw signal.reason;
+    metrics.increment("openrouter.requests");
+    try {
+      const response = await fetch(`${OPENROUTER_BASE_URL}/images`, {
+        method: "POST",
+        headers: this.postHeaders(),
+        body: JSON.stringify({ ...request, n: 1 }),
+        signal,
+      });
+      if (!response.ok)
+        await this.handleErrorResponse(
+          response,
+          false,
+          () => readBodyText(response, MAX_IMAGE_ERROR_BYTES).then(JSON.parse),
+          // The reply that asked for the image still has its answer to write.
+          false,
+        );
+      const text = await readBodyText(response, MAX_IMAGE_RESPONSE_BYTES);
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        // Not the original error: its message quotes the body, which can hold the prompt.
+        throw new Error("The image response is not JSON");
+      }
+      const image = isPlainObject(data) && Array.isArray(data.data) ? data.data[0] : undefined;
+      const cost = isPlainObject(data) && isPlainObject(data.usage) ? data.usage.cost : undefined;
+      return {
+        ...(isPlainObject(image) &&
+          typeof image.b64_json === "string" && { base64: image.b64_json }),
+        ...(typeof cost === "number" && Number.isFinite(cost) && cost >= 0 && { cost }),
+      };
+    } catch (error) {
+      metrics.increment("openrouter.errors");
+      throw error;
+    }
+  }
+
+  private postHeaders(): Record<string, string> {
+    return {
+      Authorization: `Bearer ${this.apiKey}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": OPENROUTER_APP_URL,
+      "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
+      "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
+    };
+  }
+
   private async postResponses(
     request: ChatCompletionRequest,
     stream: boolean,
@@ -924,11 +1016,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     const response = await fetch(`${OPENROUTER_BASE_URL}/responses`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": OPENROUTER_APP_URL,
-        "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
-        "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
+        ...this.postHeaders(),
         // Responses reports the serving provider only under the opt-in
         // `openrouter_metadata` (see `readSelectedProvider()`).
         "X-OpenRouter-Metadata": "enabled",
@@ -1614,22 +1702,22 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
     return { remaining: data.data.limit_remaining ?? Number.POSITIVE_INFINITY };
   }
 
-  private async handleErrorResponse(response: Response): Promise<never> {
-    const rawBody: unknown = await response.json().catch(() => ({}));
+  private async handleErrorResponse(
+    response: Response,
+    logDetails = true,
+    readBody: () => Promise<unknown> = () => response.json(),
+    sharesRateLimit = true,
+  ): Promise<never> {
+    const rawBody: unknown = await readBody().catch(() => ({}));
     const errorBody = (isPlainObject(rawBody) ? rawBody : {}) as OpenRouterErrorResponse;
     const message = errorBody.error?.message ?? `HTTP ${response.status}`;
     const metadata = errorBody.error?.metadata;
-    if (carriesContextLengthExceeded(rawBody)) {
-      logger.error("OpenRouter API error", { status: response.status, message, metadata });
-      throw new ContextLengthExceededError(message);
-    }
-
     // Log error with metadata if available
     logger.error("OpenRouter API error", {
       status: response.status,
-      message,
-      ...(metadata && { metadata }),
+      ...(logDetails && { message, ...(metadata && { metadata }) }),
     });
+    if (carriesContextLengthExceeded(rawBody)) throw new ContextLengthExceededError(message);
 
     if (message.startsWith('Server tool "openrouter:web_search" failed'))
       throw new WebSearchFailedError(message);
@@ -1640,7 +1728,7 @@ export class OpenRouterClient implements ILLMClient, IDecisionsClient, IDecision
       if (resetHeader) {
         // ユーザーレベル制限 → グローバルフラグセット
         const resetAt = Number.parseInt(resetHeader, 10);
-        this.rateLimitResetAt = resetAt;
+        if (sharesRateLimit) this.rateLimitResetAt = resetAt;
         retryAfterSeconds = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000));
       }
       // ヘッダーなし（プロバイダー制限）→ フラグセットしない

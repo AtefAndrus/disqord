@@ -11,25 +11,34 @@ import { EXPLAIN_RESTARTING_MESSAGE } from "../../src/bot/commands/explain";
 import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import { buildStatsContainers } from "../../src/bot/commands/stats";
 import { buildConnectionNotice } from "../../src/bot/events/connectHandler";
+import {
+  describeServerToolOutcome,
+  formatShellProgress,
+  SHELL_RUNNING,
+} from "../../src/bot/events/streamingUpdater";
+import {
+  buildAttachmentMessages,
+  buildShellRunContainer,
+} from "../../src/bot/shellResultPublisher";
 import type { CronJob, CronProposal } from "../../src/db/repositories/cronRepository";
+import type { ShellCommandOutput, ShellItem } from "../../src/llm/serverTools/shell";
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
-import type { GuildSettings } from "../../src/types";
+import type { GuildSettings, ResponseArtifact } from "../../src/types";
 import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings";
 import {
   badgeText,
   buildErrorContainer,
-  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
   buildSuccessNoticeContainer,
-  estimateFinalFooterBudget,
   type FinalMetadata,
   measureTextBudget,
+  reasoningReserve,
   STREAMING_LABEL,
   splitTextIntoMessages,
 } from "../../src/utils/chatContainerBuilder";
@@ -46,6 +55,11 @@ import {
   buildCurrentModelContainer,
   buildModelChangeContainer,
 } from "../../src/utils/modelDetailsContainer";
+import {
+  finalPageReserve,
+  planFinalMessages,
+  type ResponseLayoutInput,
+} from "../../src/utils/responseLayoutPlanner";
 import { buildStatusMessage } from "../../src/utils/statusMessage";
 import type { IRenderMessage } from "./payloadToMarkup";
 
@@ -85,6 +99,7 @@ const settings: GuildSettings = {
   discordToolsEnabled: false,
   cronEnabled: true,
   replyGateEnabled: false,
+  imageGenerationEnabled: false,
   codeExecutionEnabled: false,
   codeExecutionNetworkEnabled: false,
   createdAt: new Date().toISOString(),
@@ -124,24 +139,55 @@ const LONG_ANSWER = (() => {
   return body;
 })();
 
-/** messageCreate.ts の最終描画と同じ手順（footer 予算込みで分割 → chunk ごとに Container） */
-function buildFinalMessages(text: string, metadata: FinalMetadata): ContainerBuilder[] {
-  const chunks = splitTextIntoMessages(
-    text,
-    measureTextBudget(badgeText(DEMO_MODEL)),
-    estimateFinalFooterBudget(metadata),
-  );
-  return chunks.map((chunk, i) =>
-    buildFinalContainer({
-      text: chunk,
-      modelName: DEMO_MODEL,
-      color: DEMO_COLOR,
-      isFirst: i === 0,
-      isLast: i === chunks.length - 1,
-      metadata,
-      pageInfo: { page: i + 1, total: chunks.length },
-    }),
-  );
+/** updateFinalMessages() と同じ手順（footer と警告の予算込みで分割 → planner） */
+function buildFinalMessages(
+  text: string,
+  metadata: FinalMetadata,
+  rest: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning">> = {},
+): ContainerBuilder[] {
+  return planFinalMessages({
+    pages: splitTextIntoMessages(
+      text,
+      measureTextBudget(badgeText(DEMO_MODEL)),
+      finalPageReserve({ metadata, ...rest }),
+      rest.reasoning ? reasoningReserve(rest.reasoning.text) : undefined,
+    ),
+    modelName: DEMO_MODEL,
+    color: DEMO_COLOR,
+    metadata,
+    ...rest,
+  }).map(({ container }) => container);
+}
+
+function demoImages(count: number): ResponseArtifact[] {
+  return Array.from({ length: count }, (_, i) => ({
+    kind: "image",
+    bytes: new Uint8Array(1),
+    filename: `img_${TRIGGER_MESSAGE_ID}_${i + 1}.png`,
+    description: "夕焼けの海辺を歩く柴犬の水彩画",
+  }));
+}
+
+function shellRun(commands: string[], output: ShellCommandOutput[]): ShellItem {
+  return {
+    type: "openrouter:shell",
+    status: "completed",
+    container_id: "run_preview",
+    action: { commands },
+    output,
+  };
+}
+
+function shellProgress(statuses: string[]): ContainerBuilder {
+  return buildStreamingContainer({
+    text: "1 から 100 までの素数を数えます。",
+    modelName: DEMO_MODEL,
+    color: DEMO_COLOR,
+    isFirst: true,
+    isLast: true,
+    triggerMessageId: TRIGGER_MESSAGE_ID,
+    label: `${STREAMING_LABEL}${formatShellProgress(statuses)}`,
+  });
 }
 
 export function buildFixtures(): IFixture[] {
@@ -663,6 +709,171 @@ export function buildFixtures(): IFixture[] {
         },
       }),
     ),
+  });
+
+  const imageMetadata: FinalMetadata = {
+    showDetails: true,
+    model: DEMO_MODEL,
+    provider: "DeepSeek",
+    latency: 9_420,
+    usage: { prompt_tokens: 210, completion_tokens: 64, total_tokens: 274, cost: 0.0204 },
+    imageCount: 1,
+  };
+  fixtures.push({
+    id: "chat-final-image",
+    title: "チャット返信: 生成した画像",
+    note: "本文の下に MediaGallery、フッターに Images。画像は枠で代用する",
+    messages: packContainers(
+      buildFinalMessages("水彩画の柴犬を描きました。", imageMetadata, { artifacts: demoImages(1) }),
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-only",
+    title: "チャット返信: 画像だけの返答",
+    note: "本文が空のときは「（応答なし）」を出さない",
+    messages: packContainers(
+      buildFinalMessages("", { showDetails: false }, { artifacts: demoImages(2) }),
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-warning",
+    title: "チャット返信: 一部の画像に失敗",
+    note: "フッターの直前に警告",
+    messages: packContainers(
+      buildFinalMessages(
+        "2 枚頼まれましたが、1 枚だけ描けました。",
+        { ...imageMetadata, showDetails: false },
+        { artifacts: demoImages(1), warnings: ["画像を 1 枚生成できませんでした"] },
+      ),
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-reasoning",
+    title: "チャット返信: 推論の添付と画像",
+    note: "切り詰めた推論の reasoning.md と画像が同じメッセージに載り、入りきらない画像は次のメッセージに続く",
+    messages: packContainers(
+      buildFinalMessages(
+        "10 枚の画像です。",
+        { showDetails: false },
+        {
+          artifacts: demoImages(10),
+          reasoning: { text: "構図を順に考える。".repeat(600), model: DEMO_MODEL },
+        },
+      ),
+    ),
+  });
+
+  const shellSuccess = shellRun(
+    ['python3 -c "print(sum(1 for n in range(2, 101) if all(n % d for d in range(2, n))))"'],
+    [{ stdout: "25\n", stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+  );
+  const shellDone = describeServerToolOutcome({ kind: "shell", commands: 1, failed: 0 });
+  fixtures.push({
+    id: "shell-running",
+    title: "コード実行: 実行中",
+    note: "停止ボタンの横に、実行ごとの進捗を直近 3 件まで出す",
+    messages: packContainers([shellProgress([shellDone, SHELL_RUNNING])]),
+  });
+  fixtures.push({
+    id: "shell-aborted",
+    title: "コード実行: 中断",
+    note: "完了しないままターンが終わった実行",
+    messages: packContainers([
+      shellProgress([shellDone, describeServerToolOutcome({ kind: "aborted" })]),
+    ]),
+  });
+  fixtures.push({
+    id: "shell-success",
+    title: "コード実行: 成功",
+    note: "緑の Container に、コマンドと出力",
+    messages: packContainers([buildShellRunContainer(shellSuccess, 1).container]),
+  });
+  fixtures.push({
+    id: "shell-failure",
+    title: "コード実行: 失敗",
+    note: "赤の Container。コマンドごとの終了コードと、出力に含まれるコードブロックの区切り",
+    messages: packContainers([
+      buildShellRunContainer(
+        shellRun(
+          ["cat README.md", "python3 analyze.py", "mkdir -p out"],
+          [
+            {
+              stdout: "使い方\n```\npython3 analyze.py\n```\n@everyone",
+              stderr: "",
+              outcome: { type: "exit", exit_code: 0 },
+            },
+            {
+              stdout: "",
+              stderr:
+                "Traceback (most recent call last):\n  File \"analyze.py\", line 3, in <module>\nModuleNotFoundError: No module named 'polars'",
+              outcome: { type: "exit", exit_code: 1 },
+            },
+            { stdout: "", stderr: "", outcome: { type: "exit", exit_code: 0 } },
+          ],
+        ),
+        1,
+      ).container,
+      buildShellRunContainer(
+        {
+          type: "openrouter:shell",
+          status: "failed",
+          action: { commands: ["python3 retry.py"] },
+          error: "Container limit reached",
+        },
+        2,
+      ).container,
+    ]),
+  });
+  fixtures.push({
+    id: "shell-timeout",
+    title: "コード実行: タイムアウト",
+    note: "オレンジの Container",
+    messages: packContainers([
+      buildShellRunContainer(
+        shellRun(
+          ["python3 simulate.py --steps 1000000"],
+          [{ stdout: "step 1\nstep 2", stderr: "", outcome: { type: "timeout" } }],
+        ),
+        1,
+      ).container,
+    ]),
+  });
+  const longRun = buildShellRunContainer(
+    shellRun(
+      ["python3 plot.py && cat out/data.csv"],
+      [
+        {
+          stdout: Array.from({ length: 900 }, (_, i) => `${i},${i * i}`).join("\n"),
+          stderr: "",
+          outcome: { type: "exit", exit_code: 0 },
+        },
+      ],
+    ),
+    1,
+  );
+  const shellFile = (kind: ResponseArtifact["kind"], filename: string): ResponseArtifact => ({
+    kind,
+    bytes: new Uint8Array(1),
+    filename,
+  });
+  fixtures.push({
+    id: "shell-attachments",
+    title: "コード実行: 添付あり",
+    note: "省いた出力の全文、画像、その他のファイル、表示しなかったファイルの警告",
+    messages: packContainers([
+      longRun.container,
+      ...buildAttachmentMessages(
+        [
+          shellFile("file", "shell-output.txt"),
+          shellFile("image", "plot.png"),
+          shellFile("file", "data.csv"),
+        ],
+        [
+          "`out/broken.csv` の取得に失敗しました",
+          "空か、件数や大きさの上限を超えるファイル 2 件は表示していません",
+        ],
+      ).map(({ container }) => container),
+    ]),
   });
 
   // 12. チャット返信・停止（🛑 Stopped フッター、停止ボタンなし）

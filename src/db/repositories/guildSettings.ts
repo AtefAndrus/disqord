@@ -19,6 +19,7 @@ export type GuildSettingsChanges = Partial<
     | "discordToolsEnabled"
     | "cronEnabled"
     | "replyGateEnabled"
+    | "imageGenerationEnabled"
     | "codeExecutionEnabled"
     | "codeExecutionNetworkEnabled"
     | "allowedChannels"
@@ -65,6 +66,7 @@ interface RawGuildSettings {
   discordToolsEnabled: number;
   cronEnabled: number;
   replyGateEnabled: number;
+  imageGenerationEnabled: number;
   codeExecutionEnabled: number;
   codeExecutionNetworkEnabled: number;
   createdAt: string;
@@ -103,6 +105,7 @@ function rawToGuildSettings(raw: RawGuildSettings): GuildSettings {
     discordToolsEnabled: Boolean(raw.discordToolsEnabled),
     cronEnabled: Boolean(raw.cronEnabled),
     replyGateEnabled: Boolean(raw.replyGateEnabled),
+    imageGenerationEnabled: Boolean(raw.imageGenerationEnabled),
     codeExecutionEnabled: Boolean(raw.codeExecutionEnabled),
     codeExecutionNetworkEnabled: Boolean(raw.codeExecutionNetworkEnabled),
     createdAt: raw.createdAt,
@@ -114,7 +117,7 @@ const SELECT_ROW = `SELECT guild_id as guildId, admin_role_id as adminRoleId, de
   show_llm_details as showLlmDetails, auto_reply_channels as autoReplyChannels,
   web_search_enabled as webSearchEnabled, reasoning_display_enabled as reasoningDisplayEnabled,
   twitter_expand_enabled as twitterExpandEnabled,
-  history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, allowed_channels as allowedChannels,
+  history_enabled as historyEnabled, discord_tools_enabled as discordToolsEnabled, cron_enabled as cronEnabled, reply_gate_enabled as replyGateEnabled, image_generation_enabled as imageGenerationEnabled, allowed_channels as allowedChannels,
   code_execution_enabled as codeExecutionEnabled, code_execution_network_enabled as codeExecutionNetworkEnabled,
   settings_version as settingsVersion, updated_by as updatedBy,
   release_announce_channel_id as releaseAnnounceChannelId,
@@ -234,7 +237,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         `UPDATE guild_settings
          SET default_model = ?, free_models_only = ?, show_llm_details = ?,
              auto_reply_channels = ?, web_search_enabled = ?, reasoning_display_enabled = ?,
-             twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, updated_at = ?,
+             twitter_expand_enabled = ?, history_enabled = ?, discord_tools_enabled = ?, cron_enabled = ?, reply_gate_enabled = ?, image_generation_enabled = ?, updated_at = ?,
              allowed_channels = ?, admin_role_id = ?, settings_version = ?, updated_by = ?,
              release_announce_channel_id = ?, llm_params = ?, system_prompt = ?,
              code_execution_enabled = ?, code_execution_network_enabled = ?
@@ -252,6 +255,7 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         settings.discordToolsEnabled ? 1 : 0,
         settings.cronEnabled ? 1 : 0,
         settings.replyGateEnabled ? 1 : 0,
+        settings.imageGenerationEnabled ? 1 : 0,
         settings.updatedAt,
         settings.allowedChannels === null ? null : JSON.stringify(settings.allowedChannels),
         settings.adminRoleId,

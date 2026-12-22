@@ -47,8 +47,8 @@ import {
   buildSwitchConfirmation,
   CONFIG_SWITCHES,
   type ConfigPage,
-  type ConfigSwitch,
   type EditableSettingItem,
+  type HiddenSwitches,
   type IConfigPanelOptions,
   isConfigPage,
   needsConfirmation,
@@ -106,19 +106,14 @@ interface SettingsDraft {
 
 const DRAFT_TTL_MS = 15 * 60 * 1000;
 
-/** What the environment variables decide about the panel. */
-export interface DeploymentFeatures {
-  hiddenSwitches?: ReadonlySet<ConfigSwitch>;
-  codeExecutionAllowedDomains: readonly string[];
-}
-
 export function createConfigPanelHandler(
   settingsService: ISettingsService,
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
   apiKeys?: IApiKeyService,
   now: () => number = Date.now,
-  features: DeploymentFeatures = { codeExecutionAllowedDomains: [] },
+  hiddenSwitches?: HiddenSwitches,
+  codeExecutionAllowedDomains: readonly string[] = [],
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
 
@@ -134,8 +129,9 @@ export function createConfigPanelHandler(
         settingsService,
         modelService,
         webSearchEngine,
-        features,
+        codeExecutionAllowedDomains,
         apiKeys,
+        hiddenSwitches,
       );
       return;
     }
@@ -429,8 +425,9 @@ async function handleConfigPanelInteraction(
   settingsService: ISettingsService,
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
-  features: DeploymentFeatures,
+  codeExecutionAllowedDomains: readonly string[],
   apiKeys?: IApiKeyService,
+  hiddenSwitches?: HiddenSwitches,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
     const payload = toNoticePayload(buildErrorContainer(message, "設定エラー"), true);
@@ -457,7 +454,7 @@ async function handleConfigPanelInteraction(
     };
     let page: ConfigPage = "page" in action ? action.page : "response";
     const options: IConfigPanelOptions = {
-      hiddenSwitches: features.hiddenSwitches,
+      hiddenSwitches,
       channel: (id) => {
         const channel = interaction.guild?.channels.cache.get(id);
         if (!channel) return undefined;
@@ -499,10 +496,10 @@ async function handleConfigPanelInteraction(
           interaction.isChannelSelectMenu() &&
           interaction.values.length === 1) ||
         (action.action === "release-clear" && interaction.isButton()) ||
+        // A panel opened before a restart can still show a switch that is hidden now.
         ((action.action === "set" || action.action === "confirm") &&
           interaction.isButton() &&
-          // A panel posted before the deployment turned the feature off still has the button.
-          !features.hiddenSwitches?.has(action.key)) ||
+          !hiddenSwitches?.has(action.key)) ||
         (action.action === "edit" && interaction.isChannelSelectMenu()) ||
         (action.action === "add" &&
           interaction.isChannelSelectMenu() &&
@@ -543,10 +540,7 @@ async function handleConfigPanelInteraction(
         !settings[CONFIG_SWITCHES[action.key].field]
       ) {
         await interaction.reply(
-          toNoticePayload(
-            buildSwitchConfirmation(action.key, features.codeExecutionAllowedDomains),
-            true,
-          ),
+          toNoticePayload(buildSwitchConfirmation(action.key, codeExecutionAllowedDomains), true),
         );
         return;
       }
@@ -633,6 +627,9 @@ async function handleConfigPanelInteraction(
             break;
           case "reply_gate":
             await settingsService.setReplyGateEnabled(guildId, enabled, actorId);
+            break;
+          case "image_generation":
+            await settingsService.setImageGenerationEnabled(guildId, enabled, actorId);
             break;
           case "code_execution":
             await settingsService.setCodeExecutionEnabled(guildId, enabled, actorId);

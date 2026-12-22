@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
+import { ATTACHMENTS_HEADING, RUN_HEADING } from "../../src/bot/shellResultPublisher";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
 import { EmbedColors } from "../../src/types/embed";
-import { REASONING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
+import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
 import { GUILD_EMOJI_LIST_LIMIT } from "../../src/utils/customEmoji";
 import {
   extractComponentsV2Footer,
@@ -30,6 +31,7 @@ export interface DiscordMessage {
   edited_timestamp?: string | null;
   author: { id: string; username: string; bot?: boolean };
   components?: unknown[];
+  attachments?: { filename: string; url: string }[];
 }
 
 /**
@@ -127,6 +129,7 @@ const TEXT_DISPLAY = 10;
 const CONTAINER = 17;
 const SEPARATOR = 14;
 const FILE = 13;
+const MEDIA_GALLERY = 12;
 const STOP_BUTTON_ID_PREFIX = "stop_response_";
 
 type Component = Record<string, unknown>;
@@ -413,7 +416,7 @@ export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean },
+  requirements: { history?: boolean; tweet?: boolean; images?: boolean; code?: boolean },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -421,33 +424,115 @@ export async function inputPreconditions(
   const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
   if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
   const db = new Database(env.databasePath, { readonly: true });
-  let settings: { history: number; tweet: number; details: number } | null;
+  // Whole rows, so that a bot of an older version, which lacks a newer column, can still be tested.
+  let settings: Record<string, unknown> | null;
   try {
     settings = db
-      .query<{ history: number; tweet: number; details: number }, [string]>(
-        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
-      )
+      .query<Record<string, unknown>, [string]>("SELECT * FROM guild_settings WHERE guild_id=?")
       .get(guildId);
   } finally {
     db.close();
   }
   return [
-    ...(requirements.history && !settings?.history
+    ...(requirements.history && !settings?.history_enabled
       ? [
           `会話履歴 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 会話履歴`,
         ]
       : []),
-    ...(requirements.tweet && settings?.tweet === 0
+    ...(requirements.tweet && settings?.twitter_expand_enabled === 0
       ? [
           `ツイート展開 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → ツイート展開`,
         ]
       : []),
-    ...(settings?.details === 0
+    ...(requirements.images && !env.imageGenerationEnabled
+      ? ["image generation is off for this deployment: set IMAGE_GENERATION_ENABLED=true in .env"]
+      : []),
+    ...(requirements.images && !settings?.image_generation_enabled
+      ? [
+          `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
+        ]
+      : []),
+    ...(requirements.code && !env.codeExecutionEnabled
+      ? ["code execution is off for this deployment: set CODE_EXECUTION_ENABLED=true in .env"]
+      : []),
+    ...(requirements.code && !settings?.code_execution_enabled
+      ? [
+          `コード実行 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → コード実行`,
+        ]
+      : []),
+    ...(settings?.show_llm_details === 0
       ? [
           `LLM 詳細表示 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → LLM 詳細表示`,
         ]
       : []),
   ];
+}
+
+const CODE_INPUT = `e2e-${crypto.randomUUID()}`;
+/** A digest of a fresh text: no model can answer it without running code. */
+export const CODE_ANSWER = new Bun.CryptoHasher("sha256").update(CODE_INPUT).digest("hex");
+/** Longer than the bot's own limit on publishing. */
+const CODE_RESULTS_TIMEOUT_MS = 75_000;
+
+/** The messages after an answer that show shell runs, their files, or warnings about them. */
+export function isShellResult(message: DiscordMessage): boolean {
+  const [first] = childrenOf(containerOf(message));
+  return (
+    first?.type === TEXT_DISPLAY &&
+    (first.id === WARNING_COMPONENT_ID ||
+      (typeof first.content === "string" && first.content.startsWith(RUN_HEADING)))
+  );
+}
+
+function hasShellAttachments(message: DiscordMessage): boolean {
+  const [first] = childrenOf(containerOf(message));
+  return typeof first?.content === "string" && first.content.startsWith(ATTACHMENTS_HEADING);
+}
+
+export async function shellResultProblems(messages: DiscordMessage[]): Promise<string[]> {
+  const texts: string[] = [];
+  collectText(
+    messages.filter((message) => !hasShellAttachments(message)).map(({ components }) => components),
+    texts,
+  );
+  const shown = texts.join("\n");
+  const csv = messages
+    .flatMap((message) => message.attachments ?? [])
+    .find(({ filename }) => filename.endsWith(".csv"));
+  const content = csv
+    ? await fetch(csv.url, { signal: AbortSignal.timeout(10_000) }).then((response) =>
+        response.ok ? response.text() : `HTTP ${response.status}`,
+      )
+    : "";
+  return [
+    ...(shown.includes("```sh\n") && shown.includes(CODE_INPUT)
+      ? []
+      : ["no message shows the command that was run"]),
+    ...(csv ? [] : ["the results carry no CSV attachment"]),
+    ...(csv && !content.includes(CODE_ANSWER)
+      ? ["the attached CSV does not hold the digest the code had to write"]
+      : []),
+  ];
+}
+
+/** The results follow the answer, so they are awaited here, after its footer ended the wait for it. */
+async function verifyShellResults(
+  triggerId: string,
+  channelId: string,
+  request: (path: string, init?: RequestInit) => Promise<Response>,
+  botId: string,
+): Promise<string[]> {
+  const giveUpAt = Date.now() + CODE_RESULTS_TIMEOUT_MS;
+  while (true) {
+    const response = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+    if (!response.ok) return [`cannot read the results: HTTP ${response.status}`];
+    const results = ((await response.json()) as DiscordMessage[]).filter(
+      (message) => message.author.id === botId && isShellResult(message),
+    );
+    if (results.some(hasShellAttachments) || Date.now() >= giveUpAt)
+      return shellResultProblems(results);
+    await Bun.sleep(2_500);
+  }
 }
 
 const BOT_TEXT_TOKEN = `bot-text-${crypto.randomUUID()}`;
@@ -1113,6 +1198,53 @@ export const SCENARIOS: Scenario[] = [
         : []),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    // Named-only: every run pays for an image.
+    name: "image-generate",
+    manual: true,
+    timeoutMs: 240_000,
+    prompt:
+      "[e2e] generate_image を必ず 1 回だけ使い、白い背景に赤い丸が 1 つある画像を作って。返信の本文には「作成しました」とだけ書いて。",
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { images: true }),
+    check: (reply) => {
+      const images = reply.messages.flatMap((message) =>
+        childrenOf(containerOf(message)).flatMap((c) =>
+          c.type === MEDIA_GALLERY && Array.isArray(c.items) ? c.items : [],
+        ),
+      );
+      const [image] = images as { media?: { url?: string; width?: number } }[];
+      return [
+        ...(images.length === 1 ? [] : [`the reply shows ${images.length} images, not 1`]),
+        // Discord reports a width only for a file it could read as an image.
+        ...(image?.media?.url?.includes("/img_") && image.media.width
+          ? []
+          : ["the image is not one the bot generated, or Discord could not read it"]),
+        ...(reply.footers.at(-1)?.includes("Images: 1")
+          ? []
+          : ["the footer does not say Images: 1"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
+  },
+  {
+    // Named-only: every run pays for sandbox time.
+    name: "code-execution",
+    manual: true,
+    timeoutMs: 360_000,
+    prompt: `[e2e] シェルのツールでコマンドを実行して、文字列 ${CODE_INPUT} （改行は含めない）の SHA-256 を計算して。結果の 16 進数 64 文字だけを 1 行書いた result.csv を、最初の作業ディレクトリに作って。返信の本文には「ハッシュ: 」に続けて、計算した 16 進数を省略せずに書いて。`,
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { code: true }),
+    excludeFromReply: isShellResult,
+    check: (reply) => [
+      ...(reply.body.includes(CODE_ANSWER) ? [] : ["the answer lacks the digest"]),
+      ...(/Server tools: \$\d/u.test(reply.footers.at(-1) ?? "")
+        ? []
+        : ["the footer has no Server tools cost"]),
+      ...hasUsageFooter(reply),
+    ],
+    verify: verifyShellResults,
   },
   {
     // A thematic break must reach Discord as a Separator with a divider (the
