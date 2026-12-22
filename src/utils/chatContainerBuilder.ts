@@ -10,7 +10,7 @@ import {
 } from "discord.js";
 import type { ChatCompletionResponse, MessageId, ResponseArtifact } from "../types";
 import { EmbedColors } from "../types/embed";
-import { createStopButton } from "./buttonBuilder";
+import { createRegenerateRow, createStopButton } from "./buttonBuilder";
 import { ellipsizeUtf16 } from "./message";
 import {
   type LinkedMessageText,
@@ -751,6 +751,14 @@ function addBadgeAndBody(
   });
 }
 
+function addRegenerateButton(
+  container: ContainerBuilder,
+  { isLast, regenerateMessageId }: { isLast: boolean; regenerateMessageId?: MessageId },
+): void {
+  if (isLast && regenerateMessageId)
+    container.addActionRowComponents(createRegenerateRow(regenerateMessageId));
+}
+
 /** One gallery for the images, then each file on its own. The caller sends the files under the same names. */
 function addArtifacts(container: ContainerBuilder, artifacts: readonly ResponseArtifact[]): void {
   const images = artifacts.filter(({ kind }) => kind === "image");
@@ -809,6 +817,8 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
   warning?: string;
   /** Leaves an empty body out instead of writing EMPTY_TEXT_PLACEHOLDER. */
   omitEmptyBody?: boolean;
+  /** The message to answer again; puts the regenerate button at the end of the last page. */
+  regenerateMessageId?: MessageId;
 }
 
 /** Component id of the warnings about a reply, by which readers of a page keep them out of the answer. */
@@ -848,6 +858,7 @@ export function buildFinalContainer(params: FinalContainerParams): ContainerBuil
     );
     container.addTextDisplayComponents((td) => td.setContent(footerText));
   }
+  addRegenerateButton(container, params);
 
   return container;
 }
@@ -950,6 +961,8 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   elapsedSeconds: number;
   /** 受信済み文字数（Abort 時点までに届いた実テキスト長）。0 なら footer に含めない */
   receivedChars: number;
+  /** As in `FinalContainerParams`. */
+  regenerateMessageId?: MessageId;
   note?: string;
 }
 
@@ -977,6 +990,7 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
       ),
     );
   }
+  addRegenerateButton(container, params);
 
   return container;
 }

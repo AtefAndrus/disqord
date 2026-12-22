@@ -49,6 +49,8 @@ export interface IStreamingPageSend {
 export interface IReplyDestination<Page> {
   readonly requestId: string;
   readonly messages: readonly Page[];
+  /** Whether the finished reply gets the button to answer `requestId` again; read when its last page is drawn. */
+  readonly canRegenerate?: boolean;
   edit(page: Page, container: ContainerBuilder, files?: ReplyFiles): Promise<unknown>;
   send(
     container: ContainerBuilder,
@@ -60,16 +62,22 @@ export interface IReplyDestination<Page> {
 
 export class ChannelReplyDestination implements IReplyDestination<Message> {
   private readonly pages: Message[];
+  private readonly backgroundEdits = new Map<Message, Promise<void>>();
 
   constructor(
     private readonly originalMessage: Message,
-    initialMessage: Message,
+    initialPages: readonly Message[],
     private readonly deleteOwnMessage: DeleteOwnMessage = async (message) => {
       await message.delete();
     },
     private readonly onBotMessageSent: OnBotMessageSent = async () => {},
+    private readonly isLatestReply: () => boolean = () => false,
   ) {
-    this.pages = [initialMessage];
+    this.pages = [...initialPages];
+  }
+
+  get canRegenerate(): boolean {
+    return this.isLatestReply();
   }
 
   get requestId(): string {
@@ -80,8 +88,29 @@ export class ChannelReplyDestination implements IReplyDestination<Message> {
     return this.pages;
   }
 
-  edit(page: Message, container: ContainerBuilder, files?: ReplyFiles): Promise<Message> {
+  async edit(page: Message, container: ContainerBuilder, files?: ReplyFiles): Promise<Message> {
+    const earlier = this.backgroundEdits.get(page);
+    if (earlier) await earlier;
     return page.edit(toComponentsV2EditPayload(container, files));
+  }
+
+  /**
+   * Starts an edit without holding up the caller. `edit` on the same page waits for it, because
+   * discord.js does not keep the order of two requests while it is still learning their bucket.
+   */
+  editInBackground(page: Message, container: ContainerBuilder): void {
+    this.backgroundEdits.set(
+      page,
+      page.edit(toComponentsV2EditPayload(container)).then(
+        () => {},
+        (error: unknown) => {
+          logger.warn("Failed to edit a page in the background", {
+            error: error instanceof Error ? error.name : typeof error,
+            messageId: page.id,
+          });
+        },
+      ),
+    );
   }
 
   async send(
@@ -236,20 +265,26 @@ async function updateStreamingMessages<Page>(
       pageState.visibleEnd = prepared.sourcePosition(page.end.offset);
       sectionLostAtIndex = isLast ? null : i;
     };
+    const fixPreviousPage = (): void => {
+      const previous = pages[offset - 1];
+      pageState.fixed.push({
+        end: prepared.sourcePosition(previous.end.offset),
+        fence: previous.end.fence,
+      });
+    };
     try {
       if (i < botMessages.length) {
         await destination.edit(botMessages[i], container);
         if (isFinalized()) return false;
+        // Past the first page of this cycle, an existing message is one a regeneration has not
+        // reached yet, so filling it fixes the page before it as sending a new one does.
+        if (offset > 0) fixPreviousPage();
         rememberVisiblePage();
       } else {
         const added = await destination.send(container, undefined, {
           shouldDiscard: isFinalized,
           onAdded: () => {
-            const previous = pages[offset - 1];
-            pageState.fixed.push({
-              end: prepared.sourcePosition(previous.end.offset),
-              fence: previous.end.fence,
-            });
+            fixPreviousPage();
             rememberVisiblePage();
           },
         });
@@ -527,6 +562,10 @@ async function writePlannedMessage<Page>(
   }
 }
 
+function regenerateMessageIdOf<Page>(destination: IReplyDestination<Page>): string | undefined {
+  return destination.canRegenerate ? destination.requestId : undefined;
+}
+
 export async function updateFinalMessages<Page>(
   destination: IReplyDestination<Page>,
   fullText: string,
@@ -551,6 +590,7 @@ export async function updateFinalMessages<Page>(
       reasoning: { text: reasoningText, model: reasoningModel ?? modelName },
     }),
     ...attached,
+    regenerateMessageId: regenerateMessageIdOf(destination),
   });
 
   for (const [i, message] of messages.entries()) {
@@ -590,6 +630,7 @@ export async function updateStoppedMessages<Page>(
       elapsedSeconds,
       receivedChars,
       reason,
+      regenerateMessageId: regenerateMessageIdOf(destination),
       note,
     });
     if (!(await writePage(destination, i, container))) return i;
@@ -611,6 +652,7 @@ export async function cleanupBotMessagesOnFatalError<Page>(
     ? splitTextIntoMessages(fullText, measureTextBudget(badgeText(modelName)), ZERO_TEXT_BUDGET)
     : [];
 
+  let written = 0;
   for (const [i, text] of chunks.entries()) {
     const container = buildFinalContainer({
       text,
@@ -619,13 +661,17 @@ export async function cleanupBotMessagesOnFatalError<Page>(
       isFirst: i === 0,
       isLast: i === chunks.length - 1,
       metadata: { showDetails: false },
+      regenerateMessageId: regenerateMessageIdOf(destination),
     });
     try {
-      if (!(await writePage(destination, i, container))) return i;
+      if (!(await writePage(destination, i, container))) return written;
+      written += 1;
     } catch (error) {
       logger.warn("Failed to clean up a bot message", { error });
     }
   }
+  // Nothing says what happened, so what is still shown must not go as well.
+  if (chunks.length > 0 && written === 0) return 0;
 
   for (const excess of destination.messages.slice(chunks.length)) {
     try {
@@ -635,5 +681,5 @@ export async function cleanupBotMessagesOnFatalError<Page>(
     }
   }
 
-  return chunks.length;
+  return written;
 }

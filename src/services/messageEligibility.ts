@@ -52,6 +52,8 @@ export interface MessageEligibilityResult {
 
 export interface MessageEligibilityInput {
   currentTimestampMs: number;
+  /** A time before the first of the messages being judged was read from Discord. */
+  readStartedAtMs: number;
   botUserId: string;
   e2eTesterBotId?: string;
   nodeEnv?: string;
@@ -267,17 +269,9 @@ export class MessageEligibilityService {
           reason: "externally-deleted",
         };
       }
-      const reason = recordStatusReason(record);
+      const reason = this.recordReason(record, input);
       if (reason) {
         return { eligible: true, isHuman: true, externallyDeleted: false, reason };
-      }
-      if (record.finalizedAt === null || record.finalizedAt >= input.currentTimestampMs) {
-        return {
-          eligible: true,
-          isHuman: true,
-          externallyDeleted: false,
-          reason: "finalized-after-current",
-        };
       }
       const verified = this.verifyReplyWithCache(record, checked);
       if (verified.status === "deleted") {
@@ -358,17 +352,9 @@ export class MessageEligibilityService {
         reason: "externally-deleted",
       };
     }
-    const reason = recordStatusReason(record);
+    const reason = this.recordReason(record, input);
     if (reason) {
       return { eligible: false, isHuman: false, externallyDeleted: false, reason };
-    }
-    if (record.finalizedAt === null || record.finalizedAt >= input.currentTimestampMs) {
-      return {
-        eligible: false,
-        isHuman: false,
-        externallyDeleted: false,
-        reason: "finalized-after-current",
-      };
     }
     const verified = this.verifyReplyWithCache(record, checked);
     if (verified.status === "deleted") {
@@ -397,6 +383,25 @@ export class MessageEligibilityService {
       reason: "human",
       reply: verified.value,
     };
+  }
+
+  /**
+   * Why the pages read for `record` cannot be shown. A regeneration rewrites pages in place, so the
+   * record is read again here, after the pages: they are the finished answer only when it is not
+   * pending now and was last finished before the reading started.
+   */
+  private recordReason(
+    record: ReplyRecord,
+    input: MessageEligibilityInput,
+  ): MessageEligibilityReason | undefined {
+    const latest = this.records.findByTrigger(record.triggerMsgId) ?? record;
+    const reason = recordStatusReason(latest);
+    if (reason) return reason;
+    return latest.finalizedAt === null ||
+      latest.finalizedAt >= input.currentTimestampMs ||
+      (latest.settledAt !== null && latest.settledAt >= input.readStartedAtMs)
+      ? "finalized-after-current"
+      : undefined;
   }
 
   private checkReplyWithCache(

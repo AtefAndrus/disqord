@@ -1,6 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, test } from "bun:test";
 import { ButtonStyle, ComponentType } from "discord.js";
-import { createStopButton } from "../../../src/utils/buttonBuilder";
+import { createRegenerateRow, createStopButton } from "../../../src/utils/buttonBuilder";
 
 // Discord から実際に渡る messageId は snowflake なので、フィクスチャも snowflake 形式にする。
 const MESSAGE_ID = "1234567890123456789";
@@ -19,5 +19,12 @@ describe("createStopButton", () => {
       style: ButtonStyle.Danger,
       emoji: { name: "🛑", animated: false },
     });
+  });
+});
+
+test("the regenerate row carries the message to answer again in its custom id", () => {
+  expect(createRegenerateRow(MESSAGE_ID).toJSON()).toMatchObject({
+    type: ComponentType.ActionRow,
+    components: [{ custom_id: `regenerate_response_${MESSAGE_ID}`, label: "再生成" }],
   });
 });

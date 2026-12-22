@@ -1,11 +1,12 @@
 import {
   ChannelType,
   type GuildMember,
+  type GuildTextBasedChannel,
   type Message,
   PermissionFlagsBits,
   RESTJSONErrorCodes,
 } from "discord.js";
-import type { DiscordRestBudget } from "./discordMessageReader";
+import { DiscordRestBudget } from "./discordMessageReader";
 
 export interface PermissionLike {
   has(permission: bigint): boolean;
@@ -169,4 +170,31 @@ export async function canReadConversation(
   budget: DiscordRestBudget,
 ): Promise<boolean> {
   return (await checkConversationAccess(message, botUser, budget)) === "allowed";
+}
+
+/** Whether `member` could post a message in the channel now. */
+export async function checkPostAccess(
+  channel: GuildTextBasedChannel,
+  member: GuildMember,
+): Promise<ConversationAccess> {
+  const permissions = channel.permissionsFor(member);
+  const isThread = channel.isThread();
+  if (
+    !permissions.has(PermissionFlagsBits.ViewChannel) ||
+    !permissions.has(
+      isThread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
+    ) ||
+    // `permissionsFor` accounts for neither unaccepted server rules nor a timeout.
+    member.pending ||
+    member.isCommunicationDisabled() ||
+    (isThread && channel.locked && !permissions.has(PermissionFlagsBits.ManageThreads))
+  )
+    return "denied";
+  if (channel.type !== ChannelType.PrivateThread) return "allowed";
+  return privateThreadAccess(
+    channel as unknown as AuthorizationChannelLike,
+    member.id,
+    permissions,
+    new DiscordRestBudget(1),
+  );
 }
