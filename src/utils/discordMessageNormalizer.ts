@@ -11,6 +11,9 @@ export interface RawDiscordAttachment {
   url: string;
   content_type?: string | null;
   size: number;
+  duration_secs?: number | null;
+  /** Only a voice message's recording carries one. */
+  waveform?: string | null;
 }
 
 export interface RawDiscordPollMedia {
@@ -83,7 +86,7 @@ export interface RawDiscordReaction {
 }
 
 export type NormalizedMessageKind = "user" | "assistant";
-export type NormalizedAttachmentKind = "image" | "pdf" | "other";
+export type NormalizedAttachmentKind = "image" | "pdf" | "audio" | "other";
 
 export interface NormalizedAttachment {
   index: number;
@@ -93,6 +96,8 @@ export interface NormalizedAttachment {
   sizeBytes: number;
   mimeType: string | null;
   url: string;
+  durationSeconds?: number;
+  voiceMessage?: boolean;
   expression?: { label: "スタンプ" | "GIF" | "絵文字"; messageId: string };
 }
 
@@ -279,7 +284,18 @@ function authorFields(
 function attachmentKind(contentType: string | null | undefined): NormalizedAttachmentKind {
   if (contentType?.startsWith("image/")) return "image";
   if (contentType === "application/pdf") return "pdf";
+  if (contentType?.startsWith("audio/")) return "audio";
   return "other";
+}
+
+/** An audio attachment's transcript as the model reads it, marked as heard rather than written. */
+export function formatTranscript(
+  audio: { name: string; duration?: number | null; waveform?: string | null },
+  text: string,
+): string {
+  const label = audio.waveform ? "音声メッセージ" : `音声 "${normalizedFilename(audio.name)}"`;
+  const duration = audio.duration == null ? "" : ` ${Math.ceil(audio.duration)} 秒`;
+  return `[${label}${duration}の文字起こし]\n${text || "（話し声を聞き取れなかった）"}`;
 }
 
 function attachmentsOf(message: RawDiscordMessage): NormalizedAttachment[] {
@@ -291,6 +307,8 @@ function attachmentsOf(message: RawDiscordMessage): NormalizedAttachment[] {
     sizeBytes: attachment.size,
     mimeType: attachment.content_type ?? null,
     url: attachment.url,
+    ...(attachment.duration_secs != null && { durationSeconds: attachment.duration_secs }),
+    ...(attachment.waveform && { voiceMessage: true }),
   }));
 }
 
@@ -651,8 +669,14 @@ export function normalizeBotReply(
 
 function formatAttachment(attachment: NormalizedAttachment, ref: string): string {
   if (attachment.expression) return formatExpression(attachment, ref);
-  const kind = attachment.kind === "image" ? "画像" : attachment.kind === "pdf" ? "PDF" : "その他";
-  return `[添付 ${ref}/${attachment.index}: ${kind} "${attachment.filename}" ${attachment.sizeBytes} bytes]`;
+  const kind = attachment.voiceMessage
+    ? "音声メッセージ"
+    : { image: "画像", pdf: "PDF", audio: "音声", other: "その他" }[attachment.kind];
+  const duration =
+    attachment.kind === "audio" && attachment.durationSeconds !== undefined
+      ? ` ${Math.ceil(attachment.durationSeconds)} 秒`
+      : "";
+  return `[添付 ${ref}/${attachment.index}: ${kind} "${attachment.filename}"${duration} ${attachment.sizeBytes} bytes]`;
 }
 
 /** The text and the poll, or a placeholder when the message has neither, then the reactions. */

@@ -69,6 +69,7 @@ import type { ConversationWindowContext } from "./conversationWindow";
 import { ImageGenerationSession } from "./imageGenerationSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
+import type { TranscriptionSession } from "./transcriptionSession";
 import {
   buildTweetSystemMessage,
   type ITweetService,
@@ -118,6 +119,8 @@ export interface ChatUserInput {
   rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
+  /** Read once the answer ends, for what the transcripts in `text` and those of `view_attachment` cost. */
+  transcription?: Pick<TranscriptionSession, "usage">;
   /** When the message was posted, if it arrived while the bot was down and is answered late. */
   missedAt?: number;
 }
@@ -137,6 +140,8 @@ export type GeneratedReply = ToolLoopOutcome & {
   artifacts?: ResponseArtifact[];
   /** Fixed sentences for the user about what could not be made. */
   warnings?: string[];
+  /** Seconds of audio transcribed for this reply; its cost is part of `usage.cost`. */
+  audioSeconds?: number;
 };
 
 export interface IChatService {
@@ -150,6 +155,8 @@ export interface IChatService {
   cancelRequest(requestId: MessageId): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
+  /** Aborted once `isClosing` is true, for work that runs before a request is made here. */
+  readonly closingSignal: AbortSignal;
 }
 
 function pickDefaultPrompt(parts: ChatMessageContent[]): string {
@@ -337,14 +344,18 @@ function buildHistoryMessages(
 
 export class ChatService implements IChatService {
   private readonly activeRequests = new Map<MessageId, AbortController>();
-  private closing = false;
+  private readonly closing = new AbortController();
 
   get isClosing(): boolean {
-    return this.closing;
+    return this.closing.signal.aborted;
+  }
+
+  get closingSignal(): AbortSignal {
+    return this.closing.signal;
   }
 
   cancelAll(): void {
-    this.closing = true;
+    this.closing.abort();
     for (const controller of this.activeRequests.values()) controller.abort();
     this.activeRequests.clear();
   }
@@ -601,7 +612,7 @@ export class ChatService implements IChatService {
     };
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
-    if (this.closing) return { ...cancelled, generations };
+    if (this.isClosing) return { ...cancelled, generations };
     const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
@@ -620,6 +631,12 @@ export class ChatService implements IChatService {
           cost: images.cost,
         });
       }
+      const transcription = input.transcription?.usage;
+      const costKnown =
+        turnCount > 0 &&
+        turnCount === costReportedTurnCount &&
+        images?.costComplete !== false &&
+        (!transcription || transcription.cost !== undefined);
       if (cacheWritesUnknown) usage = withoutCacheWrites(usage);
       if (requestedModel !== undefined) {
         const outcome =
@@ -635,12 +652,9 @@ export class ChatService implements IChatService {
           source: "chat",
           model: model ?? requestedModel,
           outcome,
-          usageComplete:
-            outcome === "completed" &&
-            turnCount > 0 &&
-            turnCount === costReportedTurnCount &&
-            images?.costComplete !== false,
+          usageComplete: outcome === "completed" && costKnown,
           usage,
+          ...(transcription && { transcription }),
           keySource: ctx.payer.source,
           latencyMs: Math.round(performance.now() - startedAt),
         });
@@ -650,10 +664,17 @@ export class ChatService implements IChatService {
       if (webFetches.length > 0) {
         logger.info("Web fetch", { guildId, messageId: requestId, fetches: webFetches });
       }
+      // On a copy: the log keeps the two costs in separate columns, and the known part of a cost that
+      // is not shown.
+      const shownUsage = usage && {
+        ...usage,
+        cost: costKnown ? (usage.cost ?? 0) + (transcription?.cost ?? 0) : undefined,
+      };
       return {
         ...result,
-        ...(usage && { usage }),
+        ...(shownUsage && { usage: shownUsage }),
         ...(webFetches.length > 0 && { webFetches }),
+        ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
         generations,
         ...(result.status === "final" &&
           images && { artifacts: images.artifacts, warnings: images.warnings }),

@@ -525,6 +525,13 @@ describe("chatContainerBuilder", () => {
       expect(text).toContain("Reasoning: 20");
     });
 
+    test("the seconds of transcribed audio are rounded up, and absent without audio", () => {
+      expect(buildUsageDetailsText({ showDetails: true, usage, audioSeconds: 12.1 })).toContain(
+        "Audio: 13s",
+      );
+      expect(buildUsageDetailsText({ showDetails: true, usage })).not.toContain("Audio");
+    });
+
     test("Cache writeは書き込みがあった場合だけ含む", () => {
       const details = (cache_write_tokens?: number): string | undefined =>
         buildUsageDetailsText({

@@ -65,7 +65,8 @@ export function buildStatusMessage(data: StatusMessageData): {
     const features = visibleSwitches(guild.hiddenSwitches)
       .filter(([, { field }]) => field !== "cronEnabled" && settings[field])
       .map(([, { field, label }]) =>
-        field === "replyGateEnabled" && settings.freeModelsOnly
+        (field === "replyGateEnabled" || field === "transcriptionEnabled") &&
+        settings.freeModelsOnly
           ? `${label}（無料モデル限定のため停止中）`
           : label,
       );

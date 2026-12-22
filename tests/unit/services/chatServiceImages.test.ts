@@ -25,6 +25,9 @@ interface Options {
   image?: () => Promise<ImageResult>;
   /** Web search is on, and the turn after the image fails because of it. */
   webSearchFails?: boolean;
+  transcription?: { seconds?: number; cost?: number };
+  /** What the model's response reports; null leaves the cost out. */
+  modelCost?: number | null;
   /** What the model writes after the image. */
   answer?: string;
   finishReason?: "stop" | "length";
@@ -60,11 +63,12 @@ async function run(options: Options = {}): Promise<{
     ) {
       requests.push(request);
       onResponse?.();
+      const cost = options.modelCost === undefined ? 0.001 : (options.modelCost ?? undefined);
       const usage = {
         prompt_tokens: 1,
         completion_tokens: 1,
         total_tokens: 2,
-        cost: 0.001,
+        cost,
         prompt_tokens_details: { cache_write_tokens: 3 },
       };
       if (turn++ === 0 && request.tools?.length) {
@@ -125,7 +129,11 @@ async function run(options: Options = {}): Promise<{
   };
   const result = await service.generateChatResponse(
     "guild",
-    { text: "draw a cat", rendersArtifacts: options.rendersArtifacts ?? true },
+    {
+      text: "draw a cat",
+      rendersArtifacts: options.rendersArtifacts ?? true,
+      ...(options.transcription && { transcription: { usage: options.transcription } }),
+    },
     "42",
     updater,
     { channelId: "channel", userId: "user", payer: { key: "test-user", source: "user" } },
@@ -176,6 +184,7 @@ describe("ChatService image generation", () => {
     });
     expect(result.artifacts).toEqual([]);
     expect(result.warnings).toEqual(["画像を 1 枚生成できませんでした"]);
+    expect(result.usage?.cost).toBeUndefined();
     expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: false });
   });
 
@@ -200,4 +209,35 @@ describe("ChatService image generation", () => {
     expect(offered).toEqual([]);
     expect(result.artifacts).toBeUndefined();
   });
+});
+
+describe("ChatService transcription cost", () => {
+  test("is shown as part of the reply's cost, and logged apart from the model's", async () => {
+    const transcription = { seconds: 12, cost: 0.5 };
+    const { result, insert } = await run({ enabled: false, transcription });
+    expect(result.usage?.cost).toBeCloseTo(0.501);
+    expect(result.audioSeconds).toBe(12);
+    expect(insert.mock.calls[0]?.[0]).toMatchObject({
+      usageComplete: true,
+      usage: { cost: 0.001 },
+      transcription,
+    });
+  });
+
+  test.each<[string, Options, object]>([
+    ["the transcription's", { transcription: { seconds: 12 } }, { cost: 0.001 }],
+    ["the model's", { transcription: { seconds: 12, cost: 0.5 }, modelCost: null }, {}],
+  ])(
+    "no cost is shown when %s is not known, and the log keeps the rest",
+    async (_name, options, usage) => {
+      const { result, insert } = await run({ enabled: false, ...options });
+      expect(result.usage).toMatchObject({ total_tokens: 2 });
+      expect(result.usage?.cost).toBeUndefined();
+      expect(insert.mock.calls[0]?.[0]).toMatchObject({
+        usageComplete: false,
+        usage,
+        transcription: options.transcription,
+      });
+    },
+  );
 });

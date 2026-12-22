@@ -91,6 +91,24 @@ function check(name: string, messages: DiscordMessage[]): string[] {
   return scenario.check(toReply(messages));
 }
 
+test("the two recordings are told apart, so opening the other scenario's fails", () => {
+  const footer = `${USAGE} | Audio: 15s`;
+  const price =
+    "3,500円のものを2割引きで買うといくらですか。12月24日は営業していますか。\n合計: 3,080円";
+  const dinner =
+    "明日の飲み会は7時半から、駅前の店で合っていますか。傘を持っていくほうがいいですか。";
+  expect(check("audio", [page("1", [price], footer)])).toEqual([]);
+  expect(check("voice-history", [page("1", [dinner], footer)])).toEqual([]);
+  expect(check("audio", [page("1", [dinner], footer)])).not.toEqual([]);
+  expect(check("voice-history", [page("1", [price], footer)])).not.toEqual([]);
+  expect(check("voice-history", [page("1", [dinner], USAGE)])).not.toEqual([]);
+  expect(check("audio", [page("1", [price.replace("3,080", "13,080")], footer)])).toHaveLength(1);
+  expect(check("voice-history", [page("1", [dinner.replace("7時", "17時")], footer)])).toHaveLength(
+    1,
+  );
+  expect(check("audio", [page("1", [price], `${USAGE} | Audio: 26s`)])).toHaveLength(1);
+});
+
 test("discord-tools cleanup removes its event with the bot token and removes thread and pin after a failed verification", async () => {
   const scenario = SCENARIOS.find((item) => item.name === "discord-tools");
   if (!scenario?.cleanup) throw new Error("discord-tools cleanup missing");
@@ -870,9 +888,9 @@ test("discord-info is named-only, checks history, pins its fixture and cleans up
   const databasePath = join(directory, "settings.db");
   const db = new Database(databasePath);
   db.run(
-    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER, message_search_enabled INTEGER)",
+    "CREATE TABLE guild_settings (guild_id TEXT, history_enabled INTEGER, twitter_expand_enabled INTEGER, show_llm_details INTEGER, image_generation_enabled INTEGER, message_search_enabled INTEGER, transcription_enabled INTEGER, free_models_only INTEGER)",
   );
-  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0, 0)");
+  db.run("INSERT INTO guild_settings VALUES ('guild', 0, 0, 1, 0, 0, 0, 0)");
   const requests: Array<{ path: string; method?: string }> = [];
   let fixtureContent = "";
   const request = mock(async (path: string, init?: RequestInit): Promise<Response> => {

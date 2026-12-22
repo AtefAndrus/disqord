@@ -140,6 +140,28 @@ test("excludes partial usage from sums and computes latency from completed respo
   });
 });
 
+test("adds the transcription's cost to the totals and keeps it in its own column", () => {
+  insert({ transcription: { seconds: 12.5, cost: 0.25 } });
+  insert({ usageComplete: false, transcription: {} });
+  insert();
+  expect(
+    db.query("SELECT cost, transcription_seconds, transcription_cost FROM usage_logs").all(),
+  ).toEqual([
+    { cost: 0.125, transcription_seconds: 12.5, transcription_cost: 0.25 },
+    { cost: 0.125, transcription_seconds: null, transcription_cost: null },
+    { cost: 0.125, transcription_seconds: null, transcription_cost: null },
+  ]);
+  expect(repository.totals({ guildId: "guild" })).toMatchObject({ cost: 0.5, unknownCost: 1 });
+});
+
+test("adds the transcription columns to a table that predates them, keeping its rows", () => {
+  insert();
+  db.run("ALTER TABLE usage_logs DROP COLUMN transcription_seconds");
+  db.run("ALTER TABLE usage_logs DROP COLUMN transcription_cost");
+  applyMigrations(db);
+  expect(repository.totals({ guildId: "guild" })).toMatchObject({ requests: 1, cost: 0.125 });
+});
+
 test("filters ranges in Japan time and ranks only matching rows from the current server", () => {
   const stats = new StatsService(repository, () => Date.parse("2026-01-08T01:00:00Z"));
   insert({}, "2026-01-07 14:59:59");

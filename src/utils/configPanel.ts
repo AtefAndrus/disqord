@@ -171,6 +171,13 @@ export const CONFIG_SWITCHES = {
     label: "画像生成",
     description: "頼まれたときに画像を作って返信に付けます。1 枚ごとに費用が発生します。",
   },
+  transcription: {
+    page: "features",
+    field: "transcriptionEnabled",
+    label: "音声の文字起こし",
+    description:
+      "音声メッセージと音声ファイルを外部の文字起こしサービスへ送り、文字にしてモデルに渡します。自動応答チャンネルでは、返答しない発言の音声も送ります。音声の長さに応じて費用が発生します。無料モデル限定が有効なときは使えません。",
+  },
 } as const;
 export type ConfigSwitch = keyof typeof CONFIG_SWITCHES;
 /** Switches of features the deployment turned off: shown nowhere, their stored values left alone. */
