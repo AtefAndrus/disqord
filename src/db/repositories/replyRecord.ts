@@ -9,7 +9,10 @@ export interface ReplyRecord {
   guildId: string;
   status: ReplyRecordStatus;
   pageCount: number | null;
+  /** When the reply was first finished; a regeneration keeps it. */
   finalizedAt: number | null;
+  /** When the reply was last finished. Strictly increasing, so it also tells two answers apart. */
+  settledAt: number | null;
   createdAt: number;
 }
 
@@ -54,6 +57,13 @@ export interface IReplyRecordRepository {
     at?: number,
     model?: string,
   ): boolean;
+  /**
+   * Takes a finished reply back to `pending` while it is still the channel's latest and still the
+   * answer that was finished at `settledAt`; false otherwise.
+   */
+  reopenLatest(triggerMsgId: string, settledAt: number | null): boolean;
+  /** The reply whose first page is the newest in the channel. */
+  findLatestReply(channelId: string): ReplyRecord | null;
   findByTrigger(triggerMsgId: string): ReplyRecord | null;
   findByPage(pageMsgId: string): ReplyRecord | null;
   listPages(triggerMsgId: string): ReplyPage[];
@@ -72,6 +82,7 @@ interface RawReplyRecord {
   status: ReplyRecordStatus;
   pageCount: number | null;
   finalizedAt: number | null;
+  settledAt: number | null;
   createdAt: number;
 }
 
@@ -92,6 +103,7 @@ const SELECT_RECORD = `
          reply_records.status,
          reply_records.page_count as pageCount,
          reply_records.finalized_at as finalizedAt,
+         reply_records.settled_at as settledAt,
          reply_records.created_at as createdAt
   FROM reply_records
 `;
@@ -172,7 +184,15 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
              )`,
           )
           .run(pageId, triggerId, triggerId, triggerId);
-        return result.changes > 0;
+        if (result.changes === 0) return false;
+        this.db
+          .query(
+            `UPDATE reply_records SET first_page_id = CAST(? AS INTEGER)
+             WHERE trigger_msg_id = ?
+             AND EXISTS (SELECT 1 FROM reply_pages WHERE page_msg_id = ? AND seq = 0)`,
+          )
+          .run(pageId, triggerId, pageId);
+        return true;
       })
       .immediate(triggerMsgId, pageMsgId);
   }
@@ -181,8 +201,20 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
   // 呼び出し側は Discord の削除を進めてよいかを判断するので、もともと登録が無いページも成功とする。
   // 書き込みに失敗したときだけ false になり、その場合は Discord から消さずに残す。
   removePage(pageMsgId: string): boolean {
-    this.db.query("DELETE FROM reply_pages WHERE page_msg_id = ?").run(pageMsgId);
-    return true;
+    return this.db
+      .transaction((pageId: string): boolean => {
+        this.db
+          .query(
+            `UPDATE reply_records SET first_page_id = NULL
+             WHERE trigger_msg_id = (
+               SELECT trigger_msg_id FROM reply_pages WHERE page_msg_id = ? AND seq = 0
+             )`,
+          )
+          .run(pageId);
+        this.db.query("DELETE FROM reply_pages WHERE page_msg_id = ?").run(pageId);
+        return true;
+      })
+      .immediate(pageMsgId);
   }
 
   finalize(
@@ -203,14 +235,50 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
           const result = this.db
             .query(
               `UPDATE reply_records
-             SET status = ?, page_count = ?, finalized_at = ?, model = ?
+             SET status = ?, page_count = ?, finalized_at = COALESCE(finalized_at, ?),
+                 settled_at = MAX(?, COALESCE(settled_at, 0) + 1), model = ?
              WHERE trigger_msg_id = ? AND status = 'pending'`,
             )
-            .run(nextStatus, expectedPageCount, time, model ?? null, triggerId);
+            .run(nextStatus, expectedPageCount, time, time, model ?? null, triggerId);
           return result.changes > 0;
         },
       )
       .immediate(triggerMsgId, status, pageCount, at);
+  }
+
+  reopenLatest(triggerMsgId: string, settledAt: number | null): boolean {
+    return this.db
+      .transaction((triggerId: string, expected: number | null): boolean => {
+        const record = this.findByTrigger(triggerId);
+        if (!record || this.findLatestReply(record.channelId)?.triggerMsgId !== triggerId)
+          return false;
+        // finalized_at stays: moving it would take the reply out of the window of every message
+        // posted since it was first finished (`finalized-after-current`).
+        const reopened =
+          this.db
+            .query(
+              `UPDATE reply_records SET status = 'pending'
+               WHERE trigger_msg_id = ? AND status != 'pending' AND settled_at IS ?`,
+            )
+            .run(triggerId, expected).changes > 0;
+        // They belong to the answer that is about to be replaced.
+        if (reopened)
+          this.db.query("DELETE FROM reply_generations WHERE trigger_msg_id = ?").run(triggerId);
+        return reopened;
+      })
+      .immediate(triggerMsgId, settledAt);
+  }
+
+  // Not the newest page: a regeneration can add a page after a newer reply has started. Records
+  // without a page are left out, because a reaction-only reply may leave one behind.
+  findLatestReply(channelId: string): ReplyRecord | null {
+    const row = this.db
+      .query<RawReplyRecord, [string]>(
+        `${SELECT_RECORD} WHERE channel_id = ? AND first_page_id IS NOT NULL
+         ORDER BY first_page_id DESC LIMIT 1`,
+      )
+      .get(channelId);
+    return row ? toReplyRecord(row) : null;
   }
 
   findByTrigger(triggerMsgId: string): ReplyRecord | null {
