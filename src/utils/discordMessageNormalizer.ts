@@ -2,7 +2,7 @@ import { StickerFormatType } from "discord.js";
 import type { ReplyPage } from "../db/repositories/replyRecord";
 import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "./chatContainerBuilder";
 import { CUSTOM_EMOJI_MARKUP } from "./customEmoji";
-import { GENERATED_IMAGE_PREFIX } from "./generatedImage";
+import { GENERATED_IMAGE_PREFIX, MATH_IMAGE_PREFIX } from "./generatedImage";
 import { estimateTextTokens } from "./tokenEstimate";
 
 export interface RawDiscordAttachment {
@@ -158,18 +158,6 @@ function textDisplays(nodes: readonly Component[]): string[] {
   });
 }
 
-/** One line for each image the bot generated, so that a later request can refer to what it shows. */
-function generatedImageLines(gallery: Component): string[] {
-  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
-  return items.flatMap(({ media, description }) => {
-    const url = isComponent(media) && typeof media.url === "string" ? URL.parse(media.url) : null;
-    const filename = url?.pathname.split("/").at(-1);
-    if (!filename?.startsWith(GENERATED_IMAGE_PREFIX)) return [];
-    const text = typeof description === "string" ? description.replace(/\s+/gu, " ").trim() : "";
-    return [`[生成した画像${text && `: ${text}`}]`];
-  });
-}
-
 /** Extracts the Components V2 footer using the same structural rule as the e2e reader. */
 /**
  * The footer's Separator draws no divider; a Separator with a divider comes
@@ -190,6 +178,37 @@ export function extractComponentsV2Footer(message: RawDiscordMessage): string | 
   return undefined;
 }
 
+/** The file name of a component's media, which Discord returns only inside the attachment URL. */
+function mediaAttachmentName(item: Component): string | undefined {
+  const media = isComponent(item.media) ? item.media : undefined;
+  const url = typeof media?.url === "string" ? URL.parse(media.url) : null;
+  const encoded = /^\/attachments\/\d+\/\d+\/([^/]+)$/u.exec(url?.pathname ?? "")?.[1];
+  if (encoded === undefined) return undefined;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the bot's own images say in the text of its answer: math as its TeX, a generated
+ * image as one line with its prompt, so that a later request can refer to either.
+ */
+function galleryLines(gallery: Component): string[] {
+  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
+  return items.flatMap((item) => {
+    const filename = mediaAttachmentName(item);
+    const description = typeof item.description === "string" ? item.description : "";
+    if (filename?.startsWith(MATH_IMAGE_PREFIX)) {
+      return description ? [`$$\n${description}\n$$`] : [];
+    }
+    if (!filename?.startsWith(GENERATED_IMAGE_PREFIX)) return [];
+    const prompt = description.replace(/\s+/gu, " ").trim();
+    return [`[生成した画像${prompt && `: ${prompt}`}]`];
+  });
+}
+
 function stripModelBadge(texts: string[]): string[] {
   const first = texts[0];
   if (first?.startsWith("**Model:**")) return texts.slice(1);
@@ -207,7 +226,7 @@ export function extractComponentsV2ReplyBody(
   // A divider Separator is a thematic break in the answer; put it back as `---`.
   const parts = bodyChildren.flatMap((child) => {
     if (child.type === SEPARATOR) return ["---"];
-    return child.type === MEDIA_GALLERY ? generatedImageLines(child) : textDisplays([child]);
+    return child.type === MEDIA_GALLERY ? galleryLines(child) : textDisplays([child]);
   });
   const withoutBadge = isFirstPage ? stripModelBadge(parts) : parts;
   return withoutBadge.join("\n");

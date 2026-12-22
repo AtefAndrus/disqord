@@ -8,9 +8,9 @@ import {
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
   reasoningReserve,
-  splitTextIntoMessages,
   WARNING_COMPONENT_ID,
 } from "../../../src/utils/chatContainerBuilder";
+import { type MathPagePart, splitMathIntoPages } from "../../../src/utils/mathPaging";
 import {
   DISPLAY_FAILED_WARNING,
   finalPageReserve,
@@ -20,6 +20,7 @@ import {
   MAX_FILES_PER_MESSAGE,
   type PlannedMessage,
   planFinalMessages,
+  REASONING_FILE_FAILED_WARNING,
   type ResponseLayoutInput,
 } from "../../../src/utils/responseLayoutPlanner";
 
@@ -43,7 +44,7 @@ function plan(
   rest: Partial<Omit<ResponseLayoutInput, "pages" | "modelName" | "color">> = {},
 ): PlannedMessage[] {
   const input = { metadata, ...rest };
-  const pages = splitTextIntoMessages(
+  const pages = splitMathIntoPages(
     text,
     measureTextBudget(badgeText("demo")),
     finalPageReserve(input),
@@ -55,6 +56,46 @@ function plan(
     color: 1,
     regenerateMessageId: "1",
     ...input,
+  });
+}
+
+/** `plan` with an image of `size` bytes for every formula, as if all of them could be drawn. */
+function planDrawn(
+  text: string,
+  rest: Partial<Omit<ResponseLayoutInput, "pages" | "modelName" | "color">> = {},
+  size = 10,
+): PlannedMessage[] {
+  const input = { metadata, ...rest };
+  let count = 0;
+  const pages = splitMathIntoPages(
+    text,
+    measureTextBudget(badgeText("demo")),
+    finalPageReserve(input),
+    input.reasoning ? reasoningReserve(input.reasoning.text) : undefined,
+  ).map((page) =>
+    page.map((part): MathPagePart => {
+      if (part.kind !== "math") return part;
+      const filename = `math_1_${++count}.png`;
+      return {
+        ...part,
+        image: { kind: "image", bytes: new Uint8Array(size), filename, description: part.tex },
+      };
+    }),
+  );
+  return planFinalMessages({ pages, modelName: "demo", color: 1, ...input });
+}
+
+/** The body as `text`, `---` for a visible divider, and `[name: description]` for an image. */
+function shapeOf(message: PlannedMessage | undefined): string[] {
+  return componentsOf(message).flatMap((c) => {
+    if (c.type === ComponentType.TextDisplay) return [c.content];
+    if (c.type === ComponentType.Separator) return c.divider === false ? [] : ["---"];
+    if (c.type !== ComponentType.MediaGallery) return [];
+    return [
+      c.items
+        .map(({ media, description }) => `[${media.url.split("//")[1]}: ${description}]`)
+        .join(""),
+    ];
   });
 }
 
@@ -134,7 +175,7 @@ describe("planFinalMessages", () => {
     const messages = plan("hello");
     expect(messages).toHaveLength(1);
     expect(messages[0]?.files).toEqual([]);
-    expect(messages[0]?.withoutArtifacts).toBeUndefined();
+    expect(messages[0]?.withoutFiles).toBeUndefined();
   });
 
   test("images go below the answer on its last page, before the warning and the footer", () => {
@@ -201,13 +242,13 @@ describe("planFinalMessages", () => {
         artifacts: [image(1)],
         warnings: ["画像を 1 枚生成できませんでした"],
       });
-      rebuilt = messages.at(-1)?.withoutArtifacts?.();
+      rebuilt = messages.at(-1)?.withoutFiles?.();
       if (!rebuilt) throw new Error("expected a fallback");
       expectAccepted(rebuilt);
     }
     if (!rebuilt) throw new Error("expected a fallback");
     expect(rebuilt.files).toEqual([]);
-    expect(rebuilt.withoutArtifacts).toBeUndefined();
+    expect(rebuilt.withoutFiles).toBeUndefined();
     const text = textsOf(rebuilt).join("\n");
     expect(text).toContain("あああ");
     expect(text).toContain("画像を 1 枚生成できませんでした");
@@ -224,5 +265,134 @@ describe("planFinalMessages", () => {
       chars: base.chars + all.chars,
       bytes: base.bytes + all.bytes,
     });
+  });
+});
+
+describe("planFinalMessages — math images", () => {
+  const badge = "**Model:** demo";
+  const longReasoning = { text: "考える。".repeat(3000), model: "vendor/demo" };
+  const formulas = (count: number): string =>
+    Array.from({ length: count }, (_, i) => `式 ${i + 1}\n$$x_{${i + 1}}$$`).join("\n");
+
+  test("each formula is a gallery of its own at its place in the answer", () => {
+    const [message, ...rest] = planDrawn("上\n$$a$$\n$$b$$\n中\n---\n$$c$$\n下", {
+      artifacts: [image(1)],
+    });
+    if (!message) throw new Error("no message");
+    expect(rest).toHaveLength(0);
+    expect(shapeOf(message)).toEqual([
+      badge,
+      "上",
+      "[math_1_1.png: a]",
+      "[math_1_2.png: b]",
+      "中",
+      "---",
+      "[math_1_3.png: c]",
+      "下",
+      "[img_1_1.png: image 1]",
+    ]);
+    expect(namesOf(message)).toEqual([
+      "math_1_1.png",
+      "math_1_2.png",
+      "math_1_3.png",
+      "img_1_1.png",
+    ]);
+    expectAccepted(message);
+  });
+
+  test.each([
+    ["math alone", "$$a$$", ["[math_1_1.png: a]"]],
+    ["math at both ends", "$$a$$\n中\n$$b$$", ["[math_1_1.png: a]", "中", "[math_1_2.png: b]"]],
+  ])("%s leaves no empty text and no placeholder", (_name, text, body) => {
+    expect(shapeOf(planDrawn(text)[0])).toEqual([badge, ...body]);
+  });
+
+  test("reasoning.md comes first, then the formulas from the top, then what was generated", () => {
+    const messages = planDrawn(formulas(10), { reasoning: longReasoning, artifacts: [image(1)] });
+    expect(namesOf(messages[0])).toEqual([
+      "reasoning.md",
+      ...Array.from({ length: 9 }, (_, i) => `math_1_${i + 1}.png`),
+    ]);
+    expect(shapeOf(messages[0]).join("\n")).toContain("式 10\n```tex\nx_{10}\n```");
+    expect(namesOf(messages[1])).toEqual(["img_1_1.png"]);
+    expect(messages).toHaveLength(2);
+    messages.forEach(expectAccepted);
+  });
+
+  test("what was generated takes only the room the formulas leave", () => {
+    const messages = planDrawn(formulas(9), { artifacts: [image(1), image(2)] });
+    expect(messages.map((message) => namesOf(message).slice(-1))).toEqual([
+      ["img_1_1.png"],
+      ["img_1_2.png"],
+    ]);
+    messages.forEach(expectAccepted);
+  });
+
+  test("a formula past the byte limit becomes a code block", () => {
+    const [message] = planDrawn(formulas(5), {}, MAX_FILE_BYTES_PER_MESSAGE / 4);
+    expect(namesOf(message)).toHaveLength(4);
+    expect(textsOf(message).join("\n")).toContain("```tex\nx_{5}\n```");
+  });
+
+  test("a page never exceeds the component limit, whatever stands between its formulas", () => {
+    let cutByComponents = 0;
+    for (let breaks = 0; breaks <= 8; breaks++) {
+      for (let count = 0; count <= 12; count++) {
+        const text = `${formulas(count)}\n末尾${"\n---\n上\n$$y$$\n下".repeat(breaks)}`;
+        for (const rest of [{}, { reasoning: longReasoning }]) {
+          for (const message of planDrawn(text, { ...rest, artifacts: [file(1), image(1)] })) {
+            expectAccepted(message);
+            if (componentsOf(message).length + 1 > MAX_COMPONENTS_PER_MESSAGE - 4) {
+              cutByComponents++;
+            }
+          }
+        }
+      }
+    }
+    expect(cutByComponents).toBeGreaterThan(0);
+  });
+
+  test("the page rebuilt after a refusal shows each formula as code in its place", () => {
+    const [message] = planDrawn("上\n$$a$$\n中\n---\n$$b$$\n下");
+    const rebuilt = message?.withoutFiles?.();
+    expect(shapeOf(rebuilt)).toEqual([
+      badge,
+      "上\n```tex\na\n```\n中",
+      "---",
+      "```tex\nb\n```\n下",
+    ]);
+    expect(rebuilt?.files).toEqual([]);
+    expect(rebuilt?.withoutFiles).toBeUndefined();
+  });
+
+  test.each([
+    ["a short answer", "本文"],
+    ["an answer that fills its pages", "漢字かな".repeat(2500)],
+  ])("the page rebuilt after a refusal gives up reasoning.md too: %s", (_name, text) => {
+    const [first] = plan(text, { reasoning: longReasoning });
+    expect(namesOf(first)).toEqual(["reasoning.md"]);
+    const rebuilt = first?.withoutFiles?.();
+    if (!rebuilt) throw new Error("no rebuilt page");
+    expect(rebuilt.files).toEqual([]);
+    expect(componentsOf(rebuilt).some((c) => c.type === ComponentType.File)).toBe(false);
+    const texts = textsOf(rebuilt);
+    expect(texts[1]).toStartWith("-# 推論（クリックで表示）\n||考える。");
+    expect(texts[1]).toEndWith("…||\n-# 長いため途中までです。");
+    expect(texts).toContain(buildWarningText([REASONING_FILE_FAILED_WARNING]) ?? "");
+    expectAccepted(rebuilt);
+  });
+
+  test("every loss of a refused page is named once", () => {
+    const [message] = planDrawn("$$a$$", {
+      reasoning: longReasoning,
+      artifacts: [image(1)],
+      warnings: ["ほかの警告"],
+    });
+    const rebuilt = message?.withoutFiles?.();
+    if (!rebuilt) throw new Error("no rebuilt page");
+    expect(textsOf(rebuilt)).toContain(
+      buildWarningText(["ほかの警告", DISPLAY_FAILED_WARNING, REASONING_FILE_FAILED_WARNING]) ?? "",
+    );
+    expectAccepted(rebuilt);
   });
 });

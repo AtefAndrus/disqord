@@ -21,16 +21,18 @@ import {
   STREAMING_LABEL,
   type StopReason,
   splitPreparedTextIntoMessages,
-  splitTextIntoMessages,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
   ZERO_TEXT_BUDGET,
 } from "../../utils/chatContainerBuilder";
 import { logger } from "../../utils/logger";
+import { splitMathAsCode, splitMathIntoPages } from "../../utils/mathPaging";
+import { drawMathImages } from "../../utils/mathRenderer";
 import { paragraphBreakBetween } from "../../utils/message";
 import type { LinkedMessageText } from "../../utils/messageRefLinks";
 import {
   finalPageReserve,
+  MAX_FILES_PER_MESSAGE,
   type PlannedMessage,
   planFinalMessages,
   type ResponseLayoutInput,
@@ -545,21 +547,39 @@ function isRefusedByDiscord(error: unknown): error is DiscordAPIError {
 async function writePlannedMessage<Page>(
   destination: IReplyDestination<Page>,
   index: number,
-  { container, files, withoutArtifacts }: PlannedMessage,
+  { container, files, withoutFiles }: PlannedMessage,
 ): Promise<boolean> {
   try {
     return await writePage(destination, index, container, files.length > 0 ? files : undefined);
   } catch (error) {
-    if (!withoutArtifacts || !isRefusedByDiscord(error)) throw error;
+    if (!withoutFiles || !isRefusedByDiscord(error)) throw error;
     // Not the error itself: it holds the request body with the files.
-    logger.warn("Discord refused a page with artifacts; writing it without them", {
+    logger.warn("Discord refused a page with files; writing it without them", {
       requestId: destination.requestId,
       status: error.status,
       code: error.code,
       message: error.message,
     });
-    return writePlannedMessage(destination, index, withoutArtifacts());
+    return writePlannedMessage(destination, index, withoutFiles());
   }
+}
+
+/** Splits the answer into pages, draws its math, and lays out the messages to write. */
+export async function layoutFinalMessages(
+  requestId: string,
+  fullText: string,
+  input: Omit<ResponseLayoutInput, "pages">,
+): Promise<PlannedMessage[]> {
+  const pages = splitMathIntoPages(
+    fullText,
+    measureTextBudget(badgeText(input.modelName)),
+    finalPageReserve(input),
+    input.reasoning && reasoningReserve(input.reasoning.text),
+  );
+  return planFinalMessages({
+    ...input,
+    pages: await drawMathImages(pages, requestId, MAX_FILES_PER_MESSAGE),
+  });
 }
 
 function regenerateMessageIdOf<Page>(destination: IReplyDestination<Page>): string | undefined {
@@ -576,13 +596,7 @@ export async function updateFinalMessages<Page>(
   reasoningModel?: string,
   attached: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings">> = {},
 ): Promise<number> {
-  const messages = planFinalMessages({
-    pages: splitTextIntoMessages(
-      fullText,
-      measureTextBudget(badgeText(modelName)),
-      finalPageReserve({ metadata, ...attached }),
-      reasoningText ? reasoningReserve(reasoningText) : undefined,
-    ),
+  const messages = await layoutFinalMessages(destination.requestId, fullText, {
     modelName,
     color,
     metadata,
@@ -614,7 +628,7 @@ export async function updateStoppedMessages<Page>(
   note?: string,
 ): Promise<number> {
   const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason, note);
-  const chunks = splitTextIntoMessages(
+  const chunks = splitMathAsCode(
     fullText,
     measureTextBudget(badgeText(modelName)),
     measureTextBudget(footerText),
@@ -642,6 +656,7 @@ export async function updateStoppedMessages<Page>(
   return chunks.length;
 }
 
+/** Returns how many pages the reply is left with; a page that could not be sent is not one. */
 export async function cleanupBotMessagesOnFatalError<Page>(
   destination: IReplyDestination<Page>,
   fullText: string,
@@ -649,7 +664,7 @@ export async function cleanupBotMessagesOnFatalError<Page>(
   color: number,
 ): Promise<number> {
   const chunks = fullText
-    ? splitTextIntoMessages(fullText, measureTextBudget(badgeText(modelName)), ZERO_TEXT_BUDGET)
+    ? splitMathAsCode(fullText, measureTextBudget(badgeText(modelName)), ZERO_TEXT_BUDGET)
     : [];
 
   let written = 0;
