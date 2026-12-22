@@ -120,7 +120,7 @@ describe("consecutive messages of one person", () => {
     const batcher = new MessageBatcher(() => now);
     const handler = createMessageCreateHandler(
       { isClosing: false, generateChatResponse: generate } as unknown as IChatService,
-      { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
+      { ...createMockSettingsService(), getGuildSettings: mock(async () => ({ ...settings })) },
       {
         getModelName: mock(async () => "model"),
         isMultimodalCapable: mock(async () => true),
@@ -234,6 +234,7 @@ describe("consecutive messages of one person", () => {
     await shown.post("11", "後半");
     await shown.wait();
     expect(shown.input().text).toBe("後半");
+    expect(shown.input().conversation?.messages.map(({ text }) => text)).toContain("前半");
 
     const partly = setup({ outsideWindow: ["20"] });
     await partly.post("20", "一");
@@ -404,6 +405,16 @@ describe("consecutive messages of one person", () => {
     await bot.wait();
     expect(bot.generate).toHaveBeenCalledTimes(1);
     expect(bot.input().text).toBe("Python で CSV を読むには？\n急ぎです");
+  });
+
+  test("keep an earlier image when an edit leaves the last one with only a mention", async () => {
+    const bot = setup();
+    await bot.post("10", "", { attachments: ["cat.png"] });
+    const last = await bot.post("11", "何の種類？");
+    Object.assign(last, bot.message("11", "", { mentioned: true }));
+    await bot.wait();
+    expect(bot.reply).not.toHaveBeenCalled();
+    expect(bot.input().text).toBe("[添付ファイルあり、内容は未取得: cat.png]");
   });
 
   test("keep the earlier ones when an edit leaves the last one with only a mention", async () => {

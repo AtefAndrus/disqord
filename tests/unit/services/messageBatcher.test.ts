@@ -158,6 +158,16 @@ describe("MessageBatcher", () => {
     expect([batcher.has("1"), batcher.has("2")]).toEqual([true, false]);
   });
 
+  test("a message that took a batch does not take the next one", async () => {
+    add(fragment("1"));
+    expect(batcher.take("channel", "user", "2")).toHaveLength(1);
+    add(fragment("3"));
+    expect(batcher.take("channel", "user", "2")).toEqual([]);
+    expect(batcher.has("2")).toBe(false);
+    await advance(2_000);
+    expect(ended).toEqual({ "1": null, "3": ["3"] });
+  });
+
   test("closing drops what waits and takes nothing more", async () => {
     add(fragment("1"));
     batcher.close();

@@ -397,7 +397,7 @@ export function createMessageCreateHandler(
         rawMessage.sticker_items?.length ||
         message.poll)
     )
-      fragments = options.batcher?.take(message.channelId, message.author.id) ?? [];
+      fragments = options.batcher?.take(message.channelId, message.author.id, message.id) ?? [];
     if (isMention) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
     const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
@@ -492,7 +492,11 @@ export function createMessageCreateHandler(
         return;
       }
 
-      if (!joinTexts(fragments, inputText) && attachmentResult.parts.length === 0) {
+      if (
+        !joinTexts(fragments, inputText) &&
+        attachmentResult.parts.length === 0 &&
+        fragments.every((fragment) => fragment.message.attachments.size === 0)
+      ) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
         await message.reply(toComponentsV2ReplyPayload(errorContainer));
         return;
@@ -827,8 +831,9 @@ export function createMessageCreateHandler(
     const requestText = joinTexts(
       fragments.flatMap((fragment) => {
         if (!settings.historyEnabled) return [fragment];
-        if (!shownIds.has(fragment.message.id)) return [describeUnseenFragment(fragment)];
-        return inputText ? [] : [fragment];
+        return inputText && shownIds.has(fragment.message.id)
+          ? []
+          : [describeUnseenFragment(fragment)];
       }),
       inputText,
     );
