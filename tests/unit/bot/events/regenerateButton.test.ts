@@ -232,6 +232,7 @@ describe("regenerate button", () => {
     (apiKeys.resolveForMention as ReturnType<typeof mock>).mockClear();
     chatService = {
       isClosing: false,
+      closingSignal: new AbortController().signal,
       cancelAll: () => {},
       cancelRequest: () => true,
       generateChatResponse: mock((_guild, input, _id, updater, ctx) =>

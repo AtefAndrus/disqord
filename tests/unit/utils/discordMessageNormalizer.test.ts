@@ -86,6 +86,33 @@ describe("generated images in a bot reply", () => {
 });
 
 describe("Discord message normalization", () => {
+  test("names audio and voice messages with their length", () => {
+    const voice = {
+      id: "1",
+      filename: "voice-message.ogg",
+      url: "https://cdn.discordapp.com/voice-message.ogg",
+      content_type: "audio/ogg",
+      size: 2048,
+      duration_secs: 12.4,
+    };
+    const normalized = normalizeHumanMessage({
+      id: "m",
+      channel_id: "c",
+      content: "",
+      timestamp: "2026-09-22T12:00:00Z",
+      author: { id: "u", username: "u", bot: false },
+      components: [],
+      attachments: [
+        { ...voice, waveform: "AAAA" },
+        { ...voice, filename: "talk.mp3", content_type: "audio/mpeg", duration_secs: undefined },
+      ],
+    });
+    expect(normalized.attachments.map(({ kind }) => kind)).toEqual(["audio", "audio"]);
+    const text = formatMessageForModel(normalized);
+    expect(text).toContain('音声メッセージ "voice-message.ogg" 13 秒');
+    expect(text).toContain('音声 "talk.mp3"');
+  });
+
   test("numbers expressions after attachments and uses only Discord GIF thumbnail proxies", () => {
     const page = botPage("1", "", "");
     const normalized = normalizeHumanMessage({

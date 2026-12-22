@@ -7,6 +7,7 @@ export interface InputText {
 export type InputObservation = InputText[];
 export const INPUT_PREFIX = "[e2e-input] ";
 export const BOT_CONTEXT_PREFIX = "[e2e-bot-context] ";
+export const DOWNLOAD_PREFIX = "[e2e-download] ";
 
 export interface InputExpectation {
   /** Hidden fixture tokens, never copied into the trigger. */
@@ -73,6 +74,24 @@ export function parseToolCallLine(line: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The ID of the attachment a Discord CDN URL serves. */
+export function downloadedAttachmentId(url: string): string | undefined {
+  return /^https:\/\/cdn\.discordapp\.com\/(?:ephemeral-)?attachments\/\d+\/(\d+)\//u.exec(
+    url,
+  )?.[1];
+}
+
+/** Told by ID, because an earlier run leaves the same file in the channel. */
+export function checkFixtureOpened(
+  attachmentIds: readonly string[],
+  lines: readonly string[],
+): string[] {
+  return attachmentIds.length > 0 &&
+    attachmentIds.every((id) => lines.includes(`${DOWNLOAD_PREFIX}${id}`))
+    ? []
+    : ["the bot did not download the attachment this run posted"];
 }
 
 export function parseInputLine(line: string): InputObservation | undefined {

@@ -32,6 +32,7 @@ import {
 } from "../../../../src/bot/events/interactionCreate";
 import { updateFinalMessages } from "../../../../src/bot/events/streamingUpdater";
 import { AppError } from "../../../../src/errors";
+import type { ITranscriptionClient } from "../../../../src/llm/openrouter";
 import { MAX_PDF_BYTES } from "../../../../src/services/attachmentParser";
 import type { IChatService } from "../../../../src/services/chatService";
 import { ConversationWindowService } from "../../../../src/services/conversationWindow";
@@ -156,6 +157,7 @@ function fixture(
       return finalResult();
     },
   );
+  const closing = new AbortController();
   const cancelAll = mock(() => {});
   const chatService = {
     generateChatResponse: generate,
@@ -164,6 +166,7 @@ function fixture(
     get isClosing(): boolean {
       return cancelAll.mock.calls.length > 0;
     },
+    closingSignal: closing.signal,
   } satisfies IChatService;
   return {
     interaction,
@@ -173,6 +176,7 @@ function fixture(
     fetchChannel,
     apiKeyService,
     chatService,
+    closing,
     run: () =>
       handleExplainCommand(
         interaction,
@@ -672,6 +676,116 @@ describe("解説する", () => {
       parts: [{ type: "image_url", image_url: { url: IMAGE } }],
     });
     expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  describe("a voice message", () => {
+    const voice = {
+      type: MessageType.Default,
+      content: "",
+      attachments: [
+        {
+          id: "voice",
+          filename: "voice-message.ogg",
+          url: "https://cdn.discordapp.com/attachments/1/voice-message.ogg",
+          content_type: "audio/ogg",
+          size: 3,
+          duration_secs: 12.4,
+          waveform: "AAAA",
+        },
+      ],
+    };
+    function withTranscriber(
+      transcribe: ITranscriptionClient["transcribe"],
+      settings: Partial<GuildSettings> = { transcriptionEnabled: true },
+    ) {
+      setSystemTime(NOW);
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } }),
+      ) as unknown as typeof fetch;
+      const f = fixture(voice, settings);
+      const spy = mock(transcribe);
+      f.apiKeyService.clientFor = mock(() => ({ transcribe: spy }) as never);
+      return { ...f, transcribe: spy };
+    }
+
+    test("is explained from its transcript, with the cost going to the reply", async () => {
+      const f = withTranscriber(async () => ({ text: "用語の質問", seconds: 12, cost: 0.001 }));
+      await f.run();
+      const input = f.generate.mock.calls[0]?.[1];
+      expect(input?.text).toBe("[音声メッセージ 13 秒の文字起こし]\n用語の質問");
+      expect(input?.transcription?.usage).toEqual({ seconds: 12, cost: 0.001 });
+    });
+
+    test("is left out where transcription is off", async () => {
+      const f = withTranscriber(async () => ({ text: "x" }), {});
+      await f.run();
+      expect(f.transcribe).not.toHaveBeenCalled();
+      expect(f.visible.get("@original")).toContain("解説できる内容がありません");
+    });
+
+    test("ends the explanation when it cannot be transcribed", async () => {
+      const f = withTranscriber(async () => {
+        throw new Error("lost");
+      });
+      await f.run();
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.visible.get("@original")).toContain("添付ファイルエラー");
+    });
+
+    test("stops being transcribed at the deadline, which is what stays shown", async () => {
+      const expire = useDeadline();
+      const started = deferred<AbortSignal | undefined>();
+      const f = withTranscriber(
+        (_request, signal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason));
+            started.resolve(signal);
+          }),
+      );
+      const running = f.run();
+      const signal = await started.promise;
+      expire();
+      expect(signal?.aborted).toBe(true);
+      await running;
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.visible.get("@original")).toContain("解説が制限時間に達しました。");
+    });
+  });
+
+  test("a shutdown stops the transcription and shows the restart, not a failure", async () => {
+    setSystemTime(NOW);
+    globalThis.fetch = mock(
+      async () => new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } }),
+    ) as unknown as typeof fetch;
+    const recording = (id: string) => ({
+      id,
+      filename: `${id}.ogg`,
+      url: `https://cdn.discordapp.com/attachments/1/${id}.ogg`,
+      content_type: "audio/ogg",
+      size: 1,
+    });
+    const f = fixture(
+      { type: MessageType.Default, content: "", attachments: [recording("a"), recording("b")] },
+      { transcriptionEnabled: true },
+    );
+    f.chatService.cancelAll.mockImplementation(() => f.closing.abort());
+    let upload: AbortSignal | undefined;
+    const transcribe = mock<ITranscriptionClient["transcribe"]>(async (_request, signal) => {
+      f.chatService.cancelAll();
+      upload = signal;
+      return { text: "heard" };
+    });
+    f.apiKeyService.clientFor = mock(() => ({ transcribe }) as never);
+    f.generate.mockImplementation(async () => ({
+      status: "cancelled",
+      history: [],
+      generations: [],
+    }));
+    await f.run();
+    expect(upload?.aborted).toBe(true);
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(f.visible.get("@original")).toContain("Stopped by restart");
+    expect(f.visible.get("@original")).not.toContain("添付ファイルエラー");
   });
 
   test.each([

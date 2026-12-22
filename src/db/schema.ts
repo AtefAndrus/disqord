@@ -33,6 +33,16 @@ export function applyMigrations(db: Database): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
   `);
+  for (const column of ["transcription_seconds", "transcription_cost"]) {
+    if (
+      !db
+        .query<{ name: string }, []>("PRAGMA table_info(usage_logs)")
+        .all()
+        .some(({ name }) => name === column)
+    ) {
+      db.run(`ALTER TABLE usage_logs ADD COLUMN ${column} REAL`);
+    }
+  }
   // No default: rows from before the column hold an unknown amount, not 0.
   if (
     !db
@@ -181,6 +191,16 @@ export function applyMigrations(db: Database): void {
   ) {
     db.run(
       "ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (
+    !db
+      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
+      .all()
+      .some((column) => column.name === "transcription_enabled")
+  ) {
+    db.run(
+      "ALTER TABLE guild_settings ADD COLUMN transcription_enabled INTEGER NOT NULL DEFAULT 0",
     );
   }
 

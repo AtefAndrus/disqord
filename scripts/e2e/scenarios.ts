@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
+import { MessageFlags } from "discord.js";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
@@ -21,7 +22,7 @@ import {
   verifyCron,
   verifyCronSearch,
 } from "./cron";
-import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
+import { buildDigitsPng, buildPdfData, DINNER_OGG, PDF_DATA, SPEECH_OGG } from "./fixtures";
 import type { InputExpectation } from "./input";
 import { deleteUnansweredMention, recordEarlierMentions } from "./missedMention";
 
@@ -31,6 +32,7 @@ export interface DiscordMessage {
   flags?: number;
   edited_timestamp?: string | null;
   author: { id: string; username: string; bot?: boolean };
+  attachments?: { id: string }[];
   components?: unknown[];
 }
 
@@ -52,7 +54,13 @@ export interface Reply {
 export interface ScenarioPost {
   prompt: string;
   mention?: boolean;
-  files?: { name: string; type: string; data: Uint8Array<ArrayBuffer> }[];
+  files?: {
+    name: string;
+    type: string;
+    data: Uint8Array<ArrayBuffer>;
+    /** Discord requires both on the one file of a message sent with the voice message flag. */
+    voice?: { duration_secs: number; waveform: string };
+  }[];
   embeds?: { title?: string; description?: string; fields?: { name: string; value: string }[] }[];
   components?: unknown[];
   flags?: number;
@@ -84,6 +92,8 @@ export interface Scenario extends ScenarioPost {
     | "list_pins"
     | "read_x_post"
     | "search_messages";
+  /** The bot must download the files of this run's setup post, which its log shows. */
+  opensFixture?: boolean;
   timeoutMs?: number;
   /** Bot messages that are not part of the reply, such as a separate card; the reply is read without them. */
   excludeFromReply?: (message: DiscordMessage) => boolean;
@@ -455,7 +465,13 @@ export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean; images?: boolean; search?: boolean },
+  requirements: {
+    history?: boolean;
+    tweet?: boolean;
+    images?: boolean;
+    search?: boolean;
+    audio?: boolean;
+  },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -496,11 +512,67 @@ export async function inputPreconditions(
           `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
         ]
       : []),
+    ...(requirements.audio && !settings?.transcription_enabled
+      ? [
+          `音声の文字起こし is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 音声の文字起こし`,
+        ]
+      : []),
+    ...(requirements.audio && settings?.free_models_only
+      ? [
+          `無料モデル限定 is on for guild ${guildId} in ${env.databasePath}, which turns transcription off`,
+        ]
+      : []),
     ...(settings?.show_llm_details === 0
       ? [
           `LLM 詳細表示 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → LLM 詳細表示`,
         ]
       : []),
+  ];
+}
+
+const RECORDING = { name: "voice-message.ogg", type: "audio/ogg", data: SPEECH_OGG };
+
+/**
+ * The recording asks, in Japanese, what a 3500-yen item costs at 20% off plus 10% tax, and whether
+ * a shop is open on December 24. None of the numbers is in the prompts.
+ */
+function checkRecording(reply: Reply): string[] {
+  return [
+    ...(/(?<![\d,，])3[,，]?500(?!\d)/u.test(reply.body)
+      ? []
+      : ["the reply does not name the price in the audio"]),
+    ...(/(?<!\d)12\s*月\s*24\s*日/u.test(reply.body)
+      ? []
+      : ["the reply does not name the date in the audio"]),
+    ...(/(?<![\d,，])3[,，]?080(?!\d)/u.test(reply.body)
+      ? []
+      : ["the reply does not answer the question in the audio with 3080"]),
+    ...hasAudioFooter(reply),
+  ];
+}
+
+/**
+ * The recording asks, in Japanese, whether a dinner starts at half past seven at the place in front
+ * of the station, and whether to bring an umbrella. It differs from the one `audio` leaves in the
+ * channel, so opening that one instead fails.
+ */
+function checkVoiceMessage(reply: Reply): string[] {
+  return [
+    ...(/(?<![\d十])(?:7|七|19)\s*[時:：]\s*(?:半|30)/u.test(reply.body)
+      ? []
+      : ["the reply does not name the time in the voice message"]),
+    ...(/駅前/u.test(reply.body) ? [] : ["the reply does not name the place in the voice message"]),
+    ...(/傘/u.test(reply.body) ? [] : ["the reply does not name the item in the voice message"]),
+    ...hasAudioFooter(reply),
+  ];
+}
+
+function hasAudioFooter(reply: Reply): string[] {
+  return [
+    ...(/Audio: 1\ds/u.test(lastPageFooter(reply) ?? "")
+      ? []
+      : ["the footer does not show the transcribed seconds"]),
+    ...hasUsageFooter(reply),
   ];
 }
 
@@ -1570,6 +1642,39 @@ export const SCENARIOS: Scenario[] = [
           ]),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    name: "audio",
+    manual: true,
+    prompt:
+      "[e2e] 添付した音声の 2 つの質問を、出てくる金額と日付を省かずに書き出して。続けて、1 つ目の質問の答えを「合計: N円」の形の1行で書いて。",
+    files: [RECORDING],
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { audio: true }),
+    check: checkRecording,
+  },
+  {
+    name: "voice-history",
+    manual: true,
+    toolName: "view_attachment",
+    opensFixture: true,
+    setup: {
+      prompt: "",
+      mention: false,
+      flags: MessageFlags.IsVoiceMessage,
+      files: [
+        {
+          ...RECORDING,
+          data: DINNER_OGG,
+          voice: { duration_secs: 14.3, waveform: Buffer.alloc(64, 128).toString("base64") },
+        },
+      ],
+    },
+    prompt:
+      "[e2e] 必ず view_attachment で直前の音声メッセージを開いて、その中の質問を、出てくる時刻と場所と持ち物を省かずに書き出して。",
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true, audio: true }),
+    check: checkVoiceMessage,
   },
   {
     name: "stop",

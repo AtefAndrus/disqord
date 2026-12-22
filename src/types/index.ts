@@ -32,6 +32,7 @@ export interface GuildSettings {
   cronEnabled: boolean;
   replyGateEnabled: boolean;
   imageGenerationEnabled: boolean;
+  transcriptionEnabled: boolean;
   createdAt: string;
   updatedAt: string;
 }
