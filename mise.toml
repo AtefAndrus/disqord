@@ -11,6 +11,8 @@ description = "Install dependencies and initialize environment file"
 # and a copy of its database, so `bun run e2e` runs there with the dev bot and
 # the guild settings the scenarios need. Pointing DATABASE_PATH at the main
 # worktree's file instead failed to open under the sandbox.
+# The copy drops the release note channel: it also carries the main worktree's last announced
+# version, so the first start in each new worktree would post every later release again.
 run = [
   "bun install",
   """
@@ -20,7 +22,8 @@ run = [
     if [ "$main" != "$root" ] && [ -f "$main/.env" ]; then cp "$main/.env" .env; else cp .env.example .env; fi
   fi
   if [ "$main" != "$root" ] && [ ! -f data/disqord.db ] && [ -f "$main/data/disqord.db" ] && command -v sqlite3 >/dev/null; then
-    mkdir -p data && sqlite3 "$main/data/disqord.db" ".backup data/disqord.db"
+    mkdir -p data && sqlite3 "$main/data/disqord.db" ".backup data/disqord.db" &&
+      sqlite3 data/disqord.db "update guild_settings set release_announce_channel_id = null"
   fi
   """,
 ]
