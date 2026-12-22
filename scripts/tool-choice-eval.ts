@@ -266,6 +266,8 @@ async function runCase(
     modelService,
     apiKeyService,
   );
+  // Numbered per case, so a case gets the same input whichever other cases run with it.
+  usernames.clear();
   const current = splitLine(c.current);
   const input: ChatUserInput = {
     text: current.text,

@@ -98,7 +98,7 @@ const usernames = new Map<string, string>();
 
 /**
  * Names a case's speaker as production does, `<display name> (@<username>)`.
- * The cases give display names only, so each distinct one gets a stable
+ * The cases give display names only, so each distinct one in a case gets a
  * made-up username.
  */
 function labelFor(displayName: string): string {
@@ -128,6 +128,8 @@ function toNormalized(line: string, index: number): NormalizedMessage {
 }
 
 function stateFor(c: ReplyGateCase): Record<string, unknown> {
+  // Numbered per case, so a case gets the same input whichever other cases run with it.
+  usernames.clear();
   const messages = c.history.map(toNormalized);
   const targetIndex = c.replyTarget === undefined ? -1 : c.history.indexOf(c.replyTarget);
   if (c.replyTarget !== undefined && targetIndex < 0)
@@ -326,6 +328,8 @@ const sets = (
   option(args, "--sets") ??
   (originalsPath ? "hand,held-out,production,original" : "hand,held-out,production")
 ).split(",") as SetName[];
+if (option(args, "--extra") && !sets.includes("extra"))
+  throw new Error("--extra is read only with --sets including extra");
 const splitOption = option(args, "--split") ?? "all";
 if (!["train", "test", "all"].includes(splitOption))
   throw new Error("--split takes train, test, or all");
@@ -362,7 +366,8 @@ if (sets.includes("extra")) {
     ].map((c) => c.id),
   );
   const clash = extra.find((c) => builtIn.has(c.id));
-  if (clash) throw new Error(`--extra: ${clash.id} is the id of a built-in case`);
+  // The id is left out of the message, since it can name a test case.
+  if (clash) throw new Error("--extra: a case reuses the id of a built-in case");
   cases.push(...extra.map((c) => ({ set: "extra" as const, split: "train" as const, c })));
 }
 if (sets.includes("original")) {
