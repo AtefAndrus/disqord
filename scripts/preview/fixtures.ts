@@ -794,6 +794,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     latency: 9_420,
     usage: { prompt_tokens: 210, completion_tokens: 64, total_tokens: 274, cost: 0.0204 },
     imageCount: 1,
+    imageModel: "demo/image-model",
   };
   fixtures.push({
     id: "chat-final-image",

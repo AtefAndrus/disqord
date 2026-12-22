@@ -509,6 +509,14 @@ describe("chatContainerBuilder", () => {
       expect(buildUsageDetailsText({ showDetails: true, usage: imageOnly, imageCount: 1 })).toBe(
         "Cost: $0.020000 | Images: 1",
       );
+      expect(
+        buildUsageDetailsText({
+          showDetails: true,
+          usage: imageOnly,
+          imageCount: 2,
+          imageModel: "demo/image",
+        }),
+      ).toBe("Cost: $0.020000 | Images: 2 (demo/image)");
     });
 
     test("Cached/Reasoningはusage detailsにある場合のみ含む", () => {

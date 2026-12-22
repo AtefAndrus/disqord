@@ -87,6 +87,8 @@ export interface FinalMetadata {
   fetchCount?: number;
   /** Generated images attached to the reply. */
   imageCount?: number;
+  /** Shown next to the image count. */
+  imageModel?: string;
   /** Seconds of audio transcribed for the reply. */
   audioSeconds?: number;
   /**
@@ -488,7 +490,8 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   }
   if (fetches) details.push(fetches);
   if (metadata.imageCount) {
-    details.push(`Images: ${metadata.imageCount}`);
+    const model = metadata.imageModel ? ` (${metadata.imageModel})` : "";
+    details.push(`Images: ${metadata.imageCount}${model}`);
   }
   // The total of every metered server tool, already part of `Cost`. Which tool
   // it went to is not reported, so it is not labelled as the shell's.

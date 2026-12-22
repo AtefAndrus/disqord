@@ -3334,8 +3334,16 @@ describe("createMessageCreateHandler", () => {
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       async (...args: Parameters<ChatResponseFn>) => ({
         ...(await createMockChatResponseFn("")(...args)),
-        artifacts: [{ kind: "image", bytes: new Uint8Array([1]), filename: "img_1_1.png" }],
+        artifacts: [
+          {
+            kind: "image",
+            bytes: new Uint8Array([1]),
+            filename: "img_1_1.png",
+            model: "demo/image",
+          },
+        ],
         warnings: ["画像を 1 枚生成できませんでした"],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       }),
     );
     const handler = createMessageCreateHandler(
@@ -3351,6 +3359,7 @@ describe("createMessageCreateHandler", () => {
     expect(text).not.toContain("（応答なし）");
     expect(text).toContain("attachment://img_1_1.png");
     expect(text).toContain("画像を 1 枚生成できませんでした");
+    expect(text).toContain("Images: 1 (demo/image)");
   });
 
   describe("致命的エラー時のクリーンアップ（コードレビュー指摘 1・4）", () => {

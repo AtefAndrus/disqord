@@ -1180,6 +1180,7 @@ export function createMessageCreateHandler(
 
       // 最終更新（Components V2、footer 付き、Section なし）
       const latency = Date.now() - startTime;
+      const images = result.artifacts?.filter(({ kind }) => kind === "image");
       const metadata: FinalMetadata = {
         showDetails: settings.showLlmDetails,
         model: result.model,
@@ -1188,7 +1189,8 @@ export function createMessageCreateHandler(
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
         fetchCount: countFetchedPages(result.webFetches),
-        imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
+        imageCount: images?.length,
+        imageModel: images?.[0]?.model,
         audioSeconds: result.audioSeconds,
         note:
           [

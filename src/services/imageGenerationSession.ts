@@ -135,6 +135,7 @@ export class ImageGenerationSession implements ImageToolContext {
       bytes: image.bytes,
       filename: `${GENERATED_IMAGE_PREFIX}${this.requestId}_${index}.${image.extension}`,
       description: ellipsizeUtf16(prompt.trim(), MAX_MEDIA_DESCRIPTION_CHARS),
+      model: this.model,
     });
     return JSON.stringify({
       ok: true,

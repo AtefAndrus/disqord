@@ -55,6 +55,8 @@ export interface ResponseArtifact {
   filename: string;
   /** Alternative text, at most 1024 UTF-16 code units. */
   description?: string;
+  /** The model that made an image. */
+  model?: string;
 }
 
 export interface OpenRouterModel {
