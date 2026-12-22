@@ -15,7 +15,7 @@
 | [回答の再生成](changes/conversation-regeneration/design.md) | 中 | in-progress | 最後の返答に付くボタンで、返答のページを書き換えて同じ発言に答え直す |
 | [判定とツール選択の評価を分割し、1 変更ずつ改善する](changes/eval-hillclimbing/design.md) | 中 | in-progress | 返答判定と反応判定の評価の例を train と test に分け、ツール選択の評価を足し、1 回に 1 つの変更を両方の集合で測って採否を決める手順を定める |
 | [画像生成](changes/image-generation/design.md) | 中 | in-progress | OpenRouter で画像を生成し、生成画像と生成ファイルを Discord の MediaGallery / File で表示する |
-| [数式を画像で表示する](changes/math-rendering/design.md) | 中 | planned | 返答の別行立ての数式を PNG にして本文の該当位置に差し込み、文中の数式はコードの表記にする |
+| [数式を画像で表示する](changes/math-rendering/design.md) | 中 | in-progress | 返答の別行立ての数式を PNG にして本文の該当位置に差し込み、文中の数式はコードの表記にする |
 | [サーバー内のメッセージ検索ツール](changes/message-search-tool/design.md) | 中 | in-progress | Discord の Search Guild Messages をクライアントツールにし、全員が読めるチャンネルと依頼されたチャンネルの過去の発言を、モデルが条件を付けて探せるようにする |
 | [停止中に届いた発言に起動後に答える](changes/missed-mention-recovery/design.md) | 中 | in-progress | Bot が止まっていた間や Gateway のセッションを作り直す間に届いたメンションと自動応答チャンネルの発言を、起動後に Discord の履歴から見つけ、返答の記録で二重の返答を防ぎながら答える |
 | [プロンプトキャッシュの指定](changes/prompt-caching/design.md) | 中 | implemented | 会話履歴を読む返答のリクエストで、Anthropic と OpenAI のモデルにだけ会話の窓の終わりへキャッシュの区切り（prompt_cache_breakpoint）を付け、書き込み量を footer と使用量の記録に残す |

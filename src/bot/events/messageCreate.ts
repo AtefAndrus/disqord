@@ -71,6 +71,7 @@ import {
 } from "../../utils/discordMessageNormalizer";
 import { getColorForModel } from "../../utils/embedBuilder";
 import { logger } from "../../utils/logger";
+import { rewriteOutsideMath } from "../../utils/mathSegments";
 import {
   createMessageRefResolver,
   type LinkedMessageText,
@@ -950,7 +951,8 @@ export function createMessageCreateHandler(
             )
         : undefined;
     const transformText = transformWithPositions
-      ? (text: string): string => transformWithPositions(text).text
+      ? (text: string): string =>
+          rewriteOutsideMath(text, (prose) => transformWithPositions(prose).text)
       : undefined;
 
     // Keep all reply-page writes behind this callback so sends from the initial,
