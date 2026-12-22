@@ -61,7 +61,7 @@ export function buildReportPanel(triggerMsgId: string): ContainerBuilder {
       "",
       `- 報告すると、Bot の運営者が内容を確認するために、この返答と、その前と後のそれぞれ ${REPORT_CONTEXT_MESSAGES} 件の発言（ほかの人の発言を含む）を読むことがあります。`,
       "- 運営者が読んだ発言の本文は、Bot に保存しません。",
-      `- 報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、${REPORT_RETENTION_DAYS} 日を過ぎると運営者も読めなくなり、その後 1 日以内に自動的に消えます。`,
+      `- 報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、${REPORT_RETENTION_DAYS} 日を過ぎると運営者も読めなくなり、その後、1 日 1 回の処理で削除します。`,
       "- 報告とは別に、Bot は返答の ID やモデルなどの記録を、チャンネルが削除されるか Bot がサーバーから外れるまで保存しています。ログには報告の番号と理由が残り、どちらにも上の日数の期限はありません。",
     ].join("\n"),
     REPORT_REPLY_COMMAND_NAME,
@@ -98,6 +98,9 @@ export function createReportReplyHandler(
   replyRecordService: Pick<IReplyRecordService, "findByPage" | "findByTrigger">,
   replyReportService: Pick<IReplyReportService, "confirmPages" | "report" | "cancel">,
 ): (interaction: ReportReplyInteraction) => Promise<void> {
+  /** Reasons chosen but not saved yet, for a withdrawal from another panel to reach. */
+  const choosing = new Set<{ triggerMsgId: string; userId: string; withdrawn: boolean }>();
+
   /** Why this member cannot report the reply now, or null. Opening the menu and choosing a reason both ask. */
   const refusal = async (
     interaction: MessageContextMenuCommandInteraction | StringSelectMenuInteraction,
@@ -139,9 +142,15 @@ export function createReportReplyHandler(
     return null;
   };
 
-  const respond = async (interaction: ReportReplyInteraction): Promise<ContainerBuilder> => {
+  const respond = async (
+    interaction: ReportReplyInteraction,
+    choice: { withdrawn: boolean },
+  ): Promise<ContainerBuilder> => {
     if (interaction.isButton()) {
       const triggerMsgId = interaction.customId.slice(CANCEL_PREFIX.length);
+      for (const choice of choosing)
+        if (choice.triggerMsgId === triggerMsgId && choice.userId === interaction.user.id)
+          choice.withdrawn = true;
       replyReportService.cancel(triggerMsgId, interaction.user.id);
       return buildSuccessNoticeContainer(
         "報告を取り消し、記録を削除しました。",
@@ -156,20 +165,36 @@ export function createReportReplyHandler(
     if (interaction.isMessageContextMenuCommand()) return buildReportPanel(record.triggerMsgId);
     const reason = REPLY_REPORT_REASONS.find((value) => value === interaction.values[0]);
     if (!reason) return buildErrorContainer("理由を読み取れませんでした。");
+    if (choice.withdrawn)
+      return buildErrorContainer(
+        `この返答の報告を取り消したので、選んだ理由は報告しませんでした。報告するときは、もう一度「${REPORT_REPLY_COMMAND_NAME}」を開いてください。`,
+      );
     replyReportService.report(record.triggerMsgId, interaction.user.id, reason);
     return buildReportedNotice(record.triggerMsgId, reason);
   };
 
   return async (interaction: ReportReplyInteraction): Promise<void> => {
-    if (interaction.isMessageContextMenuCommand())
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    else await interaction.deferUpdate();
+    const choice = {
+      triggerMsgId: interaction.isStringSelectMenu()
+        ? interaction.customId.slice(REASON_PREFIX.length)
+        : "",
+      userId: interaction.user.id,
+      withdrawn: false,
+    };
+    if (interaction.isStringSelectMenu()) choosing.add(choice);
     let container: ContainerBuilder;
     try {
-      container = await respond(interaction);
-    } catch (error) {
-      logger.error("Reply report failed", { error });
-      container = buildErrorContainer(`報告を処理できませんでした。${RETRY_LATER}`);
+      if (interaction.isMessageContextMenuCommand())
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      else await interaction.deferUpdate();
+      try {
+        container = await respond(interaction, choice);
+      } catch (error) {
+        logger.error("Reply report failed", { error });
+        container = buildErrorContainer(`報告を処理できませんでした。${RETRY_LATER}`);
+      }
+    } finally {
+      choosing.delete(choice);
     }
     await interaction.editReply(toNoticeEditPayload(container));
   };

@@ -29,8 +29,9 @@ function setup(record: Partial<ReplyRecord> = {}) {
     pages: ReplyPagesState;
     denied: bigint | null;
     channel: object;
-    /** Runs while the pages are being fetched. */
-    whileFetching: () => void;
+    /** Each runs once, while the interaction is being acknowledged or the pages fetched. */
+    whileDeferring?: () => unknown;
+    whileFetching?: () => unknown;
   } = {
     pages: "present",
     denied: null,
@@ -42,7 +43,11 @@ function setup(record: Partial<ReplyRecord> = {}) {
         has: (permission: bigint) => subject !== CURRENT_MEMBER || permission !== state.denied,
       }),
     },
-    whileFetching: () => {},
+  };
+  const run = async (step: "whileDeferring" | "whileFetching"): Promise<void> => {
+    const hook = state[step];
+    state[step] = undefined;
+    await hook?.();
   };
   const guild = {
     members: {
@@ -58,7 +63,7 @@ function setup(record: Partial<ReplyRecord> = {}) {
   };
   const reports = {
     confirmPages: mock(async (_record: ReplyRecord, whilePresent?: () => Promise<unknown>) => {
-      state.whileFetching();
+      await run("whileFetching");
       if (state.pages === "present") await whilePresent?.();
       return state.pages;
     }),
@@ -83,7 +88,7 @@ function setup(record: Partial<ReplyRecord> = {}) {
     fields: Record<string, unknown>,
   ): Promise<Answer> => {
     const deferReply = mock(async (_options: { flags: number }) => {});
-    const deferUpdate = mock(async () => {});
+    const deferUpdate = mock(() => run("whileDeferring"));
     const editReply = mock(async (_payload: { components: ContainerBuilder[] }) => {});
     await handler(
       interaction(kind, {
@@ -109,7 +114,8 @@ function setup(record: Partial<ReplyRecord> = {}) {
     kind: "select" | "button",
     customId: string,
     values: string[] = [],
-  ): Promise<Answer> => send(kind, { customId, values });
+    userId = "reporter",
+  ): Promise<Answer> => send(kind, { customId, values, user: { id: userId } });
   return { state, reports, open, press };
 }
 
@@ -160,7 +166,7 @@ describe("返答を報告", () => {
       "運営者",
       "それぞれ 10 件",
       "保存しません",
-      "報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、90 日を過ぎると運営者も読めなくなり、その後 1 日以内",
+      "報告の記録（返答の ID、あなたのユーザー ID、理由、時刻）は、90 日を過ぎると運営者も読めなくなり、その後、1 日 1 回の処理で削除します",
       "ログには報告の番号と理由が残り、どちらにも上の日数の期限はありません",
     ])
       expect(json).toContain(text);
@@ -251,6 +257,25 @@ describe("返答を報告", () => {
     expect(json).toContain("権限が必要");
     expect(reports.report).not.toHaveBeenCalled();
   });
+
+  test.each(["whileDeferring", "whileFetching"] as const)(
+    "a withdrawal from another panel stops the reporter's own pending reason only (%s)",
+    async (step) => {
+      const { state, reports, press } = setup();
+      const choose = (cancelled: string, userId: string): Promise<Answer> => {
+        state[step] = () => press("button", `report:cancel:${cancelled}`, [], userId);
+        return press("select", "report:reason:trigger", ["slow"]);
+      };
+      expect((await choose("trigger", "reporter")).json).toContain("取り消したので");
+      expect(reports.cancel).toHaveBeenCalledTimes(1);
+      expect(reports.report).not.toHaveBeenCalled();
+
+      await choose("trigger", "someone-else");
+      await choose("another-reply", "reporter");
+      await press("select", "report:reason:trigger", ["slow"]);
+      expect(reports.report).toHaveBeenCalledTimes(3);
+    },
+  );
 
   test("asks to wait while the reply is still being generated", async () => {
     const { open } = setup({ status: "pending", finalizedAt: null });

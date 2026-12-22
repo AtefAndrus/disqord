@@ -387,15 +387,26 @@ describe("reply reports", () => {
     expect(rows()).toEqual(["kept"]);
   });
 
-  test("adds the model column to an existing table and reads old replies as having no model", () => {
+  test("adds the model column to an existing table, keeping its replies and pages", () => {
     const old = new Database(":memory:");
+    // As in production, where rebuilding the parent table would cascade to the pages.
+    old.run("PRAGMA foreign_keys = ON");
     old.run(`CREATE TABLE reply_records (
       trigger_msg_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, guild_id TEXT NOT NULL,
       status TEXT NOT NULL, page_count INTEGER, finalized_at INTEGER, created_at INTEGER NOT NULL)`);
+    old.run(`CREATE TABLE reply_pages (
+      page_msg_id TEXT PRIMARY KEY,
+      trigger_msg_id TEXT NOT NULL REFERENCES reply_records(trigger_msg_id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL, UNIQUE (trigger_msg_id, seq))`);
     old.run("INSERT INTO reply_records VALUES ('t', 'channel', 'guild', 'completed', 1, 2, 1)");
-    applyMigrations(old);
-    applyMigrations(old);
     old.run("INSERT INTO reply_pages VALUES ('page', 't', 0)");
+    applyMigrations(old);
+    applyMigrations(old);
+    expect(new ReplyRecordRepository(old).findByPage("page")).toMatchObject({
+      triggerMsgId: "t",
+      status: "completed",
+      pageCount: 1,
+    });
     const repository = new ReplyReportRepository(old);
     repository.upsert("t", "alice", "slow", 5);
     expect(repository.listSince(0)[0]?.model).toBeNull();
