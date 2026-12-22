@@ -103,6 +103,8 @@ export interface ImageToolContext {
     aspectRatio: ImageAspectRatio | undefined,
     signal: AbortSignal,
   ): Promise<string>;
+  /** Whether the reply already has an image to show, so that the model may end it without text. */
+  hasImages(): boolean;
 }
 
 /**

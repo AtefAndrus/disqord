@@ -72,6 +72,10 @@ export class ImageGenerationSession implements ImageToolContext {
     return missing > 0 ? [`画像を ${missing} 枚生成できませんでした`] : [];
   }
 
+  hasImages(): boolean {
+    return this.artifacts.length > 0;
+  }
+
   async generate(
     prompt: string,
     aspectRatio: ImageAspectRatio | undefined,

@@ -166,6 +166,17 @@ describe("planFinalMessages", () => {
     expect(messages.map((m) => m.files.length)).toEqual([10, 1]);
   });
 
+  test("three of the largest images fill a page, and reasoning.md takes its share of the bytes", () => {
+    const images = (count: number) =>
+      Array.from({ length: count }, (_, i) => image(i, 8 * 1024 * 1024));
+    expect(plan("answer", { artifacts: images(4) }).map((m) => m.files.length)).toEqual([3, 1]);
+    const withReasoning = plan("answer", {
+      artifacts: images(3),
+      reasoning: { text: "考えた。".repeat(3000), model: "demo" },
+    });
+    expect(withReasoning.map((m) => m.files.length)).toEqual([3, 1]);
+  });
+
   test("the page rebuilt after a refusal keeps the answer and the other warnings, and still fits", () => {
     // Every length up to a second page, so that one of them fills the last page to the byte.
     let rebuilt: PlannedMessage | undefined;

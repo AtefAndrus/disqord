@@ -25,6 +25,9 @@ interface Options {
   image?: () => Promise<ImageResult>;
   /** Web search is on, and the turn after the image fails because of it. */
   webSearchFails?: boolean;
+  /** What the model writes after the image. */
+  answer?: string;
+  finishReason?: "stop" | "length";
 }
 
 async function run(options: Options = {}): Promise<{
@@ -72,8 +75,9 @@ async function run(options: Options = {}): Promise<{
         return;
       }
       if (options.webSearchFails) throw new WebSearchFailedError("search failed");
-      yield { content: "done", done: false as const };
-      yield { done: true as const, fullText: "done", usage, finishReason: "stop" as const };
+      const fullText = options.answer ?? "done";
+      if (fullText) yield { content: fullText, done: false as const };
+      yield { done: true as const, fullText, usage, finishReason: options.finishReason ?? "stop" };
     }),
   });
   const settingsService = createMockSettingsService();
@@ -140,6 +144,20 @@ describe("ChatService image generation", () => {
     expect(result.warnings).toEqual([]);
     expect(result.usage?.cost).toBeCloseTo(0.022);
     expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: true });
+  });
+
+  test.each(["stop", "length"] as const)(
+    "a model that ends without text (%s) still delivers its image",
+    async (finishReason) => {
+      const { result } = await run({ answer: "", finishReason });
+      expect(result).toMatchObject({ status: "final", text: "" });
+      expect(result.artifacts).toHaveLength(1);
+    },
+  );
+
+  test("an empty answer after a failed image is still an error", async () => {
+    const { result } = await run({ answer: "", image: async () => ({ cost: 0.02 }) });
+    expect(result.status).toBe("error");
   });
 
   test("a failed image is a warning, and a cost it may have caused marks the usage incomplete", async () => {

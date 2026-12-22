@@ -49,7 +49,7 @@ describe("generate_image tool", () => {
     guildId: "guild",
     channelId: "channel",
     userId: "user",
-    images: { generate: async () => "{}" },
+    images: { generate: async () => "{}", hasImages: () => false },
     ...overrides,
   });
 
@@ -67,7 +67,7 @@ describe("generate_image tool", () => {
       value: { prompt: "a cat", aspectRatio: "16:9" },
     });
     expect(tool.validate({ prompt: "  " }).ok).toBe(false);
-    expect(tool.validate({ prompt: "x".repeat(MAX_IMAGE_PROMPT_CHARS) }).ok).toBe(true);
+    expect(tool.validate({ prompt: "😀".repeat(MAX_IMAGE_PROMPT_CHARS) }).ok).toBe(true);
     expect(tool.validate({ prompt: "x".repeat(MAX_IMAGE_PROMPT_CHARS + 1) }).ok).toBe(false);
     expect(tool.validate({ prompt: "a cat", aspect_ratio: "7:5" }).ok).toBe(false);
   });
