@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord.js";
@@ -562,11 +562,10 @@ describe("generateProgressTable", () => {
 // --- scanDesignDocs ---
 
 describe("scanDesignDocs", () => {
-  const tmpBase = resolve(tmpdir(), "disqord-test-scan");
+  let tmpBase: string;
 
   beforeAll(() => {
-    rmSync(tmpBase, { recursive: true, force: true });
-    mkdirSync(tmpBase, { recursive: true });
+    tmpBase = mkdtempSync(resolve(tmpdir(), "disqord-test-scan-"));
   });
 
   afterAll(() => {
