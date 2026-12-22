@@ -42,8 +42,8 @@ export class TranscriptionSession {
   private billed = false;
   private seconds: number | undefined = 0;
   private cost: number | undefined = 0;
-  /** Undefined until the first recording; null when no model may be used. */
-  private model: string | null | undefined;
+  /** Set once the chosen model is refused, so that the response's other recordings are not too. */
+  private chosenRefused = false;
 
   constructor(
     private readonly client: ITranscriptionClient,
@@ -98,9 +98,10 @@ export class TranscriptionSession {
       AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])]);
     const format = audioFormat(audio.contentType);
     if (!format) return { error: "UNSUPPORTED_MIME" };
-    if (this.model === undefined)
-      this.model = await this.models.resolveTranscriptionModel(this.selected);
-    const { model } = this;
+    // For each recording, because the lists can withdraw a model before the response ends.
+    const model = await this.models.resolveTranscriptionModel(
+      this.chosenRefused ? null : this.selected,
+    );
     if (model === null) {
       logger.warn("No transcription model meets the retention requirement", {
         messageId: this.requestId,
@@ -121,12 +122,12 @@ export class TranscriptionSession {
     };
     const result = await this.send({ ...request, model }, audio, within(REQUEST_TIMEOUT_MS));
     if (result !== "model-refused") return result;
-    // Kept for the rest of the response, so that its other recordings are not refused first too.
-    this.model = await this.models.resolveTranscriptionModel(null);
-    if (this.model === null || this.model === model || signal?.aborted)
+    this.chosenRefused = true;
+    const fallback = await this.models.resolveTranscriptionModel(null);
+    if (fallback === null || fallback === model || signal?.aborted)
       return { error: "TRANSCRIPTION_FAILED" };
     const retried = await this.send(
-      { ...request, model: this.model },
+      { ...request, model: fallback },
       audio,
       within(REQUEST_TIMEOUT_MS),
     );

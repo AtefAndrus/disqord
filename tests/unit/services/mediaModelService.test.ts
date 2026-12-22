@@ -71,7 +71,11 @@ describe("image models", () => {
         image("ok/svg-too", { outputFormats: ["svg", "png"] }),
         image("no/text", { inputModalities: ["image"] }),
         image("no/reference", { minReferences: 1 }),
-        image("no/ratio", { aspectRatios: IMAGE_ASPECT_RATIOS.slice(1) }),
+        ...IMAGE_ASPECT_RATIOS.map((missing, index) =>
+          image(`no/ratio-${index}`, {
+            aspectRatios: IMAGE_ASPECT_RATIOS.filter((ratio) => ratio !== missing),
+          }),
+        ),
         image("no/svg", { outputFormats: ["svg"] }),
         image(`no/${"x".repeat(98)}`),
       ],

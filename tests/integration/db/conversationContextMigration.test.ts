@@ -137,6 +137,7 @@ describe("conversation-context migration", () => {
       "INSERT INTO guild_settings (guild_id, default_model, created_at, updated_at) VALUES ('g', 'm', '', '')",
     );
     db.run("INSERT INTO channel_settings (channel_id, guild_id, model) VALUES ('c', 'g', 'm')");
+    db.run("INSERT INTO user_settings (user_id, guild_id, model) VALUES ('u', 'g', 'm')");
     applyMigrations(db);
     applyMigrations(db);
     expect(
@@ -146,6 +147,8 @@ describe("conversation-context migration", () => {
       model: "m",
       image_model: null,
     });
-    expect(db.query("SELECT image_model FROM user_settings").all()).toEqual([]);
+    expect(db.query("SELECT model, image_model FROM user_settings").all()).toEqual([
+      { model: "m", image_model: null },
+    ]);
   });
 });

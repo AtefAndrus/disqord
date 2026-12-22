@@ -231,6 +231,7 @@ describe("ChatService image generation", () => {
   ])("is not offered when %s", async (_name, options) => {
     const { result, offered } = await run(options);
     expect(offered).toEqual([]);
+    expect(result).toMatchObject({ status: "final", text: "done" });
     expect(result.artifacts).toBeUndefined();
   });
 });

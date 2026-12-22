@@ -232,6 +232,18 @@ describe("TranscriptionSession", () => {
       expect(modelsOf(transcribe)).toEqual([CHOSEN]);
     });
 
+    test("a model withdrawn during the response is not sent the next recording", async () => {
+      let withdrawn = false;
+      const { session, transcribe } = sessionOf(async () => ({ text: "x" }), CHOSEN, {
+        resolveTranscriptionModel: async (choice) =>
+          choice === null || withdrawn ? DEFAULT : choice,
+      });
+      await session.transcribe("m", audio("a"));
+      withdrawn = true;
+      await session.transcribe("m", audio("b"));
+      expect(modelsOf(transcribe)).toEqual([CHOSEN, DEFAULT]);
+    });
+
     test("nothing is downloaded or sent when no model may be used", async () => {
       const { session, transcribe } = sessionOf(async () => ({ text: "x" }), CHOSEN, {
         resolveTranscriptionModel: async () => null,

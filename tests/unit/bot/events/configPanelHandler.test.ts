@@ -1051,7 +1051,64 @@ describe("config panel interactions", () => {
       const page = interaction("cfg:page", "string", ["features"], false);
       await run(page);
       expect(page.deferUpdate).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(page.editReply.mock.calls[0][0])).toContain("default/stt");
+      expect(JSON.stringify(page.editReply.mock.calls[0][0])).toContain(
+        "**モデル** `default/stt`（既定）",
+      );
+    });
+
+    test("every step that can wait for the lists answers Discord first", async () => {
+      const answered: string[] = [];
+      let press: ReturnType<typeof interaction>;
+      const note =
+        <T>(name: string, result: T) =>
+        async (): Promise<T> => {
+          if (press.deferUpdate.mock.calls.length + press.deferReply.mock.calls.length > 0)
+            answered.push(name);
+          else answered.push(`${name} too early`);
+          return result;
+        };
+      const { run } = withModels({
+        resolveTranscriptionModel: mock(note("resolve", "default/stt")),
+        getTranscriptionModels: mock(note("list", [listed])),
+        getFreshTranscriptionModel: mock(note("fresh", listed)),
+      });
+      const steps: [ReturnType<typeof interaction>, string[]][] = [
+        [interaction("cfg:page", "string", ["features"], false), ["resolve"]],
+        [interaction("cfg:features:stt-open"), ["resolve", "list"]],
+        [interaction("cfg:features:stt-list:0"), ["resolve", "list"]],
+        [await pick(), ["fresh", "resolve", "list"]],
+      ];
+      for (const [step, expected] of steps) {
+        press = step;
+        answered.length = 0;
+        await run(press);
+        expect(answered).toEqual(expected);
+      }
+    });
+
+    test("the features page shows the model beside the choice it was worked out from", async () => {
+      const { run } = withModels({
+        resolveTranscriptionModel: mock(async (selected: string | null) => {
+          await service.setTranscriptionModel(
+            "guild",
+            "newer/stt",
+            {
+              userId: "other",
+              actor: {
+                permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+                roleIds: [],
+              },
+            },
+            await version(),
+          );
+          return selected ?? "default/stt";
+        }),
+      });
+      const page = interaction("cfg:page", "string", ["features"], false);
+      await run(page);
+      expect(JSON.stringify(page.editReply.mock.calls[0][0])).toContain(
+        "**モデル** `default/stt`（既定）",
+      );
     });
 
     test("the list opens for the presser alone", async () => {
@@ -1068,7 +1125,9 @@ describe("config panel interactions", () => {
       const press = await pick();
       await run(press);
       expect(await saved()).toBe(listed.id);
-      expect(JSON.stringify(press.editReply.mock.calls[0][0])).toContain(listed.id);
+      expect(JSON.stringify(press.editReply.mock.calls[0][0])).toContain(
+        `**今のモデル** \`${listed.id}\`\\n`,
+      );
       const reset = interaction(`cfg:features:stt-reset:${await version()}`);
       await run(reset);
       expect(await saved()).toBeNull();

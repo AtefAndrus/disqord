@@ -33,7 +33,7 @@ import {
   settingsPermissionDeniedMessage,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
-import type { ApiKeySource } from "../../types";
+import type { ApiKeySource, GuildSettings } from "../../types";
 import type { ScopedSettingsTarget } from "../../types/settings";
 import {
   buildErrorContainer,
@@ -718,19 +718,19 @@ async function handleConfigPanelInteraction(
     if (page === "admin" && apiKeys?.enabled) {
       options.guildConnection = apiKeys.getConnection({ scope: "guild", guildId });
     }
+    let shown: GuildSettings | undefined;
     if (page === "features" && mediaModels) {
       // Finding out which model is used can wait for the lists of models past Discord's 3-second
       // deadline.
       if (!interaction.deferred) await interaction.deferUpdate();
-      const { transcriptionModel } = await settingsService.getGuildSettings(guildId);
-      options.usedTranscriptionModel =
-        await mediaModels.resolveTranscriptionModel(transcriptionModel);
+      shown = await settingsService.getGuildSettings(guildId);
+      options.usedTranscriptionModel = await mediaModels.resolveTranscriptionModel(
+        shown.transcriptionModel,
+      );
     }
-    const payload = buildConfigPanel(
-      page,
-      await settingsService.getGuildSettings(guildId),
-      options,
-    );
+    // Read once: the model in use is shown beside the choice it was worked out from.
+    shown ??= await settingsService.getGuildSettings(guildId);
+    const payload = buildConfigPanel(page, shown, options);
     if (interaction.deferred) await interaction.editReply(payload);
     else await interaction.update(payload);
     if (staleEdit) {
