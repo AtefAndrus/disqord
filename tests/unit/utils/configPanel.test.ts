@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { ComponentType, MessageFlags } from "discord.js";
+import { PARAMETER_FORMS } from "../../../src/llm/parameters";
+import type { ResolvedSettings, ScopedSettings } from "../../../src/types/settings";
 import {
   buildConfigPanel,
+  buildPersonalSettingsPanel,
+  buildSettingsModal,
   buildSwitchConfirmation,
   buildTranscriptionModelsPanel,
   CONFIG_PAGES,
@@ -11,6 +15,8 @@ import {
   type ConfigSwitch,
   configCustomId,
   parseConfigCustomId,
+  parseScopedConfigId,
+  scopedEditId,
 } from "../../../src/utils/configPanel";
 import { createMockGuildSettings } from "../../helpers/mockFactories";
 
@@ -22,6 +28,27 @@ function countParts(value: unknown): number {
     (part.components ?? []).reduce<number>((sum, child) => sum + countParts(child), 0) +
     countParts(part.accessory)
   );
+}
+
+interface ModalFieldJson {
+  label?: string;
+  description?: string;
+  component?: {
+    type?: number;
+    custom_id?: string;
+    style?: number;
+    required?: boolean;
+    value?: string;
+    options?: Array<{ label: string; value: string; default?: boolean }>;
+  };
+}
+interface ModalJson {
+  custom_id: string;
+  title: string;
+  components: ModalFieldJson[];
+}
+function modalJson(modal: ReturnType<typeof buildSettingsModal>): ModalJson {
+  return modal.toJSON() as unknown as ModalJson;
 }
 
 const actions: ConfigAction[] = [
@@ -396,5 +423,208 @@ describe("transcription model", () => {
     expect(panel).toContain("stt-reset");
     expect(panel).not.toContain("stt-pick");
     expect(panel).not.toContain("stt-list");
+  });
+});
+
+describe("LLM parameter forms", () => {
+  test("uses form-specific custom IDs and refuses llmParams as an edit or modal form", () => {
+    const targets = [
+      { scope: "guild" } as const,
+      { scope: "channel", channelId: "12345678901234567890" } as const,
+      { scope: "user", userId: "12345678901234567890" } as const,
+    ];
+    const forms = ["systemPrompt", "sampling", "output"] as const;
+    for (const target of targets) {
+      for (const form of forms) {
+        const editId = scopedEditId(form, target);
+        expect(editId.length).toBeLessThanOrEqual(100);
+        expect(parseScopedConfigId(editId, "actor")).toEqual({ action: "edit", form, target });
+        const modal = modalJson(buildSettingsModal(form, target, 7, null));
+        expect(modal.custom_id.length).toBeLessThanOrEqual(100);
+        expect(parseScopedConfigId(modal.custom_id, "actor")).toEqual({
+          action: "submit",
+          form,
+          target: target.scope === "user" ? { scope: "user", userId: "actor" } : target,
+          version: 7,
+        });
+      }
+    }
+    expect(parseScopedConfigId("cfg:prompts:edit:llmParams:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:modal:llmParams:guild:0", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:modal:sampling:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:edit:sampling:user", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:sampling:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:model:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:llmParams:guild", "actor")).toEqual({
+      action: "remove",
+      item: "llmParams",
+      target: { scope: "guild" },
+    });
+  });
+
+  test("builds one optional field per parameter and selects the saved enum value", () => {
+    const output = modalJson(
+      buildSettingsModal(
+        "output",
+        { scope: "guild" },
+        3,
+        JSON.stringify({ reasoning_effort: "high", max_output_tokens: 120 }),
+      ),
+    );
+    expect(output.title).toBe("長さと推論を編集");
+    expect(output.components.map((field) => field.label)).toEqual([...PARAMETER_FORMS.output]);
+    expect(Array.from(output.title).length).toBeLessThanOrEqual(45);
+    for (const field of output.components) {
+      expect(Array.from(field.label ?? "").length).toBeLessThanOrEqual(45);
+      expect(Array.from(field.description ?? "").length).toBeLessThanOrEqual(100);
+      expect(field.component?.required).toBe(false);
+    }
+    expect(output.components[0].component).toMatchObject({
+      type: 4,
+      custom_id: "max_output_tokens",
+      style: 1,
+      required: false,
+      value: "120",
+    });
+    expect(output.components[1].component?.type).toBe(3);
+    expect(output.components[1].component?.options).toEqual([
+      { label: "上書きしない", value: "unset", default: false },
+      { label: "none", value: "none", default: false },
+      { label: "minimal", value: "minimal", default: false },
+      { label: "low", value: "low", default: false },
+      { label: "medium", value: "medium", default: false },
+      { label: "high", value: "high", default: true },
+      { label: "xhigh", value: "xhigh", default: false },
+      { label: "max", value: "max", default: false },
+    ]);
+    expect(output.components[3].component?.options?.[0]).toEqual({
+      label: "上書きしない",
+      value: "unset",
+      default: true,
+    });
+
+    const sampling = modalJson(
+      buildSettingsModal(
+        "sampling",
+        { scope: "guild" },
+        0,
+        JSON.stringify({ temperature: 0.7, top_p: 0.9 }),
+      ),
+    );
+    expect(sampling.components).toHaveLength(5);
+    expect(sampling.components[0].component?.value).toBe("0.7");
+    expect(sampling.components[1].component?.value).toBe("0.9");
+    expect(JSON.stringify(sampling)).not.toContain('{\\"temperature\\":0.7');
+
+    const invalidDraft = modalJson(
+      buildSettingsModal("output", { scope: "guild" }, 0, null, {
+        reasoning_effort: "bogus",
+        max_output_tokens: "0x10",
+      }),
+    );
+    expect(invalidDraft.components[0].component?.value).toBe("0x10");
+    expect(invalidDraft.components[1].component?.options?.[0].default).toBe(true);
+
+    const draft = modalJson(
+      buildSettingsModal("output", { scope: "guild" }, 0, JSON.stringify({ verbosity: "low" }), {
+        reasoning_effort: "high",
+        verbosity: "unset",
+      }),
+    );
+    const chosen = (index: number) =>
+      draft.components[index].component?.options?.filter((option) => option.default);
+    expect(chosen(1)).toEqual([expect.objectContaining({ value: "high" })]);
+    expect(chosen(3)).toEqual([expect.objectContaining({ value: "unset" })]);
+
+    const systemPrompt = modalJson(
+      buildSettingsModal("systemPrompt", { scope: "user", userId: "200" }, 4, "keep this"),
+    );
+    expect(systemPrompt).toMatchObject({
+      custom_id: "cfg:modal:systemPrompt:user:4",
+      title: "システムプロンプトを編集",
+    });
+    expect(systemPrompt.components[0].component).toMatchObject({
+      type: 4,
+      custom_id: "value",
+      style: 2,
+      required: false,
+      value: "keep this",
+    });
+  });
+
+  test("shows saved LLM parameters as fields and offers both form buttons", () => {
+    const stored: ScopedSettings = {
+      model: null,
+      imageModel: null,
+      llmParams: '{"temperature":0.7,"top_p":0.9}',
+      systemPrompt: null,
+      version: 4,
+    };
+    const resolved: ResolvedSettings = {
+      model: { value: "test-model:fixture", source: "channel" },
+      imageModel: null,
+      llmParams: {
+        temperature: { value: 0.7, source: "channel" },
+        top_p: { value: 0.9, source: "channel" },
+      },
+      systemPrompt: null,
+    };
+    const target = { scope: "channel", channelId: "101" } as const;
+    const json = JSON.stringify(
+      buildConfigPanel("prompts", createMockGuildSettings(), {
+        scopedSettings: { target, stored, resolved },
+      }),
+    );
+    expect(json).toContain("**保存値** `temperature` 0.7、`top_p` 0.9");
+    expect(json).not.toContain('{\\"temperature\\":0.7');
+    expect(json).toContain('"custom_id":"cfg:prompts:edit:sampling:channel:101"');
+    expect(json).toContain('"label":"応答の傾向を編集"');
+    expect(json).toContain('"custom_id":"cfg:prompts:edit:output:channel:101"');
+    expect(json).toContain('"label":"長さと推論を編集"');
+    expect(json).toContain('"custom_id":"cfg:prompts:remove:llmParams:channel:101"');
+    expect(json).toContain('"custom_id":"cfg:prompts:edit:systemPrompt:channel:101"');
+    expect(json).toContain('"custom_id":"cfg:prompts:remove:systemPrompt:channel:101"');
+    expect(json).not.toContain("cfg:prompts:edit:llmParams");
+    const personal = JSON.stringify(
+      buildPersonalSettingsPanel({
+        target: { scope: "user", userId: "200" },
+        stored,
+        resolved,
+      }),
+    );
+    expect(personal).toContain('"custom_id":"cfg:prompts:edit:sampling:user:200"');
+    expect(personal).toContain('"label":"応答の傾向を編集"');
+  });
+
+  test("shows unparsable saved LLM parameters as raw text and null as unset", () => {
+    const stored: ScopedSettings = {
+      model: null,
+      imageModel: null,
+      llmParams: "{broken",
+      systemPrompt: null,
+      version: 0,
+    };
+    const resolved: ResolvedSettings = {
+      model: { value: "test-model:fixture", source: "guild" },
+      imageModel: null,
+      llmParams: {},
+      systemPrompt: null,
+    };
+    const raw = JSON.stringify(
+      buildConfigPanel("prompts", createMockGuildSettings(), {
+        scopedSettings: { target: { scope: "guild" }, stored, resolved },
+      }),
+    );
+    expect(raw).toContain("**保存値** `{broken`");
+    const empty = JSON.stringify(
+      buildConfigPanel("prompts", createMockGuildSettings(), {
+        scopedSettings: {
+          target: { scope: "guild" },
+          stored: { ...stored, llmParams: null },
+          resolved,
+        },
+      }),
+    );
+    expect(empty).toContain("**保存値** 未設定");
   });
 });

@@ -32,10 +32,14 @@ import {
 } from "../../../../src/utils/configPanel";
 import { createMockApiKeyService, createMockMediaModels } from "../../../helpers/mockFactories";
 
+type FieldValues = string[] | Record<string, string | string[]>;
+
+const SELECT_FIELDS = ["reasoning_effort", "verbosity"];
+
 function interaction(
   customId: string,
   kind = "button",
-  values: string[] = [],
+  values: FieldValues = [],
   manage = true,
   roles: string[] = [],
 ) {
@@ -53,7 +57,7 @@ function interaction(
     channel: { guildId: "guild", isDMBased: () => false, isThread: () => false },
     guild: null as unknown,
     user: { id: "actor" },
-    values,
+    values: Array.isArray(values) ? values : [],
     roles: new Map<string, { managed: boolean }>(),
     member: { roles },
     memberPermissions,
@@ -78,7 +82,22 @@ function interaction(
     isModalSubmit: () => kind === "modal",
     message: undefined as unknown,
     isFromMessage: () => fixture.message !== undefined,
-    fields: { getTextInputValue: mock(() => values[0]) },
+    fields: {
+      getTextInputValue: mock((id: string) => {
+        if (Array.isArray(values)) return values[0];
+        // discord.js throws when a field is read as another kind of component.
+        if (SELECT_FIELDS.includes(id)) throw new TypeError(`${id} is not a text input`);
+        const value = values[id];
+        return typeof value === "string" ? value : "";
+      }),
+      getStringSelectValues: mock((id: string) => {
+        if (!SELECT_FIELDS.includes(id)) throw new TypeError(`${id} is not a select menu`);
+        if (Array.isArray(values)) return [];
+        const value = values[id];
+        if (value === undefined) return [];
+        return Array.isArray(value) ? value : [value];
+      }),
+    },
     showModal: mock(async (_modal: ModalBuilder): Promise<void> => {}),
     isChatInputCommand: () => false,
     replied: false,
@@ -326,23 +345,25 @@ describe("config panel interactions", () => {
 
   describe("saving a corrected draft", () => {
     const guild = { scope: "guild" } as const;
-    const editId = scopedEditId("llmParams", guild);
+    const editId = scopedEditId("sampling", guild);
     const draftIdIn = (payload: unknown): string =>
       JSON.stringify(payload).match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
     /** Submits from the panel, and returns the submission and the draft button of its notice. */
-    const failFromPanel = async () => {
-      const panel = interaction("cfg:modal:llmParams:guild:0", "modal", ['{"temperature":5}']);
+    const failFromPanel = async (fields: Record<string, string> = { temperature: "5" }) => {
+      const panel = interaction("cfg:modal:sampling:guild:0", "modal", fields);
       panel.message = messageWithButtons(editId);
       await handler(panel as unknown as Interaction);
       expect(panel.editReply).not.toHaveBeenCalled();
       return { panel, draftId: draftIdIn(panel.followUp.mock.calls[0][0]) };
     };
-    const submitFromNotice = async (draftId: string, value: string) => {
+    const submitFromNotice = async (draftId: string, fields: Record<string, string>) => {
       const press = interaction(draftId);
       await handler(press as unknown as Interaction);
-      const submit = interaction(press.showModal.mock.calls[0][0].toJSON().custom_id, "modal", [
-        value,
-      ]);
+      const submit = interaction(
+        press.showModal.mock.calls[0][0].toJSON().custom_id,
+        "modal",
+        fields,
+      );
       submit.message = messageWithButtons(draftId);
       await handler(submit as unknown as Interaction);
       expect(submit.deferReply).not.toHaveBeenCalled();
@@ -351,7 +372,7 @@ describe("config panel interactions", () => {
 
     test("updates the panel it came from and removes the notice", async () => {
       const { panel, draftId } = await failFromPanel();
-      const submit = await submitFromNotice(draftId, '{"temperature":0.5}');
+      const submit = await submitFromNotice(draftId, { temperature: "0.5" });
       expect(panel.editReply).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
       expect(submit.deleteReply).toHaveBeenCalledTimes(1);
@@ -361,10 +382,10 @@ describe("config panel interactions", () => {
 
     test("still updates that panel after a second rejected input", async () => {
       const { panel, draftId } = await failFromPanel();
-      const second = await submitFromNotice(draftId, '{"temperature":6}');
+      const second = await submitFromNotice(draftId, { temperature: "6" });
       expect(panel.editReply).not.toHaveBeenCalled();
       expect(second.deleteReply).not.toHaveBeenCalled();
-      await submitFromNotice(draftIdIn(second.followUp.mock.calls[0][0]), '{"temperature":0.5}');
+      await submitFromNotice(draftIdIn(second.followUp.mock.calls[0][0]), { temperature: "0.5" });
       expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
     });
 
@@ -372,7 +393,9 @@ describe("config panel interactions", () => {
       const { panel, draftId } = await failFromPanel();
       const press = interaction(draftId);
       await handler(press as unknown as Interaction);
-      const submit = interaction("cfg:modal:llmParams:guild:0", "modal", ['{"temperature":0.5}']);
+      const submit = interaction(press.showModal.mock.calls[0][0].toJSON().custom_id, "modal", {
+        temperature: "0.5",
+      });
       submit.message = messageWithButtons(draftId);
       submit.deleteReply.mockRejectedValue(new Error("Unknown Message"));
       await handler(submit as unknown as Interaction);
@@ -380,6 +403,32 @@ describe("config panel interactions", () => {
       expect(submit.followUp).not.toHaveBeenCalled();
       expect(JSON.stringify(panel.editReply.mock.calls[0][0])).toContain("0.5");
       expect(await service.getScopedSettings("guild", guild)).toMatchObject({ version: 1 });
+    });
+
+    test("reopens with the typed invalid text instead of the saved value", async () => {
+      const manager = {
+        userId: "actor",
+        actor: {
+          permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+          roleIds: [],
+        },
+      };
+      await service.writeScopedSetting(
+        "guild",
+        guild,
+        { item: "llmParams", value: '{"temperature":0.2}' },
+        manager,
+      );
+      const panel = interaction("cfg:modal:sampling:guild:1", "modal", { temperature: "0x10" });
+      panel.message = messageWithButtons(editId);
+      await handler(panel as unknown as Interaction);
+      const draftId = draftIdIn(panel.followUp.mock.calls[0][0]);
+      const retry = interaction(draftId);
+      await handler(retry as unknown as Interaction);
+      const modal = retry.showModal.mock.calls[0][0].toJSON();
+      expect(modal.custom_id).toBe("cfg:modal:sampling:guild:1");
+      expect(JSON.stringify(modal)).toContain('"value":"0x10"');
+      expect(JSON.stringify(modal)).not.toContain('"value":"0.2"');
     });
 
     test.each([
@@ -392,7 +441,7 @@ describe("config panel interactions", () => {
         "shows the same setting of a channel by now",
         (panel: ReturnType<typeof interaction>) =>
           panel.fetchReply.mockResolvedValue(
-            messageWithButtons(scopedEditId("llmParams", { scope: "channel", channelId: "101" })),
+            messageWithButtons(scopedEditId("sampling", { scope: "channel", channelId: "101" })),
           ),
       ],
       [
@@ -403,19 +452,23 @@ describe("config panel interactions", () => {
     ] as const)("turns the notice into a panel when the first panel %s", async (_label, change) => {
       const { panel, draftId } = await failFromPanel();
       change(panel);
-      const submit = await submitFromNotice(draftId, '{"temperature":0.5}');
+      const submit = await submitFromNotice(draftId, { temperature: "0.5" });
       expect(JSON.stringify(submit.editReply.mock.calls[0][0])).toContain("0.5");
       expect(submit.deleteReply).not.toHaveBeenCalled();
       expect(await service.getScopedSettings("guild", guild)).toMatchObject({ version: 1 });
     });
   });
 
-  test("keeps each invalid JSON draft separately and rejects other people, expiry and restart", async () => {
+  test("keeps each invalid form draft separately and rejects other people, expiry and restart", async () => {
     let now = 1000;
     const config = createConfigPanelHandler(service, model, "perplexity", undefined, () => now);
     const draftIds: string[] = [];
-    for (const value of ['{"seed":3}', "{broken"]) {
-      const submit = interaction("cfg:modal:llmParams:guild:0", "modal", [value]);
+    const invalidInputs: Array<Record<string, string>> = [
+      { temperature: "0x10" },
+      { top_k: "1.5" },
+    ];
+    for (const fields of invalidInputs) {
+      const submit = interaction("cfg:modal:sampling:guild:0", "modal", fields);
       await config(submit as unknown as Parameters<typeof config>[0]);
       expect(submit.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
       const reply = JSON.stringify(submit.editReply.mock.calls[0][0]);
@@ -432,11 +485,11 @@ describe("config panel interactions", () => {
     await config(impostor as unknown as Parameters<typeof config>[0]);
     expect(impostor.showModal).not.toHaveBeenCalled();
     expect(JSON.stringify(impostor.reply.mock.calls[0][0])).toContain("本人");
-    for (const [index, value] of ['{"seed":3}', "{broken"].entries()) {
+    for (const [index, fields] of invalidInputs.entries()) {
       const retry = interaction(draftIds[index]);
       await config(retry as unknown as Parameters<typeof config>[0]);
       expect(JSON.stringify(retry.showModal.mock.calls[0][0].toJSON())).toContain(
-        JSON.stringify(value),
+        Object.values(fields)[0],
       );
     }
     for (const scenario of ["restart", "expiry"]) {
@@ -449,6 +502,241 @@ describe("config panel interactions", () => {
       expect(JSON.stringify(expired.reply.mock.calls[0][0])).toContain("/config");
     }
   });
+
+  describe("LLM parameter form submissions", () => {
+    const manager = {
+      userId: "actor",
+      actor: {
+        permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+        roleIds: [],
+      },
+    };
+    const writeParams = async (value: string | null): Promise<void> => {
+      await service.writeScopedSetting(
+        "guild",
+        { scope: "guild" },
+        { item: "llmParams", value },
+        manager,
+      );
+    };
+    const savedParams = async (): Promise<Record<string, unknown> | null> => {
+      const raw = (await service.getScopedSettings("guild", { scope: "guild" })).llmParams;
+      return raw === null ? null : (JSON.parse(raw) as Record<string, unknown>);
+    };
+
+    test("submits each form, keeps the other form's keys, normalizes full-width digits, and clears empty overrides", async () => {
+      await writeParams('{"temperature":0.2,"max_output_tokens":120}');
+      let version = (await service.getScopedSettings("guild", { scope: "guild" })).version;
+      const sampling = interaction(`cfg:modal:sampling:guild:${version}`, "modal", {
+        temperature: "０．７",
+        top_p: "0.9",
+      });
+      await handler(sampling as unknown as Interaction);
+      expect(await savedParams()).toEqual({
+        max_output_tokens: 120,
+        temperature: 0.7,
+        top_p: 0.9,
+      });
+
+      version = (await service.getScopedSettings("guild", { scope: "guild" })).version;
+      const output = interaction(`cfg:modal:output:guild:${version}`, "modal", {
+        reasoning_effort: "high",
+        verbosity: "unset",
+      });
+      await handler(output as unknown as Interaction);
+      expect(await savedParams()).toEqual({
+        temperature: 0.7,
+        top_p: 0.9,
+        reasoning_effort: "high",
+      });
+
+      version = (await service.getScopedSettings("guild", { scope: "guild" })).version;
+      const clearOutput = interaction(`cfg:modal:output:guild:${version}`, "modal", {});
+      await handler(clearOutput as unknown as Interaction);
+      expect(await savedParams()).toEqual({ temperature: 0.7, top_p: 0.9 });
+
+      version = (await service.getScopedSettings("guild", { scope: "guild" })).version;
+      const clearAll = interaction(`cfg:modal:sampling:guild:${version}`, "modal", {});
+      await handler(clearAll as unknown as Interaction);
+      expect((await service.getScopedSettings("guild", { scope: "guild" })).llmParams).toBeNull();
+    });
+
+    test("reports every invalid field with its accepted range and saves nothing", async () => {
+      const submit = interaction("cfg:modal:sampling:guild:0", "modal", {
+        temperature: "0x10",
+        top_p: "3",
+        top_k: "1.5",
+        presence_penalty: "Infinity",
+        frequency_penalty: "1e3",
+      });
+      await handler(submit as unknown as Interaction);
+      const reply = JSON.stringify(submit.editReply.mock.calls[0][0]);
+      for (const line of [
+        "`temperature` は 0 から 2 の数で入力してください。",
+        "`top_p` は 0 から 1 の数で入力してください。",
+        "`top_k` は 0 以上の整数で入力してください。",
+        "`presence_penalty` は -2 から 2 の数で入力してください。",
+        "`frequency_penalty` は -2 から 2 の数で入力してください。",
+      ]) {
+        expect(reply).toContain(line);
+      }
+      expect(reply).toContain("入力を修正する");
+      expect(await savedParams()).toBeNull();
+      expect((await service.getScopedSettings("guild", { scope: "guild" })).version).toBe(0);
+    });
+
+    test("prefills the modal from the selected scope rather than inherited values", async () => {
+      await service.writeScopedSetting(
+        "guild",
+        { scope: "channel", channelId: "100" },
+        { item: "llmParams", value: '{"temperature":0.2,"reasoning_effort":"low"}' },
+        manager,
+      );
+      await service.writeScopedSetting(
+        "guild",
+        { scope: "channel", channelId: "101" },
+        { item: "llmParams", value: '{"temperature":0.7,"reasoning_effort":"high"}' },
+        manager,
+      );
+      const sampling = interaction(
+        scopedEditId("sampling", { scope: "channel", channelId: "101" }),
+        "button",
+      );
+      await handler(sampling as unknown as Interaction);
+      const samplingModal = JSON.stringify(sampling.showModal.mock.calls[0][0].toJSON());
+      expect(samplingModal).toContain('"value":"0.7"');
+      expect(samplingModal).not.toContain('"value":"0.2"');
+
+      const output = interaction(
+        scopedEditId("output", { scope: "channel", channelId: "101" }),
+        "button",
+      );
+      await handler(output as unknown as Interaction);
+      const outputModal = JSON.stringify(output.showModal.mock.calls[0][0].toJSON());
+      expect(outputModal).toContain('"value":"high","default":true');
+      expect(outputModal).not.toContain('"value":"low","default":true');
+
+      const inheritedOnly = interaction(
+        scopedEditId("sampling", { scope: "channel", channelId: "102" }),
+        "button",
+      );
+      await handler(inheritedOnly as unknown as Interaction);
+      expect(JSON.stringify(inheritedOnly.showModal.mock.calls[0][0].toJSON())).not.toContain(
+        '"value":"0.2"',
+      );
+    });
+
+    test("refuses llmParams after edit or modal while keeping removal", async () => {
+      const edit = interaction("cfg:prompts:edit:llmParams:guild", "button");
+      await handler(edit as unknown as Interaction);
+      expect(edit.showModal).not.toHaveBeenCalled();
+      expect(JSON.stringify(edit.reply.mock.calls[0][0])).toContain(
+        "この操作は無効です。`/config` から開き直してください。",
+      );
+      const modal = interaction("cfg:modal:llmParams:guild:0", "modal", ['{"temperature":0.5}']);
+      await handler(modal as unknown as Interaction);
+      expect(JSON.stringify(modal.reply.mock.calls[0][0])).toContain(
+        "この操作は無効です。`/config` から開き直してください。",
+      );
+      expect(await savedParams()).toBeNull();
+
+      await writeParams('{"temperature":0.7}');
+      const remove = interaction("cfg:prompts:remove:llmParams:guild", "button");
+      await handler(remove as unknown as Interaction);
+      expect(await savedParams()).toBeNull();
+    });
+
+    test("a form conflict shows field lines and retries the typed draft at the current version", async () => {
+      const target = { scope: "user", userId: "200" } as const;
+      const event = (id: string, kind: string, fields: FieldValues = []) => {
+        const press = interaction(id, kind, fields, false);
+        press.user.id = target.userId;
+        return press;
+      };
+      await service.writeScopedSetting(
+        "guild",
+        target,
+        { item: "llmParams", value: '{"temperature":0.2,"max_output_tokens":120}' },
+        { userId: target.userId },
+      );
+      const open = event(scopedEditId("sampling", target), "button");
+      await handler(open as unknown as Interaction);
+      const modal = open.showModal.mock.calls[0][0].toJSON();
+      await service.writeScopedSetting(
+        "guild",
+        target,
+        {
+          item: "llmParams",
+          value: '{"temperature":0.2,"max_output_tokens":120,"top_p":0.9}',
+        },
+        { userId: target.userId },
+      );
+      const submit = event(modal.custom_id, "modal", { temperature: "0.7" });
+      await handler(submit as unknown as Interaction);
+      expect(submit.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+      const rejection = JSON.stringify(submit.editReply.mock.calls[0][0]);
+      expect(rejection).toContain("現在の保存値");
+      expect(rejection).toContain("`temperature` 0.2");
+      expect(rejection).toContain("`top_p` 0.9");
+      expect(rejection).toContain("送信した下書き");
+      expect(rejection).toContain("`temperature` 0.7");
+      expect(rejection).not.toContain("`max_output_tokens` 120");
+      expect(
+        JSON.parse((await service.getScopedSettings("guild", target)).llmParams ?? "{}"),
+      ).toEqual({ temperature: 0.2, max_output_tokens: 120, top_p: 0.9 });
+
+      const draftId = rejection.match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
+      const retry = event(draftId, "button");
+      await handler(retry as unknown as Interaction);
+      const retryModal = retry.showModal.mock.calls[0][0].toJSON();
+      expect(retryModal.custom_id).toBe("cfg:modal:sampling:user:2");
+      expect(JSON.stringify(retryModal)).toContain('"value":"0.7"');
+      expect(JSON.stringify(retryModal)).not.toContain('"value":"0.2"');
+      const valid = event(retryModal.custom_id, "modal", { temperature: "0.7" });
+      await handler(valid as unknown as Interaction);
+      expect(
+        JSON.parse((await service.getScopedSettings("guild", target)).llmParams ?? "{}"),
+      ).toEqual({ temperature: 0.7, max_output_tokens: 120 });
+    });
+
+    test.each(["before", "after"])(
+      "a change made %s a refused value is still a conflict for the corrected draft",
+      async (when) => {
+        const change = () => writeParams('{"temperature":0.2,"top_p":0.5}');
+        if (when === "before") await change();
+        const refused = interaction("cfg:modal:sampling:guild:0", "modal", { temperature: "99" });
+        await handler(refused as unknown as Interaction);
+        const draftOf = (submit: typeof refused) =>
+          JSON.stringify(submit.editReply.mock.calls[0][0]).match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
+        if (when === "after") await change();
+        const correct = async (draftId: string) => {
+          const press = interaction(draftId);
+          await handler(press as unknown as Interaction);
+          const { custom_id } = press.showModal.mock.calls[0][0].toJSON();
+          const submit = interaction(custom_id, "modal", { temperature: "0.7" });
+          await handler(submit as unknown as Interaction);
+          return submit;
+        };
+        const conflict = await correct(draftOf(refused));
+        expect(JSON.stringify(conflict.editReply.mock.calls[0][0])).toContain("`top_p` 0.5");
+        expect(await savedParams()).toEqual({ temperature: 0.2, top_p: 0.5 });
+        await correct(draftOf(conflict));
+        expect(await savedParams()).toEqual({ temperature: 0.7 });
+      },
+    );
+
+    test("a conflict notice says 未設定 when only the other form has saved values", async () => {
+      await writeParams('{"max_output_tokens":120}');
+      const submit = interaction("cfg:modal:sampling:guild:1", "modal", { temperature: "0.7" });
+      await writeParams('{"max_output_tokens":120,"reasoning_effort":"high"}');
+      await handler(submit as unknown as Interaction);
+      const rejection = JSON.stringify(submit.editReply.mock.calls[0][0]);
+      expect(rejection).toContain("**現在の保存値**\\n未設定");
+      expect(rejection).toContain("送信した下書き");
+      expect(rejection).toContain("`temperature` 0.7");
+    });
+  });
+
   test.each(
     (Object.keys(CONFIG_SWITCHES) as ConfigSwitch[]).flatMap((key) =>
       [true, false]
