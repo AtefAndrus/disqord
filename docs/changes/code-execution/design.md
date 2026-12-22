@@ -527,7 +527,7 @@ CREATE TABLE reply_results (
 - [x] 実 API で確認する: tool に対応しないモデルに shell を渡したときの応答、返る `container_id` が採番した ID と同じ文字列であること、許可時に `pip install` が通ること、`max_tool_calls` が全 server tool の合計に効くこと
 - [x] 接続を中断したあとのコンテナ側の挙動を実 API で確認する
 - [x] e2e のシナリオ `code-execution`（計算、コマンドの表示、CSV の添付、footer の `Server tools:`）を追加
-- [ ] `bun run e2e code-execution` を実行して通す
+- [x] `bun run e2e code-execution` を実行して通す
 - [ ] 手動確認: 設定パネルの「コード実行」で「有効にする」を押し、確認文を読んで有効にできること
 - [ ] 手動確認: `matplotlib` で折れ線グラフを作るよう頼み、画像が結果メッセージに表示され、余分なファイルが付かないこと
 - [ ] 手動確認: 1 から 5000 までを 1 行ずつ出力するコマンドと、失敗するコマンドと、`sleep 30` を 5 秒の timeout で実行するコマンドを頼み、省いた表示、`shell-output.txt`、失敗とタイムアウトの色が見やすいこと
