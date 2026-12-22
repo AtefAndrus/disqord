@@ -7,6 +7,7 @@ import { createInspectInputHandler } from "./bot/events/inspectInputCommand";
 import { createInteractionCreateHandler } from "./bot/events/interactionCreate";
 import { createMessageCreateHandler } from "./bot/events/messageCreate";
 import { onReady } from "./bot/events/ready";
+import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
 import { deleteShellResults } from "./bot/shellResultPublisher";
@@ -250,6 +251,9 @@ async function bootstrap(): Promise<void> {
     createReportReplyHandler(replyRecordService, replyReportService),
     hiddenSwitches,
     config.codeExecutionAllowedDomains,
+    createRegenerateHandler(replyRecordService, chatService, (message, regeneration) =>
+      messageCreateHandler(message, undefined, regeneration),
+    ),
   );
 
   const botState = new BotStateRepository(db);

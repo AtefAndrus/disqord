@@ -1,5 +1,5 @@
 import { AttachmentBuilder, type ContainerBuilder } from "discord.js";
-import type { ResponseArtifact } from "../types";
+import type { MessageId, ResponseArtifact } from "../types";
 import {
   buildFinalContainer,
   buildWarningText,
@@ -18,8 +18,8 @@ export const MAX_COMPONENTS_PER_MESSAGE = 40;
 export const MAX_FILES_PER_MESSAGE = 10;
 /** Discord takes 25 MiB per request; the rest is left to the multipart framing and the JSON part. */
 export const MAX_FILE_BYTES_PER_MESSAGE = 24 * 1024 * 1024;
-/** The warning, and the footer with its Separator. */
-const TRAILING_COMPONENTS = 3;
+/** The warning, the footer with its Separator, and the regenerate button with its ActionRow. */
+const TRAILING_COMPONENTS = 5;
 
 export const DISPLAY_FAILED_WARNING = "画像を表示できませんでした";
 export const REASONING_FILE_FAILED_WARNING = "推論の全文（reasoning.md）を添付できませんでした";
@@ -40,6 +40,7 @@ export interface ResponseLayoutInput {
   reasoning?: { text: string; model: string };
   artifacts?: readonly ResponseArtifact[];
   warnings?: readonly string[];
+  regenerateMessageId?: MessageId;
 }
 
 /** Text budget every page keeps free for the footer and the warnings, including the one a refusal adds. */
@@ -197,6 +198,7 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
       warning: buildWarningText(ownWarnings),
       omitEmptyBody: artifacts.length > 0 && index >= lastPage,
       ...(shownReasoning && { reasoning: shownReasoning }),
+      regenerateMessageId: input.regenerateMessageId,
     });
     const files = [
       ...(attachedReasoning

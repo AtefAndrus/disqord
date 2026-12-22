@@ -280,9 +280,11 @@ export function applyMigrations(db: Database): void {
       channel_id      TEXT NOT NULL,
       guild_id        TEXT NOT NULL,
       status          TEXT NOT NULL CHECK(status IN ('pending','completed','stopped','failed')),
-      page_count      INTEGER,                  -- 確定時の総ページ数。pending の間は NULL
-      finalized_at    INTEGER,                  -- 確定時刻（ms）。pending の間は NULL
-      created_at      INTEGER NOT NULL
+      page_count      INTEGER,                  -- 確定時の総ページ数。初回の確定までは NULL
+      finalized_at    INTEGER,                  -- 初回の確定時刻（ms）。それまでは NULL
+      created_at      INTEGER NOT NULL,
+      settled_at      INTEGER,                  -- 最後の確定時刻（ms）。確定のたびに必ず増える
+      first_page_id   INTEGER                   -- 最初のページの message ID。ページが無ければ NULL
     )
   `);
   db.run(`
@@ -315,13 +317,22 @@ export function applyMigrations(db: Database): void {
       "ALTER TABLE reply_records ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0,1))",
     );
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_records_finalized ON reply_records(finalized_at)");
-  if (
-    !db
-      .query<{ name: string }, []>("PRAGMA table_info(reply_records)")
-      .all()
-      .some((column) => column.name === "model")
-  )
-    db.run("ALTER TABLE reply_records ADD COLUMN model TEXT");
+  for (const [name, type] of [
+    ["settled_at", "INTEGER"],
+    ["first_page_id", "INTEGER"],
+    ["model", "TEXT"],
+  ])
+    if (!recordColumns.some((column) => column.name === name))
+      db.run(`ALTER TABLE reply_records ADD COLUMN ${name} ${type}`);
+  // On every start, not only when the column is added: a previous version that is still running
+  // against the same database records pages without it.
+  db.run(`UPDATE reply_records SET first_page_id = (
+      SELECT CAST(page_msg_id AS INTEGER) FROM reply_pages
+      WHERE reply_pages.trigger_msg_id = reply_records.trigger_msg_id AND seq = 0
+    ) WHERE first_page_id IS NULL`);
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_reply_records_latest ON reply_records(channel_id, first_page_id)",
+  );
   // AUTOINCREMENT, or a deleted report's ID could later open the conversation of another report.
   // No CHECK on reason: SQLite can add a value to one only by rebuilding the table.
   db.run(`

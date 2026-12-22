@@ -22,6 +22,8 @@ function records(): IReplyRecordService {
     finalize: mock(async () => true),
     findByTrigger: mock(() => null),
     findByPage: mock(() => null),
+    reopenLatest: mock(async () => false),
+    findLatestReply: mock(() => null),
     listPages: mock(() => []),
     saveGenerations: mock(async () => true),
     listGenerations: mock(() => []),
@@ -168,6 +170,17 @@ describe("a message the reaction gate answers with an emoji", () => {
     expect(line).toContain('"emoji":"👍"');
     expect(line).toContain('"keySource":"default"');
     info.mockRestore();
+  });
+
+  test("a regeneration of the same message is answered in text without asking the gate", async () => {
+    const fixture = setup();
+    await fixture.handler(fixture.message, undefined, {
+      pages: [fixture.page as unknown as Message],
+      begin: async () => true,
+      notify: async () => {},
+    });
+    expect(fixture.judge).not.toHaveBeenCalled();
+    expect(fixture.generateChatResponse).toHaveBeenCalledTimes(1);
   });
 
   test("passes the mention in the state and the guild's usable custom emoji", async () => {

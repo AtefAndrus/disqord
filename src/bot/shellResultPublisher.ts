@@ -413,10 +413,10 @@ async function deleteResult(
   }
 }
 
-/** The publications under way, by trigger ID, so that the event of its deletion ends them. */
+/** The publications under way, by trigger ID, so that its deletion or a regeneration ends them. */
 const publishing = new Map<string, AbortController>();
 
-/** Deletes the shell results of a message that was itself deleted, and ends their publication. */
+/** Deletes the shell results of a message that was deleted or is answered again, and ends their publication. */
 export async function deleteShellResults(
   trigger: Message | PartialMessage,
   results: IReplyResultRepository,
@@ -425,7 +425,7 @@ export async function deleteShellResults(
   try {
     for (const id of results.list(trigger.id)) await deleteResult(trigger.channel.messages, id);
   } catch (error) {
-    logger.warn("Failed to look up the shell results of a deleted message", {
+    logger.warn("Failed to look up the shell results to delete", {
       messageId: trigger.id,
       error: error instanceof Error ? error.name : typeof error,
     });
@@ -588,6 +588,7 @@ export async function publishShellResults({
       ...(error instanceof DiscordAPIError && { status: error.status, code: error.code }),
     });
   } finally {
-    publishing.delete(trigger.id);
+    // A regeneration ends this publication and can start its own before this one is through.
+    if (publishing.get(trigger.id) === deletion) publishing.delete(trigger.id);
   }
 }

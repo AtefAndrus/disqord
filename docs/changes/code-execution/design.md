@@ -33,7 +33,7 @@ shell server tool はこれらをすべて OpenRouter 側に持つ。
 - 連携: [画像生成](../image-generation/design.md) — 添付、component 数、合計バイト数の予算をまとめて配分する planner（`ResponseLayoutPlanner`）と、検証済みのバイト列を渡す生成物の型を同 change が定義し、本 change はそれを再利用する
 - 先行: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) — 2 つのトグルの変更は、同 change の共通認可関数で判定する
 - 先行: [設定パネル（/config の再構成）](https://github.com/AtefAndrus/disqord/blob/67291dde3d1ca40f9243d10430e98c3600341dbf/docs/changes/config-panel/design.md) — 2 つのトグルは同 change の「機能」ページの項目として足す。有効化には確認の 1 段を足す（Decisions「トグルの置き場所と確認」）
-- 連携: [回答の再生成](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。再生成で置き換えられる結果メッセージの削除は同 change が行う（後述）
+- 連携: [回答の再生成](../conversation-regeneration/design.md) — 実行結果のメッセージは回答と同じ生成に属する。再生成で置き換えられる結果メッセージは削除する（後述）
 - 連携: [使用統計](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/usage-stats/design.md) — サンドボックス課金（`server_tool_cost`）を保存対象に含める
 - 関連: [OAuth BYOK](https://github.com/AtefAndrus/disqord/blob/294ebc5e0ebcddc1b038e92fbee6c14c7569fb6b/docs/changes/oauth-byok/design.md) — コンテナは API キーの workspace に scope されるので、利用者の鍵で生成した場合のファイル取得は、生成に使ったのと同じ鍵で行う必要がある
 
@@ -409,7 +409,7 @@ Bot が自分の機能を説明する system メッセージでも、このモ�
 - 元の発言が削除されたら、`messageDelete` と `messageDeleteBulk` のイベントで `reply_results` を引き、結果メッセージを削除する。公開の途中なら、同じイベントで公開も止め、送信中だった 1 通は送信が終わってから削除する。起動の前に投稿された発言の削除も受け取れるように、Client に `Partials.Message` を渡す。Bot の停止中の削除は受け取れないので、その結果メッセージは残る
 - 停止中に届いた発言への返答（[停止中に届いた発言に起動後に答える](../missed-mention-recovery/design.md)）でも、同じ条件で公開する。返答の記録は生成の前に作られるので、結果メッセージの ID を記録でき、元の発言が削除されたら結果メッセージも削除する。結果メッセージは、本文と違って元の発言への返信にはしない
 - 本文の数式や生成画像を載せるページは、公開の前に確定している。結果メッセージの添付の枠は 1 通ごとに数えるので、本文のページの画像とは競合しない
-- [回答の再生成](../conversation-regeneration/design.md) では、置き換えられる生成の結果メッセージを `reply_results` から引いて削除する。一度削除した結果を復元する操作は提供しない。コンテナのファイルを取り直しても、公開時と同じ内容になる保証が無いためである
+- [回答の再生成](../conversation-regeneration/design.md) では、作り直しが始まるときに、前の回答の公開を止め、その結果メッセージを `reply_results` から引いて削除する。一度削除した結果を復元する操作は提供しない。コンテナのファイルを取り直しても、公開時と同じ内容になる保証が無いためである
 
 ### 環境変数
 

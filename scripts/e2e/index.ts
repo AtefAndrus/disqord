@@ -41,7 +41,7 @@ import {
   parseToolCallLine,
   selectInput,
 } from "./input";
-import { printRecoveryLog } from "./missedMention";
+import { printRecoveryLog, recordEarlierMentions } from "./missedMention";
 import {
   createStopper,
   DeadlineError,
@@ -340,11 +340,13 @@ async function main(): Promise<number> {
   // A bot that is already running may use another database, so --no-spawn skips this.
   if (spawn && channelId) {
     const deadline = Date.now() + REPLY_TIMEOUT_MS;
-    await requireGuildSettings(
-      channelId,
-      (path, init) => discord(path, deadline, init),
-      config.databasePath,
-    );
+    const request = (path: string, init?: RequestInit): Promise<Response> =>
+      discord(path, deadline, init);
+    await requireGuildSettings(channelId, request, config.databasePath);
+    // The bot answers missed mentions half a minute after it starts, and the replies to those of an
+    // earlier run would be read as the replies of whichever scenario is running then.
+    const problems = await recordEarlierMentions(channelId, request, env, botId);
+    if (problems.length > 0) throw new Error(problems.join("\n"));
   }
 
   const usageBefore = await readKeyUsage(config.openRouterApiKey).catch((error: unknown) => {

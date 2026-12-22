@@ -40,7 +40,7 @@ function channelUpdater(
   onSend?: OnBotMessageSent,
   transform?: (text: string) => LinkedMessageText,
 ): { updater: DiscordStreamingUpdater<Message>; destination: ChannelReplyDestination } {
-  const destination = new ChannelReplyDestination(original, initial, onDelete, onSend);
+  const destination = new ChannelReplyDestination(original, [initial], onDelete, onSend);
   return {
     updater: new DiscordStreamingUpdater(destination, model, color, transform),
     destination,
@@ -1008,7 +1008,7 @@ describe("updateFinalMessages — artifacts", () => {
     } as unknown as Message;
     const send = mock(async () => page);
     const original = { id: "1", channel: { send } } as unknown as Message;
-    return { destination: new ChannelReplyDestination(original, page), edits, send };
+    return { destination: new ChannelReplyDestination(original, [page]), edits, send };
   }
 
   test("a page Discord refuses is written again without the image and with a warning", async () => {
@@ -1173,5 +1173,99 @@ describe("updateFinalMessages — artifacts", () => {
   test("the cleanup counts a page it sent", async () => {
     const { destination } = replyWith(async () => ({}) as Message);
     expect(await cleanupBotMessagesOnFatalError(destination, overflowing, "model", 0)).toBe(2);
+  });
+});
+
+describe("regenerating into existing pages", () => {
+  function existingPages(count: number): {
+    pages: Message[];
+    shown: MessageEditOptions[][];
+    send: ReturnType<typeof mock>;
+    original: Message;
+  } {
+    const shown: MessageEditOptions[][] = Array.from({ length: count }, () => []);
+    const pages = shown.map(
+      (edits, i) =>
+        ({
+          id: `page-${i + 1}`,
+          edit: mock(async (payload: MessageEditOptions) => {
+            edits.push(payload);
+          }),
+        }) as unknown as Message,
+    );
+    const send = mock(async () => ({ id: "sent" }));
+    return {
+      pages,
+      shown,
+      send,
+      original: { id: "42", channel: { send } } as unknown as Message,
+    };
+  }
+
+  function hasRegenerateButton(payload: MessageEditOptions | undefined): boolean {
+    return JSON.stringify(payload ? componentsOf(payload) : []).includes("regenerate_response_42");
+  }
+
+  afterEach(() => setSystemTime());
+
+  test("streams into the next existing page instead of sending, and leaves the page before it fixed", async () => {
+    setSystemTime(new Date(2020, 0, 1));
+    const { pages, shown, send, original } = existingPages(2);
+    const destination = new ChannelReplyDestination(original, pages);
+    const updater = new DiscordStreamingUpdater(destination, "Model", 0);
+    updater.beginTurn();
+    setSystemTime(new Date(2020, 0, 1, 0, 0, 3));
+    await updater.stageContent("a".repeat(5_000));
+    expect(shown.map((edits) => edits.length)).toEqual([1, 1]);
+    setSystemTime(new Date(2020, 0, 1, 0, 0, 6));
+    await updater.stageContent("a".repeat(5_100));
+    expect(shown.map((edits) => edits.length)).toEqual([1, 2]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])(
+    "the last page of a finished, stopped, or failed reply has the button (latest: %p)",
+    async (latest) => {
+      const text = "a".repeat(5_000);
+      const render: ((destination: ChannelReplyDestination) => Promise<number>)[] = [
+        (d) => updateFinalMessages(d, text, "model", 0, { showDetails: false }),
+        (d) => updateStoppedMessages(d, text, "model", 0, 1, 5_000, "shutdown"),
+        (d) => cleanupBotMessagesOnFatalError(d, text, "model", 0),
+      ];
+      for (const draw of render) {
+        const { pages, shown, original } = existingPages(2);
+        const destination = new ChannelReplyDestination(
+          original,
+          pages,
+          undefined,
+          undefined,
+          () => latest,
+        );
+        expect(await draw(destination)).toBe(2);
+        expect(shown.map((edits) => hasRegenerateButton(edits.at(-1)))).toEqual([false, latest]);
+      }
+    },
+  );
+
+  test("a fatal cleanup counts the pages it wrote, and keeps the rest when it wrote none", async () => {
+    const { pages, original } = existingPages(3);
+    const fail = async (): Promise<never> => {
+      throw new Error("Unknown Message");
+    };
+    (pages[0].edit as unknown as ReturnType<typeof mock>).mockImplementation(fail);
+    const deleted: string[] = [];
+    const cleanup = (text: string): Promise<number> =>
+      cleanupBotMessagesOnFatalError(
+        new ChannelReplyDestination(original, pages, async ({ id }) => {
+          deleted.push(id);
+        }),
+        text,
+        "model",
+        0,
+      );
+    expect(await cleanup("短い")).toBe(0);
+    expect(deleted).toEqual([]);
+    expect(await cleanup("a".repeat(5_000))).toBe(1);
+    expect(deleted).toEqual(["page-3"]);
   });
 });

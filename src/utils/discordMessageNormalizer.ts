@@ -126,6 +126,7 @@ export interface NormalizedMessage {
   toolTruncated?: boolean;
 }
 
+const ACTION_ROW = 1;
 const TEXT_DISPLAY = 10;
 const MEDIA_GALLERY = 12;
 const SEPARATOR = 14;
@@ -167,7 +168,8 @@ function isFooterSeparator(component: Component | undefined): boolean {
 }
 
 export function extractComponentsV2Footer(message: RawDiscordMessage): string | undefined {
-  const children = childrenOf(containerOf(message));
+  // The regenerate button follows the footer.
+  const children = childrenOf(containerOf(message)).filter(({ type }) => type !== ACTION_ROW);
   const last = children.at(-1);
   const beforeLast = children.at(-2);
   if (last?.type === TEXT_DISPLAY && isFooterSeparator(beforeLast)) {

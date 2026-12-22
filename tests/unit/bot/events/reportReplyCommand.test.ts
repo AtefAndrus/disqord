@@ -21,6 +21,7 @@ const RECORD: ReplyRecord = {
   status: "completed",
   pageCount: 2,
   finalizedAt: 2,
+  settledAt: 2,
   createdAt: 1,
 };
 

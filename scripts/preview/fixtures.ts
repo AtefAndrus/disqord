@@ -152,12 +152,15 @@ function pngDataUrls(files: PlannedMessage["files"]): Record<string, string> {
 async function buildFinalMessages(
   text: string,
   metadata: FinalMetadata,
-  rest: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning">> = {},
+  rest: Partial<
+    Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning" | "regenerateMessageId">
+  > = {},
 ): Promise<IRenderMessage[]> {
   const messages = await layoutFinalMessages(TRIGGER_MESSAGE_ID, text, {
     modelName: DEMO_MODEL,
     color: DEMO_COLOR,
     metadata,
+    regenerateMessageId: TRIGGER_MESSAGE_ID,
     ...rest,
   });
   return messages.map(({ container, files }) => ({
@@ -230,6 +233,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     messages: await buildFinalMessages(
       "**WAL（先行書き込みログ）**\nSQLite がデータベース本体を更新する前に、変更を記録するログです。\nほかの接続が書き込み中でも、読み取りを続けられます。",
       { showDetails: false },
+      { regenerateMessageId: undefined },
     ),
   });
   fixtures.push({
@@ -956,6 +960,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
           isLast: i === stoppedChunks.length - 1,
           elapsedSeconds: stoppedElapsedSeconds,
           receivedChars: stoppedText.length,
+          regenerateMessageId: TRIGGER_MESSAGE_ID,
         }),
       ),
     ),
@@ -977,6 +982,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
         elapsedSeconds: stoppedElapsedSeconds,
         receivedChars: restartStoppedText.length,
         reason: "shutdown",
+        regenerateMessageId: TRIGGER_MESSAGE_ID,
       }),
     ]),
   });

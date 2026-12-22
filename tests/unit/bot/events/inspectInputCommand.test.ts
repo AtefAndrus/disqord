@@ -33,6 +33,7 @@ const RECORD: ReplyRecord = {
   status: "completed",
   pageCount: 1,
   finalizedAt: 1,
+  settledAt: 1,
   createdAt: 1,
 };
 const METADATA: GenerationLookup = {
