@@ -573,6 +573,8 @@ export function createMessageCreateHandler(
         // A bot reply's exchange is the message it answered.
         isAutoReply: (reply) => options.replyGate?.wasAnswered(reply.exchangeId) ?? false,
       });
+    // As below, a pending record without a page is failed by the next start.
+    if (chatService.isClosing) return;
     if (gated && options.replyGate) {
       const decision = await options.replyGate.judge(
         {
@@ -820,6 +822,7 @@ export function createMessageCreateHandler(
           elapsedSeconds,
           receivedChars,
           reason,
+          recovered ? RECOVERED_NOTE : undefined,
         );
         if (replyRecordCreated) {
           await options.replyRecordService?.finalize(message.id, "stopped", renderedPageCount);

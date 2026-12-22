@@ -1,7 +1,16 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { type Client, Collection, Events, MessageType, SnowflakeUtil } from "discord.js";
+import {
+  ChannelType,
+  type Client,
+  Collection,
+  Events,
+  MessageType,
+  PermissionFlagsBits,
+  PermissionsBitField,
+  SnowflakeUtil,
+} from "discord.js";
 import { BotStateRepository } from "../../../src/db/repositories/botState";
 import {
   type CreateReplyRecordInput,
@@ -9,6 +18,7 @@ import {
 } from "../../../src/db/repositories/replyRecord";
 import { applyMigrations } from "../../../src/db/schema";
 import {
+  ANSWER_LIMIT_MS,
   AUTO_REPLY_PERIOD_MS,
   HEARTBEAT_ACK_LIMIT_MS,
   MAX_RECOVERED_PER_GUILD,
@@ -71,6 +81,13 @@ class FakeDiscord {
   readonly historyReads: string[] = [];
   readonly brokenGuilds = new Set<string>();
   readonly unavailable = new Set<string>();
+  readonly shardOf = new Map<string, number>();
+  readonly voiceChannels = new Set<string>();
+  /** Private threads by ID, with the users who are in them. */
+  readonly privateThreads = new Map<string, string[]>();
+  /** Permissions taken away, by `<channel>:<user>`. */
+  readonly denied = new Map<string, bigint>();
+  onSearch: () => void = () => {};
   onHistoryRead: () => void = () => {};
   indexNotReady = 0;
   pageSize = 25;
@@ -90,6 +107,20 @@ class FakeDiscord {
       isThread: () => parentId !== undefined,
       isTextBased: () => true,
       isDMBased: () => false,
+      isVoiceBased: () => this.voiceChannels.has(id),
+      type: this.privateThreads.has(id) ? ChannelType.PrivateThread : ChannelType.GuildText,
+      permissionsFor: (member: { id: string }) =>
+        new PermissionsBitField([
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.Connect,
+        ]).remove(this.denied.get(`${id}:${member.id}`) ?? 0n),
+      members: {
+        fetch: async ({ member }: { member: string }) => {
+          if (!this.privateThreads.get(id)?.includes(member))
+            throw Object.assign(new Error("Unknown Member"), { status: 404 });
+        },
+      },
       lastMessageId: inChannel().at(-1)?.id ?? null,
       messages: {
         fetch: async ({ after, limit }: { after: string; limit: number }) => {
@@ -114,9 +145,12 @@ class FakeDiscord {
     ]);
     return {
       id,
-      shardId: 0,
+      shardId: this.shardOf.get(id) ?? 0,
       available: !this.unavailable.has(id),
-      members: { me: { roles: { cache: roles } }, fetch: mock(async () => ({})) },
+      members: {
+        me: { id: BOT, roles: { cache: roles } },
+        fetch: async ({ user }: { user: string }) => ({ id: user }),
+      },
       channels: {
         cache: new Map(
           [...channelIds].map((channelId) => [channelId, this.channel(id, channelId)]),
@@ -127,6 +161,7 @@ class FakeDiscord {
 
   private search(guildId: string, query: URLSearchParams): unknown {
     this.searches.push(query);
+    this.onSearch();
     if (this.brokenGuilds.has(guildId)) throw new Error("search failed");
     if (this.indexNotReady > 0) {
       this.indexNotReady--;
@@ -426,6 +461,114 @@ describe("MissedMessageRecovery", () => {
     });
   });
 
+  describe("who can read the channel", () => {
+    const { ViewChannel, ReadMessageHistory, Connect } = PermissionFlagsBits;
+
+    test.each([
+      ["ViewChannel", ViewChannel],
+      ["ReadMessageHistory", ReadMessageHistory],
+      ["Connect of a voice channel", Connect],
+    ])("a message is not answered once its author lost %s", async (_name, permission) => {
+      const other = mention(NOW - MINUTE, "bob");
+      discord.voiceChannels.add("general");
+      discord.denied.set("general:alice", permission);
+      discord.add("g1", [mention(NOW - 2 * MINUTE, "alice"), other]);
+      expect(await run()).toEqual([other.id]);
+    });
+
+    test("in a private thread, only the messages of its members are answered", async () => {
+      const inside = mention(NOW - MINUTE, "bob", { channelId: "thread" });
+      discord.privateThreads.set("thread", ["bob"]);
+      discord.add("g1", [mention(NOW - 2 * MINUTE, "alice", { channelId: "thread" }), inside], {
+        thread: "general",
+      });
+      expect(await run()).toEqual([inside.id]);
+    });
+
+    test.each([
+      ["ViewChannel", ViewChannel],
+      ["ReadMessageHistory", ReadMessageHistory],
+      ["Connect of a voice channel", Connect],
+    ])("no history is requested where the bot lacks %s", async (_name, permission) => {
+      settings = { autoReplyChannels: ["auto"] };
+      botState.writeLastReceivedAt(NOW - 3 * MINUTE);
+      for (const channelId of ["auto", "general"]) {
+        discord.voiceChannels.add(channelId);
+        discord.denied.set(`${channelId}:${BOT}`, permission);
+      }
+      discord.add("g1", [
+        mention(NOW - 2 * MINUTE, "alice", { channelId: "auto", mentions: [] }),
+        mention(NOW - MINUTE, "alice"),
+      ]);
+      expect(await run()).toEqual([]);
+      expect(discord.historyReads).toEqual([]);
+    });
+
+    test("a text channel does not need Connect", async () => {
+      const missed = mention(NOW - MINUTE, "alice");
+      discord.denied.set("general:alice", Connect);
+      discord.denied.set(`general:${BOT}`, Connect);
+      discord.add("g1", [missed]);
+      expect(await run()).toEqual([missed.id]);
+    });
+  });
+
+  describe("shards waiting for each other", () => {
+    async function twoShards(replyMs: number): Promise<{ ids: string[]; answered: string[] }> {
+      settings = { autoReplyChannels: ["auto"] };
+      botState.writeLastReceivedAt(NOW - 9 * MINUTE);
+      const first = mention(NOW - MINUTE, "alice");
+      const old = mention(NOW - 59 * MINUTE, "bob", { channelId: "g2-general" });
+      const auto = mention(NOW - 9 * MINUTE, "carol", { channelId: "auto", mentions: [] });
+      discord.add("g1", [first]);
+      discord.add("g2", [old, auto]);
+      discord.shardOf.set("g2", 1);
+      const answered: string[] = [];
+      const reply = Promise.withResolvers<void>();
+      const { client } = start(async (id, claim) => {
+        if (id === first.id) await reply.promise;
+        await answer(answered)(id, claim);
+      });
+      for (const shardId of [0, 1]) client.emit(Events.Raw, { t: "READY" }, shardId);
+      client.emit(Events.ShardReady, 0, undefined);
+      await settle();
+      client.emit(Events.ShardReady, 1, undefined);
+      await settle();
+      expect(discord.searches).toHaveLength(3);
+      clock += replyMs;
+      reply.resolve();
+      await settle();
+      return { ids: [first.id, old.id, auto.id], answered };
+    }
+
+    test("a slow reply on one does not shorten the period of the next", async () => {
+      const { ids, answered } = await twoShards(30 * MINUTE);
+      expect(answered).toEqual(ids);
+      for (const query of discord.searches)
+        expect(BigInt(query.get("min_id") ?? 0)).toBeLessThan(BigInt(query.get("max_id") ?? 0));
+    });
+
+    test("nothing more is searched or answered an hour after READY", async () => {
+      const { ids, answered } = await twoShards(ANSWER_LIMIT_MS);
+      expect(answered).toEqual(ids.slice(0, 1));
+      expect(discord.searches).toHaveLength(3);
+      expect(warnings.join("\n")).toContain("ran out of time");
+    });
+
+    test("the time limit also ends a guild that has messages left", async () => {
+      const first = mention(NOW - 2 * MINUTE, "alice");
+      discord.add("g1", [first, mention(NOW - MINUTE, "bob")]);
+      const answered: string[] = [];
+      const { client } = start((id, claim) => {
+        clock += ANSWER_LIMIT_MS;
+        return answer(answered)(id, claim);
+      });
+      await ready(client);
+      expect(answered).toEqual([first.id]);
+      expect(warnings.join("\n")).toContain('"limit":"time"');
+    });
+  });
+
   describe("auto-reply channels", () => {
     const post = (at: number, author: string, channelId = "auto"): FakeMessage =>
       mention(at, author, { channelId, mentions: [] });
@@ -588,6 +731,15 @@ describe("MissedMessageRecovery", () => {
       expect(answered).toEqual([first.id]);
       expect(discord.searches).toHaveLength(searchesOfFirstGuild);
       expect(discord.historyReads).toEqual(["general"]);
+    });
+
+    test("shutdown during a search starts no other search", async () => {
+      discord.add("g1", [mention(NOW - MINUTE, "alice")]);
+      discord.onSearch = () => {
+        closing = true;
+      };
+      expect(await run()).toEqual([]);
+      expect(discord.searches).toHaveLength(1);
     });
 
     test("shutdown while a message is being checked leaves it for the next start", async () => {

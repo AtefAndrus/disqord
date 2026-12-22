@@ -52,6 +52,9 @@ describe("a message recovered after the bot was down", () => {
       emoji?: string;
       payer?: null;
       closing?: boolean;
+      /** Shutdown begins while the conversation window is being built. */
+      closesDuringWindow?: boolean;
+      stopped?: boolean;
     } = {},
   ) {
     const edits: string[] = [];
@@ -85,43 +88,44 @@ describe("a message recovered after the bot was down", () => {
       reply,
       ...options.message,
     } as unknown as Message;
+    const chat = { isClosing: options.closing ?? false };
     const generate = mock(async (_guildId: string, _input: ChatUserInput) => ({
-      status: "final",
+      status: options.stopped ? "cancelled" : "final",
       text: "答え",
       finishReason: "stop",
       history: [],
       generations: [],
     }));
     const judge = mock<IReplyGateService["judge"]>(async () => options.decision ?? "reply");
-    const build = mock(async (_input: BuildConversationWindowInput) => ({
-      messages: [
-        {
-          id: "1",
-          channelId: "channel",
-          kind: "assistant",
-          author: "assistant",
-          time: "",
-          timestampMs: 0,
-          text: "回答です。",
-          attachments: [],
-          exchangeId: "0",
-          ref: "m1",
-        },
-      ],
-      sessionId: "session",
-      windowStartMessageId: "1",
-      toolContext: { resolveMessageRef: () => undefined },
-    }));
+    const build = mock(async (_input: BuildConversationWindowInput) => {
+      if (options.closesDuringWindow) chat.isClosing = true;
+      return {
+        messages: [
+          {
+            id: "1",
+            channelId: "channel",
+            kind: "assistant",
+            author: "assistant",
+            time: "",
+            timestampMs: 0,
+            text: "回答です。",
+            attachments: [],
+            exchangeId: "0",
+            ref: "m1",
+          },
+        ],
+        sessionId: "session",
+        windowStartMessageId: "1",
+        toolContext: { resolveMessageRef: () => undefined },
+      };
+    });
     const apiKeys = createMockApiKeyService();
     if (options.payer === null) {
       apiKeys.resolveForMention = mock(() => null);
       apiKeys.resolveForGuild = mock(() => null);
     }
     const handler = createMessageCreateHandler(
-      {
-        isClosing: options.closing ?? false,
-        generateChatResponse: generate,
-      } as unknown as IChatService,
+      Object.assign(chat, { generateChatResponse: generate }) as unknown as IChatService,
       {
         ...createMockSettingsService(),
         getGuildSettings: mock(async () =>
@@ -193,6 +197,34 @@ describe("a message recovered after the bot was down", () => {
     await reversed.recover();
     await reversed.handler(reversed.message);
     expect(reversed.generate).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps the note when it is stopped", async () => {
+    const recovered = setup({ stopped: true });
+    await recovered.recover();
+    expect(recovered.edits.at(-1)).toContain("🛑 Stopped");
+    expect(recovered.edits.at(-1)).toContain(RECOVERED_NOTE);
+
+    records.deleteByGuild("guild");
+    const normal = setup({ stopped: true });
+    await normal.handler(normal.message);
+    expect(normal.edits.at(-1)).toContain("🛑 Stopped");
+    expect(normal.edits.at(-1)).not.toContain(RECOVERED_NOTE);
+  });
+
+  test("the paid gate is not asked once shutdown has begun", async () => {
+    const recovered = setup({ mentioned: false, closesDuringWindow: true });
+    await recovered.recover();
+    expect(recovered.build).toHaveBeenCalledTimes(1);
+    expect(recovered.judge).not.toHaveBeenCalled();
+    expect(recovered.generate).not.toHaveBeenCalled();
+
+    records.deleteByGuild("guild");
+    const normal = setup({ mentioned: false, closesDuringWindow: true });
+    await normal.handler(normal.message);
+    expect(normal.judge).not.toHaveBeenCalled();
+    restart();
+    expect(records.isRecoverable("trigger")).toBe(true);
   });
 
   test("is judged once across restarts when the gate keeps it silent", async () => {

@@ -2,9 +2,11 @@ import {
   type Client,
   Events,
   type Guild,
+  type GuildMember,
   type GuildTextBasedChannel,
   type Message,
   MessageType,
+  PermissionFlagsBits,
   type RESTGetAPIGuildMessagesSearchResult,
   Routes,
   SnowflakeUtil,
@@ -15,11 +17,15 @@ import type { GuildSettings } from "../types";
 import { getChannelResponseMode } from "../utils/autoReplyChannel";
 import { stopButtonCustomId } from "../utils/buttonBuilder";
 import { logger } from "../utils/logger";
+import { DiscordRestBudget } from "./discordMessageReader";
+import { type AuthorizationChannelLike, checkConversationAccess } from "./messageAuthorization";
 import type { ISettingsService } from "./settingsService";
 
 export const MENTION_PERIOD_MS = 60 * 60 * 1000;
 export const AUTO_REPLY_PERIOD_MS = 10 * 60 * 1000;
 export const MAX_RECOVERED_PER_GUILD = 5;
+/** From READY. Shards and guilds wait for each other's replies, so the last ones can come up long after it. */
+export const ANSWER_LIMIT_MS = MENTION_PERIOD_MS;
 /** Past the 8 seconds a stopping process keeps writing its replies (`CHAT_SHUTDOWN_TIMEOUT_MS`). */
 export const STARTUP_DELAY_MS = 30_000;
 export const RECEIPT_INTERVAL_MS = 30_000;
@@ -64,6 +70,15 @@ function compareIds(left: string, right: string): number {
 
 function byId(left: { id: string }, right: { id: string }): number {
   return compareIds(left.id, right.id);
+}
+
+function canRead(channel: GuildTextBasedChannel, member: GuildMember): boolean {
+  const permissions = channel.permissionsFor(member);
+  return (
+    permissions?.has(PermissionFlagsBits.ViewChannel) === true &&
+    permissions.has(PermissionFlagsBits.ReadMessageHistory) &&
+    (!channel.isVoiceBased() || permissions.has(PermissionFlagsBits.Connect))
+  );
 }
 
 export class MissedMessageRecovery {
@@ -139,23 +154,28 @@ export class MissedMessageRecovery {
     readyAt: number,
     lastReceivedAt: number | null,
   ): Promise<void> {
-    const startedAt = this.now();
+    // Both ends come from READY: counted from now, the replies of earlier shards would shorten the period.
     const before = snowflakeAt(readyAt);
-    const mentions = { after: snowflakeAt(startedAt - MENTION_PERIOD_MS), before };
+    const mentions = { after: snowflakeAt(readyAt - MENTION_PERIOD_MS), before };
     const autoReplies =
       lastReceivedAt === null
         ? null
         : {
             after: snowflakeAt(
-              Math.max(lastReceivedAt - RECEIPT_MARGIN_MS, startedAt - AUTO_REPLY_PERIOD_MS),
+              Math.max(lastReceivedAt - RECEIPT_MARGIN_MS, readyAt - AUTO_REPLY_PERIOD_MS),
             ),
             before,
           };
+    const answerBy = readyAt + ANSWER_LIMIT_MS;
     for (const guild of [...this.client.guilds.cache.values()]) {
       if (this.isClosing()) return;
+      if (this.now() > answerBy) {
+        logger.warn("Missed message recovery ran out of time", { shardId });
+        return;
+      }
       if (guild.shardId !== shardId || !guild.available) continue;
       try {
-        await this.recoverGuild(guild, mentions, autoReplies);
+        await this.recoverGuild(guild, mentions, autoReplies, answerBy);
       } catch (error) {
         logger.warn("Missed message recovery failed in a guild", { guildId: guild.id, error });
       }
@@ -166,11 +186,13 @@ export class MissedMessageRecovery {
     guild: Guild,
     mentions: Period,
     autoReplies: Period | null,
+    answerBy: number,
   ): Promise<void> {
     const settings = await this.settingsService.getGuildSettings(guild.id);
+    const me = guild.members.me ?? (await guild.members.fetchMe());
     const found = [
-      ...(await this.findMentions(guild, mentions)),
-      ...(autoReplies ? await this.findAutoReplyMessages(guild, settings, autoReplies) : []),
+      ...(await this.findMentions(guild, me, mentions)),
+      ...(autoReplies ? await this.findAutoReplyMessages(guild, me, settings, autoReplies) : []),
     ].sort(byId);
     // Answered messages take part here: with them filtered out first, an earlier message of the
     // same author would become the last one and get an answer of its own.
@@ -182,15 +204,17 @@ export class MissedMessageRecovery {
     let attempted = 0;
     for (const [index, target] of targets.entries()) {
       if (this.isClosing()) return;
-      if (attempted >= MAX_RECOVERED_PER_GUILD) {
+      const tooLate = this.now() > answerBy;
+      if (tooLate || attempted >= MAX_RECOVERED_PER_GUILD) {
         logger.warn("Missed messages over the limit are not answered", {
           guildId: guild.id,
           count: targets.length - index,
+          limit: tooLate ? "time" : "count",
         });
         return;
       }
       try {
-        await this.recoverMessage(guild, target);
+        await this.recoverMessage(guild, me, target);
       } catch (error) {
         logger.warn("Failed to recover a missed message", {
           guildId: guild.id,
@@ -202,9 +226,9 @@ export class MissedMessageRecovery {
     }
   }
 
-  private async recoverMessage(guild: Guild, target: Candidate): Promise<void> {
+  private async recoverMessage(guild: Guild, me: GuildMember, target: Candidate): Promise<void> {
     const channel = await this.client.channels.fetch(target.channelId);
-    if (!channel?.isTextBased() || channel.isDMBased()) return;
+    if (!channel?.isTextBased() || channel.isDMBased() || !canRead(channel, me)) return;
     // The history rather than another search: it carries reactions and has no index to lag behind.
     const following = await channel.messages.fetch({
       after: String(BigInt(target.id) - 1n),
@@ -223,20 +247,34 @@ export class MissedMessageRecovery {
       )
     )
       return;
-    // A message read over REST has no member, and without one the author's permissions cannot be read.
-    await guild.members.fetch(target.authorId);
+    // Forced: role changes are among the events missed while the bot was down. Cached: a message
+    // read over REST takes its member from the cache.
+    const author = await guild.members.fetch({ user: target.authorId, force: true });
+    const access = canRead(channel, author)
+      ? await checkConversationAccess(
+          {
+            channel: channel as unknown as AuthorizationChannelLike,
+            author: message.author,
+            member: author,
+            client: this.client,
+          },
+          me,
+          new DiscordRestBudget(1),
+        )
+      : "denied";
+    if (access !== "allowed") {
+      logger.info("Missed message not answered", { messageId: target.id, access });
+      return;
+    }
     if (this.isClosing()) return;
     logger.info("Recovering a missed message", { guildId: guild.id, messageId: target.id });
     await this.handle(message, (input) => this.records.claimRecovered(input));
   }
 
-  private async findMentions(guild: Guild, period: Period): Promise<Candidate[]> {
-    const botId = this.client.user?.id;
-    if (!botId) return [];
-    const me = guild.members.me ?? (await guild.members.fetchMe());
+  private async findMentions(guild: Guild, me: GuildMember, period: Period): Promise<Candidate[]> {
     const roleIds = [...me.roles.cache.keys()].filter((id) => id !== guild.id);
     // Two searches, because Discord does not document whether both filters in one mean "either".
-    const users = await this.search(guild.id, "mentions", [botId], period);
+    const users = await this.search(guild.id, "mentions", [me.id], period);
     const roles = await this.search(
       guild.id,
       "mentions_role_id",
@@ -257,6 +295,7 @@ export class MissedMessageRecovery {
     let minId = after;
     try {
       for (let page = 0; page < MAX_PAGES; page++) {
+        if (this.isClosing()) return found;
         const query = new URLSearchParams([
           ...ids.map((id) => [filter, id]),
           ["min_id", minId],
@@ -268,7 +307,7 @@ export class MissedMessageRecovery {
         const messages = (await this.searchPage(guildId, query)).sort(byId);
         // Not a short page: Discord documents that a page can hold fewer results than there are.
         const lastId = messages.at(-1)?.id;
-        if (lastId === undefined || this.isClosing()) return found;
+        if (lastId === undefined) return found;
         for (const message of messages) {
           if (this.isAnswerable(message.author, message.webhook_id, message.type))
             found.push({
@@ -308,6 +347,7 @@ export class MissedMessageRecovery {
 
   private async findAutoReplyMessages(
     guild: Guild,
+    me: GuildMember,
     settings: GuildSettings,
     { after, before }: Period,
   ): Promise<Candidate[]> {
@@ -319,7 +359,8 @@ export class MissedMessageRecovery {
         !channel.isTextBased() ||
         getChannelResponseMode(settings, channel.id, parentId) !== "automatic" ||
         !channel.lastMessageId ||
-        compareIds(channel.lastMessageId, after) <= 0
+        compareIds(channel.lastMessageId, after) <= 0 ||
+        !canRead(channel, me)
       )
         continue;
       try {
