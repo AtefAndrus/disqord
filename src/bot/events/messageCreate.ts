@@ -25,6 +25,7 @@ import { DiscordInfoService } from "../../services/discordInfoService";
 import {
   type AuthorizationChannelLike,
   type AuthorizationMessageLike,
+  hasPostPermissions,
   reauthorizeConversationAccess,
 } from "../../services/messageAuthorization";
 import type { IModelService } from "../../services/modelService";
@@ -460,6 +461,24 @@ export function createMessageCreateHandler(
     let prepared = gated ? undefined : await prepareInput();
     if (!gated && !prepared) return;
 
+    const audio = prepared?.audio ?? transcribableAudio(message.attachments, audioUse);
+    // A recording is billed and leaves Discord, so not for an answer that could not be posted.
+    if (
+      transcription &&
+      audio.length > 0 &&
+      !hasPostPermissions(
+        message.channel as unknown as AuthorizationChannelLike,
+        message.client.user,
+      )
+    ) {
+      logger.warn("Not transcribing: the bot cannot post in the channel", {
+        guildId,
+        channelId: message.channel.id,
+        messageId: message.id,
+      });
+      return;
+    }
+
     let updater: DiscordStreamingUpdater<Message> | undefined;
     let destination: ChannelReplyDestination | undefined;
     let replyRecordCreated = false;
@@ -516,7 +535,6 @@ export function createMessageCreateHandler(
 
     // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
-    const audio = prepared?.audio ?? transcribableAudio(message.attachments, audioUse);
     const transcribed = await transcription?.transcribeAll(
       message.id,
       audio,

@@ -1530,8 +1530,10 @@ export class ConversationWindowService {
     const cached = state.attachmentResults.get(cacheKey);
     if (cached) return Array.isArray(cached) ? '{"status":"already_loaded"}' : cached;
     const transcription = attachment.kind === "audio" ? state.transcription : undefined;
-    if (attachment.kind === "audio" && audioFormat(attachment.mimeType) && !transcription) {
-      return '{"error":"transcription_disabled"}';
+    if (attachment.kind === "audio" && !transcription) {
+      return audioFormat(attachment.mimeType)
+        ? '{"error":"transcription_disabled"}'
+        : '{"error":"attachment_unavailable"}';
     }
     // The transcript's size is unknown until it has been paid for, so its duration stands in for it.
     if (
@@ -1559,7 +1561,7 @@ export class ConversationWindowService {
       return result;
     }
     state.openedAttachments.add(cacheKey);
-    if (attachment.kind === "other" || (attachment.kind === "audio" && !transcription)) {
+    if (attachment.kind === "other") {
       const result = '{"error":"attachment_unavailable"}';
       state.attachmentResults.set(cacheKey, result);
       return result;
@@ -1573,14 +1575,18 @@ export class ConversationWindowService {
         return result;
       }
     }
-    const fetched = await this.fetchMessage(
-      state.current.channel_id,
-      expression?.messageId ?? message.id,
-      state.toolBudget,
-      state.externalDeletions,
+    // Raced, because discord.js does not look at the signal while it waits out a rate limit.
+    const fetched = await untilAborted(
+      this.fetchMessage(
+        state.current.channel_id,
+        expression?.messageId ?? message.id,
+        state.toolBudget,
+        state.externalDeletions,
+        signal,
+      ),
       signal,
     );
-    if (fetched.status !== "found") {
+    if (fetched?.status !== "found") {
       if (state.toolBudget.refused) return '{"error":"rest_budget_exhausted"}';
       const result = '{"error":"attachment_unavailable"}';
       state.attachmentResults.set(cacheKey, result);

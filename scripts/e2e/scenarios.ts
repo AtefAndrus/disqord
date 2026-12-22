@@ -30,6 +30,7 @@ export interface DiscordMessage {
   flags?: number;
   edited_timestamp?: string | null;
   author: { id: string; username: string; bot?: boolean };
+  attachments?: { id: string }[];
   components?: unknown[];
 }
 
@@ -86,6 +87,8 @@ export interface Scenario extends ScenarioPost {
     | "propose_cron_job"
     | "list_pins"
     | "read_x_post";
+  /** The bot must download the files of this run's setup post, which its log shows. */
+  opensFixture?: boolean;
   timeoutMs?: number;
   /** Bot messages that are not part of the reply, such as a separate card; the reply is read without them. */
   excludeFromReply?: (message: DiscordMessage) => boolean;
@@ -1493,6 +1496,7 @@ export const SCENARIOS: Scenario[] = [
     name: "voice-history",
     manual: true,
     toolName: "view_attachment",
+    opensFixture: true,
     setup: {
       prompt: "",
       mention: false,

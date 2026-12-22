@@ -26,6 +26,8 @@ interface Options {
   /** Web search is on, and the turn after the image fails because of it. */
   webSearchFails?: boolean;
   transcription?: { seconds?: number; cost?: number };
+  /** What the model's response reports; null leaves the cost out. */
+  modelCost?: number | null;
   /** What the model writes after the image. */
   answer?: string;
   finishReason?: "stop" | "length";
@@ -61,7 +63,8 @@ async function run(options: Options = {}): Promise<{
     ) {
       requests.push(request);
       onResponse?.();
-      const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.001 };
+      const cost = options.modelCost === undefined ? 0.001 : (options.modelCost ?? undefined);
+      const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost };
       if (turn++ === 0 && request.tools?.length) {
         yield {
           toolCall: {
@@ -173,6 +176,7 @@ describe("ChatService image generation", () => {
     });
     expect(result.artifacts).toEqual([]);
     expect(result.warnings).toEqual(["画像を 1 枚生成できませんでした"]);
+    expect(result.usage?.cost).toBeUndefined();
     expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: false });
   });
 
@@ -212,9 +216,20 @@ describe("ChatService transcription cost", () => {
     });
   });
 
-  test("marks the usage incomplete when it is not known", async () => {
-    const { result, insert } = await run({ enabled: false, transcription: { seconds: 12 } });
-    expect(result.usage?.cost).toBeCloseTo(0.001);
-    expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: false });
-  });
+  test.each<[string, Options, object]>([
+    ["the transcription's", { transcription: { seconds: 12 } }, { cost: 0.001 }],
+    ["the model's", { transcription: { seconds: 12, cost: 0.5 }, modelCost: null }, {}],
+  ])(
+    "no cost is shown when %s is not known, and the log keeps the rest",
+    async (_name, options, usage) => {
+      const { result, insert } = await run({ enabled: false, ...options });
+      expect(result.usage).toMatchObject({ total_tokens: 2 });
+      expect(result.usage?.cost).toBeUndefined();
+      expect(insert.mock.calls[0]?.[0]).toMatchObject({
+        usageComplete: false,
+        usage,
+        transcription: options.transcription,
+      });
+    },
+  );
 });

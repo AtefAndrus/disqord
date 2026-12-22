@@ -36,6 +36,21 @@ function hasReadPermissions(channel: AuthorizationChannelLike, subject: unknown)
   );
 }
 
+/** Whether `subject` can post messages in the channel. */
+export function hasPostPermissions(channel: AuthorizationChannelLike, subject: unknown): boolean {
+  const permissions = channel.permissionsFor?.(subject);
+  const inThread =
+    channel.type === ChannelType.PublicThread ||
+    channel.type === ChannelType.PrivateThread ||
+    channel.type === ChannelType.AnnouncementThread;
+  return (
+    permissions?.has(PermissionFlagsBits.ViewChannel) === true &&
+    permissions.has(
+      inThread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
+    )
+  );
+}
+
 export type ConversationAccess = "allowed" | "denied" | "rest_budget_exhausted" | "failed";
 
 function statusOf(error: unknown): number | undefined {

@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { type Attachment, ChannelType, Collection, MessageType } from "discord.js";
+import {
+  type Attachment,
+  ChannelType,
+  Collection,
+  MessageType,
+  PermissionFlagsBits,
+} from "discord.js";
 import {
   createMessageCreateHandler,
   toRawDiscordMessage,
@@ -33,12 +39,17 @@ interface Options {
   attachments?: (typeof VOICE)[];
   /** Posts without a mention in an auto-reply channel, where this is the gate's answer. */
   gate?: "reply" | "silent";
+  /** The same channel without the gate. */
+  autoReply?: boolean;
   transcribe?: ITranscriptionClient["transcribe"];
   pending?: boolean;
   /** Shutdown starts while the first recording is being transcribed. */
   closesDuringTranscription?: boolean;
   /** Uses the real client, so that `fetch` receives what it sends. */
   realClient?: boolean;
+  channelType?: ChannelType;
+  /** What the bot may do in the channel; everything when omitted. */
+  permissions?: bigint[];
   closing?: AbortController;
 }
 
@@ -85,7 +96,8 @@ async function run(options: Options = {}) {
     guildId: "guild",
     historyEnabled: false,
     transcriptionEnabled: true,
-    ...(options.gate && { replyGateEnabled: true, autoReplyChannels: ["channel"] }),
+    ...((options.gate || options.autoReply) && { autoReplyChannels: ["channel"] }),
+    ...(options.gate && { replyGateEnabled: true }),
     ...options.settings,
   });
   const shown: string[] = [];
@@ -98,10 +110,16 @@ async function run(options: Options = {}) {
     delete: mock(async () => {}),
   };
   const reply = mock(async (_payload: object) => {});
+  const unmentioned = options.gate !== undefined || options.autoReply === true;
   const channel = {
     id: "channel",
-    type: ChannelType.GuildText,
-    isThread: () => false,
+    type: options.channelType ?? ChannelType.GuildText,
+    isThread: () => options.channelType === ChannelType.PublicThread,
+    parentId: "channel",
+    permissionsFor: (subject: { id: string }) => ({
+      has: (permission: bigint) =>
+        subject.id === "123456789" && (options.permissions?.includes(permission) ?? true),
+    }),
     send: mock(async () => page),
     sendTyping: mock(async () => {}),
   };
@@ -111,8 +129,8 @@ async function run(options: Options = {}) {
     author: { bot: false, id: "author" },
     guild: { id: "guild", members: { me: { displayName: "DisQord" } } },
     client: { user: { id: "123456789", username: "DisQord" } },
-    mentions: { has: () => options.gate === undefined },
-    content: options.content ?? (options.gate ? "" : "<@123456789>"),
+    mentions: { has: () => !unmentioned },
+    content: options.content ?? (unmentioned ? "" : "<@123456789>"),
     attachments: new Collection(
       (options.attachments ?? [VOICE]).map((item) => [item.id, item as unknown as Attachment]),
     ),
@@ -210,6 +228,32 @@ describe("audio in a message to the bot", () => {
     expect(input).toBeUndefined();
     expect(replied).toContain(notice);
   });
+
+  const { ViewChannel, SendMessages, SendMessagesInThreads } = PermissionFlagsBits;
+  const { GuildText, PublicThread } = ChannelType;
+  test.each<[string, ChannelType, bigint[], number]>([
+    ["a channel it can post in", GuildText, [ViewChannel, SendMessages], 1],
+    ["a channel it cannot post in", GuildText, [ViewChannel, SendMessagesInThreads], 0],
+    ["a channel it cannot see", GuildText, [SendMessages], 0],
+    ["a thread it can post in", PublicThread, [ViewChannel, SendMessagesInThreads], 1],
+    ["a thread it cannot post in", PublicThread, [ViewChannel, SendMessages], 0],
+  ])(
+    "in %s, the bot transcribes only what it can answer",
+    async (_name, channelType, permissions, times) => {
+      for (const gate of [undefined, "reply"] as const) {
+        const result = await run({ gate, channelType, permissions });
+        expect(result.transcribe).toHaveBeenCalledTimes(times);
+        expect(result.order.length > 0).toBe(times > 0);
+        expect(result.input !== undefined).toBe(times > 0);
+      }
+      const ungated = await run({
+        autoReply: true,
+        channelType,
+        permissions,
+      });
+      expect(ungated.transcribe).toHaveBeenCalledTimes(times);
+    },
+  );
 
   test("another attachment that cannot be handled stops the reply before anything is billed", async () => {
     const zip = { ...VOICE, id: "zip", name: "a.zip", contentType: "application/zip" };

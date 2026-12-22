@@ -3,6 +3,8 @@ import type { DiscordMessage, Scenario, ScenarioPost } from "./scenarios";
 export interface SentScenario {
   triggerId: string;
   marker: string;
+  /** The files of the setup post. */
+  fixtureAttachmentIds: string[];
 }
 
 /** The same REST payload is used for real fixtures and their referenced trigger. */
@@ -34,9 +36,11 @@ export async function sendScenario(
   pause: () => Promise<void>,
 ): Promise<SentScenario> {
   let fixtureId: string | undefined;
+  let fixtureAttachmentIds: string[] = [];
   if (scenario.setup) {
     const fixture = await post(scenario.setup);
     fixtureId = fixture.id;
+    fixtureAttachmentIds = (fixture.attachments ?? []).map(({ id }) => id);
     if (scenario.input?.quote && fixture.author.bot !== true)
       throw new Error("the reply fixture is not a real Bot message in Discord REST");
     for (const unrelated of scenario.setup.after ?? []) {
@@ -56,5 +60,5 @@ export async function sendScenario(
     { ...scenario, prompt: `${scenario.prompt}${marker ? `\n${marker}` : ""}` },
     scenario.setup?.reply ? fixtureId : undefined,
   );
-  return { triggerId: trigger.id, marker };
+  return { triggerId: trigger.id, marker, fixtureAttachmentIds };
 }

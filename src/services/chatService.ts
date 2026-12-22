@@ -543,6 +543,11 @@ export class ChatService implements IChatService {
         });
       }
       const transcription = input.transcription?.usage;
+      const costKnown =
+        turnCount > 0 &&
+        turnCount === costReportedTurnCount &&
+        images?.costComplete !== false &&
+        (!transcription || transcription.cost !== undefined);
       if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
@@ -557,23 +562,19 @@ export class ChatService implements IChatService {
           source: "chat",
           model: model ?? requestedModel,
           outcome,
-          usageComplete:
-            outcome === "completed" &&
-            turnCount > 0 &&
-            turnCount === costReportedTurnCount &&
-            images?.costComplete !== false &&
-            (!transcription || transcription.cost !== undefined),
+          usageComplete: outcome === "completed" && costKnown,
           usage,
           ...(transcription && { transcription }),
           keySource: ctx.payer.source,
           latencyMs: Math.round(performance.now() - startedAt),
         });
       }
-      // The log keeps the two costs in separate columns, so they are added only for display, on a copy.
-      const shownUsage =
-        usage && transcription?.cost !== undefined
-          ? { ...usage, cost: (usage.cost ?? 0) + transcription.cost }
-          : usage;
+      // On a copy: the log keeps the two costs in separate columns, and the known part of a cost that
+      // is not shown.
+      const shownUsage = usage && {
+        ...usage,
+        cost: costKnown ? (usage.cost ?? 0) + (transcription?.cost ?? 0) : undefined,
+      };
       return {
         ...result,
         ...(shownUsage && { usage: shownUsage }),

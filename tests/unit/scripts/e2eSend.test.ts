@@ -249,6 +249,22 @@ test("input preconditions identify disabled history, tweet expansion, and reply 
   }
 });
 
+test("voice-history requires the attachment its own setup posted", async () => {
+  const selected = scenario("voice-history");
+  let count = 0;
+  const post = async (message: ScenarioPost): Promise<DiscordMessage> => ({
+    id: String(++count),
+    content: message.prompt,
+    author: { id: "tester", username: "tester", bot: true },
+    ...(message.files && { attachments: [{ id: "42" }] }),
+  });
+  expect(selected.opensFixture).toBe(true);
+  expect(await sendScenario(selected, post, async () => {})).toMatchObject({
+    triggerId: "2",
+    fixtureAttachmentIds: ["42"],
+  });
+});
+
 test("voice-history posts a voice message: the flag, no text, and the length and waveform Discord requires", () => {
   const setup = scenario("voice-history").setup;
   if (!setup || Array.isArray(setup)) throw new Error("missing voice-history setup");

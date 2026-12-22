@@ -33,6 +33,7 @@ import {
 import { cleanupLateCronProposals, type ScenarioEnv } from "./cron";
 import {
   BOT_CONTEXT_PREFIX,
+  checkFixtureOpened,
   checkInput,
   type InputEvidence,
   type InputObservation,
@@ -500,6 +501,8 @@ async function main(): Promise<number> {
               : true;
             const problems = [...shutdownProblems, ...scenario.check(reply)];
             if (scenario.input) problems.push(...checkInput(scenario.input, evidence));
+            if (scenario.opensFixture)
+              problems.push(...checkFixtureOpened(sent.fixtureAttachmentIds, bot?.lines ?? []));
             if (scenario.verify && channelId) {
               problems.push(
                 ...(await scenario.verify(

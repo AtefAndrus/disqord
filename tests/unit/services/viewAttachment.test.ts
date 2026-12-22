@@ -172,57 +172,62 @@ describe("view_attachment", () => {
     },
   );
 
-  test("an image is given up on after 30 seconds while the capability check hangs", async () => {
-    const original = humanWithAttachments();
-    const deadline = new AbortController();
-    const waiting = Promise.withResolvers<void>();
-    const service = new ConversationWindowService(
-      {
-        list: async () => ({ status: "ok", messages: [original] }),
-        fetch: async () => ({ status: "found", message: original }),
-      },
-      records(),
-      () => now,
-      () => {
+  test.each(["capability check", "message fetch"])(
+    "an image is given up on after 30 seconds while the %s ignores the signal",
+    async (hanging) => {
+      const original = humanWithAttachments();
+      const deadline = new AbortController();
+      const waiting = Promise.withResolvers<void>();
+      const hang = (): Promise<never> => {
         waiting.resolve();
         return new Promise(() => {});
-      },
-    );
-    const context = await service.build({
-      current: {
-        ...original,
-        id: "101",
-        attachments: [],
-        timestamp: new Date(now + 1_000).toISOString(),
-      },
-      guildId: "guild",
-      userId: "user",
-      botUserId: "bot",
-      botUser: {},
-      channel: {},
-      historyEnabled: true,
-      authorize: async () => true,
-    });
-    const timeout = AbortSignal.timeout.bind(AbortSignal);
-    const spy = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-      ms === 30_000 ? deadline.signal : timeout(ms),
-    );
-    try {
-      const pending = context?.toolContext.viewAttachment(
-        "m1",
-        1,
-        "model",
-        new AbortController().signal,
+      };
+      const service = new ConversationWindowService(
+        {
+          list: async () => ({ status: "ok", messages: [original] }),
+          fetch: async () =>
+            hanging === "message fetch" ? hang() : { status: "found", message: original },
+        },
+        records(),
+        () => now,
+        async () => (hanging === "capability check" ? hang() : true),
       );
-      await waiting.promise;
-      deadline.abort();
-      expect(await Promise.race([pending, Bun.sleep(200)])).toBe(
-        '{"error":"attachment_unavailable"}',
+      const context = await service.build({
+        current: {
+          ...original,
+          id: "101",
+          attachments: [],
+          timestamp: new Date(now + 1_000).toISOString(),
+        },
+        guildId: "guild",
+        userId: "user",
+        botUserId: "bot",
+        botUser: {},
+        channel: {},
+        historyEnabled: true,
+        authorize: async () => true,
+      });
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const spy = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+        ms === 30_000 ? deadline.signal : timeout(ms),
       );
-    } finally {
-      spy.mockRestore();
-    }
-  });
+      try {
+        const pending = context?.toolContext.viewAttachment(
+          "m1",
+          1,
+          "model",
+          new AbortController().signal,
+        );
+        await waiting.promise;
+        deadline.abort();
+        expect(await Promise.race([pending, Bun.sleep(200)])).toBe(
+          '{"error":"attachment_unavailable"}',
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
 
   test("pins the attachment ID when a fresh message reorders attachments", async () => {
     const original = humanWithAttachments();
@@ -297,6 +302,7 @@ describe("view_attachment", () => {
         enabled?: boolean;
         budget?: number;
         fresh?: Partial<NonNullable<RawDiscordMessage["attachments"]>[number]>;
+        attachments?: RawDiscordMessage["attachments"];
         transcribe?: ITranscriptionClient["transcribe"];
       } = {},
     ) {
@@ -309,7 +315,10 @@ describe("view_attachment", () => {
         duration_secs: 12,
         waveform: "AAAA",
       };
-      const original = { ...humanWithAttachments(), attachments: [voice] };
+      const original = {
+        ...humanWithAttachments(),
+        attachments: [voice, ...(options.attachments ?? [])],
+      };
       const service = new ConversationWindowService(
         {
           list: async () => ({ status: "ok", messages: [original] }),
@@ -347,15 +356,15 @@ describe("view_attachment", () => {
         }),
       });
       if (!context) throw new Error("missing context");
-      const view = () =>
+      const view = (index = 1) =>
         context.toolContext.viewAttachment(
           "m1",
-          1,
+          index,
           "model",
           new AbortController().signal,
           options.budget,
         );
-      return { first: await view(), second: await view(), transcribe };
+      return { first: await view(), second: await view(), transcribe, view };
     }
 
     test("is offered only on the condition that transcription is on", () => {
@@ -383,6 +392,20 @@ describe("view_attachment", () => {
       expect(first).toBe(`{"error":"${error}"}`);
       expect(transcribe).not.toHaveBeenCalled();
       expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    test("with transcription off, no audio takes one of the two attachments a reply can open", async () => {
+      const midi = ["a", "b"].map((id) => ({
+        id,
+        filename: `${id}.mid`,
+        url: `https://cdn.discordapp.com/attachments/1/${id}.mid`,
+        content_type: "audio/midi",
+        size: 3,
+      }));
+      const zip = { ...midi[0], id: "zip", filename: "a.zip", content_type: "application/zip" };
+      const { view } = await open({ enabled: false, attachments: [...midi, zip as never] });
+      for (const index of [2, 3, 4])
+        expect(await view(index)).toBe('{"error":"attachment_unavailable"}');
     });
 
     test("reports a failure and a transcript over the budget without billing twice", async () => {

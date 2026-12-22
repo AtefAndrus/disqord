@@ -2,7 +2,9 @@ import { describe, expect, spyOn, test } from "bun:test";
 import {
   BOT_CONTEXT_PREFIX,
   botContextMarker,
+  checkFixtureOpened,
   checkInput,
+  DOWNLOAD_PREFIX,
   INPUT_PREFIX,
   type InputEvidence,
   type InputExpectation,
@@ -257,6 +259,8 @@ test("preload forwards fetch arguments and response unread and scopes the build 
     const result = await fetch("https://openrouter.ai/api/v1/responses", init);
     if (result !== response || response.bodyUsed || calls[0][1] !== init) throw new Error("fetch changed");
     await fetch("https://example.com/responses", init);
+    await fetch(new URL("https://cdn.discordapp.com/attachments/1/42/voice-message.ogg?ex=signature"), { redirect: "manual" });
+    if (calls[2][1].redirect !== "manual") throw new Error("fetch changed");
     const build = ConversationWindowService.prototype.build;
     const tester = { current: { content: ${JSON.stringify(marker)}, author: { id: "tester", bot: true } }, e2eTesterBotId: "tester" };
     const ordinary = { ...tester, current: { ...tester.current, content: "[e2e] history-window" } };
@@ -281,8 +285,18 @@ test("preload forwards fetch arguments and response unread and scopes the build 
   expect(stdout.split("\n").filter((line) => line.startsWith(BOT_CONTEXT_PREFIX))).toEqual([
     `${BOT_CONTEXT_PREFIX}${marker}`,
   ]);
+  expect(stdout.split("\n").filter((line) => line.startsWith(DOWNLOAD_PREFIX))).toEqual([
+    `${DOWNLOAD_PREFIX}42`,
+  ]);
   expect(stdout).not.toContain("secret-credential");
   expect(stdout).not.toContain("base64-secret");
+});
+
+test("only the attachment this run posted counts as opened", () => {
+  expect(checkFixtureOpened(["42"], ["other", `${DOWNLOAD_PREFIX}42`])).toEqual([]);
+  for (const lines of [[], [`${DOWNLOAD_PREFIX}41`], [`${DOWNLOAD_PREFIX}421`]])
+    expect(checkFixtureOpened(["42"], lines)).not.toEqual([]);
+  expect(checkFixtureOpened([], [`${DOWNLOAD_PREFIX}42`])).not.toEqual([]);
 });
 
 describe("parseToolCallLine", () => {
