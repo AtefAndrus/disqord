@@ -37,7 +37,7 @@
  * - `--per-case` prints each case's judgments, for comparing a paraphrase
  *   with its original; `--only` limits a run to the listed case IDs.
  *
- * Defaults to `REPLY_GATE_MODEL`, 3 runs, and REPLY_GATE_THRESHOLD (0.4).
+ * Defaults to `REPLY_GATE_MODEL`, 3 runs, and REPLY_GATE_THRESHOLD or its default.
  * Reads OPENROUTER_API_KEY from the environment; Bun loads `.env`. Costs
  * about $0.002 per 100 judgments on Jev.
  */
