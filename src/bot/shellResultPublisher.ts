@@ -1,11 +1,11 @@
 import { posix } from "node:path";
 import {
   AttachmentBuilder,
+  type Channel,
   ContainerBuilder,
   DiscordAPIError,
   type Message,
   type MessageCreateOptions,
-  type PartialMessage,
   RESTJSONErrorCodes,
   SnowflakeUtil,
 } from "discord.js";
@@ -397,10 +397,9 @@ async function lookUp(
   }
 }
 
-async function deleteResult(
-  messages: Pick<Message["channel"]["messages"], "delete">,
-  id: string,
-): Promise<void> {
+type ResultMessages = Pick<Message["channel"]["messages"], "delete">;
+
+async function deleteResult(messages: ResultMessages, id: string): Promise<void> {
   try {
     await messages.delete(id);
   } catch (error) {
@@ -418,18 +417,41 @@ const publishing = new Map<string, AbortController>();
 
 /** Deletes the shell results of a message that was deleted or is answered again, and ends their publication. */
 export async function deleteShellResults(
-  trigger: Message | PartialMessage,
+  triggerId: string,
   results: IReplyResultRepository,
+  findMessages: () => ResultMessages | Promise<ResultMessages>,
 ): Promise<void> {
-  publishing.get(trigger.id)?.abort();
+  publishing.get(triggerId)?.abort();
   try {
-    for (const id of results.list(trigger.id)) await deleteResult(trigger.channel.messages, id);
+    const ids = results.list(triggerId);
+    if (ids.length === 0) return;
+    const messages = await findMessages();
+    for (const id of ids) await deleteResult(messages, id);
   } catch (error) {
     logger.warn("Failed to look up the shell results to delete", {
-      messageId: trigger.id,
+      messageId: triggerId,
       error: error instanceof Error ? error.name : typeof error,
     });
   }
+}
+
+/**
+ * Takes the deletion from the raw packet, because discord.js emits `messageDelete` only for a
+ * channel in its cache, which lacks threads archived before the bot started.
+ */
+export async function deleteShellResultsOnPacket(
+  packet: { t?: string | null; d?: unknown },
+  results: IReplyResultRepository,
+  findChannel: (id: string) => Promise<Channel | null>,
+): Promise<void> {
+  if (packet.t !== "MESSAGE_DELETE" && packet.t !== "MESSAGE_DELETE_BULK") return;
+  const { id, ids, channel_id } = packet.d as { id?: string; ids?: string[]; channel_id: string };
+  for (const triggerId of ids ?? (id ? [id] : []))
+    await deleteShellResults(triggerId, results, async () => {
+      const channel = await findChannel(channel_id);
+      if (!channel?.isTextBased()) throw new Error("no channel to delete from");
+      return channel.messages;
+    });
 }
 
 export interface ShellPublication {
@@ -461,7 +483,8 @@ export async function publishShellResults({
   fileDeadlineMs = CONTAINER_FILE_DEADLINE_MS,
 }: ShellPublication): Promise<void> {
   const { channel } = trigger;
-  if (!("send" in channel)) return;
+  // discord.js looks the channel up in its cache, and typed as always there it can be gone by now.
+  if (!channel || !("send" in channel)) return;
   const deadline = AbortSignal.timeout(deadlineMs);
   const deletion = new AbortController();
   publishing.set(trigger.id, deletion);

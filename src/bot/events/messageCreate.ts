@@ -870,7 +870,8 @@ export function createMessageCreateHandler(
     if (regeneration) {
       if (!(await regeneration.begin())) return;
       // They show what the old answer ran. Not awaited, because it never rejects and the pages come first.
-      if (options.replyResults) void deleteShellResults(message, options.replyResults);
+      if (options.replyResults)
+        void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
     }
     let generations: ReplyGeneration[] | undefined;
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;

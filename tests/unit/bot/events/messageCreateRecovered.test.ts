@@ -222,7 +222,7 @@ describe("a message recovered after the bot was down", () => {
     expect(results.list("trigger")).toEqual(["result"]);
     expect(records.listPages("trigger")).toHaveLength(1);
     expect(deleteMessage).not.toHaveBeenCalled();
-    await deleteShellResults(fixture.message, results);
+    await deleteShellResults(fixture.message.id, results, () => fixture.message.channel.messages);
     expect(deleteMessage.mock.calls).toEqual([["result"]]);
   });
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ActivityType, Partials } from "discord.js";
+import { ActivityType } from "discord.js";
 import packageJson from "../../../package.json";
 import { createBotClient } from "../../../src/bot/client";
 
@@ -10,9 +10,5 @@ describe("createBotClient", () => {
     expect(client.options.presence?.activities).toEqual([
       { name: `v${packageJson.version}`, type: ActivityType.Playing },
     ]);
-  });
-
-  test("receives the deletion of a message it has not cached", async () => {
-    expect((await createBotClient()).options.partials).toContain(Partials.Message);
   });
 });

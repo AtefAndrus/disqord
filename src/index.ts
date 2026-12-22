@@ -10,7 +10,7 @@ import { onReady } from "./bot/events/ready";
 import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
-import { deleteShellResults } from "./bot/shellResultPublisher";
+import { deleteShellResultsOnPacket } from "./bot/shellResultPublisher";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
@@ -277,10 +277,11 @@ async function bootstrap(): Promise<void> {
     );
     void releaseAnnouncer.announce(packageJson.version, releaseNotes);
   });
-  client.on(Events.MessageDelete, (message) => void deleteShellResults(message, replyResults));
-  client.on(Events.MessageBulkDelete, (messages) => {
-    for (const message of messages.values()) void deleteShellResults(message, replyResults);
-  });
+  client.on(
+    Events.Raw,
+    (packet) =>
+      void deleteShellResultsOnPacket(packet, replyResults, (id) => client.channels.fetch(id)),
+  );
   client.on(Events.GuildDelete, (guild) => void replyRecordCleanup.guildDelete(guild));
   client.on(Events.ChannelDelete, (channel) => void replyRecordCleanup.channelDelete(channel));
   client.on(Events.Raw, (packet, shardId) => void replyRecordCleanup.rawPacket(packet, shardId));

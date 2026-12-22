@@ -1627,7 +1627,8 @@ async function runTurns(
     for (const [index, type] of openServerTools) {
       const record = shellRecord(type);
       if (record) record.aborted = true;
-      await endServerTool(index, type, { kind: "aborted" });
+      // After a stop, an edit started here would compete with the page that shows it.
+      if (!requestSignal?.aborted) await endServerTool(index, type, { kind: "aborted" });
     }
     const turnUsage = turnResult.kind === "completed" ? turnResult.final.usage : turnResult.usage;
     aggregatedUsage = addUsage(aggregatedUsage, turnUsage);

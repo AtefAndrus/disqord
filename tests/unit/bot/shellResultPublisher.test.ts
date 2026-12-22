@@ -8,6 +8,7 @@ import {
 import {
   buildShellRunContainer,
   deleteShellResults,
+  deleteShellResultsOnPacket,
   FULL_OUTPUT_FILENAME,
   MAX_ATTACHMENT_TOTAL_BYTES,
   MAX_CONTAINER_FILE_BYTES,
@@ -505,10 +506,11 @@ describe("ending a publication early", () => {
   });
 
   const deletionEvent = (): Promise<void> =>
-    deleteShellResults({ id: "trigger", channel } as unknown as Message, {
-      append: () => true,
-      list: () => [],
-    });
+    deleteShellResults(
+      "trigger",
+      { append: () => true, list: () => [] },
+      () => channel.messages as never,
+    );
 
   test.each([1, 4])(
     "the event of the deletion during send %d ends it, whatever a lookup says",
@@ -631,15 +633,28 @@ describe("the messages of a publication", () => {
         recorded.push(id);
         return true;
       },
-      list: (): string[] => recorded,
+      list: (_trigger: string): string[] => recorded,
     };
     await publish(runs([run(["x"], [output()], ["a.csv"])]), { results });
     expect(recorded).toEqual(["result-1", "result-2"]);
     channel.messages.delete.mockImplementationOnce(async () => {
       throw apiError(10008, 404);
     });
-    await deleteShellResults({ id: "trigger", channel } as unknown as Message, results);
+    const find = mock(async (_id: string) => ({
+      isTextBased: () => true,
+      messages: channel.messages,
+    }));
+    const deletion = (d: object, t = "MESSAGE_DELETE"): Promise<void> =>
+      deleteShellResultsOnPacket({ t, d: { channel_id: "thread", ...d } }, results, find as never);
+    results.list = (trigger) => (trigger === "trigger" ? recorded : []);
+    await deletion({ id: "trigger" }, "MESSAGE_CREATE");
+    await deletion({ id: "other" });
+    expect(find).not.toHaveBeenCalled();
+    await deletion({ id: "trigger" });
+    expect(find.mock.calls).toEqual([["thread"]] as never);
     expect(channel.messages.delete).toHaveBeenCalledTimes(2);
+    await deletion({ ids: ["other", "trigger"] }, "MESSAGE_DELETE_BULK");
+    expect(channel.messages.delete).toHaveBeenCalledTimes(4);
   });
 
   const locked = (): never => {
@@ -674,8 +689,21 @@ describe("the messages of a publication", () => {
   });
 
   test("survive a failed look-up of what to delete", async () => {
-    const trigger = { id: "trigger", channel } as unknown as Message;
-    expect(await deleteShellResults(trigger, { append: locked, list: locked })).toBeUndefined();
+    const results = { append: locked, list: locked };
+    expect(
+      await deleteShellResults("trigger", results, () => channel.messages as never),
+    ).toBeUndefined();
+  });
+
+  test("are not sent to a channel that is gone", async () => {
+    await publishShellResults({
+      trigger: { id: "trigger", channel: null } as unknown as Message,
+      runs: runs([run(["x"], [output()])]),
+      completed: true,
+      files: client,
+      closing: new AbortController().signal,
+    });
+    expect(channel.posted).toEqual([]);
   });
 });
 

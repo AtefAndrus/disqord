@@ -406,7 +406,7 @@ Bot が自分の機能を説明する system メッセージでも、このモ�
 - Bot が停止を始めたら、元の発言の確認とファイルの取得を待たずにやめ、残りを送らずに終える。停止の合図は `ChatService` の `closingSignal` で受け取る
 - 結果メッセージの ID は、送信のたびに `reply_results` 表へ元の発言の ID と組にして記録する。`reply_pages` には入れない。会話の窓は、登録されたページをすべて回答の本文として読み、1 つでも見つからなければそのやり取りを外すためである。記録できなかった結果メッセージは、元の発言と一緒に消せないので、その場で削除して公開を終える。削除もできなければ警告をログに書く
 - publisher は、1 通を送る前ごとと、最後の 1 通を送ったあとに、元の発言がまだあるかを Discord から読んで確認する。削除されていれば（`Unknown Message`）、残りを送らず、送信済みの結果メッセージを削除する。読む権限が無いなど、ほかの理由で確認できないときや、5 秒待っても返らないときは、残りを送らず、送信済みのものは残す。一時的に見えることまでは防げない
-- 元の発言が削除されたら、`messageDelete` と `messageDeleteBulk` のイベントで `reply_results` を引き、結果メッセージを削除する。公開の途中なら、同じイベントで公開も止め、送信中だった 1 通は送信が終わってから削除する。起動の前に投稿された発言の削除も受け取れるように、Client に `Partials.Message` を渡す。Bot の停止中の削除は受け取れないので、その結果メッセージは残る
+- 元の発言が削除されたら、Gateway の `MESSAGE_DELETE` と `MESSAGE_DELETE_BULK` から `reply_results` を引き、結果メッセージを削除する。公開の途中なら、公開も止め、送信中だった 1 通は送信が終わってから削除する。discord.js の `messageDelete` は、キャッシュに無い発言や、起動の前にアーカイブされたスレッドの発言では発火しないので使わない。Bot の停止中の削除は受け取れないので、その結果メッセージは残る
 - 停止中に届いた発言への返答（[停止中に届いた発言に起動後に答える](../missed-mention-recovery/design.md)）でも、同じ条件で公開する。返答の記録は生成の前に作られるので、結果メッセージの ID を記録でき、元の発言が削除されたら結果メッセージも削除する。結果メッセージは、本文と違って元の発言への返信にはしない
 - 本文の数式や生成画像を載せるページは、公開の前に確定している。結果メッセージの添付の枠は 1 通ごとに数えるので、本文のページの画像とは競合しない
 - [回答の再生成](../conversation-regeneration/design.md) では、作り直しが始まるときに、前の回答の公開を止め、その結果メッセージを `reply_results` から引いて削除する。一度削除した結果を復元する操作は提供しない。コンテナのファイルを取り直しても、公開時と同じ内容になる保証が無いためである
@@ -478,7 +478,6 @@ CREATE TABLE reply_results (
 - 修正: `src/bot/events/messageCreate.ts` — 本文の確定のあとに、生成の結果に応じて実行結果を公開する
 - 修正: `src/utils/configPanel.ts` と `src/bot/events/configPanelHandler.ts` — 「機能」ページの 2 つの項目、確認文、その認可
 - 修正: `src/utils/statusMessage.ts` と `src/utils/botSelfDescription.ts` — 2 つのトグルの実効値の表示。環境変数で無効なら項目を出さない
-- 修正: `src/bot/client.ts` — `Partials.Message`
 - 修正: `src/services/settingsService.ts` と `src/db/` — 2 つのトグルの保存、migration、repository
 - 修正: `src/config/envVars.ts` と `src/config/index.ts` — 上表の環境変数とその検証
 - 修正: `src/index.ts`、`src/bot/commands/handlers.ts`、`src/bot/events/interactionCreate.ts` — 環境変数で決まる、出さない項目と許可するホストの受け渡し、発言の削除のイベント

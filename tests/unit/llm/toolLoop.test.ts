@@ -828,6 +828,7 @@ describe("runToolLoop: server tool progress", () => {
     const result = await runToolLoop(shellParams(client, { updater, signal: controller.signal }));
     expectCancelled(result);
     expect(result.shellRuns?.aborted).toBe(true);
+    expect(updater.events.some((event) => event.startsWith("endServerToolBlock"))).toBe(false);
   });
 
   test("a throwing updater does not lose the run or the answer", async () => {
