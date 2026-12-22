@@ -108,6 +108,20 @@ export interface CronToolContext {
   propose(args: CronProposalArgs, signal: AbortSignal): Promise<string>;
 }
 
+export const IMAGE_ASPECT_RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"] as const;
+export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
+
+/** Built per response, only where image generation is enabled. */
+export interface ImageToolContext {
+  generate(
+    prompt: string,
+    aspectRatio: ImageAspectRatio | undefined,
+    signal: AbortSignal,
+  ): Promise<string>;
+  /** Whether the reply already has an image to show, so that the model may end it without text. */
+  hasImages(): boolean;
+}
+
 /**
  * Opaque render fragment interpreted by the chat-response-v2 updater. This
  * foundation only passes it through untouched — the shape is owned by each
@@ -127,6 +141,7 @@ export interface IToolContext {
   discordInfo?: DiscordInfoContext;
   messageSearch?: MessageSearchContext;
   cron?: CronToolContext;
+  images?: ImageToolContext;
   /**
    * Tokens this call's result may add to the request, as estimated by
    * `estimateToolResultTokens()`. Set by the tool loop per call. A tool
@@ -165,6 +180,8 @@ export interface IClientTool<Args = unknown> {
   parameters: Record<string, unknown>;
   /** Per-tool timeout override. Clamped to [MIN_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS] by the dispatcher. */
   timeoutMs?: number;
+  /** Set when the arguments quote the conversation at length: the call log then holds their size only. */
+  privateArguments?: boolean;
   /** Evaluated both when building the request's `tools` array and again at dispatch time. */
   isEnabled(ctx: IToolContext): boolean;
   /** Runtime validation of the parsed JSON arguments (JSON Schema / zod / hand-written). */

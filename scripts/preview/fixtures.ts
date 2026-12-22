@@ -17,19 +17,18 @@ import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
-import type { GuildSettings } from "../../src/types";
+import type { GuildSettings, ResponseArtifact } from "../../src/types";
 import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings";
 import {
   badgeText,
   buildErrorContainer,
-  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
   buildSuccessNoticeContainer,
-  estimateFinalFooterBudget,
   type FinalMetadata,
   measureTextBudget,
+  reasoningReserve,
   STREAMING_LABEL,
   splitTextIntoMessages,
 } from "../../src/utils/chatContainerBuilder";
@@ -46,6 +45,11 @@ import {
   buildCurrentModelContainer,
   buildModelChangeContainer,
 } from "../../src/utils/modelDetailsContainer";
+import {
+  finalPageReserve,
+  planFinalMessages,
+  type ResponseLayoutInput,
+} from "../../src/utils/responseLayoutPlanner";
 import { buildStatusMessage } from "../../src/utils/statusMessage";
 import type { IRenderMessage } from "./payloadToMarkup";
 
@@ -86,6 +90,7 @@ const settings: GuildSettings = {
   discordToolsEnabled: false,
   cronEnabled: true,
   replyGateEnabled: false,
+  imageGenerationEnabled: false,
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 };
@@ -123,24 +128,33 @@ const LONG_ANSWER = (() => {
   return body;
 })();
 
-/** messageCreate.ts の最終描画と同じ手順（footer 予算込みで分割 → chunk ごとに Container） */
-function buildFinalMessages(text: string, metadata: FinalMetadata): ContainerBuilder[] {
-  const chunks = splitTextIntoMessages(
-    text,
-    measureTextBudget(badgeText(DEMO_MODEL)),
-    estimateFinalFooterBudget(metadata),
-  );
-  return chunks.map((chunk, i) =>
-    buildFinalContainer({
-      text: chunk,
-      modelName: DEMO_MODEL,
-      color: DEMO_COLOR,
-      isFirst: i === 0,
-      isLast: i === chunks.length - 1,
-      metadata,
-      pageInfo: { page: i + 1, total: chunks.length },
-    }),
-  );
+/** updateFinalMessages() と同じ手順（footer と警告の予算込みで分割 → planner） */
+function buildFinalMessages(
+  text: string,
+  metadata: FinalMetadata,
+  rest: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning">> = {},
+): ContainerBuilder[] {
+  return planFinalMessages({
+    pages: splitTextIntoMessages(
+      text,
+      measureTextBudget(badgeText(DEMO_MODEL)),
+      finalPageReserve({ metadata, ...rest }),
+      rest.reasoning ? reasoningReserve(rest.reasoning.text) : undefined,
+    ),
+    modelName: DEMO_MODEL,
+    color: DEMO_COLOR,
+    metadata,
+    ...rest,
+  }).map(({ container }) => container);
+}
+
+function demoImages(count: number): ResponseArtifact[] {
+  return Array.from({ length: count }, (_, i) => ({
+    kind: "image",
+    bytes: new Uint8Array(1),
+    filename: `img_${TRIGGER_MESSAGE_ID}_${i + 1}.png`,
+    description: "夕焼けの海辺を歩く柴犬の水彩画",
+  }));
 }
 
 export function buildFixtures(): IFixture[] {
@@ -661,6 +675,58 @@ export function buildFixtures(): IFixture[] {
           cost: 0.000123,
         },
       }),
+    ),
+  });
+
+  const imageMetadata: FinalMetadata = {
+    showDetails: true,
+    model: DEMO_MODEL,
+    provider: "DeepSeek",
+    latency: 9_420,
+    usage: { prompt_tokens: 210, completion_tokens: 64, total_tokens: 274, cost: 0.0204 },
+    imageCount: 1,
+  };
+  fixtures.push({
+    id: "chat-final-image",
+    title: "チャット返信: 生成した画像",
+    note: "本文の下に MediaGallery、フッターに Images。画像は枠で代用する",
+    messages: packContainers(
+      buildFinalMessages("水彩画の柴犬を描きました。", imageMetadata, { artifacts: demoImages(1) }),
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-only",
+    title: "チャット返信: 画像だけの返答",
+    note: "本文が空のときは「（応答なし）」を出さない",
+    messages: packContainers(
+      buildFinalMessages("", { showDetails: false }, { artifacts: demoImages(2) }),
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-warning",
+    title: "チャット返信: 一部の画像に失敗",
+    note: "フッターの直前に警告",
+    messages: packContainers(
+      buildFinalMessages(
+        "2 枚頼まれましたが、1 枚だけ描けました。",
+        { ...imageMetadata, showDetails: false },
+        { artifacts: demoImages(1), warnings: ["画像を 1 枚生成できませんでした"] },
+      ),
+    ),
+  });
+  fixtures.push({
+    id: "chat-final-image-reasoning",
+    title: "チャット返信: 推論の添付と画像",
+    note: "切り詰めた推論の reasoning.md と画像が同じメッセージに載り、入りきらない画像は次のメッセージに続く",
+    messages: packContainers(
+      buildFinalMessages(
+        "10 枚の画像です。",
+        { showDetails: false },
+        {
+          artifacts: demoImages(10),
+          reasoning: { text: "構図を順に考える。".repeat(600), model: DEMO_MODEL },
+        },
+      ),
     ),
   });
 

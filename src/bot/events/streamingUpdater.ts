@@ -1,6 +1,6 @@
 import {
-  AttachmentBuilder,
   type ContainerBuilder,
+  DiscordAPIError,
   type Message,
   type MessageCreateOptions,
 } from "discord.js";
@@ -12,15 +12,12 @@ import {
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
-  estimateFinalFooterBudget,
   type FinalMetadata,
-  fitReasoning,
   type MessageSourcePosition,
   type MessageSplitPosition,
   measureTextBudget,
   prepareStreamingText,
   reasoningReserve,
-  remainingPageBudget,
   STREAMING_LABEL,
   type StopReason,
   splitPreparedTextIntoMessages,
@@ -32,6 +29,12 @@ import {
 import { logger } from "../../utils/logger";
 import { paragraphBreakBetween } from "../../utils/message";
 import type { LinkedMessageText } from "../../utils/messageRefLinks";
+import {
+  finalPageReserve,
+  type PlannedMessage,
+  planFinalMessages,
+  type ResponseLayoutInput,
+} from "../../utils/responseLayoutPlanner";
 
 export type DeleteOwnMessage = (message: Message) => Promise<void>;
 export type OnBotMessageSent = (message: Message) => Promise<void>;
@@ -499,6 +502,31 @@ async function writePage<Page>(
   return destination.send(container, files);
 }
 
+/** A write Discord refused outright, unlike a failure that leaves open whether the message arrived. */
+function isRefusedByDiscord(error: unknown): error is DiscordAPIError {
+  return error instanceof DiscordAPIError && error.status >= 400 && error.status < 500;
+}
+
+async function writePlannedMessage<Page>(
+  destination: IReplyDestination<Page>,
+  index: number,
+  { container, files, withoutArtifacts }: PlannedMessage,
+): Promise<boolean> {
+  try {
+    return await writePage(destination, index, container, files.length > 0 ? files : undefined);
+  } catch (error) {
+    if (!withoutArtifacts || !isRefusedByDiscord(error)) throw error;
+    // Not the error itself: it holds the request body with the files.
+    logger.warn("Discord refused a page with artifacts; writing it without them", {
+      requestId: destination.requestId,
+      status: error.status,
+      code: error.code,
+      message: error.message,
+    });
+    return writePlannedMessage(destination, index, withoutArtifacts());
+  }
+}
+
 export async function updateFinalMessages<Page>(
   destination: IReplyDestination<Page>,
   fullText: string,
@@ -507,48 +535,32 @@ export async function updateFinalMessages<Page>(
   metadata: FinalMetadata,
   reasoningText?: string,
   reasoningModel?: string,
+  attached: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings">> = {},
 ): Promise<number> {
-  const footerBudget = estimateFinalFooterBudget(metadata);
-  const chunks = splitTextIntoMessages(
-    fullText,
-    measureTextBudget(badgeText(modelName)),
-    footerBudget,
-    reasoningText ? reasoningReserve(reasoningText) : undefined,
-  );
+  const messages = planFinalMessages({
+    pages: splitTextIntoMessages(
+      fullText,
+      measureTextBudget(badgeText(modelName)),
+      finalPageReserve({ metadata, ...attached }),
+      reasoningText ? reasoningReserve(reasoningText) : undefined,
+    ),
+    modelName,
+    color,
+    metadata,
+    ...(reasoningText && {
+      reasoning: { text: reasoningText, model: reasoningModel ?? modelName },
+    }),
+    ...attached,
+  });
 
-  for (const [i, text] of chunks.entries()) {
-    const isFirst = i === 0;
-    const reasoning =
-      isFirst && reasoningText
-        ? fitReasoning(reasoningText, remainingPageBudget(text, modelName, footerBudget))
-        : undefined;
-    const container = buildFinalContainer({
-      text,
-      modelName,
-      color,
-      isFirst,
-      isLast: i === chunks.length - 1,
-      metadata,
-      pageInfo: { page: i + 1, total: chunks.length },
-      ...(reasoning && { reasoning }),
-    });
-    const files = reasoning?.needsFile
-      ? [
-          new AttachmentBuilder(
-            Buffer.from(`${reasoningModel ?? modelName}\n\n${reasoningText}`, "utf8"),
-            {
-              name: "reasoning.md",
-            },
-          ),
-        ]
-      : undefined;
-    if (!(await writePage(destination, i, container, files))) return i;
+  for (const [i, message] of messages.entries()) {
+    if (!(await writePlannedMessage(destination, i, message))) return i;
   }
 
-  for (const excess of destination.messages.slice(chunks.length)) {
+  for (const excess of destination.messages.slice(messages.length)) {
     await destination.delete(excess);
   }
-  return chunks.length;
+  return messages.length;
 }
 
 export async function updateStoppedMessages<Page>(

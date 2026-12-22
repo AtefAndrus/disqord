@@ -37,6 +37,8 @@ discord-messages{display:block;width:560px;border-radius:8px;overflow:hidden;}
   padding:8px 16px;color:#dbdee1;font-size:1rem;line-height:1.375;
 }
 .dq-container .dq-text{margin:8px 0;word-wrap:break-word;}
+.dq-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:4px;}
+.dq-attachment{margin:4px 0;padding:24px 12px;background:#1e1f22;border-radius:8px;overflow-wrap:anywhere;}
 .dq-subtext{font-size:.75rem;color:#b5bac1;}
 .dq-separator{height:0;margin:8px 0;}
 .dq-separator.dq-spacing-large{margin:16px 0;}

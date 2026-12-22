@@ -1,7 +1,8 @@
 import { StickerFormatType } from "discord.js";
 import type { ReplyPage } from "../db/repositories/replyRecord";
-import { REASONING_COMPONENT_ID } from "./chatContainerBuilder";
+import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "./chatContainerBuilder";
 import { CUSTOM_EMOJI_MARKUP } from "./customEmoji";
+import { GENERATED_IMAGE_PREFIX } from "./generatedImage";
 import { estimateTextTokens } from "./tokenEstimate";
 
 export interface RawDiscordAttachment {
@@ -121,6 +122,7 @@ export interface NormalizedMessage {
 }
 
 const TEXT_DISPLAY = 10;
+const MEDIA_GALLERY = 12;
 const SEPARATOR = 14;
 const CONTAINER = 17;
 
@@ -143,9 +145,22 @@ function containerOf(message: RawDiscordMessage): Component | undefined {
 function textDisplays(nodes: readonly Component[]): string[] {
   return nodes.flatMap((node) => {
     if (node.type !== TEXT_DISPLAY || typeof node.content !== "string") return [];
-    // The reasoning shown above an answer is not part of the answer and must not reach later prompts.
-    if (node.id === REASONING_COMPONENT_ID) return [];
+    // Neither the reasoning above an answer nor a warning below it is part of the answer, so
+    // neither may reach later prompts.
+    if (node.id === REASONING_COMPONENT_ID || node.id === WARNING_COMPONENT_ID) return [];
     return [node.content];
+  });
+}
+
+/** One line for each image the bot generated, so that a later request can refer to what it shows. */
+function generatedImageLines(gallery: Component): string[] {
+  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
+  return items.flatMap(({ media, description }) => {
+    const url = isComponent(media) && typeof media.url === "string" ? URL.parse(media.url) : null;
+    const filename = url?.pathname.split("/").at(-1);
+    if (!filename?.startsWith(GENERATED_IMAGE_PREFIX)) return [];
+    const text = typeof description === "string" ? description.replace(/\s+/gu, " ").trim() : "";
+    return [`[生成した画像${text && `: ${text}`}]`];
   });
 }
 
@@ -183,9 +198,10 @@ export function extractComponentsV2ReplyBody(
   const separatorIndex = children.findLastIndex(isFooterSeparator);
   const bodyChildren = separatorIndex >= 0 ? children.slice(0, separatorIndex) : children;
   // A divider Separator is a thematic break in the answer; put it back as `---`.
-  const parts = bodyChildren.flatMap((child) =>
-    child.type === SEPARATOR ? ["---"] : textDisplays([child]),
-  );
+  const parts = bodyChildren.flatMap((child) => {
+    if (child.type === SEPARATOR) return ["---"];
+    return child.type === MEDIA_GALLERY ? generatedImageLines(child) : textDisplays([child]);
+  });
   const withoutBadge = isFirstPage ? stripModelBadge(parts) : parts;
   return withoutBadge.join("\n");
 }
