@@ -1,0 +1,263 @@
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { type Attachment, ChannelType, Collection, MessageType } from "discord.js";
+import {
+  createMessageCreateHandler,
+  toRawDiscordMessage,
+} from "../../../../src/bot/events/messageCreate";
+import type { ITranscriptionClient } from "../../../../src/llm/openrouter";
+import type { ChatUserInput, IChatService } from "../../../../src/services/chatService";
+import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
+import type { GuildSettings } from "../../../../src/types";
+import {
+  createMockApiKeyService,
+  createMockGuildSettings,
+  createMockLLMClient,
+  createMockSettingsService,
+} from "../../../helpers/mockFactories";
+
+const originalFetch = globalThis.fetch;
+const HEARD = "[音声メッセージ 13 秒の文字起こし]\n明日の予定は";
+const VOICE = {
+  id: "voice",
+  name: "voice-message.ogg",
+  url: "https://cdn.discordapp.com/attachments/1/voice-message.ogg",
+  contentType: "audio/ogg",
+  size: 3,
+  duration: 12.4,
+  waveform: "AAAA",
+};
+
+interface Options {
+  settings?: Partial<GuildSettings>;
+  content?: string;
+  attachments?: (typeof VOICE)[];
+  /** Posts without a mention in an auto-reply channel, where this is the gate's answer. */
+  gate?: "reply" | "silent";
+  transcribe?: ITranscriptionClient["transcribe"];
+  pending?: boolean;
+}
+
+async function run(options: Options = {}) {
+  const order: string[] = [];
+  const transcribe = mock<ITranscriptionClient["transcribe"]>(async (...args) => {
+    order.push("transcribe");
+    return options.transcribe?.(...args) ?? { text: "明日の予定は", seconds: 12, cost: 0.001 };
+  });
+  const generate = mock<IChatService["generateChatResponse"]>(
+    async (_guild, input, _id, updater) => {
+      await updater.stageContent("answer");
+      return {
+        status: "final",
+        text: "answer",
+        history: [],
+        generations: [],
+        finishReason: "stop",
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.002 },
+        audioSeconds: input.transcription?.usage?.seconds,
+      };
+    },
+  );
+  const judge = mock(async (_input: { state: Record<string, unknown> }) => {
+    order.push("judge");
+    return options.gate ?? "reply";
+  });
+  const deletePendingWithoutPages = mock(async () => true);
+  const records = {
+    createPending: mock(async () => {
+      order.push("pending");
+      return options.pending ?? true;
+    }),
+    deletePendingWithoutPages,
+    findByTrigger: () => ({}),
+    appendPage: mock(async () => ({ recorded: true, finalized: false })),
+    removePage: mock(async () => true),
+    finalize: mock(async () => true),
+    saveGenerations: mock(async () => true),
+  } as unknown as IReplyRecordService;
+  const settings = createMockGuildSettings({
+    guildId: "guild",
+    historyEnabled: false,
+    transcriptionEnabled: true,
+    ...(options.gate && { replyGateEnabled: true, autoReplyChannels: ["channel"] }),
+    ...options.settings,
+  });
+  const shown: string[] = [];
+  const page = {
+    id: "page",
+    edit: mock(async (payload: object) => {
+      shown.push(JSON.stringify(payload));
+      return page;
+    }),
+    delete: mock(async () => {}),
+  };
+  const reply = mock(async (_payload: object) => {});
+  const channel = {
+    id: "channel",
+    type: ChannelType.GuildText,
+    isThread: () => false,
+    send: mock(async () => page),
+    sendTyping: mock(async () => {}),
+  };
+  const message = {
+    id: "message",
+    type: MessageType.Default,
+    author: { bot: false, id: "author" },
+    guild: { id: "guild", members: { me: { displayName: "DisQord" } } },
+    client: { user: { id: "123456789", username: "DisQord" } },
+    mentions: { has: () => options.gate === undefined },
+    content: options.content ?? (options.gate ? "" : "<@123456789>"),
+    attachments: new Collection(
+      (options.attachments ?? [VOICE]).map((item) => [item.id, item as unknown as Attachment]),
+    ),
+    channelId: "channel",
+    channel,
+    reply,
+  };
+  await createMessageCreateHandler(
+    {
+      generateChatResponse: generate,
+      cancelRequest: () => false,
+      cancelAll: () => {},
+      isClosing: false,
+    },
+    { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
+    {
+      getModelName: async () => "Fixture",
+      isMultimodalCapable: async () => true,
+      isModelAvailable: async () => true,
+      isFreeModel: async () => true,
+      isFreeModelWithFreshData: async () => true,
+      supportsTools: async () => false,
+      getModelDetails: async () => null,
+    } as never,
+    createMockApiKeyService(Object.assign(createMockLLMClient(), { transcribe })),
+    {
+      replyRecordService: records,
+      replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+    },
+  )(message as never);
+  return {
+    order,
+    transcribe,
+    judge,
+    deletePendingWithoutPages,
+    input: generate.mock.calls[0]?.[1] as ChatUserInput | undefined,
+    replied: JSON.stringify(reply.mock.calls),
+    shown: shown.join("\n"),
+  };
+}
+
+beforeEach(() => {
+  globalThis.fetch = mock(
+    async () =>
+      new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "audio/ogg" } }),
+  ) as unknown as typeof fetch;
+  for (const level of ["debug", "info", "warn", "error"] as const)
+    spyOn(console, level).mockImplementation(() => {});
+});
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  mock.restore();
+});
+
+describe("audio in a message to the bot", () => {
+  test("a voice message without text is answered from its transcript, and the footer counts it", async () => {
+    const result = await run();
+    expect(result.input?.text).toBe(HEARD);
+    expect(result.input?.transcription?.usage).toEqual({ seconds: 12, cost: 0.001 });
+    expect(result.shown).toContain("Audio: 12s");
+    expect(result.order).toEqual(["pending", "transcribe"]);
+  });
+
+  test("the transcript follows what was typed", async () => {
+    const { input } = await run({ content: "<@123456789> 要約して" });
+    expect(input?.text).toBe(`要約して\n${HEARD}`);
+  });
+
+  test("a message already being answered is not transcribed again", async () => {
+    const { transcribe, input } = await run({ pending: false });
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(input).toBeUndefined();
+  });
+
+  test.each<[string, Partial<GuildSettings>, string]>([
+    ["the setting is off", { transcriptionEnabled: false }, "「音声の文字起こし」を有効にすると"],
+    ["the guild is free-only", { freeModelsOnly: true }, "無料モデル"],
+  ])("nothing is sent when %s", async (_name, settings, notice) => {
+    const { transcribe, input, replied } = await run({ settings });
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(input).toBeUndefined();
+    expect(replied).toContain(notice);
+  });
+
+  test("another attachment that cannot be handled stops the reply before anything is billed", async () => {
+    const zip = { ...VOICE, id: "zip", name: "a.zip", contentType: "application/zip" };
+    const { transcribe, replied } = await run({ attachments: [VOICE, zip] });
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(replied).toContain("a.zip");
+  });
+
+  test("a failed transcription is explained, and the reply record is dropped", async () => {
+    const result = await run({
+      transcribe: async () => {
+        throw new Error("lost");
+      },
+    });
+    expect(result.input).toBeUndefined();
+    expect(result.replied).toContain("voice-message.ogg");
+    expect(result.deletePendingWithoutPages).toHaveBeenCalledWith("message");
+  });
+});
+
+describe("audio in an auto-reply channel", () => {
+  test("the gate judges the transcript, and an answer does not transcribe it again", async () => {
+    const result = await run({ gate: "reply" });
+    expect(result.order).toEqual(["pending", "transcribe", "judge"]);
+    expect(JSON.stringify(result.judge.mock.calls[0]?.[0].state)).toContain("明日の予定は");
+    expect(result.input?.text).toBe(HEARD);
+    expect(result.transcribe).toHaveBeenCalledTimes(1);
+  });
+
+  test("silence stays silent, also when the transcription failed", async () => {
+    const failing = async (): Promise<never> => {
+      throw new Error("lost");
+    };
+    for (const transcribe of [undefined, failing]) {
+      const result = await run({ gate: "silent", transcribe });
+      expect(result.input).toBeUndefined();
+      expect(result.replied).toBe("[]");
+    }
+    const answered = await run({ gate: "reply", transcribe: failing });
+    expect(answered.input).toBeUndefined();
+    expect(answered.replied).toContain("voice-message.ogg");
+  });
+
+  test("with the setting off, the gate judges the attachment as an unnamed file", async () => {
+    const { judge, transcribe } = await run({
+      gate: "silent",
+      settings: { transcriptionEnabled: false },
+    });
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(JSON.stringify(judge.mock.calls[0]?.[0].state)).toContain("[ファイル");
+  });
+});
+
+test("the raw message keeps what marks a voice message", () => {
+  const raw = toRawDiscordMessage({
+    id: "1",
+    channelId: "channel",
+    channel: { id: "channel" },
+    content: "",
+    createdAt: new Date(0),
+    author: { id: "author", username: "author", bot: false },
+    attachments: new Collection([["voice", VOICE as unknown as Attachment]]),
+    embeds: [],
+    components: [],
+    mentions: { users: new Collection() },
+    stickers: new Collection(),
+    reactions: { cache: new Collection() },
+  } as never);
+  expect(raw.attachments?.[0]).toMatchObject({ duration_secs: 12.4, waveform: "AAAA" });
+});

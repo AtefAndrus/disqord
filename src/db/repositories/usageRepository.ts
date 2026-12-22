@@ -11,6 +11,8 @@ export interface UsageLog {
   outcome: "completed" | "stopped" | "failed";
   usageComplete: boolean;
   usage: AggregatedUsage | undefined;
+  /** Absent when nothing was transcribed; its cost is not part of `usage.cost`. */
+  transcription?: { seconds?: number; cost?: number };
   keySource: ApiKeySource;
   latencyMs: number;
 }
@@ -48,7 +50,7 @@ const TOTALS = `
   SUM(prompt_tokens) FILTER (WHERE usage_complete = 1) AS promptTokens,
   SUM(completion_tokens) FILTER (WHERE usage_complete = 1) AS completionTokens,
   SUM(total_tokens) FILTER (WHERE usage_complete = 1) AS totalTokens,
-  SUM(cost) FILTER (WHERE usage_complete = 1) AS cost,
+  SUM(cost + COALESCE(transcription_cost, 0)) FILTER (WHERE usage_complete = 1) AS cost,
   COUNT(*) FILTER (WHERE usage_complete = 0 OR cost IS NULL) AS unknownCost,
   AVG(latency_ms) FILTER (WHERE outcome = 'completed') AS averageLatencyMs
 `;
@@ -81,8 +83,9 @@ export class UsageRepository {
         INSERT INTO usage_logs (
           guild_id, user_id, channel_id, source, model, outcome, usage_complete,
           prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens,
-          web_search_requests, cost, server_tool_cost, key_source, latency_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          web_search_requests, cost, server_tool_cost, transcription_seconds, transcription_cost,
+          key_source, latency_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         log.guildId,
@@ -100,6 +103,8 @@ export class UsageRepository {
         usage?.server_tool_use_details?.web_search_requests ?? null,
         usage?.cost ?? null,
         usage?.cost_details?.server_tool_cost ?? null,
+        log.transcription?.seconds ?? null,
+        log.transcription?.cost ?? null,
         log.keySource,
         log.latencyMs,
       );

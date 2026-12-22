@@ -109,6 +109,11 @@ export interface ISettingsService {
     enabled: boolean,
     actorId?: string,
   ): Promise<GuildSettings>;
+  setTranscriptionEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings>;
 }
 
 function asScopedSettings(guild: GuildSettings): ScopedSettings {
@@ -309,6 +314,14 @@ export class SettingsService implements ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings> {
     return this.repo.update(guildId, () => ({ imageGenerationEnabled: enabled }), actorId);
+  }
+
+  async setTranscriptionEnabled(
+    guildId: string,
+    enabled: boolean,
+    actorId?: string,
+  ): Promise<GuildSettings> {
+    return this.repo.update(guildId, () => ({ transcriptionEnabled: enabled }), actorId);
   }
 
   async setCronEnabled(

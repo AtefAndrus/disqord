@@ -598,6 +598,9 @@ async function handleConfigPanelInteraction(
           case "image_generation":
             await settingsService.setImageGenerationEnabled(guildId, enabled, actorId);
             break;
+          case "transcription":
+            await settingsService.setTranscriptionEnabled(guildId, enabled, actorId);
+            break;
         }
       } else if (action.action === "edit" && interaction.isChannelSelectMenu()) {
         // The select was drawn from one version of the settings; against any other the

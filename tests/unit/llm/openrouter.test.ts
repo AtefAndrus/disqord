@@ -197,6 +197,48 @@ describe("OpenRouterClient", () => {
     });
   });
 
+  describe("transcribe", () => {
+    const request = { model: "demo/stt", audio: "AQID", format: "ogg" };
+
+    test("asks only providers that keep nothing, and returns the text with its cost", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: " hello ", usage: { seconds: 12.5, cost: 0.001 } })),
+      );
+      expect(await client.transcribe(request)).toEqual({
+        text: "hello",
+        seconds: 12.5,
+        cost: 0.001,
+      });
+      const [url, init] = mockFetch.mock.calls[0] ?? [];
+      expect(url).toBe("https://openrouter.ai/api/v1/audio/transcriptions");
+      expect(JSON.parse(init.body)).toEqual({
+        model: "demo/stt",
+        input_audio: { data: "AQID", format: "ogg" },
+        provider: { zdr: true },
+      });
+    });
+
+    test.each([[{ text: "" }], [{ text: "", usage: { seconds: null, cost: -1 } }]])(
+      "leaves out usage the response does not carry: %j",
+      async (body) => {
+        mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(body)));
+        expect(await client.transcribe(request)).toEqual({ text: "" });
+      },
+    );
+
+    test("a refusal is an AppError whose text is not logged, and a body without text is an error", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "bad SECRET-SPEECH" } }), { status: 400 }),
+      );
+      await expect(client.transcribe(request)).rejects.toBeInstanceOf(AppError);
+      const logged = JSON.stringify((console.error as ReturnType<typeof mock>).mock.calls);
+      expect(logged).toContain("OpenRouter API error");
+      expect(logged).not.toContain("SECRET-SPEECH");
+      mockFetch.mockResolvedValueOnce(new Response("{}"));
+      await expect(client.transcribe(request)).rejects.toThrow("has no text");
+    });
+  });
+
   describe("generation IDs", () => {
     test("chat reports the header before reading the body and only once", async () => {
       const onGenerationId = mock(() => {});

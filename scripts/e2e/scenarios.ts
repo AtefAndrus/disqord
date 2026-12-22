@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
+import { MessageFlags } from "discord.js";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
@@ -20,7 +21,7 @@ import {
   verifyCron,
   verifyCronSearch,
 } from "./cron";
-import { buildDigitsPng, buildPdfData, PDF_DATA } from "./fixtures";
+import { buildDigitsPng, buildPdfData, PDF_DATA, SPEECH_OGG } from "./fixtures";
 import type { InputExpectation } from "./input";
 
 export interface DiscordMessage {
@@ -50,7 +51,13 @@ export interface Reply {
 export interface ScenarioPost {
   prompt: string;
   mention?: boolean;
-  files?: { name: string; type: string; data: Uint8Array<ArrayBuffer> }[];
+  files?: {
+    name: string;
+    type: string;
+    data: Uint8Array<ArrayBuffer>;
+    /** Discord requires both on the one file of a message sent with the voice message flag. */
+    voice?: { duration_secs: number; waveform: string };
+  }[];
   embeds?: { title?: string; description?: string; fields?: { name: string; value: string }[] }[];
   components?: unknown[];
   flags?: number;
@@ -414,7 +421,7 @@ export async function inputPreconditions(
   channelId: string,
   request: (path: string, init?: RequestInit) => Promise<Response>,
   env: ScenarioEnv,
-  requirements: { history?: boolean; tweet?: boolean; images?: boolean },
+  requirements: { history?: boolean; tweet?: boolean; images?: boolean; audio?: boolean },
 ): Promise<string[]> {
   const channel = await request(`/channels/${channelId}`);
   if (!channel.ok)
@@ -422,11 +429,12 @@ export async function inputPreconditions(
   const { guild_id: guildId } = (await channel.json()) as { guild_id?: string };
   if (!guildId) return ["E2E_CHANNEL_ID is not a guild channel"];
   const db = new Database(env.databasePath, { readonly: true });
-  let settings: { history: number; tweet: number; images: number; details: number } | null;
+  type Settings = Record<"history" | "tweet" | "images" | "audio" | "freeOnly" | "details", number>;
+  let settings: Settings | null;
   try {
     settings = db
-      .query<{ history: number; tweet: number; images: number; details: number }, [string]>(
-        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, image_generation_enabled AS images, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
+      .query<Settings, [string]>(
+        "SELECT history_enabled AS history, twitter_expand_enabled AS tweet, image_generation_enabled AS images, transcription_enabled AS audio, free_models_only AS freeOnly, show_llm_details AS details FROM guild_settings WHERE guild_id=?",
       )
       .get(guildId);
   } finally {
@@ -451,11 +459,43 @@ export async function inputPreconditions(
           `画像生成 is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 画像生成`,
         ]
       : []),
+    ...(requirements.audio && !settings?.audio
+      ? [
+          `音声の文字起こし is off for guild ${guildId} in ${env.databasePath}: enable /config → 機能 → 音声の文字起こし`,
+        ]
+      : []),
+    ...(requirements.audio && settings?.freeOnly
+      ? [
+          `無料モデル限定 is on for guild ${guildId} in ${env.databasePath}, which turns transcription off`,
+        ]
+      : []),
     ...(settings?.details === 0
       ? [
           `LLM 詳細表示 is off for guild ${guildId} in ${env.databasePath}: enable /config → 応答 → LLM 詳細表示`,
         ]
       : []),
+  ];
+}
+
+const RECORDING = { name: "voice-message.ogg", type: "audio/ogg", data: SPEECH_OGG };
+
+/**
+ * The recording asks, in Japanese, what a 3500-yen item costs at 20% off plus 10% tax, and whether
+ * a shop is open on December 24. None of the numbers is in the prompts.
+ */
+function checkRecording(reply: Reply): string[] {
+  return [
+    ...(/3[,，]?500/u.test(reply.body) ? [] : ["the reply does not name the price in the audio"]),
+    ...(/12\s*月\s*24\s*日/u.test(reply.body)
+      ? []
+      : ["the reply does not name the date in the audio"]),
+    ...(/3[,，]?080/u.test(reply.body)
+      ? []
+      : ["the reply does not answer the question in the audio with 3080"]),
+    ...(/Audio: \d+s/u.test(lastPageFooter(reply) ?? "")
+      ? []
+      : ["the footer does not show the transcribed seconds"]),
+    ...hasUsageFooter(reply),
   ];
 }
 
@@ -1418,6 +1458,37 @@ export const SCENARIOS: Scenario[] = [
           ]),
       ...hasUsageFooter(reply),
     ],
+  },
+  {
+    name: "audio",
+    manual: true,
+    prompt:
+      "[e2e] 添付した音声の 2 つの質問を、出てくる金額と日付を省かずに書き出して。続けて、1 つ目の質問の答えを「合計: N円」の形の1行で書いて。",
+    files: [RECORDING],
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { audio: true }),
+    check: checkRecording,
+  },
+  {
+    name: "voice-history",
+    manual: true,
+    toolName: "view_attachment",
+    setup: {
+      prompt: "",
+      mention: false,
+      flags: MessageFlags.IsVoiceMessage,
+      files: [
+        {
+          ...RECORDING,
+          voice: { duration_secs: 12.66, waveform: Buffer.alloc(64, 128).toString("base64") },
+        },
+      ],
+    },
+    prompt:
+      "[e2e] 必ず view_attachment で直前の音声メッセージを開いて、その中の 2 つの質問を、出てくる金額と日付を省かずに書き出して。続けて、1 つ目の質問の答えを「合計: N円」の形の1行で書いて。",
+    before: (channelId, request, env) =>
+      inputPreconditions(channelId, request, env, { history: true, audio: true }),
+    check: checkRecording,
   },
   {
     name: "stop",

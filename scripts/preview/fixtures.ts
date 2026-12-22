@@ -90,6 +90,7 @@ const settings: GuildSettings = {
   cronEnabled: true,
   replyGateEnabled: false,
   imageGenerationEnabled: false,
+  transcriptionEnabled: false,
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 };

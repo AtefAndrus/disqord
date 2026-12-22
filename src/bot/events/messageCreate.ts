@@ -3,7 +3,15 @@ import type { ReplyGeneration } from "../../db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { formatSearchResultLinks, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
-import { parseAttachments, parseExpressionImages } from "../../services/attachmentParser";
+import {
+  audioAvailability,
+  describeRejectedAttachments,
+  type IAttachmentInput,
+  parseAttachments,
+  parseExpressionImages,
+  type RejectedAttachment,
+  transcribableAudio,
+} from "../../services/attachmentParser";
 import type { IChatService } from "../../services/chatService";
 import {
   type ConversationWindowContext,
@@ -33,6 +41,7 @@ import {
 } from "../../services/replyGateService";
 import type { IReplyRecordService } from "../../services/replyRecordService";
 import type { ISettingsService } from "../../services/settingsService";
+import { TranscriptionSession } from "../../services/transcriptionSession";
 import type { ResolvedApiKey } from "../../types";
 import { getChannelResponseMode } from "../../utils/autoReplyChannel";
 import {
@@ -151,6 +160,8 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
     url: attachment.url,
     content_type: attachment.contentType,
     size: attachment.size,
+    ...(attachment.duration != null && { duration_secs: attachment.duration }),
+    ...(attachment.waveform && { waveform: attachment.waveform }),
   }));
   const reference = message.reference
     ? {
@@ -365,8 +376,21 @@ export function createMessageCreateHandler(
     if (gated && !inputText && message.attachments.size === 0) return;
 
     const guildId = message.guild.id;
+    const audioUse = audioAvailability(settings);
+    const transcription =
+      audioUse === "on"
+        ? new TranscriptionSession(apiKeyService.clientFor(payer), message.id)
+        : undefined;
+    const replyRejected = async (rejected: readonly RejectedAttachment[]): Promise<void> => {
+      const errorContainer = buildErrorContainer(
+        describeRejectedAttachments(rejected, audioUse),
+        "添付ファイルエラー",
+      );
+      await message.reply(toComponentsV2ReplyPayload(errorContainer));
+    };
     const prepareInput = async (): Promise<
       | {
+          audio: IAttachmentInput[];
           parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
           modelName: string;
           color: number;
@@ -375,32 +399,15 @@ export function createMessageCreateHandler(
       | undefined
     > => {
       // 添付ファイルをパース（画像はそのまま、PDF は data URL 化）
-      const attachmentResult = await parseAttachments(message.attachments);
+      const attachmentResult = await parseAttachments(message.attachments, audioUse);
 
       if (attachmentResult.rejected.length > 0) {
-        const rejectionLines = attachmentResult.rejected
-          .map((r) => {
-            switch (r.reason) {
-              case "MISSING_MIME":
-                return `- ${r.filename}: MIME を判定できませんでした`;
-              case "FETCH_FAILED":
-                return `- ${r.filename}: ファイルの取得に失敗しました`;
-              case "FILE_TOO_LARGE":
-                return `- ${r.filename}: PDF のサイズ上限 (1ファイル 20MB / 合計 40MB) を超えています`;
-              default:
-                return `- ${r.filename}: サポート外の形式です`;
-            }
-          })
-          .join("\n");
-        const errorContainer = buildErrorContainer(
-          `添付ファイルを処理できませんでした。\n対応形式: 画像 (PNG / JPEG / GIF / WebP) と PDF (application/pdf)\n\n${rejectionLines}`,
-          "添付ファイルエラー",
-        );
-        await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        await replyRejected(attachmentResult.rejected);
         return;
       }
 
-      if (!inputText && attachmentResult.parts.length === 0) {
+      const { audio } = attachmentResult;
+      if (!inputText && attachmentResult.parts.length === 0 && audio.length === 0) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
         await message.reply(toComponentsV2ReplyPayload(errorContainer));
         return;
@@ -447,7 +454,7 @@ export function createMessageCreateHandler(
           parts.push(...(await parseExpressionImages(expressions.attachments)));
         }
       }
-      return { parts, modelName, color, resolved };
+      return { audio, parts, modelName, color, resolved };
     };
 
     let prepared = gated ? undefined : await prepareInput();
@@ -495,6 +502,7 @@ export function createMessageCreateHandler(
           reauthorize: (budget, signal) =>
             reauthorizeConversationAccess(message as Message<true>, budget, signal),
           historyEnabled: true,
+          ...(transcription && { transcription }),
           e2eTesterBotId: options.e2eTesterBotId,
           nodeEnv: process.env.NODE_ENV,
         });
@@ -505,6 +513,12 @@ export function createMessageCreateHandler(
         });
       }
     }
+
+    // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
+    // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
+    const audio = prepared?.audio ?? transcribableAudio(message.attachments, audioUse);
+    const transcribed = await transcription?.transcribeAll(message.id, audio);
+    const requestText = [inputText, ...(transcribed?.texts ?? [])].filter(Boolean).join("\n");
 
     const botName = message.guild.members.me?.displayName ?? message.client.user.username;
     const judgedConversation = conversation
@@ -545,7 +559,7 @@ export function createMessageCreateHandler(
           channelId: message.channel.id,
           messageId: message.id,
           botName,
-          state: judgmentState(inputText),
+          state: judgmentState(requestText),
         },
         apiKeyService.clientFor(payer),
         payer.source,
@@ -564,6 +578,15 @@ export function createMessageCreateHandler(
           await options.replyRecordService?.deletePendingWithoutPages(message.id);
       }
       if (!prepared) return;
+    }
+    if (transcribed?.rejected.length) {
+      try {
+        await replyRejected(transcribed.rejected);
+      } finally {
+        if (replyRecordCreated)
+          await options.replyRecordService?.deletePendingWithoutPages(message.id);
+      }
+      return;
     }
     if (!prepared || !("send" in message.channel)) return;
     const { parts, modelName, color, resolved } = prepared;
@@ -724,8 +747,9 @@ export function createMessageCreateHandler(
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
-          text: inputText,
+          text: requestText,
           parts,
+          ...(transcription && { transcription }),
           ...(customEmojis.length > 0 && {
             customEmojiNames: customEmojis.map(({ name }) => name),
           }),
@@ -821,6 +845,7 @@ export function createMessageCreateHandler(
         usage: result.usage,
         webSearchEngine: options.webSearchEngine,
         imageCount: result.artifacts?.filter(({ kind }) => kind === "image").length,
+        audioSeconds: result.audioSeconds,
         note:
           [
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,

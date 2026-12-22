@@ -61,6 +61,7 @@ import type { ConversationWindowContext } from "./conversationWindow";
 import { ImageGenerationSession } from "./imageGenerationSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
+import type { TranscriptionSession } from "./transcriptionSession";
 import {
   buildTweetSystemMessage,
   type ITweetService,
@@ -109,6 +110,8 @@ export interface ChatUserInput {
   rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
+  /** Read once the answer ends, for what the transcripts in `text` and those of `view_attachment` cost. */
+  transcription?: Pick<TranscriptionSession, "usage">;
 }
 
 export interface ChatRequestContext {
@@ -126,6 +129,8 @@ export type GeneratedReply = ToolLoopOutcome & {
   artifacts?: ResponseArtifact[];
   /** Fixed sentences for the user about what could not be made. */
   warnings?: string[];
+  /** Seconds of audio transcribed for this reply; its cost is part of `usage.cost`. */
+  audioSeconds?: number;
 };
 
 export interface IChatService {
@@ -531,6 +536,7 @@ export class ChatService implements IChatService {
           cost: images.cost,
         });
       }
+      const transcription = input.transcription?.usage;
       if (requestedModel !== undefined) {
         const outcome =
           result.status === "final"
@@ -549,15 +555,23 @@ export class ChatService implements IChatService {
             outcome === "completed" &&
             turnCount > 0 &&
             turnCount === costReportedTurnCount &&
-            images?.costComplete !== false,
+            images?.costComplete !== false &&
+            (!transcription || transcription.cost !== undefined),
           usage,
+          ...(transcription && { transcription }),
           keySource: ctx.payer.source,
           latencyMs: Math.round(performance.now() - startedAt),
         });
       }
+      // The log keeps the two costs in separate columns, so they are added only for display, on a copy.
+      const shownUsage =
+        usage && transcription?.cost !== undefined
+          ? { ...usage, cost: (usage.cost ?? 0) + transcription.cost }
+          : usage;
       return {
         ...result,
-        ...(usage && { usage }),
+        ...(shownUsage && { usage: shownUsage }),
+        ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
         generations,
         ...(result.status === "final" &&
           images && { artifacts: images.artifacts, warnings: images.warnings }),

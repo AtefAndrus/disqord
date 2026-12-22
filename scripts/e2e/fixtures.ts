@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { crc32, deflateSync } from "node:zlib";
 
 /** 5x7 glyphs, one string per row, `#` for ink. Digits only: they are hard to misread. */
@@ -94,3 +95,8 @@ export function buildPdfData(
 
 /** A one-page PDF whose only text is "The secret word is PINEAPPLE.". */
 export const PDF_DATA: Uint8Array<ArrayBuffer> = buildPdfData("The secret word is PINEAPPLE.", 58);
+
+/** Synthesized Japanese speech, 12.66 seconds, in the format Discord's clients record (mono Opus in Ogg). */
+export const SPEECH_OGG: Uint8Array<ArrayBuffer> = new Uint8Array(
+  readFileSync(new URL("./numbers.ogg", import.meta.url)),
+);

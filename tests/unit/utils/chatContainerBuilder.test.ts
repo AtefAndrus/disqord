@@ -518,6 +518,13 @@ describe("chatContainerBuilder", () => {
       expect(text).toContain("Reasoning: 20");
     });
 
+    test("the seconds of transcribed audio are rounded up, and absent without audio", () => {
+      expect(buildUsageDetailsText({ showDetails: true, usage, audioSeconds: 12.1 })).toContain(
+        "Audio: 13s",
+      );
+      expect(buildUsageDetailsText({ showDetails: true, usage })).not.toContain("Audio");
+    });
+
     test("Web検索を使った応答だけ検索回数を含む", () => {
       const searched: FinalMetadata = {
         showDetails: true,

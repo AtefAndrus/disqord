@@ -12,6 +12,7 @@ import {
   estimateNormalizedMessageTokens,
   extractComponentsV2ReplyBody,
   formatMessageForTool,
+  formatTranscript,
   normalizeBotPoll,
   normalizeBotReply,
   normalizeExpressions,
@@ -21,9 +22,14 @@ import {
 } from "../utils/discordMessageNormalizer";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
+  type AttachmentRejectReason,
+  audioFormat,
   downloadDiscordAttachment,
+  type IAttachmentInput,
+  MAX_AUDIO_SECONDS,
   MAX_DISCORD_IMAGE_BYTES,
   MAX_PDF_BYTES,
+  metadataRejection,
 } from "./attachmentParser";
 import type {
   DiscordMessageFetchResult,
@@ -46,6 +52,16 @@ import {
   type MessageEligibilityResult,
   MessageEligibilityService,
 } from "./messageEligibility";
+import type { TranscriptionSession } from "./transcriptionSession";
+
+const ATTACHMENT_FETCH_TIMEOUT_MS = 30_000;
+/** Above fast Japanese speech, about eight characters a second at one estimated token each. */
+const TRANSCRIPT_TOKENS_PER_SECOND = 10;
+const AUDIO_ERRORS: Partial<Record<AttachmentRejectReason, string>> = {
+  AUDIO_TOO_LONG: "audio_too_long",
+  AUDIO_TOO_LARGE: "attachment_too_large",
+  TRANSCRIPTION_FAILED: "transcription_failed",
+};
 
 export const WINDOW_RAW_TOKEN_LIMIT = 8_000;
 export const WINDOW_RAW_MESSAGE_LIMIT = 40;
@@ -132,6 +148,7 @@ interface ResponseState {
   stickyStop?: StickyStopReason;
   openedAttachments: Set<string>;
   attachmentResults: Map<string, ToolLlmResult>;
+  transcription?: TranscriptionSession;
   verificationCache: MessageEligibilityCache;
   externalDeletions: MessageEligibilityExternalDeletionSet;
   fetchedMessages: MessageEligibilityFetchedMessages;
@@ -169,6 +186,8 @@ export interface BuildConversationWindowInput {
   authorize?: () => Promise<boolean>;
   reauthorize?: (budget: DiscordRestBudget, signal: AbortSignal) => Promise<ConversationAccess>;
   historyEnabled: boolean;
+  /** Lets `view_attachment` open audio; absent where the guild's audio is not transcribed. */
+  transcription?: TranscriptionSession;
   /**
    * Reads the conversation as it stood when `current` was posted, however old it is, and neither
    * uses nor changes the channel's stored window, which belongs to replies to new messages.
@@ -520,6 +539,7 @@ export class ConversationWindowService {
         reachedReplyTarget: false,
         openedAttachments: new Set(),
         attachmentResults: new Map(),
+        transcription: input.transcription,
         verificationCache,
         externalDeletions,
         fetchedMessages,
@@ -1485,8 +1505,10 @@ export class ConversationWindowService {
     attachmentIndex: number,
     model: string,
     budgetTokens: number,
-    signal: AbortSignal,
+    toolSignal: AbortSignal,
   ): Promise<ToolLlmResult> {
+    // The tool's own timeout leaves room for a transcription, which nothing else here should use.
+    const signal = AbortSignal.any([toolSignal, AbortSignal.timeout(ATTACHMENT_FETCH_TIMEOUT_MS)]);
     if (signal.aborted) return '{"error":"attachment_unavailable"}';
     const access = await untilAborted(state.checkAttachmentAccess(signal), signal);
     if (access === undefined || signal.aborted) return '{"error":"attachment_unavailable"}';
@@ -1507,6 +1529,18 @@ export class ConversationWindowService {
       : `${state.current.id}:${attachment.id}`;
     const cached = state.attachmentResults.get(cacheKey);
     if (cached) return Array.isArray(cached) ? '{"status":"already_loaded"}' : cached;
+    const transcription = attachment.kind === "audio" ? state.transcription : undefined;
+    if (attachment.kind === "audio" && audioFormat(attachment.mimeType) && !transcription) {
+      return '{"error":"transcription_disabled"}';
+    }
+    // The transcript's size is unknown until it has been paid for, so its duration stands in for it.
+    if (
+      transcription &&
+      (attachment.durationSeconds ?? MAX_AUDIO_SECONDS) * TRANSCRIPT_TOKENS_PER_SECOND >
+        budgetTokens
+    ) {
+      return '{"error":"result_budget_exhausted"}';
+    }
     // Checked before anything is marked, so a later call with more room could
     // still open it; the budget never grows within a response, though.
     if (
@@ -1525,7 +1559,7 @@ export class ConversationWindowService {
       return result;
     }
     state.openedAttachments.add(cacheKey);
-    if (attachment.kind !== "image" && attachment.kind !== "pdf") {
+    if (attachment.kind === "other" || (attachment.kind === "audio" && !transcription)) {
       const result = '{"error":"attachment_unavailable"}';
       state.attachmentResults.set(cacheKey, result);
       return result;
@@ -1569,15 +1603,37 @@ export class ConversationWindowService {
         (candidate) =>
           candidate.expression?.label === expression.label && candidate.id === attachment.id,
       );
+    const uploaded = fetched.message.attachments?.find(
+      (candidate) => candidate.id === attachment.id,
+    );
     const fresh = expression
       ? freshExpression && {
           url: freshExpression.url,
           size: freshExpression.sizeBytes,
           filename: freshExpression.filename,
         }
-      : fetched.message.attachments?.find((candidate) => candidate.id === attachment.id);
+      : uploaded;
     if (!fresh) {
       const result = '{"error":"attachment_unavailable"}';
+      state.attachmentResults.set(cacheKey, result);
+      return result;
+    }
+    if (transcription && uploaded) {
+      const result = await this.transcribeAttachment(
+        transcription,
+        message.id,
+        {
+          id: uploaded.id,
+          name: uploaded.filename,
+          url: uploaded.url,
+          contentType: attachment.mimeType,
+          size: uploaded.size,
+          duration: uploaded.duration_secs,
+          waveform: uploaded.waveform,
+        },
+        budgetTokens,
+        toolSignal,
+      );
       state.attachmentResults.set(cacheKey, result);
       return result;
     }
@@ -1615,6 +1671,26 @@ export class ConversationWindowService {
               ];
     state.attachmentResults.set(cacheKey, result);
     return result;
+  }
+
+  private async transcribeAttachment(
+    session: TranscriptionSession,
+    messageId: string,
+    audio: IAttachmentInput,
+    budgetTokens: number,
+    signal: AbortSignal,
+  ): Promise<ToolLlmResult> {
+    const rejection = metadataRejection(audio, "on");
+    const result = rejection
+      ? { error: rejection }
+      : await session.transcribe(messageId, audio, signal);
+    if ("error" in result) {
+      return JSON.stringify({ error: AUDIO_ERRORS[result.error] ?? "attachment_unavailable" });
+    }
+    const parts = [{ type: "input_text" as const, text: formatTranscript(audio, result.text) }];
+    return estimateToolResultTokens(parts) > budgetTokens
+      ? '{"error":"result_budget_exhausted"}'
+      : parts;
   }
 
   private async withTimeout<T>(

@@ -32,6 +32,7 @@ import {
 } from "../../../../src/bot/events/interactionCreate";
 import { updateFinalMessages } from "../../../../src/bot/events/streamingUpdater";
 import { AppError } from "../../../../src/errors";
+import type { ITranscriptionClient } from "../../../../src/llm/openrouter";
 import { MAX_PDF_BYTES } from "../../../../src/services/attachmentParser";
 import type { IChatService } from "../../../../src/services/chatService";
 import { ConversationWindowService } from "../../../../src/services/conversationWindow";
@@ -672,6 +673,80 @@ describe("解説する", () => {
       parts: [{ type: "image_url", image_url: { url: IMAGE } }],
     });
     expect(f.visible.get("@original")).toContain(PARTIAL);
+  });
+
+  describe("a voice message", () => {
+    const voice = {
+      type: MessageType.Default,
+      content: "",
+      attachments: [
+        {
+          id: "voice",
+          filename: "voice-message.ogg",
+          url: "https://cdn.discordapp.com/attachments/1/voice-message.ogg",
+          content_type: "audio/ogg",
+          size: 3,
+          duration_secs: 12.4,
+          waveform: "AAAA",
+        },
+      ],
+    };
+    function withTranscriber(
+      transcribe: ITranscriptionClient["transcribe"],
+      settings: Partial<GuildSettings> = { transcriptionEnabled: true },
+    ) {
+      setSystemTime(NOW);
+      globalThis.fetch = mock(
+        async () => new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } }),
+      ) as unknown as typeof fetch;
+      const f = fixture(voice, settings);
+      const spy = mock(transcribe);
+      f.apiKeyService.clientFor = mock(() => ({ transcribe: spy }) as never);
+      return { ...f, transcribe: spy };
+    }
+
+    test("is explained from its transcript, with the cost going to the reply", async () => {
+      const f = withTranscriber(async () => ({ text: "用語の質問", seconds: 12, cost: 0.001 }));
+      await f.run();
+      const input = f.generate.mock.calls[0]?.[1];
+      expect(input?.text).toBe("[音声メッセージ 13 秒の文字起こし]\n用語の質問");
+      expect(input?.transcription?.usage).toEqual({ seconds: 12, cost: 0.001 });
+    });
+
+    test("is left out where transcription is off", async () => {
+      const f = withTranscriber(async () => ({ text: "x" }), {});
+      await f.run();
+      expect(f.transcribe).not.toHaveBeenCalled();
+      expect(f.visible.get("@original")).toContain("解説できる内容がありません");
+    });
+
+    test("ends the explanation when it cannot be transcribed", async () => {
+      const f = withTranscriber(async () => {
+        throw new Error("lost");
+      });
+      await f.run();
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.visible.get("@original")).toContain("添付ファイルエラー");
+    });
+
+    test("stops being transcribed at the deadline, which is what stays shown", async () => {
+      const expire = useDeadline();
+      const started = deferred<AbortSignal | undefined>();
+      const f = withTranscriber(
+        (_request, signal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason));
+            started.resolve(signal);
+          }),
+      );
+      const running = f.run();
+      const signal = await started.promise;
+      expire();
+      expect(signal?.aborted).toBe(true);
+      await running;
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.visible.get("@original")).toContain("解説が制限時間に達しました。");
+    });
   });
 
   test.each([

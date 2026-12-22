@@ -15,7 +15,11 @@ export function messagePayload(
   return {
     ...(message.prompt && { content: mention ? `<@${botId}> ${message.prompt}` : message.prompt }),
     allowed_mentions: { users: mention ? [botId] : [], replied_user: false },
-    attachments: (message.files ?? []).map((file, id) => ({ id, filename: file.name })),
+    attachments: (message.files ?? []).map((file, id) => ({
+      id,
+      filename: file.name,
+      ...file.voice,
+    })),
     ...(message.embeds && { embeds: message.embeds }),
     ...(message.components && { components: message.components }),
     ...(message.flags !== undefined && { flags: message.flags }),

@@ -84,6 +84,8 @@ export interface FinalMetadata {
   webSearchEngine?: string;
   /** Generated images attached to the reply. */
   imageCount?: number;
+  /** Seconds of audio transcribed for the reply. */
+  audioSeconds?: number;
   /**
    * Short user-facing annotation for a non-`stop` completion (e.g.
    * finishReason "length"/"content_filter"). Shown regardless of
@@ -438,7 +440,7 @@ export function splitPreparedTextIntoMessages(
 }
 
 /**
- * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Images/TPS）の " | " 区切り文字列。
+ * LLM 詳細情報（Tokens/Cost/Model/Time/Provider/Cached/Reasoning/Searches/Images/Audio/TPS）の " | " 区切り文字列。
  * showDetails=false または usage 未取得の場合は undefined。
  */
 export function buildUsageDetailsText(metadata: FinalMetadata): string | undefined {
@@ -478,6 +480,9 @@ export function buildUsageDetailsText(metadata: FinalMetadata): string | undefin
   }
   if (metadata.imageCount) {
     details.push(`Images: ${metadata.imageCount}`);
+  }
+  if (metadata.audioSeconds) {
+    details.push(`Audio: ${Math.ceil(metadata.audioSeconds)}s`);
   }
   if (usage.completion_tokens && metadata.latency) {
     const tokensPerSecond = usage.completion_tokens / (metadata.latency / 1000);

@@ -25,6 +25,7 @@ interface Options {
   image?: () => Promise<ImageResult>;
   /** Web search is on, and the turn after the image fails because of it. */
   webSearchFails?: boolean;
+  transcription?: { seconds?: number; cost?: number };
 }
 
 async function run(options: Options = {}): Promise<{
@@ -110,7 +111,11 @@ async function run(options: Options = {}): Promise<{
   };
   const result = await service.generateChatResponse(
     "guild",
-    { text: "draw a cat", rendersArtifacts: options.rendersArtifacts ?? true },
+    {
+      text: "draw a cat",
+      rendersArtifacts: options.rendersArtifacts ?? true,
+      ...(options.transcription && { transcription: { usage: options.transcription } }),
+    },
     "42",
     updater,
     { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
@@ -167,5 +172,25 @@ describe("ChatService image generation", () => {
     const { result, offered } = await run(options);
     expect(offered).toEqual([]);
     expect(result.artifacts).toBeUndefined();
+  });
+});
+
+describe("ChatService transcription cost", () => {
+  test("is shown as part of the reply's cost, and logged apart from the model's", async () => {
+    const transcription = { seconds: 12, cost: 0.5 };
+    const { result, insert } = await run({ enabled: false, transcription });
+    expect(result.usage?.cost).toBeCloseTo(0.501);
+    expect(result.audioSeconds).toBe(12);
+    expect(insert.mock.calls[0]?.[0]).toMatchObject({
+      usageComplete: true,
+      usage: { cost: 0.001 },
+      transcription,
+    });
+  });
+
+  test("marks the usage incomplete when it is not known", async () => {
+    const { result, insert } = await run({ enabled: false, transcription: { seconds: 12 } });
+    expect(result.usage?.cost).toBeCloseTo(0.001);
+    expect(insert.mock.calls[0]?.[0]).toMatchObject({ usageComplete: false });
   });
 });

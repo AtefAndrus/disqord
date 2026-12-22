@@ -231,6 +231,9 @@ test("input preconditions identify disabled history, tweet expansion, and reply 
       await inputPreconditions("channel", request, env, { history: true, tweet: true }),
     ).toHaveLength(1);
     expect(await inputPreconditions("channel", request, env, { tweet: true })).toEqual([]);
+    expect((await inputPreconditions("channel", request, env, { audio: true })).join()).toContain(
+      "音声の文字起こし is off",
+    );
     expect(
       await inputPreconditions("channel", async () => new Response(null, { status: 403 }), env, {}),
     ).toEqual(["cannot read the channel for input preconditions: HTTP 403"]);
@@ -241,4 +244,16 @@ test("input preconditions identify disabled history, tweet expansion, and reply 
     db.close();
     rmSync(dir, { recursive: true });
   }
+});
+
+test("voice-history posts a voice message: the flag, no text, and the length and waveform Discord requires", () => {
+  const setup = scenario("voice-history").setup;
+  if (!setup || Array.isArray(setup)) throw new Error("missing voice-history setup");
+  expect(messagePayload(setup, "bot")).toMatchObject({
+    flags: 1 << 13,
+    attachments: [{ id: 0, filename: "voice-message.ogg", duration_secs: 12.66 }],
+  });
+  expect(messagePayload(scenario("audio"), "bot").attachments).toEqual([
+    { id: 0, filename: "voice-message.ogg" },
+  ]);
 });

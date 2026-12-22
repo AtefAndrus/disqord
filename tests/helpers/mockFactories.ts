@@ -82,6 +82,9 @@ export function createMockSettingsService(): ISettingsService {
     setImageGenerationEnabled: mock((guildId: string, imageGenerationEnabled: boolean) =>
       Promise.resolve(settings(guildId, { imageGenerationEnabled })),
     ),
+    setTranscriptionEnabled: mock((guildId: string, transcriptionEnabled: boolean) =>
+      Promise.resolve(settings(guildId, { transcriptionEnabled })),
+    ),
     setReleaseAnnounceChannelId: mock((guildId: string, releaseAnnounceChannelId: string | null) =>
       Promise.resolve(settings(guildId, { releaseAnnounceChannelId })),
     ),
@@ -159,6 +162,7 @@ export function createMockGuildSettings(overrides?: Partial<GuildSettings>): Gui
     cronEnabled: false,
     replyGateEnabled: false,
     imageGenerationEnabled: false,
+    transcriptionEnabled: false,
     createdAt: "2025-01-01T00:00:00.000Z",
     updatedAt: "2025-01-01T00:00:00.000Z",
     ...overrides,
