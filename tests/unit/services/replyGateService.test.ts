@@ -165,6 +165,26 @@ describe("buildReplyGateState", () => {
     expect(state.reply_target).toBe(`author0: ${"😀".repeat(398)}\n投… [PDF target.pdf]`);
   });
 
+  test("names an earlier recording as the file it was before audio could be transcribed", () => {
+    const recording = {
+      index: 1,
+      id: "voice",
+      kind: "audio" as const,
+      filename: "voice-message.ogg",
+      sizeBytes: 1,
+      mimeType: "audio/ogg",
+      url: "unused",
+    };
+    const state = buildReplyGateState({
+      botName: "bot",
+      botUserId: "100",
+      current,
+      isReplyToBot: false,
+      conversation: { messages: [{ ...message(0), attachments: [recording] }] },
+    });
+    expect(state.recent_messages).toEqual(["author0: text 0 [ファイル voice-message.ogg]"]);
+  });
+
   test("includes poll text after the message text", () => {
     const state = buildReplyGateState({
       botName: "bot",

@@ -230,6 +230,7 @@ function settingsFor(model: string): GuildSettings {
     cronEnabled: true,
     replyGateEnabled: false,
     imageGenerationEnabled: false,
+    transcriptionEnabled: false,
     llmParams: null,
     systemPrompt: null,
     createdAt: now,
