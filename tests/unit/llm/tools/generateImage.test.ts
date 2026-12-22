@@ -49,7 +49,7 @@ describe("generate_image tool", () => {
     guildId: "guild",
     channelId: "channel",
     userId: "user",
-    images: { generate: async () => "{}" },
+    images: { generate: async () => "{}", hasImages: () => false },
     ...overrides,
   });
 
@@ -67,7 +67,7 @@ describe("generate_image tool", () => {
       value: { prompt: "a cat", aspectRatio: "16:9" },
     });
     expect(tool.validate({ prompt: "  " }).ok).toBe(false);
-    expect(tool.validate({ prompt: "x".repeat(MAX_IMAGE_PROMPT_CHARS) }).ok).toBe(true);
+    expect(tool.validate({ prompt: "😀".repeat(MAX_IMAGE_PROMPT_CHARS) }).ok).toBe(true);
     expect(tool.validate({ prompt: "x".repeat(MAX_IMAGE_PROMPT_CHARS + 1) }).ok).toBe(false);
     expect(tool.validate({ prompt: "a cat", aspect_ratio: "7:5" }).ok).toBe(false);
   });
@@ -147,6 +147,7 @@ describe("ImageGenerationSession", () => {
     const unpriced = sessionOf(async () => ({ base64: PNG.toString("base64") })).session;
     await unpriced.generate("a cat", undefined, signal);
     expect(unpriced.artifacts).toHaveLength(1);
+    expect(unpriced.cost).toBeUndefined();
     expect(unpriced.costComplete).toBe(false);
   });
 
@@ -168,6 +169,24 @@ describe("ImageGenerationSession", () => {
     expect(session.artifacts).toEqual([]);
     expect(session.cost).toBe(0.02);
     expect(session.warnings).toHaveLength(1);
+  });
+
+  test("an image still pending when the reply ends counts as failed, with an unknown cost", async () => {
+    let settle: (result: ImageResult) => void = () => {};
+    const { session } = sessionOf(
+      () =>
+        new Promise<ImageResult>((resolve) => {
+          settle = resolve;
+        }),
+    );
+    const generating = session.generate("a cat", undefined, signal);
+    expect(session.warnings).toEqual(["画像を 1 枚生成できませんでした"]);
+    expect(session.costComplete).toBe(false);
+    expect(session.cost).toBeUndefined();
+    settle(await ok());
+    await generating;
+    expect(session.warnings).toEqual([]);
+    expect(session.costComplete).toBe(true);
   });
 
   test("an image that arrives after the tool timed out is not attached", async () => {

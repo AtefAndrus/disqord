@@ -45,7 +45,8 @@ export class GenerateImageTool implements IClientTool<GenerateImageArgs> {
     if (
       typeof prompt !== "string" ||
       prompt.trim().length === 0 ||
-      prompt.length > MAX_IMAGE_PROMPT_CHARS
+      // By code point, as `maxLength` in the schema counts.
+      [...prompt].length > MAX_IMAGE_PROMPT_CHARS
     )
       return { ok: false, error: `prompt must be 1-${MAX_IMAGE_PROMPT_CHARS} characters` };
     if (ratio === undefined || ratio === null) return { ok: true, value: { prompt } };

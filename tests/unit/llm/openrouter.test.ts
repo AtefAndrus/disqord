@@ -178,7 +178,8 @@ describe("OpenRouterClient", () => {
       const body = new ReadableStream<Uint8Array>({
         pull(controller) {
           pulled += chunk.byteLength;
-          controller.enqueue(chunk);
+          if (pulled > 2 * MAX_IMAGE_RESPONSE_BYTES) controller.close();
+          else controller.enqueue(chunk);
         },
       });
       mockFetch.mockResolvedValueOnce(new Response(body, { headers: { "Content-Length": "10" } }));
@@ -199,6 +200,17 @@ describe("OpenRouterClient", () => {
       mockFetch.mockResolvedValueOnce(new Response(body, { status: 502 }));
       await expect(client.generateImage(request)).rejects.toBeInstanceOf(ModelUnavailableError);
       expect(pulled).toBeLessThanOrEqual(5 * chunk.byteLength);
+    });
+
+    test("a rate limit on an image leaves the client free to finish the reply", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("{}", {
+          status: 429,
+          headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) },
+        }),
+      );
+      await expect(client.generateImage(request)).rejects.toBeInstanceOf(RateLimitError);
+      expect(client.isRateLimited()).toBe(false);
     });
 
     test("a body that is not JSON fails without quoting it", async () => {
