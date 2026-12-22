@@ -1301,7 +1301,9 @@ export class OpenRouterClient
     try {
       parsedData = JSON.parse(data);
     } catch {
-      throw new StreamProtocolError(`Malformed SSE data frame: ${data}`);
+      // The frame stays out of the message, which is logged: one cut off inside
+      // a page fetch holds the full URL and the page.
+      throw new StreamProtocolError(`Malformed SSE data frame (${data.length} characters)`);
     }
     // A top-level frame that parses but isn't an object (e.g. `null`, a bare
     // number) must not reach the property accesses below (`event.type`,

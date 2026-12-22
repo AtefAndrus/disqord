@@ -110,9 +110,20 @@ client tool の結果を足した後のリクエストで超えたときは、`r
 本文の予約を client tool の予算から引く方法は採らない。
 context length が 32,768 トークンのモデルでは、何も取得しない返答でも予算が半分以下になり、`view_attachment` で PDF を開けなくなるためである。
 
-context length が下限より小さいモデルと、モデルの情報を取得できず context length が分からないときは、Web 検索だけを渡し、注意書きも検索だけの文にする。
-Web 検索だけを有効にしたサーバーでも、この判定のためにモデルの情報を取得する。
-取得した情報から `max_output_tokens` を決めて送るのは、会話履歴など client tool の予算が要る機能を有効にしたときだけである。
+context length が下限より小さいモデルと、モデルの情報がキャッシュに無く context length が分からないときは、Web 検索だけを渡し、注意書きも検索だけの文にする。
+
+この判定は `ModelService` のキャッシュにある情報だけを使い、モデルの情報の取得を待たない（`getCachedModelDetails`）。
+モデルの一覧の取得には最大 10 秒かかり、ページを読まない返答まで遅れるためである。
+有効期限の切れた情報も、判定にはそのまま使う。
+
+- **通常の返答と「解説する」**：handler が返答の前にモデル名を調べるので、キャッシュにはその結果がある。無いのは取得に失敗したときなので、調べ直さない。
+- **定期実行**：キャッシュが空か期限切れなら、返答を待たせずに裏で更新する（`refreshStaleCache`）。その回は、キャッシュにある情報で判定する。
+
+bot の起動の直後は、モデルの一覧の取得が終わるまでキャッシュが空である。
+この間に動いた定期実行には取得が渡らず、検索だけで答える。
+起動の直後にジョブを動かす `cron-search` シナリオでも、取得が渡らないことがある。
+
+モデルの情報から `max_output_tokens` を決めて送るのは、会話履歴など client tool の予算が要る機能を有効にしたときだけである。
 
 ### 失敗したリクエストの送り直し
 
@@ -170,6 +181,7 @@ stream が後で失敗しても、停止されても、完了した取得の記�
 - 修正: `src/llm/tools/webSearch.ts` — 注意書きと料金の案内
 - 修正: `src/llm/toolLoop.ts` — 取得の記録と、送り直しから取得を外す処理
 - 修正: `src/llm/openrouter.ts`、`src/types/index.ts` — item の読み取り、`StreamServerToolChunk`、`WebFetchCall`
+- 修正: `src/services/modelService.ts` — キャッシュだけを読む `getCachedModelDetails` と、裏で更新する `refreshStaleCache`
 - 修正: `src/services/chatService.ts` — `buildWebTools`、context length の判定、403 の送り直し、取得のログ
 - 修正: `src/services/cronService.ts`、`src/bot/events/messageCreate.ts`、`src/bot/events/explainCommand.ts`、`src/utils/chatContainerBuilder.ts` — footer
 - 修正: `src/utils/configPanel.ts`、`src/bot/events/configPanelHandler.ts` — 説明文と案内
@@ -198,7 +210,7 @@ digest は推測できないので、返答にあれば本文を読んだと判�
 
 - **会話の内容が URL に載って外へ出ること**: 取得先を制限しないので、悪意のあるページや発言に書かれた指示にモデルが従うと、会話の内容を載せた攻撃者の URL を取得し、内容が攻撃者のサーバーへ渡りうる。注意書きで禁じるが、モデルが必ず従う保証は無い。漏れうるのは、モデルがその返答で読んだもの、つまり会話の窓、同じチャンネルを遡った発言、ピン留め、添付、チャンネルとイベントの情報である。依頼した人だけが読める発言をモデルに渡す [サーバー内のメッセージ検索ツール](../message-search-tool/design.md) では、取得との組み合わせを見直す。
 - **貼られた URL を第三者へ送ること**: 署名やトークンを含む URL が貼られ、モデルがそれを読むと、URL の全体が Exa へ送られる。有効にしたときの案内で知らせる。
-- **エラーのログに残る URL**: OpenRouter がリクエスト全体のエラーを返すと、`handleErrorResponse` と `throwForStreamErrorPayload`（`src/llm/openrouter.ts`）が `message` と `metadata` をログに書く。そこに取得先の URL が入るかは未確認である。
+- **エラーのログに残る URL**: OpenRouter がリクエスト全体のエラーを返すと、`handleErrorResponse` と `throwForStreamErrorPayload`（`src/llm/openrouter.ts`）が `message` と `metadata` をログに書く。そこに取得先の URL が入るかは未確認である。途切れて JSON として読めない stream の frame は、取得の item の URL と本文を含みうるので、エラーの文には長さだけを書く。
 - **取得の失敗がリクエスト全体の失敗になるか**: Web 検索では `Server tool "openrouter:web_search" failed` で始まるエラーでリクエスト全体が失敗することがある。実測した取得の失敗はどれも item の失敗で、リクエストは続いた。リクエスト全体が失敗する場合があるかは未確認で、403 以外で起きたときは通常のエラーになる。
 - **ワークスペースの設定で拒否されるリクエスト**: OpenRouter の Server Tools の設定で engine の一覧を限り、Exa を外したワークスペースのキーを接続していると、文書によればリクエストが 403 で拒否される。取得を外して送り直すので返答は続くが、返答のたびに拒否されるリクエストが 1 回増える。その 403 が実際に `ModerationError` になる形で届くかは未確認である。
 - **最後のリクエストでの取得**: `runToolLoop()` の最後のリクエストは `tool_choice: "none"` で送るが、`tools` は載る。このリクエストで server tool が動くかは未確認である。

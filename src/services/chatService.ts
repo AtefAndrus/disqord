@@ -407,16 +407,17 @@ export class ChatService implements IChatService {
     const parameters: ResolvedLlmParameters = {};
     mergeLlmParameterLayer(parameters, settings.llmParams, "guild");
     const search = job.webSearch && settings.webSearchEnabled;
-    const details =
-      search || Object.keys(parameters).length
-        ? await raceWithAbort(
-            this.modelService.getModelDetails(model).catch(() => null),
-            signal,
-          )
-        : undefined;
+    const details = Object.keys(parameters).length
+      ? await raceWithAbort(
+          this.modelService.getModelDetails(model).catch(() => null),
+          signal,
+        )
+      : undefined;
     if (details && !details.ok) throw signal.reason;
     const requestFields = configuredRequestFields(parameters, details?.value ?? null);
-    let withFetch = search && hasRoomForWebFetch(details?.value?.contextLength ?? null);
+    // Not awaited: the lookup can take 10 seconds of the job's deadline.
+    if (search && !details) this.modelService.refreshStaleCache();
+    let withFetch = search && this.modelHasRoomForWebFetch(model);
     const now = new Date();
     const request = (withSearch: boolean): ChatCompletionRequest => ({
       ...requestFields,
@@ -674,18 +675,14 @@ export class ChatService implements IChatService {
         input.rendersArtifacts && this.imageModel && settings.imageGenerationEnabled,
       );
       let details: ModelDetails | null = null;
-      // Look up the model when the request needs a budget, must filter configured fields, or may fetch pages.
+      // Look up the model when the request needs a budget or must filter configured fields.
       const needsContextBudget =
         conversation ||
         settings.discordToolsEnabled ||
         settings.cronEnabled ||
         imagesEnabled ||
         settings.reasoningDisplayEnabled;
-      if (
-        needsContextBudget ||
-        settings.webSearchEnabled ||
-        Object.keys(resolved.llmParams).length > 0
-      ) {
+      if (needsContextBudget || Object.keys(resolved.llmParams).length > 0) {
         try {
           const detailsResult = await raceWithAbort(
             this.modelService.getModelDetails(selectedModel),
@@ -820,7 +817,9 @@ export class ChatService implements IChatService {
 
       let dropTweetImages = false;
       let dropWebSearch = false;
-      let dropWebFetch = settings.webSearchEnabled && !hasRoomForWebFetch(contextLength);
+      // The message handlers have just looked the model up, so a miss here is a
+      // lookup that failed, and is not repeated.
+      let dropWebFetch = settings.webSearchEnabled && !this.modelHasRoomForWebFetch(selectedModel);
       while (true) {
         let clientToolInvoked = false;
         const toolContext: ConversationWindowContext["toolContext"] | undefined = conversation
@@ -1067,6 +1066,12 @@ export class ChatService implements IChatService {
         return content;
       },
     };
+  }
+
+  private modelHasRoomForWebFetch(model: string): boolean {
+    return hasRoomForWebFetch(
+      this.modelService.getCachedModelDetails(model)?.contextLength ?? null,
+    );
   }
 
   private buildWebTools(webFetch: boolean): ServerTool[] {

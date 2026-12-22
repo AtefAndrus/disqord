@@ -2059,6 +2059,27 @@ describe("OpenRouterClient", () => {
     });
 
     describe("malformed SSE フレーム", () => {
+      test("取得の item の途中で途切れた stream のエラーは、URL と本文を含まず長さだけを書く", async () => {
+        const frame = JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "openrouter:web_fetch",
+            status: "completed",
+            url: "https://a.test/p?token=secret",
+            content: "page body",
+          },
+        }).slice(0, -5);
+        mockFetch.mockResolvedValueOnce(sseResponse([`data: ${frame}`]));
+
+        const error = await drain(client.chatStream(REQUEST)).catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(StreamProtocolError);
+        expect((error as Error).message).toBe(
+          `Malformed SSE data frame (${frame.length} characters)`,
+        );
+      });
+
       test("不正な JSON の data: 行は protocol error になる（silent skip しない）", async () => {
         mockFetch.mockResolvedValueOnce(sseResponse(["data: {not valid json\n\n"]));
 
