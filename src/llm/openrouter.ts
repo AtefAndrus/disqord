@@ -1957,8 +1957,8 @@ export class OpenRouterClient
     if (response.status === 429) {
       const resetAt = Number.parseInt(response.headers.get("X-RateLimit-Reset") ?? "", 10);
       let retryAfterSeconds: number | undefined;
-      // NaN would never compare as past, so the client would refuse every request until a restart.
-      if (!Number.isNaN(resetAt)) {
+      // NaN or Infinity would never compare as past, so chat() and chatStream() would refuse until a restart.
+      if (Number.isFinite(resetAt)) {
         // ユーザーレベル制限 → グローバルフラグセット
         if (sharesRateLimit) this.rateLimitResetAt = resetAt;
         retryAfterSeconds = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000));
