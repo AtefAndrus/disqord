@@ -14,6 +14,7 @@ import {
   parseToolCallLine,
   selectInput,
 } from "../../../scripts/e2e/input";
+import { INTERACTION_PREFIX } from "../../../scripts/e2e/interactions";
 import { SCENARIOS, toReply } from "../../../scripts/e2e/scenarios";
 import { logger } from "../../../src/utils/logger";
 
@@ -268,6 +269,10 @@ test("preload forwards fetch arguments and response unread and scopes the build 
     const human = { ...tester, current: { ...tester.current, author: { id: "tester", bot: false } } };
     await build.call({}, tester); await build.call({}, ordinary); await build.call({}, anotherBot); await build.call({}, human);
     if (builds[0].e2eTesterBotId !== undefined || builds[1] !== ordinary || builds[2] !== anotherBot || builds[3] !== human) throw new Error("wrong scope");
+    const { Client } = await import("discord.js");
+    const client = new Client({ intents: [] });
+    client.on("interactionCreate", () => console.log("handled"));
+    client.emit("interactionCreate", { isCommand: () => true, isChatInputCommand: () => false, commandName: "help" });
     console.log("forwarded-unread-scoped");
   `;
   const child = Bun.spawn([process.execPath, "--eval", source], { stdout: "pipe", stderr: "pipe" });
@@ -278,7 +283,9 @@ test("preload forwards fetch arguments and response unread and scopes the build 
   ]);
   expect(stderr).toBe("");
   expect(code).toBe(0);
-  expect(stdout).toContain("forwarded-unread-scoped");
+  expect(stdout).toContain(
+    `${INTERACTION_PREFIX}{"got":"/help"}\nhandled\nforwarded-unread-scoped`,
+  );
   expect(stdout.split("\n").filter((line) => line.startsWith(INPUT_PREFIX))).toEqual([
     `${INPUT_PREFIX}[{"role":"user","text":"safe text"}]`,
   ]);

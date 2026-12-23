@@ -1,3 +1,4 @@
+import { Client } from "discord.js";
 import { ConversationWindowService } from "../../src/services/conversationWindow";
 import {
   BOT_CONTEXT_PREFIX,
@@ -7,6 +8,7 @@ import {
   INPUT_PREFIX,
   observeResponsesBody,
 } from "./input";
+import { observeClient } from "./interactions";
 
 // This module is loaded only by the E2E child, before src/index.ts imports.
 const build = ConversationWindowService.prototype.build;
@@ -20,6 +22,8 @@ ConversationWindowService.prototype.build = function (input): ReturnType<typeof 
   }
   return build.call(this, input);
 };
+
+observeClient(Client.prototype, console.log);
 
 const originalFetch = globalThis.fetch;
 function observedFetch(...args: Parameters<typeof fetch>): ReturnType<typeof fetch> {
