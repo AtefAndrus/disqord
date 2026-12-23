@@ -1,8 +1,4 @@
-import type {
-  IReplyRecordRepository,
-  ReplyPage,
-  ReplyRecord,
-} from "../db/repositories/replyRecord";
+import type { ReplyPage, ReplyRecord } from "../db/repositories/replyRecord";
 import {
   formatPollResultNotice,
   POLL_RESULT_MESSAGE_TYPE,
@@ -567,11 +563,4 @@ export class MessageEligibilityService {
       return result;
     });
   }
-}
-
-export function createMessageEligibilityService(
-  reader: IDiscordMessageReader,
-  records: IReplyRecordRepository,
-): MessageEligibilityService {
-  return new MessageEligibilityService(reader, records);
 }

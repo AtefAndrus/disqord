@@ -9,7 +9,6 @@ import type {
 import type { NormalizedMessage, RawDiscordMessage } from "../utils/discordMessageNormalizer";
 import {
   authorNames,
-  buildConversationUntrustedDataSystemMessage,
   estimateNormalizedMessageTokens,
   extractComponentsV2ReplyBody,
   formatMessageForTool,
@@ -52,6 +51,7 @@ import {
   type MessageEligibilityCache,
   type MessageEligibilityExternalDeletionSet,
   type MessageEligibilityFetchedMessages,
+  type MessageEligibilityInput,
   type MessageEligibilityResult,
   MessageEligibilityService,
 } from "./messageEligibility";
@@ -135,8 +135,6 @@ interface ResponseState {
   botUserId: string;
   e2eTesterBotId?: string;
   nodeEnv?: string;
-  userId: string;
-  channel: AuthorizationChannelLike;
   checkAccess: () => Promise<ConversationAccess>;
   checkAttachmentAccess: (signal: AbortSignal) => Promise<ConversationAccess>;
   toolBudget: DiscordRestBudget;
@@ -224,9 +222,37 @@ export interface BuildConversationWindowInput {
   nodeEnv?: string;
 }
 
-interface WindowReadInput extends BuildConversationWindowInput {
-  /** When this response began reading messages; see `MessageEligibilityInput`. */
-  readStartedAtMs: number;
+/** What the reads of one window or one tool call share: how a message is judged, and the REST budget and caches. */
+interface ReadScope {
+  criteria: Omit<MessageEligibilityInput, "channelId" | "fromSearchIndex">;
+  budget: DiscordRestBudget;
+  verificationCache: MessageEligibilityCache;
+  externalDeletions: MessageEligibilityExternalDeletionSet;
+  fetchedMessages: MessageEligibilityFetchedMessages;
+  signal: AbortSignal;
+}
+
+function toolScope(state: ResponseState, signal: AbortSignal): ReadScope {
+  return {
+    criteria: {
+      currentTimestampMs: messageTime(state.current),
+      readStartedAtMs: state.readStartedAtMs,
+      botUserId: state.botUserId,
+      e2eTesterBotId: state.e2eTesterBotId,
+      nodeEnv: state.nodeEnv,
+    },
+    budget: state.toolBudget,
+    verificationCache: state.verificationCache,
+    externalDeletions: state.externalDeletions,
+    fetchedMessages: state.fetchedMessages,
+    signal,
+  };
+}
+
+function findShown(state: ResponseState, ref: string): NormalizedMessage | undefined {
+  return [...state.shown.values(), ...state.pinShown.values()].find(
+    (message) => message.ref === ref,
+  );
 }
 
 function compareMessageIds(left: string, right: string): number {
@@ -314,7 +340,10 @@ function reachesShrunkBoundary(messages: readonly NormalizedMessage[], now: numb
 }
 
 // 同じミリ秒の発言はページ境界で取得順が入れ替わるので、message ID で順位を決める。
-function byChronology(left: NormalizedMessage, right: NormalizedMessage): number {
+function byChronology(
+  left: Pick<NormalizedMessage, "id" | "timestampMs">,
+  right: Pick<NormalizedMessage, "id" | "timestampMs">,
+): number {
   if (left.timestampMs !== right.timestampMs) return left.timestampMs - right.timestampMs;
   return compareMessageIds(left.id, right.id);
 }
@@ -395,10 +424,7 @@ function asToolResult(
       timestampMs: reference.timestampMs,
       value: { ref: reference.ref } as ReadEarlierToolMessage,
     })),
-  ].sort((left, right) => {
-    if (left.timestampMs !== right.timestampMs) return left.timestampMs - right.timestampMs;
-    return compareMessageIds(left.id, right.id);
-  });
+  ].sort(byChronology);
   const value: ReadEarlierMessageResult = {
     messages: entries.map((entry) => entry.value),
     has_more: hasMore,
@@ -466,9 +492,8 @@ export class ConversationWindowService {
     this.eligibility = new MessageEligibilityService(reader, records);
   }
 
-  async build(buildInput: BuildConversationWindowInput): Promise<ConversationWindowContext | null> {
+  async build(input: BuildConversationWindowInput): Promise<ConversationWindowContext | null> {
     const now = this.now();
-    const input: WindowReadInput = { ...buildInput, readStartedAtMs: now };
     this.sweepStaleChannels(now);
     if (!input.historyEnabled) return null;
     const currentTime = messageTime(input.current) || now;
@@ -479,6 +504,20 @@ export class ConversationWindowService {
     const externalDeletions: MessageEligibilityExternalDeletionSet = new Set();
     const fetchedMessages: MessageEligibilityFetchedMessages = new Map();
     const controller = new AbortController();
+    const scope: ReadScope = {
+      criteria: {
+        currentTimestampMs: currentTime,
+        readStartedAtMs: now,
+        botUserId: input.botUserId,
+        e2eTesterBotId: input.e2eTesterBotId,
+        nodeEnv: input.nodeEnv,
+      },
+      budget,
+      verificationCache,
+      externalDeletions,
+      fetchedMessages,
+      signal: controller.signal,
+    };
     const authorize = input.authorize
       ? input.authorize
       : input.authorizationMessage
@@ -520,44 +559,11 @@ export class ConversationWindowService {
           if (stateIsAhead && state) {
             staleCursor = minMessageId(state.startMessageId, input.current.id);
           }
-          return stateIsAhead
-            ? this.rebuild(
-                input,
-                currentTime,
-                now,
-                budget,
-                verificationCache,
-                externalDeletions,
-                controller.signal,
-                fetchedMessages,
-                generation,
-                false,
-              )
-            : needsRebuild
-              ? this.rebuild(
-                  input,
-                  currentTime,
-                  windowNow,
-                  budget,
-                  verificationCache,
-                  externalDeletions,
-                  controller.signal,
-                  fetchedMessages,
-                  generation,
-                  !input.detached,
-                )
-              : this.extend(
-                  input,
-                  state,
-                  currentTime,
-                  now,
-                  budget,
-                  verificationCache,
-                  externalDeletions,
-                  controller.signal,
-                  fetchedMessages,
-                  generation,
-                );
+          if (stateIsAhead || needsRebuild) {
+            const commitState = !stateIsAhead && !input.detached;
+            return this.rebuild(input.current, scope, windowNow, generation, commitState);
+          }
+          return this.extend(input.current, scope, state, now, generation);
         })(),
         this.windowFetchTimeoutMs,
         controller,
@@ -565,12 +571,10 @@ export class ConversationWindowService {
       if (!result) return null;
       const responseState: ResponseState = {
         current: input.current,
-        readStartedAtMs: input.readStartedAtMs,
+        readStartedAtMs: now,
         botUserId: input.botUserId,
         e2eTesterBotId: input.e2eTesterBotId,
         nodeEnv: input.nodeEnv,
-        userId: input.userId,
-        channel: input.channel,
         checkAccess: checkToolAccess,
         checkAttachmentAccess: reauthorize
           ? (signal) => reauthorize(toolBudget, signal)
@@ -611,9 +615,7 @@ export class ConversationWindowService {
           : undefined;
       responseState.replyTarget = replyTarget;
       const describeMessageRef = (ref: string): MessageRefTarget | undefined => {
-        const message = [...responseState.shown.values(), ...responseState.pinShown.values()].find(
-          (message) => message.ref === ref,
-        );
+        const message = findShown(responseState, ref);
         return message
           ? {
               messageId: message.id,
@@ -647,10 +649,7 @@ export class ConversationWindowService {
           describeMessageRef,
           resolveMessageRef: (ref) => describeMessageRef(ref)?.messageId,
           shownMessageBody: (ref) => {
-            const message = [
-              ...responseState.shown.values(),
-              ...responseState.pinShown.values(),
-            ].find((message) => message.ref === ref);
+            const message = findShown(responseState, ref);
             if (!message) return { error: "message_ref_not_shown" };
             if (responseState.externalDeletions.has(message.exchangeId)) {
               return { error: "message_unavailable" };
@@ -708,23 +707,19 @@ export class ConversationWindowService {
   }
 
   private async rebuild(
-    input: WindowReadInput,
-    currentTime: number,
+    current: RawDiscordMessage,
+    scope: ReadScope,
     now: number,
-    budget: DiscordRestBudget,
-    verificationCache: MessageEligibilityCache,
-    externalDeletions: MessageEligibilityExternalDeletionSet,
-    signal: AbortSignal,
-    fetchedMessages: MessageEligibilityFetchedMessages,
     generation: number,
-    commitState = true,
+    commitState: boolean,
   ): Promise<WindowBuildResult | null> {
+    const { budget, externalDeletions, signal } = scope;
     const collected: RawDiscordMessage[] = [];
-    let before = input.current.id;
+    let before = current.id;
     while (true) {
       if (signal.aborted) return null;
       const page = await this.reader.list(
-        input.current.channel_id,
+        current.channel_id,
         { before, limit: 100 },
         budget,
         signal,
@@ -732,7 +727,7 @@ export class ConversationWindowService {
       if (signal.aborted) return null;
       if (page.status !== "ok") return null;
       collected.push(
-        ...page.messages.filter((message) => compareMessageIds(message.id, input.current.id) < 0),
+        ...page.messages.filter((message) => compareMessageIds(message.id, current.id) < 0),
       );
       const oldest = page.messages[0];
       if (
@@ -743,56 +738,31 @@ export class ConversationWindowService {
         break;
       }
       if (budget.used >= budget.limit) break;
-      const eligible = await this.eligibleEntries(
-        uniqueMessages(collected),
-        input,
-        currentTime,
-        budget,
-        true,
-        verificationCache,
-        externalDeletions,
-        signal,
-        fetchedMessages,
-        now - WINDOW_SHRUNK_AGE_MS,
-      );
+      const eligible = await this.eligibleEntries(uniqueMessages(collected), scope, {
+        requireCompleteExchange: true,
+        minTimestampMs: now - WINDOW_SHRUNK_AGE_MS,
+      });
       if (signal.aborted) return null;
       if (reachesShrunkBoundary(eligible, now) || budget.used >= budget.limit) break;
       before = oldest.id;
     }
     const rawMessages = uniqueMessages(collected);
-    const messages = await this.eligibleEntries(
-      rawMessages,
-      input,
-      currentTime,
-      budget,
-      true,
-      verificationCache,
-      externalDeletions,
-      signal,
-      fetchedMessages,
-      now - WINDOW_SHRUNK_AGE_MS,
-    );
+    const messages = await this.eligibleEntries(rawMessages, scope, {
+      requireCompleteExchange: true,
+      minTimestampMs: now - WINDOW_SHRUNK_AGE_MS,
+    });
     if (signal.aborted) return null;
-    const replyTarget = await this.findReplyTarget(
-      input,
-      rawMessages,
-      currentTime,
-      budget,
-      verificationCache,
-      externalDeletions,
-      signal,
-      fetchedMessages,
-    );
+    const replyTarget = await this.findReplyTarget(current, rawMessages, scope);
     if (signal.aborted) return null;
     const filteredMessages = messages.filter(
       (message) => !externalDeletions.has(message.exchangeId),
     );
-    const shrunk = shrinkToLimits(filteredMessages, now, input.current.id);
+    const shrunk = shrinkToLimits(filteredMessages, now, current.id);
     const { messages: selected, startMessageId } = shrunk;
     const sessionId = crypto.randomUUID();
     if (commitState) {
       this.commitState(
-        input.current.channel_id,
+        current.channel_id,
         { startMessageId, sessionId, lastUsedAt: now },
         generation,
       );
@@ -801,20 +771,16 @@ export class ConversationWindowService {
   }
 
   private async extend(
-    input: WindowReadInput,
+    current: RawDiscordMessage,
+    scope: ReadScope,
     state: WindowState,
-    currentTime: number,
     now: number,
-    budget: DiscordRestBudget,
-    verificationCache: MessageEligibilityCache,
-    externalDeletions: MessageEligibilityExternalDeletionSet,
-    signal: AbortSignal,
-    fetchedMessages: MessageEligibilityFetchedMessages,
     generation: number,
   ): Promise<WindowBuildResult | null> {
+    const { budget, externalDeletions, signal } = scope;
     if (signal.aborted) return null;
     const anchor = await this.fetchMessage(
-      input.current.channel_id,
+      current.channel_id,
       state.startMessageId,
       budget,
       externalDeletions,
@@ -822,14 +788,14 @@ export class ConversationWindowService {
     );
     if (signal.aborted) return null;
     const fetched: RawDiscordMessage[] =
-      anchor.status === "found" && compareMessageIds(anchor.message.id, input.current.id) < 0
+      anchor.status === "found" && compareMessageIds(anchor.message.id, current.id) < 0
         ? [anchor.message]
         : [];
     let after = state.startMessageId;
     while (true) {
       if (signal.aborted) return null;
       const page = await this.reader.list(
-        input.current.channel_id,
+        current.channel_id,
         { after, limit: 100 },
         budget,
         signal,
@@ -837,7 +803,7 @@ export class ConversationWindowService {
       if (signal.aborted) return null;
       if (page.status !== "ok") return null;
       const eligibleRange = page.messages.filter(
-        (message) => compareMessageIds(message.id, input.current.id) < 0,
+        (message) => compareMessageIds(message.id, current.id) < 0,
       );
       fetched.push(...eligibleRange);
       // 今回の発言に達したら、そのページで走査は終わりである。
@@ -849,41 +815,24 @@ export class ConversationWindowService {
       after = last.id;
     }
     const rawMessages = uniqueMessages(fetched);
-    const messages = await this.eligibleEntries(
-      rawMessages,
-      input,
-      currentTime,
-      budget,
-      true,
-      verificationCache,
-      externalDeletions,
-      signal,
-      fetchedMessages,
-    );
+    const messages = await this.eligibleEntries(rawMessages, scope, {
+      requireCompleteExchange: true,
+    });
     if (signal.aborted) return null;
     let selected = selectEntries(messages, state.startMessageId);
     let startMessageId = state.startMessageId;
     let sessionId = state.sessionId;
-    const replyTarget = await this.findReplyTarget(
-      input,
-      rawMessages,
-      currentTime,
-      budget,
-      verificationCache,
-      externalDeletions,
-      signal,
-      fetchedMessages,
-    );
+    const replyTarget = await this.findReplyTarget(current, rawMessages, scope);
     if (signal.aborted) return null;
     selected = selected.filter((message) => !externalDeletions.has(message.exchangeId));
     if (rawLimitExceeded(selected, now)) {
-      const shrunk = shrinkToLimits(selected, now, input.current.id);
+      const shrunk = shrinkToLimits(selected, now, current.id);
       selected = shrunk.messages;
       startMessageId = shrunk.startMessageId;
       sessionId = crypto.randomUUID();
     }
     this.commitState(
-      input.current.channel_id,
+      current.channel_id,
       { startMessageId, sessionId, lastUsedAt: now },
       generation,
     );
@@ -892,17 +841,14 @@ export class ConversationWindowService {
 
   private async eligibleEntries(
     rawMessages: readonly RawDiscordMessage[],
-    input: WindowReadInput,
-    currentTime: number,
-    budget: DiscordRestBudget,
-    requireCompleteExchange: boolean,
-    verificationCache: MessageEligibilityCache,
-    externalDeletions: MessageEligibilityExternalDeletionSet,
-    signal?: AbortSignal,
-    fetchedMessages: MessageEligibilityFetchedMessages = new Map(),
-    minTimestampMs?: number,
-    fromSearchIndex = false,
+    scope: ReadScope,
+    options: {
+      requireCompleteExchange?: boolean;
+      minTimestampMs?: number;
+      fromSearchIndex?: boolean;
+    } = {},
   ): Promise<NormalizedMessage[]> {
+    const { requireCompleteExchange = false, minTimestampMs, fromSearchIndex = false } = options;
     const sorted = sortedMessages(rawMessages);
     const known = new Map(
       fromSearchIndex ? [] : sorted.map((message) => [message.id, message] as const),
@@ -912,27 +858,13 @@ export class ConversationWindowService {
     for (const message of sorted) {
       // 窓外の返答検証で期限を消費しないが、古い trigger/pages は known に残して検証に使う。
       if (minTimestampMs !== undefined && messageTime(message) < minTimestampMs) continue;
-      const result = await this.eligibility.evaluate(
-        message,
-        {
-          currentTimestampMs: currentTime,
-          readStartedAtMs: input.readStartedAtMs,
-          botUserId: input.botUserId,
-          e2eTesterBotId: input.e2eTesterBotId,
-          nodeEnv: input.nodeEnv,
-          channelId: message.channel_id,
-          fromSearchIndex,
-        },
-        budget,
-        known,
-        verificationCache,
-        externalDeletions,
-        signal,
-        fetchedMessages,
-      );
-      if (signal?.aborted) return [];
+      const result = await this.evaluate(message, scope, known, {
+        channelId: message.channel_id,
+        fromSearchIndex,
+      });
+      if (scope.signal.aborted) return [];
       if (!result.eligible) continue;
-      const pollEntry = this.normalizePollEntry(message, result, input.botUserId);
+      const pollEntry = this.normalizePollEntry(message, result, scope.criteria.botUserId);
       if (pollEntry) {
         entries.push(pollEntry);
         continue;
@@ -953,50 +885,38 @@ export class ConversationWindowService {
       entries.push(normalizeBotReply(reply.record.triggerMsgId, reply.pages));
     }
     return entries
-      .filter((entry) => !externalDeletions.has(entry.exchangeId))
-      .sort((left, right) => {
-        if (left.timestampMs !== right.timestampMs) return left.timestampMs - right.timestampMs;
-        return compareMessageIds(left.id, right.id);
-      });
+      .filter((entry) => !scope.externalDeletions.has(entry.exchangeId))
+      .sort(byChronology);
   }
 
   private async findReplyTarget(
-    input: WindowReadInput,
+    current: RawDiscordMessage,
     rawMessages: readonly RawDiscordMessage[],
-    currentTime: number,
-    budget: DiscordRestBudget,
-    verificationCache: MessageEligibilityCache,
-    externalDeletions: MessageEligibilityExternalDeletionSet,
-    signal: AbortSignal,
-    fetchedMessages: MessageEligibilityFetchedMessages,
+    scope: ReadScope,
   ): Promise<NormalizedMessage | undefined> {
-    const targetId = input.current.message_reference?.message_id;
-    const targetChannelId = input.current.message_reference?.channel_id;
-    if (
-      !targetId ||
-      (targetChannelId !== undefined && targetChannelId !== input.current.channel_id)
-    ) {
+    const { externalDeletions, signal } = scope;
+    const { botUserId } = scope.criteria;
+    const targetId = current.message_reference?.message_id;
+    const targetChannelId = current.message_reference?.channel_id;
+    if (!targetId || (targetChannelId !== undefined && targetChannelId !== current.channel_id)) {
       return undefined;
     }
     const known = rawMessages.find((message) => message.id === targetId);
     const target = known
       ? ({ status: "found", message: known } satisfies DiscordMessageFetchResult)
       : await this.fetchMessage(
-          input.current.channel_id,
+          current.channel_id,
           targetId,
-          budget,
+          scope.budget,
           externalDeletions,
           signal,
-          fetchedMessages,
+          scope.fetchedMessages,
         );
     if (signal.aborted) return undefined;
-    if (target.status === "not-found") {
-      return undefined;
-    }
     if (target.status !== "found") return undefined;
     const referenced = target.message;
     if (
-      referenced.author.id !== input.botUserId &&
+      referenced.author.id !== botUserId &&
       (referenced.author.bot === true || referenced.webhook_id !== undefined) &&
       (referenced.type === undefined || referenced.type === 0 || referenced.type === 19)
     ) {
@@ -1006,32 +926,36 @@ export class ConversationWindowService {
     }
     const knownMessages = new Map(rawMessages.map((message) => [message.id, message]));
     knownMessages.set(target.message.id, target.message);
-    const result = await this.eligibility.evaluate(
-      target.message,
-      {
-        currentTimestampMs: currentTime,
-        readStartedAtMs: input.readStartedAtMs,
-        botUserId: input.botUserId,
-        e2eTesterBotId: input.e2eTesterBotId,
-        nodeEnv: input.nodeEnv,
-        channelId: input.current.channel_id,
-      },
-      budget,
-      knownMessages,
-      verificationCache,
-      externalDeletions,
-      signal,
-      fetchedMessages,
-    );
+    const result = await this.evaluate(target.message, scope, knownMessages, {
+      channelId: current.channel_id,
+    });
     if (!result.eligible) return undefined;
     const resolved =
-      this.normalizePollEntry(target.message, result, input.botUserId) ??
+      this.normalizePollEntry(target.message, result, botUserId) ??
       (result.isHuman
         ? normalizeHumanMessage(target.message, this.now())
         : result.reply
           ? normalizeBotReply(result.reply.record.triggerMsgId, result.reply.pages)
           : undefined);
     return resolved && !externalDeletions.has(resolved.exchangeId) ? resolved : undefined;
+  }
+
+  private evaluate(
+    message: RawDiscordMessage,
+    scope: ReadScope,
+    known: ReadonlyMap<string, RawDiscordMessage>,
+    source: Pick<MessageEligibilityInput, "channelId" | "fromSearchIndex">,
+  ): Promise<MessageEligibilityResult> {
+    return this.eligibility.evaluate(
+      message,
+      { ...scope.criteria, ...source },
+      scope.budget,
+      known,
+      scope.verificationCache,
+      scope.externalDeletions,
+      scope.signal,
+      scope.fetchedMessages,
+    );
   }
 
   /** A bot poll or a poll-closed notice, which have no reply record to normalize from. */
@@ -1123,23 +1047,9 @@ export class ConversationWindowService {
           break;
         }
         const judged = await untilAborted(
-          this.eligibility.evaluate(
-            message,
-            {
-              currentTimestampMs: messageTime(state.current),
-              readStartedAtMs: state.readStartedAtMs,
-              botUserId: state.botUserId,
-              e2eTesterBotId: state.e2eTesterBotId,
-              nodeEnv: state.nodeEnv,
-              channelId: state.current.channel_id,
-            },
-            state.toolBudget,
-            known,
-            state.verificationCache,
-            state.externalDeletions,
-            fetchSignal,
-            state.fetchedMessages,
-          ),
+          this.evaluate(message, toolScope(state, fetchSignal), known, {
+            channelId: state.current.channel_id,
+          }),
           fetchSignal,
         );
         if (!judged || fetchSignal.aborted || state.toolBudget.refused) {
@@ -1271,7 +1181,12 @@ export class ConversationWindowService {
         const page = await untilAborted(source.nextPage(pagesSignal), pagesSignal);
         const entries =
           page && !("error" in page)
-            ? await untilAborted(this.eligibleHits(state, page.messages, pagesSignal), pagesSignal)
+            ? await untilAborted(
+                this.eligibleEntries(page.messages, toolScope(state, pagesSignal), {
+                  fromSearchIndex: true,
+                }),
+                pagesSignal,
+              )
             : undefined;
         // As in readEarlierPages, a check cut short is no verdict, so its page is dropped.
         if (
@@ -1308,37 +1223,6 @@ export class ConversationWindowService {
     } finally {
       for (const timer of timers) clearTimeout(timer);
     }
-  }
-
-  private eligibleHits(
-    state: ResponseState,
-    messages: readonly RawDiscordMessage[],
-    signal: AbortSignal,
-  ): Promise<NormalizedMessage[]> {
-    return this.eligibleEntries(
-      messages,
-      {
-        current: state.current,
-        guildId: state.current.guild_id ?? "",
-        userId: state.userId,
-        botUserId: state.botUserId,
-        botUser: undefined,
-        channel: state.channel,
-        historyEnabled: true,
-        e2eTesterBotId: state.e2eTesterBotId,
-        nodeEnv: state.nodeEnv,
-        readStartedAtMs: state.readStartedAtMs,
-      },
-      messageTime(state.current),
-      state.toolBudget,
-      false,
-      state.verificationCache,
-      state.externalDeletions,
-      signal,
-      state.fetchedMessages,
-      undefined,
-      true,
-    );
   }
 
   private showHits(
@@ -1513,28 +1397,7 @@ export class ConversationWindowService {
         draft.exhausted = true;
         break;
       }
-      const entries = await this.eligibleEntries(
-        beforeCurrent,
-        {
-          current: draft.current,
-          readStartedAtMs: draft.readStartedAtMs,
-          guildId: draft.current.guild_id ?? "",
-          userId: draft.userId,
-          botUserId: draft.botUserId,
-          botUser: undefined,
-          channel: draft.channel,
-          historyEnabled: true,
-          e2eTesterBotId: draft.e2eTesterBotId,
-          nodeEnv: draft.nodeEnv,
-        },
-        messageTime(draft.current),
-        draft.toolBudget,
-        false,
-        draft.verificationCache,
-        draft.externalDeletions,
-        fetchSignal,
-        draft.fetchedMessages,
-      );
+      const entries = await this.eligibleEntries(beforeCurrent, toolScope(draft, fetchSignal));
       if (signal.aborted) return aborted();
       // A check cut short here reads as a failed fetch, which would make a
       // human trigger look eligible and drop a bot reply. Neither is a
@@ -1718,9 +1581,7 @@ export class ConversationWindowService {
     budgetTokens: number,
     signal: AbortSignal,
   ): Promise<ToolLlmResult> {
-    const shown = [...state.shown.values(), ...state.pinShown.values()].find(
-      (candidate) => candidate.ref === messageRef,
-    );
+    const shown = findShown(state, messageRef);
     if (shown && state.externalDeletions.has(shown.exchangeId)) {
       return '{"error":"attachment_unavailable"}';
     }
@@ -1753,9 +1614,7 @@ export class ConversationWindowService {
     if (access === "denied") return '{"error":"no_permission"}';
     if (access === "rest_budget_exhausted") return '{"error":"rest_budget_exhausted"}';
     if (access === "failed") return '{"error":"attachment_unavailable"}';
-    const message = [...state.shown.values(), ...state.pinShown.values()].find(
-      (candidate) => candidate.ref === messageRef,
-    );
+    const message = findShown(state, messageRef);
     if (!message) return '{"error":"message_ref_not_shown"}';
     const attachment = message.attachments.find((candidate) => candidate.index === attachmentIndex);
     if (!attachment) {
@@ -1985,10 +1844,4 @@ interface WindowBuildResult {
   startMessageId: string;
   sessionId: string;
   replyTarget?: NormalizedMessage;
-}
-
-export function buildConversationWindowSystemMessage(): ReturnType<
-  typeof buildConversationUntrustedDataSystemMessage
-> {
-  return buildConversationUntrustedDataSystemMessage();
 }
