@@ -24,6 +24,12 @@ export interface ModelCheck {
   isFree: boolean;
 }
 
+/** Every on/off setting but `freeModelsOnly`, which is checked against the stored model (`setFreeModelsOnly`). */
+export type SettingsSwitch = Exclude<
+  { [K in keyof GuildSettings]: GuildSettings[K] extends boolean ? K : never }[keyof GuildSettings],
+  "freeModelsOnly"
+>;
+
 export type ScopedSettingsChange =
   | { item: "model"; value: ModelCheck | null }
   | { item: "imageModel" | "llmParams" | "systemPrompt"; value: string | null };
@@ -76,7 +82,6 @@ export interface ISettingsService {
     check?: ModelCheck,
     actorId?: string,
   ): Promise<GuildSettings>;
-  setShowLlmDetails(guildId: string, enabled: boolean, actorId?: string): Promise<void>;
   addAutoReplyChannel(guildId: string, channelId: string, actorId?: string): Promise<void>;
   removeAutoReplyChannel(guildId: string, channelId: string, actorId?: string): Promise<boolean>;
   addAllowedChannel(guildId: string, channelId: string, actorId?: string): Promise<void>;
@@ -95,47 +100,9 @@ export interface ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings>;
   setAdminRoleId(guildId: string, roleId: string | null, actorId?: string): Promise<GuildSettings>;
-  setWebSearchEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
-  setReasoningDisplayEnabled(
+  setSwitch(
     guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setTwitterExpandEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setHistoryEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
-  setMessageSearchEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setDiscordToolsEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setCronEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
-  setReplyGateEnabled(guildId: string, enabled: boolean, actorId?: string): Promise<GuildSettings>;
-  setCodeExecutionEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setCodeExecutionNetworkEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setImageGenerationEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings>;
-  setTranscriptionEnabled(
-    guildId: string,
+    field: SettingsSwitch,
     enabled: boolean,
     actorId?: string,
   ): Promise<GuildSettings>;
@@ -337,68 +304,13 @@ export class SettingsService implements ISettingsService {
     );
   }
 
-  async setReplyGateEnabled(
+  async setSwitch(
     guildId: string,
+    field: SettingsSwitch,
     enabled: boolean,
     actorId?: string,
   ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ replyGateEnabled: enabled }), actorId);
-  }
-
-  async setImageGenerationEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ imageGenerationEnabled: enabled }), actorId);
-  }
-
-  async setTranscriptionEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ transcriptionEnabled: enabled }), actorId);
-  }
-
-  async setCronEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ cronEnabled: enabled }), actorId);
-  }
-
-  async setCodeExecutionEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ codeExecutionEnabled: enabled }), actorId);
-  }
-
-  async setCodeExecutionNetworkEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ codeExecutionNetworkEnabled: enabled }), actorId);
-  }
-
-  async setMessageSearchEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ messageSearchEnabled: enabled }), actorId);
-  }
-
-  async setDiscordToolsEnabled(
-    guildId: string,
-    enabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ discordToolsEnabled: enabled }), actorId);
+    return this.repo.update(guildId, () => ({ [field]: enabled }), actorId);
   }
 
   async setReleaseAnnounceChannelId(
@@ -475,14 +387,6 @@ export class SettingsService implements ISettingsService {
       },
       actorId,
     );
-  }
-
-  async setShowLlmDetails(
-    guildId: string,
-    showLlmDetails: boolean,
-    actorId?: string,
-  ): Promise<void> {
-    await this.repo.update(guildId, () => ({ showLlmDetails }), actorId);
   }
 
   async addAutoReplyChannel(guildId: string, channelId: string, actorId?: string): Promise<void> {
@@ -582,37 +486,5 @@ export class SettingsService implements ISettingsService {
     actorId?: string,
   ): Promise<GuildSettings> {
     return this.repo.update(guildId, () => ({ adminRoleId }), actorId);
-  }
-
-  async setWebSearchEnabled(
-    guildId: string,
-    webSearchEnabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ webSearchEnabled }), actorId);
-  }
-
-  async setReasoningDisplayEnabled(
-    guildId: string,
-    reasoningDisplayEnabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ reasoningDisplayEnabled }), actorId);
-  }
-
-  async setTwitterExpandEnabled(
-    guildId: string,
-    twitterExpandEnabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ twitterExpandEnabled }), actorId);
-  }
-
-  async setHistoryEnabled(
-    guildId: string,
-    historyEnabled: boolean,
-    actorId?: string,
-  ): Promise<GuildSettings> {
-    return this.repo.update(guildId, () => ({ historyEnabled }), actorId);
   }
 }

@@ -1,5 +1,5 @@
 import type { ChatMessage, ServerTool } from "../../types";
-import { isPlainObject } from "../openrouter";
+import { isPlainObject } from "../../utils/plainObject";
 
 export const SHELL_TOOL_TYPE = "openrouter:shell";
 

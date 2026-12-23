@@ -44,6 +44,7 @@ import type {
 import { logger } from "../utils/logger";
 import { paragraphBreakBetween } from "../utils/message";
 import { metrics } from "../utils/metrics";
+import { isPlainObject } from "../utils/plainObject";
 import { readWebFetchCall, WEB_FETCH_TOOL_TYPE } from "./tools/webFetch";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
@@ -332,6 +333,19 @@ function finishedWebSearch(state: SseStreamState): WebSearchTrace | undefined {
   return calls.length > 0 || results.length > 0 ? { calls, results } : undefined;
 }
 
+function finalResult(state: SseStreamState): StreamFinalResult {
+  const webSearch = finishedWebSearch(state);
+  return {
+    done: true,
+    fullText: state.fullText,
+    usage: state.lastUsage,
+    model: state.lastModel,
+    provider: state.lastProvider,
+    finishReason: state.finishReasonSeen,
+    ...(webSearch && { webSearch }),
+  };
+}
+
 function readReasoningItem(item: Record<string, unknown>): ResponsesReasoningItem {
   if (typeof item.id !== "string") {
     throw new StreamProtocolError("reasoning item id must be a string");
@@ -358,21 +372,6 @@ function readReasoningItem(item: Record<string, unknown>): ResponsesReasoningIte
     }
   }
   return item as unknown as ResponsesReasoningItem;
-}
-
-/**
- * Runtime object-shape check for wire data. The JSON payload is untyped at
- * the wire (a cast only asserts a shape, it never validates one), so a
- * provider sending e.g. `null` or a bare scalar where an object is expected
- * must be caught here — otherwise it either silently corrupts state (e.g.
- * `delta: 123` stringified into `fullText`) or reaches
- * a property access on `null`/a primitive and throws a raw `TypeError`
- * instead of the documented "reject-never" `StreamProtocolError` contract.
- * Arrays are excluded: a JSON array is `typeof "object"` but never the
- * intended shape for an event, its `item`, or its `response`.
- */
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function readStrings(value: unknown): string[] {
@@ -430,6 +429,15 @@ export interface ChatResponse extends ChatCompletionResponse {
   finalText?: string;
 }
 
+/** What a stream yields, one chunk at a time. */
+export type StreamYield =
+  | StreamChunk
+  | StreamToolCallChunk
+  | StreamReasoningItemChunk
+  | StreamServerToolChunk
+  | StreamHeartbeatChunk
+  | StreamFinalResult;
+
 export interface ILLMClient {
   chat(
     request: ChatCompletionRequest,
@@ -442,16 +450,7 @@ export interface ILLMClient {
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
-  ): AsyncGenerator<
-    | StreamChunk
-    | StreamToolCallChunk
-    | StreamReasoningItemChunk
-    | StreamServerToolChunk
-    | StreamHeartbeatChunk
-    | StreamFinalResult,
-    void,
-    void
-  >;
+  ): AsyncGenerator<StreamYield, void, void>;
   listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]>;
   isRateLimited(): boolean;
 }
@@ -511,6 +510,16 @@ function carriesContextLengthExceeded(value: unknown): boolean {
   return [value.error_type, error?.error_type, metadata?.error_type, nested?.error_type].includes(
     CONTEXT_LENGTH_EXCEEDED,
   );
+}
+
+/** An error's `code` can be missing, an integer like an HTTP status, or a symbolic string; anything else breaks the protocol. */
+function isErrorCode(code: unknown): boolean {
+  return code === undefined || code === null || Number.isInteger(code) || typeof code === "string";
+}
+
+function throwIfWebSearchFailed(message: string): void {
+  if (message.startsWith('Server tool "openrouter:web_search" failed'))
+    throw new WebSearchFailedError(message);
 }
 
 /**
@@ -937,15 +946,9 @@ export class OpenRouterClient
   }
 
   async decide(request: DecisionsRequest, signal?: AbortSignal): Promise<DecisionsResult> {
-    const response = await fetch("https://openrouter.ai/api/v1/decisions", {
+    const response = await fetch(`${OPENROUTER_BASE_URL}/decisions`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": OPENROUTER_APP_URL,
-        "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
-        "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
-      },
+      headers: this.postHeaders(),
       body: JSON.stringify(request),
       signal,
     });
@@ -980,18 +983,21 @@ export class OpenRouterClient
     return true;
   }
 
+  private throwIfRateLimited(): void {
+    if (!this.isRateLimited()) return;
+    const retryAfterSeconds = this.rateLimitResetAt
+      ? Math.max(0, Math.ceil((this.rateLimitResetAt - Date.now()) / 1000))
+      : undefined;
+    throw new RateLimitError("Rate limited. Please try again later.", retryAfterSeconds);
+  }
+
   async chat(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): Promise<ChatResponse> {
-    if (this.isRateLimited()) {
-      const retryAfterSeconds = this.rateLimitResetAt
-        ? Math.max(0, Math.ceil((this.rateLimitResetAt - Date.now()) / 1000))
-        : undefined;
-      throw new RateLimitError("Rate limited. Please try again later.", retryAfterSeconds);
-    }
+    this.throwIfRateLimited();
 
     metrics.increment("openrouter.requests");
     try {
@@ -1200,22 +1206,8 @@ export class OpenRouterClient
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
-  ): AsyncGenerator<
-    | StreamChunk
-    | StreamToolCallChunk
-    | StreamReasoningItemChunk
-    | StreamServerToolChunk
-    | StreamHeartbeatChunk
-    | StreamFinalResult,
-    void,
-    void
-  > {
-    if (this.isRateLimited()) {
-      const retryAfterSeconds = this.rateLimitResetAt
-        ? Math.max(0, Math.ceil((this.rateLimitResetAt - Date.now()) / 1000))
-        : undefined;
-      throw new RateLimitError("Rate limited. Please try again later.", retryAfterSeconds);
-    }
+  ): AsyncGenerator<StreamYield, void, void> {
+    this.throwIfRateLimited();
 
     metrics.increment("openrouter.requests");
     try {
@@ -1404,16 +1396,7 @@ export class OpenRouterClient
 
         // Handle case where stream ends without [DONE]. A clean EOF after a
         // terminal event was observed is a normal completion.
-        const webSearch = finishedWebSearch(state);
-        yield {
-          done: true,
-          fullText: state.fullText,
-          usage: state.lastUsage,
-          model: state.lastModel,
-          provider: state.lastProvider,
-          finishReason: state.finishReasonSeen,
-          ...(webSearch && { webSearch }),
-        };
+        yield finalResult(state);
       } finally {
         // Fire-and-forget, not awaited: `cancel()` is still always called —
         // on a throw/return path a still-open response body would otherwise
@@ -1464,16 +1447,7 @@ export class OpenRouterClient
   private *processSseLine(
     line: string,
     state: SseStreamState,
-  ): Generator<
-    | StreamChunk
-    | StreamToolCallChunk
-    | StreamReasoningItemChunk
-    | StreamServerToolChunk
-    | StreamHeartbeatChunk
-    | StreamFinalResult,
-    boolean,
-    void
-  > {
+  ): Generator<StreamYield, boolean, void> {
     const trimmed = line.trim();
     if (trimmed.length === 0) return false; // blank line: SSE dispatch boundary, not a payload
     if (trimmed.startsWith(":")) {
@@ -1509,16 +1483,7 @@ export class OpenRouterClient
       data = data.slice(1);
     }
     if (data === "[DONE]") {
-      const webSearch = finishedWebSearch(state);
-      yield {
-        done: true,
-        fullText: state.fullText,
-        usage: state.lastUsage,
-        model: state.lastModel,
-        provider: state.lastProvider,
-        finishReason: state.finishReasonSeen,
-        ...(webSearch && { webSearch }),
-      };
+      yield finalResult(state);
       return true;
     }
 
@@ -1572,12 +1537,7 @@ export class OpenRouterClient
       // (e.g. `"server_error"`) are legitimate shapes; only a value that is
       // neither is a protocol violation. A missing `code` falls through to
       // `throwForStreamErrorPayload()`'s own handling.
-      if (
-        errorPayload.code !== undefined &&
-        errorPayload.code !== null &&
-        !Number.isInteger(errorPayload.code) &&
-        typeof errorPayload.code !== "string"
-      ) {
+      if (!isErrorCode(errorPayload.code)) {
         throw new StreamProtocolError(
           `Stream error event has a non-integer, non-string code: ${JSON.stringify(errorPayload.code)}`,
         );
@@ -1845,20 +1805,21 @@ export class OpenRouterClient
     }
 
     const data = (await response.json()) as OpenRouterModelResponse;
-    return data.data.map((model) => ({
-      id: model.id,
-      name: model.name,
-      created: model.created,
-      contextLength: model.context_length,
-      pricing: model.pricing,
-      inputModalities: model.architecture?.input_modalities ?? [],
-      outputModalities: model.architecture?.output_modalities ?? [],
-      ...(model.supported_parameters && { supportedParameters: model.supported_parameters }),
-      ...(model.default_parameters && { defaultParameters: model.default_parameters }),
-      ...(readMaxCompletionTokens(model.top_provider) !== null && {
-        maxCompletionTokens: readMaxCompletionTokens(model.top_provider),
-      }),
-    }));
+    return data.data.map((model) => {
+      const maxCompletionTokens = readMaxCompletionTokens(model.top_provider);
+      return {
+        id: model.id,
+        name: model.name,
+        created: model.created,
+        contextLength: model.context_length,
+        pricing: model.pricing,
+        inputModalities: model.architecture?.input_modalities ?? [],
+        outputModalities: model.architecture?.output_modalities ?? [],
+        ...(model.supported_parameters && { supportedParameters: model.supported_parameters }),
+        ...(model.default_parameters && { defaultParameters: model.default_parameters }),
+        ...(maxCompletionTokens !== null && { maxCompletionTokens }),
+      };
+    });
   }
 
   async listImageModels(): Promise<ImageModel[]> {
@@ -1918,19 +1879,18 @@ export class OpenRouterClient
     });
     if (carriesContextLengthExceeded(rawBody)) throw new ContextLengthExceededError(message);
 
-    if (message.startsWith('Server tool "openrouter:web_search" failed'))
-      throw new WebSearchFailedError(message);
+    throwIfWebSearchFailed(message);
 
     if (response.status === 429) {
-      const resetHeader = response.headers.get("X-RateLimit-Reset");
+      const resetAt = Number.parseInt(response.headers.get("X-RateLimit-Reset") ?? "", 10);
       let retryAfterSeconds: number | undefined;
-      if (resetHeader) {
+      // NaN or Infinity would never compare as past, so chat() and chatStream() would refuse until a restart.
+      if (Number.isFinite(resetAt)) {
         // ユーザーレベル制限 → グローバルフラグセット
-        const resetAt = Number.parseInt(resetHeader, 10);
         if (sharesRateLimit) this.rateLimitResetAt = resetAt;
         retryAfterSeconds = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000));
       }
-      // ヘッダーなし（プロバイダー制限）→ フラグセットしない
+      // ヘッダーなし（プロバイダー制限）か数値でない → フラグセットしない
       throw new RateLimitError(message, retryAfterSeconds);
     }
 
@@ -1959,8 +1919,7 @@ export class OpenRouterClient
       message,
       ...(metadata && { metadata }),
     });
-    if (message.startsWith('Server tool "openrouter:web_search" failed'))
-      throw new WebSearchFailedError(message);
+    throwIfWebSearchFailed(message);
     if (typeof code === "string") {
       throw new UnknownApiError(message);
     }
@@ -1981,14 +1940,7 @@ export class OpenRouterClient
       logger.error("OpenRouter response failed", { error_type: response.error_type, message });
       throw new ContextLengthExceededError(message || CONTEXT_LENGTH_EXCEEDED);
     }
-    if (
-      !isPlainObject(error) ||
-      typeof error.message !== "string" ||
-      (error.code !== undefined &&
-        error.code !== null &&
-        !Number.isInteger(error.code) &&
-        typeof error.code !== "string")
-    ) {
+    if (!isPlainObject(error) || typeof error.message !== "string" || !isErrorCode(error.code)) {
       throw new StreamProtocolError(
         `Failed response carries a malformed error: ${JSON.stringify(error)}`,
       );

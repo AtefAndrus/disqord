@@ -839,8 +839,8 @@ describe("ChatService", () => {
     db.run("PRAGMA foreign_keys = ON");
     applyMigrations(db);
     const settings = new SettingsService(new GuildSettingsRepository(db, "guild-model"));
-    await settings.setHistoryEnabled("guild", true);
-    await settings.setReasoningDisplayEnabled("guild", true);
+    await settings.setSwitch("guild", "historyEnabled", true);
+    await settings.setSwitch("guild", "reasoningDisplayEnabled", true);
     const target = { scope: "user", userId: "user" } as const;
     const writer = { userId: "user" };
     await settings.writeScopedSetting(

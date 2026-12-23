@@ -57,7 +57,7 @@ describe("cron service", () => {
     applyMigrations(db);
     repo = new CronRepository(db);
     settings = new SettingsService(new GuildSettingsRepository(db, "free/model"));
-    await settings.setCronEnabled("guild", true);
+    await settings.setSwitch("guild", "cronEnabled", true);
     now = START;
     send = mock(async () => {});
     notify = mock(async () => {});
@@ -233,7 +233,7 @@ describe("cron service", () => {
   test("disabled guild skips a due run without calling the model", async () => {
     const job = await add();
     const once = await add("2026-09-29T00:05:00Z");
-    await settings.setCronEnabled("guild", false);
+    await settings.setSwitch("guild", "cronEnabled", false);
     now += 5 * 60_000;
     await service.tick();
     expect(generate).not.toHaveBeenCalled();
@@ -397,7 +397,7 @@ describe("cron service", () => {
   test("a manual run posts only the final text and logs the run and searches", async () => {
     const job = await add();
     expect(repo.setJobWebSearch(job.id, job.version, true, now)).toBe(true);
-    await settings.setWebSearchEnabled("guild", true);
+    await settings.setSwitch("guild", "webSearchEnabled", true);
     const llm = createMockLLMClient();
     const calls = [{ query: "news", sources: ["https://example.com/"] }];
     const chatRequest = spyOn(llm, "chat").mockImplementation(async () => {
@@ -454,7 +454,7 @@ describe("cron service", () => {
   test("a non-search failure still counts when guild search is off", async () => {
     const job = await add();
     expect(repo.setJobWebSearch(job.id, job.version, true, now)).toBe(true);
-    await settings.setWebSearchEnabled("guild", false);
+    await settings.setSwitch("guild", "webSearchEnabled", false);
     const llm = createMockLLMClient();
     const chat = new ChatService(
       settings,
@@ -487,7 +487,7 @@ describe("cron service", () => {
   test("an edit during the no-search retry prevents the old version from posting or saving", async () => {
     const job = await add();
     expect(repo.setJobWebSearch(job.id, job.version, true, now)).toBe(true);
-    await settings.setWebSearchEnabled("guild", true);
+    await settings.setSwitch("guild", "webSearchEnabled", true);
     const success = spyOn(repo, "saveSuccess");
     const failure = spyOn(repo, "saveFailure");
     const llm = createMockLLMClient();
@@ -675,7 +675,7 @@ describe("cron service", () => {
       {
         generateScheduledResponse: generate,
         interpretCronSchedule: async () => {
-          await settings.setCronEnabled("guild", false);
+          await settings.setSwitch("guild", "cronEnabled", false);
           return "5m";
         },
       },
@@ -1148,7 +1148,7 @@ describe("cron service", () => {
   test("a guild disabled while the destination is resolved does not run and is not a failure", async () => {
     const job = await add();
     resolve.mockImplementation(async () => {
-      await settings.setCronEnabled("guild", false);
+      await settings.setSwitch("guild", "cronEnabled", false);
       return { parentId: null, send, notifyPaused: notify };
     });
     now += 5 * 60_000;
@@ -1161,7 +1161,7 @@ describe("cron service", () => {
     const job = await add();
     generate.mockImplementation(async () => {
       await settings.addAllowedChannel("guild", "other");
-      await settings.setCronEnabled("guild", false);
+      await settings.setSwitch("guild", "cronEnabled", false);
       return { text: "long text ".repeat(900), model: "free/model" };
     });
     now += 5 * 60_000;
@@ -1175,7 +1175,7 @@ describe("cron service", () => {
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastRunAt: postedAt });
     expect(repo.getJob(job.id)?.nextRunAt).toBeGreaterThan(now);
 
-    await settings.setCronEnabled("guild", true);
+    await settings.setSwitch("guild", "cronEnabled", true);
     now += 6 * 60_000;
     await service.tick();
     expect(repo.getJob(job.id)).toMatchObject({ failCount: 1 });
@@ -1282,7 +1282,7 @@ describe("cron service", () => {
   test("a disabled guild refuses run now and resume", async () => {
     const job = await add();
     await service.pauseJob(job.id, "guild", "user", actor, job.version);
-    await settings.setCronEnabled("guild", false);
+    await settings.setSwitch("guild", "cronEnabled", false);
     expect((await service.runNow(job.id, "guild", actor, job.version + 1)).ok).toBe(false);
     expect((await service.resumeJob(job.id, "guild", actor, job.version + 1)).ok).toBe(false);
     expect(generate).not.toHaveBeenCalled();

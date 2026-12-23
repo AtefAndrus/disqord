@@ -77,7 +77,7 @@ describe("cron tool session", () => {
     applyMigrations(db);
     repo = new CronRepository(db);
     settings = new SettingsService(new GuildSettingsRepository(db, "free/model"));
-    await settings.setCronEnabled("guild", true);
+    await settings.setSwitch("guild", "cronEnabled", true);
     interpret = mock(async () => "30m");
     cron = new CronService(
       repo,
@@ -181,7 +181,7 @@ describe("cron tool session", () => {
 
   test("disabling the guild mid-response stops the proposal and the schedule conversion", async () => {
     const session = new CronToolSession(trigger, cron, settings);
-    await settings.setCronEnabled("guild", false);
+    await settings.setSwitch("guild", "cronEnabled", false);
     const result = JSON.parse(
       await session.propose({ ...args, schedule: "毎朝 9 時" }, new AbortController().signal),
     );

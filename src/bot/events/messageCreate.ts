@@ -1,5 +1,9 @@
 import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
-import type { CreateReplyRecordInput, ReplyGeneration } from "../../db/repositories/replyRecord";
+import type {
+  CreateReplyRecordInput,
+  ReplyGeneration,
+  ReplyRecordStatus,
+} from "../../db/repositories/replyRecord";
 import type { IReplyResultRepository } from "../../db/repositories/replyResult";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { ContainerFileClient } from "../../llm/containerFileClient";
@@ -983,10 +987,10 @@ export function createMessageCreateHandler(
                 : undefined,
             )
         : undefined;
-    const transformText = transformWithPositions
-      ? (text: string): string =>
-          rewriteOutsideMath(text, (prose) => transformWithPositions(prose).text)
-      : undefined;
+    const transformText = (text: string): string =>
+      transformWithPositions
+        ? rewriteOutsideMath(text, (prose) => transformWithPositions(prose).text)
+        : text;
 
     // Keep all reply-page writes behind this callback so sends from the initial,
     // streaming, final, stopped, and fatal-cleanup paths have identical ordering.
@@ -1039,6 +1043,16 @@ export function createMessageCreateHandler(
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
     }
     let generations: ReplyGeneration[] | undefined;
+    const settleRecord = async (
+      status: Exclude<ReplyRecordStatus, "pending">,
+      pageCount: number,
+      model: string,
+    ): Promise<void> => {
+      if (!replyRecordCreated) return;
+      await options.replyRecordService?.finalize(message.id, status, pageCount, model);
+      if (generations?.length)
+        await options.replyRecordService?.saveGenerations(message.id, generations);
+    };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
@@ -1167,25 +1181,14 @@ export function createMessageCreateHandler(
           ? destination.messages.length
           : await updateStoppedMessages(
               destination,
-              transformText
-                ? transformText(updater.text || "（応答なし）")
-                : updater.text || "（応答なし）",
+              transformText(updater.text || "（応答なし）"),
               modelName,
               color,
               elapsedSeconds,
               receivedChars,
               reason,
             );
-        if (replyRecordCreated) {
-          await options.replyRecordService?.finalize(
-            message.id,
-            "stopped",
-            renderedPageCount,
-            selectedModel,
-          );
-          if (generations?.length)
-            await options.replyRecordService?.saveGenerations(message.id, generations);
-        }
+        await settleRecord("stopped", renderedPageCount, selectedModel);
         return;
       }
 
@@ -1255,7 +1258,7 @@ export function createMessageCreateHandler(
 
       const renderedPageCount = await updateFinalMessages(
         destination,
-        transformText ? transformText(finalText) : finalText,
+        transformText(finalText),
         answeredModelName,
         color,
         metadata,
@@ -1263,16 +1266,7 @@ export function createMessageCreateHandler(
         result.model ?? selectedModel,
         { artifacts: result.artifacts, warnings: result.warnings },
       );
-      if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(
-          message.id,
-          "completed",
-          renderedPageCount,
-          result.model ?? selectedModel,
-        );
-        if (generations?.length)
-          await options.replyRecordService?.saveGenerations(message.id, generations);
-      }
+      await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）
       const errorId = crypto.randomUUID().slice(0, 8);
@@ -1291,11 +1285,7 @@ export function createMessageCreateHandler(
       updater?.markFinalized();
 
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
-      const partialText = updater
-        ? transformText
-          ? transformText(updater.text)
-          : updater.text
-        : "";
+      const partialText = updater ? transformText(updater.text) : "";
       const renderedPageCount =
         destination && updater && !isDeleted()
           ? await cleanupBotMessagesOnFatalError(
@@ -1306,16 +1296,7 @@ export function createMessageCreateHandler(
               color,
             )
           : 0;
-      if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(
-          message.id,
-          isDeleted() ? "stopped" : "failed",
-          renderedPageCount,
-          selectedModel,
-        );
-        if (generations?.length)
-          await options.replyRecordService?.saveGenerations(message.id, generations);
-      }
+      await settleRecord(isDeleted() ? "stopped" : "failed", renderedPageCount, selectedModel);
 
       // The pages were edited or sent after their trigger had gone, which nobody needs to hear of.
       if (isDeleted()) return;

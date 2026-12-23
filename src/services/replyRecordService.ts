@@ -41,6 +41,16 @@ function operationError(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
 }
 
+/** A database error is logged under the method's name and answered with `fallback`, so a reply goes on without its record. */
+function guard<T>(name: string, fallback: T, run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    console.error(`[replyRecord] ${name} failed`, operationError(error));
+    return fallback;
+  }
+}
+
 /**
  * Only `finalize` sets `finalizedAt`; a startup's `markPendingFailed` leaves it as it was, which is
  * null unless the reply was being regenerated.
@@ -55,25 +65,17 @@ export class ReplyRecordService implements IReplyRecordService {
   constructor(private readonly repository: IReplyRecordRepository) {}
 
   async deletePendingWithoutPages(triggerMsgId: string): Promise<boolean> {
-    try {
-      return this.repository.deletePendingWithoutPages(triggerMsgId);
-    } catch (error) {
-      console.error("[replyRecord] deletePendingWithoutPages failed", operationError(error));
-      return false;
-    }
+    return guard("deletePendingWithoutPages", false, () =>
+      this.repository.deletePendingWithoutPages(triggerMsgId),
+    );
   }
 
   async createPending(input: CreateReplyRecordInput): Promise<boolean> {
-    try {
-      return this.repository.createPending(input);
-    } catch (error) {
-      console.error("[replyRecord] createPending failed", operationError(error));
-      return false;
-    }
+    return guard("createPending", false, () => this.repository.createPending(input));
   }
 
   async appendPage(triggerMsgId: string, pageMsgId: string): Promise<AppendReplyPageResult> {
-    try {
+    return guard("appendPage", { recorded: false, finalized: false }, () => {
       const record = this.repository.findByTrigger(triggerMsgId);
       if (record?.status !== "pending") {
         return { recorded: false, finalized: isFinalized(record) };
@@ -89,19 +91,11 @@ export class ReplyRecordService implements IReplyRecordService {
         recorded: true,
         finalized: false,
       };
-    } catch (error) {
-      console.error("[replyRecord] appendPage failed", operationError(error));
-      return { recorded: false, finalized: false };
-    }
+    });
   }
 
   async removePage(pageMsgId: string): Promise<boolean> {
-    try {
-      return this.repository.removePage(pageMsgId);
-    } catch (error) {
-      console.error("[replyRecord] removePage failed", operationError(error));
-      return false;
-    }
+    return guard("removePage", false, () => this.repository.removePage(pageMsgId));
   }
 
   async finalize(
@@ -110,113 +104,61 @@ export class ReplyRecordService implements IReplyRecordService {
     pageCount: number,
     model?: string,
   ): Promise<boolean> {
-    try {
-      return this.repository.finalize(triggerMsgId, status, pageCount, undefined, model);
-    } catch (error) {
-      console.error("[replyRecord] finalize failed", operationError(error));
-      return false;
-    }
+    return guard("finalize", false, () =>
+      this.repository.finalize(triggerMsgId, status, pageCount, undefined, model),
+    );
   }
 
   async reopenLatest(triggerMsgId: string, settledAt: number | null): Promise<boolean> {
-    try {
-      return this.repository.reopenLatest(triggerMsgId, settledAt);
-    } catch (error) {
-      console.error("[replyRecord] reopenLatest failed", operationError(error));
-      return false;
-    }
+    return guard("reopenLatest", false, () =>
+      this.repository.reopenLatest(triggerMsgId, settledAt),
+    );
   }
 
   findLatestReply(channelId: string): ReplyRecord | null {
-    try {
-      return this.repository.findLatestReply(channelId);
-    } catch (error) {
-      console.error("[replyRecord] findLatestReply failed", operationError(error));
-      return null;
-    }
+    return guard("findLatestReply", null, () => this.repository.findLatestReply(channelId));
   }
 
   findByTrigger(triggerMsgId: string): ReplyRecord | null {
-    try {
-      return this.repository.findByTrigger(triggerMsgId);
-    } catch (error) {
-      console.error("[replyRecord] findByTrigger failed", operationError(error));
-      return null;
-    }
+    return guard("findByTrigger", null, () => this.repository.findByTrigger(triggerMsgId));
   }
 
   findByPage(pageMsgId: string): ReplyRecord | null {
-    try {
-      return this.repository.findByPage(pageMsgId);
-    } catch (error) {
-      console.error("[replyRecord] findByPage failed", operationError(error));
-      return null;
-    }
+    return guard("findByPage", null, () => this.repository.findByPage(pageMsgId));
   }
 
   listPages(triggerMsgId: string): ReplyPage[] {
-    try {
-      return this.repository.listPages(triggerMsgId);
-    } catch (error) {
-      console.error("[replyRecord] listPages failed", operationError(error));
-      return [];
-    }
+    return guard("listPages", [], () => this.repository.listPages(triggerMsgId));
   }
 
   async saveGenerations(
     triggerMsgId: string,
     generations: readonly ReplyGeneration[],
   ): Promise<boolean> {
-    try {
-      return this.repository.appendGenerations(triggerMsgId, generations) === generations.length;
-    } catch (error) {
-      console.error("[replyRecord] saveGenerations failed", operationError(error));
-      return false;
-    }
+    return guard(
+      "saveGenerations",
+      false,
+      () => this.repository.appendGenerations(triggerMsgId, generations) === generations.length,
+    );
   }
 
   listGenerations(triggerMsgId: string): ReplyGeneration[] {
-    try {
-      return this.repository.listGenerations(triggerMsgId);
-    } catch (error) {
-      console.error("[replyRecord] listGenerations failed", operationError(error));
-      return [];
-    }
+    return guard("listGenerations", [], () => this.repository.listGenerations(triggerMsgId));
   }
 
   async markPendingFailed(): Promise<number> {
-    try {
-      return this.repository.markPendingFailed();
-    } catch (error) {
-      console.error("[replyRecord] markPendingFailed failed", operationError(error));
-      return 0;
-    }
+    return guard("markPendingFailed", 0, () => this.repository.markPendingFailed());
   }
 
   async deleteByGuild(guildId: string): Promise<number> {
-    try {
-      return this.repository.deleteByGuild(guildId);
-    } catch (error) {
-      console.error("[replyRecord] deleteByGuild failed", operationError(error));
-      return 0;
-    }
+    return guard("deleteByGuild", 0, () => this.repository.deleteByGuild(guildId));
   }
 
   async deleteByChannel(channelId: string): Promise<number> {
-    try {
-      return this.repository.deleteByChannel(channelId);
-    } catch (error) {
-      console.error("[replyRecord] deleteByChannel failed", operationError(error));
-      return 0;
-    }
+    return guard("deleteByChannel", 0, () => this.repository.deleteByChannel(channelId));
   }
 
   async deleteGuildsNotIn(guildIds: readonly string[]): Promise<number> {
-    try {
-      return this.repository.deleteGuildsNotIn(guildIds);
-    } catch (error) {
-      console.error("[replyRecord] deleteGuildsNotIn failed", operationError(error));
-      return 0;
-    }
+    return guard("deleteGuildsNotIn", 0, () => this.repository.deleteGuildsNotIn(guildIds));
   }
 }
