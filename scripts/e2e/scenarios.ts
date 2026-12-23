@@ -1798,7 +1798,8 @@ export const SCENARIOS: Scenario[] = [
     name: "shutdown",
     manual: true,
     stopBotWhileStreaming: true,
-    prompt: "1から2000までの整数を、1行に1つずつ、省略せずに書いて。",
+    // Asked for an essay or a length, z-ai/glm-5.3-flash can reach the deadline before it writes any text.
+    prompt: "「1番目の数は1です。」「2番目の数は2です。」のように、200番目まで1行ずつ全部書いて。",
     check: (reply) =>
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []

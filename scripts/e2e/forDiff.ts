@@ -45,7 +45,9 @@ export function candidatesFor(docs: DocumentedScenarios[], changed: string[]): C
 if (import.meta.main) {
   const root = `${import.meta.dir}/../..`;
   const docs = parseScenarioDocs(await Bun.file(`${root}/docs/e2e.md`).text());
-  const changed = (await $`git diff --name-only --merge-base origin/main`.cwd(root).text())
+  const changed = (
+    await $`git diff --name-only --no-renames --merge-base origin/main`.cwd(root).text()
+  )
     .split("\n")
     .filter(Boolean);
   const { scenarios, unnamed } = candidatesFor(docs, changed);
