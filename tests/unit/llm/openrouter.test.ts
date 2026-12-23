@@ -1173,6 +1173,35 @@ describe("OpenRouterClient", () => {
       expect(client.isRateLimited()).toBe(false);
     });
 
+    test.each(["soon", "9".repeat(400)])(
+      "429エラーのX-RateLimit-Resetが有限の数値でない場合は次のリクエストを拒否しない",
+      async (reset) => {
+        mockFetch.mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+          headers: new Headers({ "X-RateLimit-Reset": reset }),
+          json: () => Promise.resolve({ error: { message: "Rate limit exceeded" } }),
+        });
+        mockFetch.mockResolvedValueOnce({
+          ok: false,
+          status: 402,
+          json: () => Promise.resolve({}),
+        });
+        const request: ChatCompletionRequest = {
+          model: "test-model",
+          messages: [{ role: "user", content: "Hi" }],
+        };
+
+        const error = await client.chat(request).catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(RateLimitError);
+        expect((error as RateLimitError).userMessage).toBe(
+          "リクエスト制限に達しました。しばらくしてから再度お試しください。",
+        );
+        // The 402 shows that the next request reached OpenRouter.
+        await expect(client.chat(request)).rejects.toBeInstanceOf(InsufficientCreditsError);
+      },
+    );
+
     test("429エラーでヘッダーがない場合のuserMessageにリトライ秒数が含まれない", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,
@@ -3503,52 +3532,6 @@ describe("OpenRouterClient", () => {
     });
   });
 
-  describe("listModels", () => {
-    test("モデルIDの配列を返す", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [
-              {
-                id: "model-1",
-                name: "Model 1",
-                context_length: 4096,
-                pricing: { prompt: "0", completion: "0" },
-              },
-              {
-                id: "model-2",
-                name: "Model 2",
-                context_length: 8192,
-                pricing: { prompt: "0.001", completion: "0.002" },
-              },
-            ],
-          }),
-      });
-
-      const result = await client.listModels();
-
-      expect(result).toEqual(["model-1", "model-2"]);
-    });
-
-    test("エラー時は空配列を返す", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: [] }),
-      });
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 500,
-      });
-
-      // First call to populate, second to test error
-      await client.listModels();
-      const result = await client.listModels();
-
-      expect(result).toEqual([]);
-    });
-  });
-
   describe("listModelsWithPricing", () => {
     test("strict loading distinguishes HTTP errors from an empty model list", async () => {
       mockFetch.mockResolvedValueOnce({ ok: false, status: 503 });
@@ -3628,59 +3611,6 @@ describe("OpenRouterClient", () => {
       const result = await client.listModelsWithPricing();
 
       expect(result).toEqual([]);
-    });
-  });
-
-  describe("getCredits", () => {
-    test("残高を返す", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: {
-              label: "test-key",
-              limit: 100,
-              limit_remaining: 50,
-              usage: 50,
-              is_free_tier: false,
-            },
-          }),
-      });
-
-      const result = await client.getCredits();
-
-      expect(result).toEqual({ remaining: 50 });
-    });
-
-    test("limit_remainingがnullの場合はInfinityを返す", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: {
-              label: "test-key",
-              limit: null,
-              limit_remaining: null,
-              usage: 0,
-              is_free_tier: true,
-            },
-          }),
-      });
-
-      const result = await client.getCredits();
-
-      expect(result.remaining).toBe(Number.POSITIVE_INFINITY);
-    });
-
-    test("エラー時は残高0を返す", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-      });
-
-      const result = await client.getCredits();
-
-      expect(result).toEqual({ remaining: 0 });
     });
   });
 

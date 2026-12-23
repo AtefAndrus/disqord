@@ -29,6 +29,7 @@ import type {
   DiscordInfoContext,
   DiscordToolContext,
   ImageToolContext,
+  IToolContext,
   MessageSearchContext,
   ToolRegistry,
   TweetToolContext,
@@ -342,6 +343,28 @@ function buildHistoryMessages(
   ];
 }
 
+interface ChatLoopParams {
+  request: ChatCompletionRequest;
+  webTools: ServerTool[];
+  guildId: GuildId;
+  ctx: ChatRequestContext;
+  updater: IToolLoopUpdater;
+  signal: AbortSignal;
+  requestId: MessageId;
+  sessionId: string | undefined;
+  /** Holds only the tools this reply may use: each tool is offered when its context is present. */
+  toolContexts: Pick<
+    IToolContext,
+    "conversation" | "discord" | "discordInfo" | "messageSearch" | "cron" | "tweets" | "images"
+  >;
+  toolsAllowed: boolean;
+  contextLength: number | null;
+  requestFields: ToolLoopRequestFields;
+  shellNetwork: { enabled: boolean; allowedDomains: readonly string[] } | undefined;
+  serverToolCallBudget: number | undefined;
+  llmClient: Pick<ILLMClient, "chatStream">;
+}
+
 export class ChatService implements IChatService {
   private readonly activeRequests = new Map<MessageId, AbortController>();
   private readonly closing = new AbortController();
@@ -361,7 +384,6 @@ export class ChatService implements IChatService {
   }
 
   constructor(
-    private readonly llmClient: ILLMClient,
     private readonly settingsService: ISettingsService,
     private readonly toolRegistry: ToolRegistry,
     private readonly webSearchEngine: WebSearchEngine,
@@ -603,15 +625,9 @@ export class ChatService implements IChatService {
           serverTools: request.tools?.some((tool) => tool.type !== "function") ?? false,
         });
       };
-    const llmClient: ILLMClient = {
-      chat: (request, signal) =>
-        payerClient.chat(request, signal, onGenerationId(request), onResponse(request)),
+    const llmClient: Pick<ILLMClient, "chatStream"> = {
       chatStream: (request, signal) =>
         payerClient.chatStream(request, signal, onGenerationId(request), onResponse(request)),
-      listModels: () => this.llmClient.listModels(),
-      listModelsWithPricing: () => this.llmClient.listModelsWithPricing(),
-      getCredits: () => this.llmClient.getCredits(),
-      isRateLimited: () => payerClient.isRateLimited(),
     };
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
@@ -856,6 +872,8 @@ export class ChatService implements IChatService {
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
         ...(tweets ? [buildTweetSystemMessage()] : []),
       ];
+      const now = new Date();
+      const dateTimeInstruction = buildDateTimeSystemMessage(now, settings.webSearchEnabled);
       const volatileSystemMessages: ChatMessage[] = [
         ...(input.customEmojiNames?.length
           ? [
@@ -868,7 +886,7 @@ export class ChatService implements IChatService {
         ...(!tweets && expansion && expansion.textParts.length > 0
           ? [buildTweetSystemMessage()]
           : []),
-        buildDateTimeSystemMessage(new Date(), settings.webSearchEnabled),
+        dateTimeInstruction,
         ...(input.autoReply ? [buildAutoReplySystemMessage()] : []),
         ...(input.missedAt !== undefined ? [buildMissedMessageSystemMessage(input.missedAt)] : []),
       ];
@@ -895,32 +913,39 @@ export class ChatService implements IChatService {
           )
         : buildWithoutHistory();
 
+      let dropTweetImages = false;
+      let dropWebSearch = false;
+      let dropShell = false;
+      // The message handlers have just looked the model up, so a miss here is a
+      // lookup that failed, and is not repeated.
+      let dropWebFetch = settings.webSearchEnabled && !this.modelHasRoomForWebFetch(selectedModel);
+
       // A request the provider rejects because of one input (a tweet image,
       // the page fetch tool, or the web search tool on the query the model
       // chose) is answered again without that input, each at most once, and
       // only while nothing has been shown and no client tool has run: a retry
       // would repeat both. A retry also leaves the shell out, because the
       // failed request may have run its commands already.
-      const requestWithout = (
-        images: boolean,
-        search: boolean,
-        fetch: boolean,
-        shell: boolean,
-      ): ChatCompletionRequest => {
-        if (!images && !search && !fetch && !shell) return request;
+      const requestWithoutDropped = (): ChatCompletionRequest => {
+        if (!dropTweetImages && !dropWebSearch && !dropWebFetch && !dropShell) return request;
         const messages = request.messages
           .filter(
             (message) =>
-              (!shell || message !== shellInstruction) &&
-              (!search || message !== webSearchInstruction),
+              (!dropShell || message !== shellInstruction) &&
+              (!dropWebSearch || message !== webSearchInstruction),
           )
           .map((message) =>
-            fetch && message === webSearchInstruction
+            dropWebFetch && message === webSearchInstruction
               ? buildWebSearchStaticSystemMessage(false)
               : message,
           )
           .map((message) =>
-            images && message.role === "user" && Array.isArray(message.content)
+            dropWebSearch && message === dateTimeInstruction
+              ? buildDateTimeSystemMessage(now, false)
+              : message,
+          )
+          .map((message) =>
+            dropTweetImages && message.role === "user" && Array.isArray(message.content)
               ? {
                   ...message,
                   content: message.content.filter(
@@ -932,115 +957,77 @@ export class ChatService implements IChatService {
         return { ...request, messages };
       };
 
-      let dropTweetImages = false;
-      let dropWebSearch = false;
       // One budget for the whole reply, so a retry gets what the failed attempt left.
       let serverToolCallsLeft = shellNetwork && SERVER_TOOL_CALL_BUDGET;
-      let dropShell = false;
-      // The message handlers have just looked the model up, so a miss here is a
-      // lookup that failed, and is not repeated.
-      let dropWebFetch = settings.webSearchEnabled && !this.modelHasRoomForWebFetch(selectedModel);
       while (true) {
         let clientToolInvoked = false;
+        const noteCall =
+          <A extends unknown[], R>(call: (...args: A) => R) =>
+          (...args: A): R => {
+            clientToolInvoked = true;
+            return call(...args);
+          };
         const toolContext: ConversationWindowContext["toolContext"] | undefined = conversation
           ? {
               describeMessageRef: (ref) => conversation.toolContext.describeMessageRef(ref),
               resolveMessageRef: (ref) => conversation.toolContext.resolveMessageRef(ref),
               shownMessageBody: (ref) => conversation.toolContext.shownMessageBody(ref),
-              readEarlierMessages: (count, signal, budgetTokens) => {
-                clientToolInvoked = true;
-                return conversation.toolContext.readEarlierMessages(count, signal, budgetTokens);
-              },
-              viewAttachment: (messageRef, attachmentIndex, model, signal, budgetTokens) => {
-                clientToolInvoked = true;
-                return conversation.toolContext.viewAttachment(
+              readEarlierMessages: noteCall((count, signal, budgetTokens) =>
+                conversation.toolContext.readEarlierMessages(count, signal, budgetTokens),
+              ),
+              viewAttachment: noteCall((messageRef, attachmentIndex, model, signal, budgetTokens) =>
+                conversation.toolContext.viewAttachment(
                   messageRef,
                   attachmentIndex,
                   model,
                   signal,
                   budgetTokens,
-                );
-              },
+                ),
+              ),
             }
           : undefined;
         const discordInfo = conversation ? input.discordInfo : undefined;
         const discordInfoContext: DiscordInfoContext | undefined = discordInfo
           ? {
               channelType: discordInfo.channelType,
-              listPins: (...args) => {
-                clientToolInvoked = true;
-                return discordInfo.listPins(...args);
-              },
-              getChannelInfo: (...args) => {
-                clientToolInvoked = true;
-                return discordInfo.getChannelInfo(...args);
-              },
-              listEvents: (...args) => {
-                clientToolInvoked = true;
-                return discordInfo.listEvents(...args);
-              },
+              listPins: noteCall((...args) => discordInfo.listPins(...args)),
+              getChannelInfo: noteCall((...args) => discordInfo.getChannelInfo(...args)),
+              listEvents: noteCall((...args) => discordInfo.listEvents(...args)),
             }
           : undefined;
         const messageSearch =
           conversation && settings.messageSearchEnabled ? input.messageSearch : undefined;
         const messageSearchContext: MessageSearchContext | undefined = messageSearch
           ? {
-              search: (...args) => {
-                clientToolInvoked = true;
-                return messageSearch.search(...args);
-              },
+              search: noteCall((...args) => messageSearch.search(...args)),
             }
           : undefined;
         const discordContext: DiscordToolContext | undefined = discord
           ? {
               channelType: discord.channelType,
-              addReaction: (...args) => {
-                clientToolInvoked = true;
-                return discord.addReaction(...args);
-              },
-              createPoll: (...args) => {
-                clientToolInvoked = true;
-                return discord.createPoll(...args);
-              },
-              createThread: (...args) => {
-                clientToolInvoked = true;
-                return discord.createThread(...args);
-              },
-              pinMessage: (...args) => {
-                clientToolInvoked = true;
-                return discord.pinMessage(...args);
-              },
-              createEvent: (...args) => {
-                clientToolInvoked = true;
-                return discord.createEvent(...args);
-              },
+              addReaction: noteCall((...args) => discord.addReaction(...args)),
+              createPoll: noteCall((...args) => discord.createPoll(...args)),
+              createThread: noteCall((...args) => discord.createThread(...args)),
+              pinMessage: noteCall((...args) => discord.pinMessage(...args)),
+              createEvent: noteCall((...args) => discord.createEvent(...args)),
             }
           : undefined;
         const cronContext: CronToolContext | undefined = cron
           ? {
               channelType: cron.channelType,
-              propose: (...args) => {
-                clientToolInvoked = true;
-                return cron.propose(...args);
-              },
+              propose: noteCall((...args) => cron.propose(...args)),
             }
           : undefined;
         const imageContext: ImageToolContext | undefined = imageSession
           ? {
-              generate: (...args) => {
-                clientToolInvoked = true;
-                return imageSession.generate(...args);
-              },
+              generate: noteCall((...args) => imageSession.generate(...args)),
               hasImages: () => imageSession.hasImages(),
             }
           : undefined;
         const tracked = createTrackingUpdater(updater);
         const tweetContext: TweetToolContext | undefined = tweets
           ? {
-              readPost: (...args) => {
-                clientToolInvoked = true;
-                return tweets.readPost(...args);
-              },
+              readPost: noteCall((...args) => tweets.readPost(...args)),
             }
           : undefined;
         const {
@@ -1050,29 +1037,32 @@ export class ChatService implements IChatService {
           cacheWritesUnknown: attemptCacheWritesUnknown,
           webFetches: attemptWebFetches = [],
           ...result
-        } = await this.runChatLoop(
-          requestWithout(dropTweetImages, dropWebSearch, dropWebFetch, dropShell),
-          settings.webSearchEnabled && !dropWebSearch ? this.buildWebTools(!dropWebFetch) : [],
+        } = await this.runChatLoop({
+          request: requestWithoutDropped(),
+          webTools:
+            settings.webSearchEnabled && !dropWebSearch ? this.buildWebTools(!dropWebFetch) : [],
           guildId,
           ctx,
-          tracked.updater,
-          controller.signal,
+          updater: tracked.updater,
+          signal: controller.signal,
           requestId,
-          conversation?.sessionId,
-          toolContext,
-          discordContext,
-          discordInfoContext,
-          messageSearchContext,
-          cronContext,
-          tweetContext,
-          imageContext,
-          supportsTools,
+          sessionId: conversation?.sessionId,
+          toolContexts: {
+            ...(toolContext && { conversation: toolContext }),
+            ...(discordContext && { discord: discordContext }),
+            ...(discordInfoContext && { discordInfo: discordInfoContext }),
+            ...(messageSearchContext && { messageSearch: messageSearchContext }),
+            ...(cronContext && { cron: cronContext }),
+            ...(tweetContext && { tweets: tweetContext }),
+            ...(imageContext && { images: imageContext }),
+          },
+          toolsAllowed: supportsTools,
           contextLength,
           requestFields,
-          dropShell ? undefined : shellNetwork,
-          serverToolCallsLeft,
+          shellNetwork: dropShell ? undefined : shellNetwork,
+          serverToolCallBudget: serverToolCallsLeft,
           llmClient,
-        );
+        });
         serverToolCallsLeft = attemptCallsLeft;
         usage = addUsage(usage, result.usage);
         model = result.model ?? model;
@@ -1227,35 +1217,29 @@ export class ChatService implements IChatService {
     ];
   }
 
-  private runChatLoop(
-    request: ChatCompletionRequest,
-    webTools: ServerTool[],
-    guildId: GuildId,
-    ctx: ChatRequestContext,
-    updater: IToolLoopUpdater,
-    signal: AbortSignal,
-    requestId: MessageId,
-    sessionId: string | undefined,
-    conversation: ConversationWindowContext["toolContext"] | undefined,
-    discord: DiscordToolContext | undefined,
-    discordInfo: DiscordInfoContext | undefined,
-    messageSearch: MessageSearchContext | undefined,
-    cron: CronToolContext | undefined,
-    tweets: TweetToolContext | undefined,
-    images: ImageToolContext | undefined,
-    toolsAllowed: boolean,
-    contextLength: number | null,
-    requestFields: ToolLoopRequestFields,
-    shellNetwork: { enabled: boolean; allowedDomains: readonly string[] } | undefined,
-    serverToolCallBudget: number | undefined,
-    llmClient: ILLMClient = this.llmClient,
-  ): Promise<ToolLoopResult> {
+  private runChatLoop({
+    request,
+    webTools,
+    guildId,
+    ctx,
+    updater,
+    signal,
+    requestId,
+    sessionId,
+    toolContexts,
+    toolsAllowed,
+    contextLength,
+    requestFields,
+    shellNetwork,
+    serverToolCallBudget,
+    llmClient,
+  }: ChatLoopParams): Promise<ToolLoopResult> {
     const serverTools = [...webTools];
     // With a budget also next to the web tools, which leave the requests once it
     // is spent: a turn after an image would then hold no server tool.
     if (
       (webTools.length === 0 || serverToolCallBudget !== undefined) &&
-      conversation &&
+      toolContexts.conversation &&
       toolsAllowed &&
       !request.model.startsWith("anthropic/")
     ) {
@@ -1292,13 +1276,7 @@ export class ChatService implements IChatService {
         userId: ctx.userId,
         model: request.model,
         toolsAllowed,
-        ...(conversation && { conversation }),
-        ...(discord && { discord }),
-        ...(discordInfo && { discordInfo }),
-        ...(messageSearch && { messageSearch }),
-        ...(cron && { cron }),
-        ...(tweets && { tweets }),
-        ...(images && { images }),
+        ...toolContexts,
       },
       updater,
       signal,

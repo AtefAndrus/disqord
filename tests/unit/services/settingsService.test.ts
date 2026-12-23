@@ -313,12 +313,12 @@ describe("SettingsService", () => {
 
   test("reply gate defaults off and round-trips with actor attribution", async () => {
     expect((await service.getGuildSettings(G)).replyGateEnabled).toBe(false);
-    await service.setReplyGateEnabled(G, true, "actor");
+    await service.setSwitch(G, "replyGateEnabled", true, "actor");
     expect(await repo.findByGuildId(G)).toMatchObject({
       replyGateEnabled: true,
       updatedBy: "actor",
     });
-    await service.setReplyGateEnabled(G, false, "actor");
+    await service.setSwitch(G, "replyGateEnabled", false, "actor");
     expect((await service.getGuildSettings(G)).replyGateEnabled).toBe(false);
   });
 
@@ -327,14 +327,14 @@ describe("SettingsService", () => {
       codeExecutionEnabled: false,
       codeExecutionNetworkEnabled: false,
     });
-    await service.setCodeExecutionNetworkEnabled(G, true, "actor");
+    await service.setSwitch(G, "codeExecutionNetworkEnabled", true, "actor");
     expect(await repo.findByGuildId(G)).toMatchObject({
       codeExecutionEnabled: false,
       codeExecutionNetworkEnabled: true,
       updatedBy: "actor",
     });
-    await service.setCodeExecutionEnabled(G, true, "actor");
-    await service.setCodeExecutionEnabled(G, false, "actor");
+    await service.setSwitch(G, "codeExecutionEnabled", true, "actor");
+    await service.setSwitch(G, "codeExecutionEnabled", false, "actor");
     expect(await repo.findByGuildId(G)).toMatchObject({
       codeExecutionEnabled: false,
       codeExecutionNetworkEnabled: true,
@@ -362,7 +362,7 @@ describe("SettingsService", () => {
     test("行の作成と同時に書き込みがあっても、書き込みを消さない", async () => {
       const [read, afterWrite] = await Promise.all([
         service.getGuildSettings(G),
-        service.setWebSearchEnabled(G, true),
+        service.setSwitch(G, "webSearchEnabled", true),
       ]);
 
       expect(afterWrite.webSearchEnabled).toBe(true);
@@ -376,15 +376,15 @@ describe("SettingsService", () => {
 
   describe("行が無いギルドへの各 setter", () => {
     test("setter ごとに、その値を持つ行を作る", async () => {
-      await service.setShowLlmDetails("g-llm", false);
-      await service.setWebSearchEnabled("g-ws", true);
-      await service.setReasoningDisplayEnabled("g-reasoning", true);
-      await service.setImageGenerationEnabled("g-image", true);
-      await service.setTranscriptionEnabled("g-audio", true);
-      await service.setTwitterExpandEnabled("g-twitter", false);
+      await service.setSwitch("g-llm", "showLlmDetails", false);
+      await service.setSwitch("g-ws", "webSearchEnabled", true);
+      await service.setSwitch("g-reasoning", "reasoningDisplayEnabled", true);
+      await service.setSwitch("g-image", "imageGenerationEnabled", true);
+      await service.setSwitch("g-audio", "transcriptionEnabled", true);
+      await service.setSwitch("g-twitter", "twitterExpandEnabled", false);
       await service.setGuildModel("g-model", PAID);
       await service.addAutoReplyChannel("g-ch", "c1");
-      await service.setShowLlmDetails("g-toggle", false);
+      await service.setSwitch("g-toggle", "showLlmDetails", false);
       await service.setFreeModelsOnly("g-free", true, { model: DEFAULT_MODEL, isFree: true });
 
       expect((await repo.findByGuildId("g-llm"))?.showLlmDetails).toBe(false);
@@ -403,7 +403,7 @@ describe("SettingsService", () => {
 
   describe("別の列を変える操作は、互いの変更を消さない", () => {
     test("逐次でも", async () => {
-      await service.setWebSearchEnabled(G, true);
+      await service.setSwitch(G, "webSearchEnabled", true);
       await service.addAutoReplyChannel(G, "c1");
       await service.setGuildModel(G, PAID);
 
@@ -415,9 +415,12 @@ describe("SettingsService", () => {
     });
 
     test("同時でも（Web 検索の OFF がモデル変更で ON に戻らない）", async () => {
-      await service.setWebSearchEnabled(G, true);
+      await service.setSwitch(G, "webSearchEnabled", true);
 
-      await Promise.all([service.setWebSearchEnabled(G, false), service.setGuildModel(G, PAID)]);
+      await Promise.all([
+        service.setSwitch(G, "webSearchEnabled", false),
+        service.setGuildModel(G, PAID),
+      ]);
 
       expect(await repo.findByGuildId(G)).toMatchObject({
         webSearchEnabled: false,

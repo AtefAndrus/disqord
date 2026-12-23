@@ -1,7 +1,11 @@
 import { mock } from "bun:test";
 import type { ILLMClient } from "../../src/llm/openrouter";
 import type { IMediaModelService } from "../../src/services/mediaModelService";
-import type { ISettingsService, ModelCheck } from "../../src/services/settingsService";
+import type {
+  ISettingsService,
+  ModelCheck,
+  SettingsSwitch,
+} from "../../src/services/settingsService";
 import type { ITweetService } from "../../src/services/tweetService";
 import type { ChatCompletionResponse, GuildSettings } from "../../src/types";
 
@@ -32,7 +36,6 @@ export function createMockLLMClient(): ILLMClient {
         finishReason: "stop" as const,
       };
     }),
-    listModels: mock(() => Promise.resolve(["model-1", "model-2"])),
     listModelsWithPricing: mock(() =>
       Promise.resolve([
         {
@@ -55,7 +58,6 @@ export function createMockLLMClient(): ILLMClient {
         },
       ]),
     ),
-    getCredits: mock(() => Promise.resolve({ remaining: 100 })),
     isRateLimited: mock(() => false),
   };
 }
@@ -79,15 +81,6 @@ export function createMockSettingsService(): ISettingsService {
       systemPrompt: null,
     })),
     writeScopedSetting: mock(async () => {}),
-    setReplyGateEnabled: mock((guildId: string, replyGateEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { replyGateEnabled })),
-    ),
-    setImageGenerationEnabled: mock((guildId: string, imageGenerationEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { imageGenerationEnabled })),
-    ),
-    setTranscriptionEnabled: mock((guildId: string, transcriptionEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { transcriptionEnabled })),
-    ),
     setReleaseAnnounceChannelId: mock((guildId: string, releaseAnnounceChannelId: string | null) =>
       Promise.resolve(settings(guildId, { releaseAnnounceChannelId })),
     ),
@@ -100,7 +93,9 @@ export function createMockSettingsService(): ISettingsService {
     setFreeModelsOnly: mock((guildId: string, freeModelsOnly: boolean, _check?: ModelCheck) =>
       Promise.resolve(settings(guildId, { freeModelsOnly })),
     ),
-    setShowLlmDetails: mock((_guildId: string, _showLlmDetails: boolean) => Promise.resolve()),
+    setSwitch: mock((guildId: string, field: SettingsSwitch, enabled: boolean) =>
+      Promise.resolve(settings(guildId, { [field]: enabled })),
+    ),
     addAllowedChannel: mock(() => Promise.resolve()),
     removeAllowedChannel: mock(() => Promise.resolve(true)),
     changeChannelList: mock((guildId: string) => Promise.resolve(settings(guildId))),
@@ -109,33 +104,6 @@ export function createMockSettingsService(): ISettingsService {
     ),
     addAutoReplyChannel: mock((_guildId: string, _channelId: string) => Promise.resolve()),
     removeAutoReplyChannel: mock((_guildId: string, _channelId: string) => Promise.resolve(true)),
-    setWebSearchEnabled: mock((guildId: string, webSearchEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { webSearchEnabled })),
-    ),
-    setReasoningDisplayEnabled: mock((guildId: string, reasoningDisplayEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { reasoningDisplayEnabled })),
-    ),
-    setTwitterExpandEnabled: mock((guildId: string, twitterExpandEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { twitterExpandEnabled })),
-    ),
-    setHistoryEnabled: mock((guildId: string, historyEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { historyEnabled })),
-    ),
-    setMessageSearchEnabled: mock((guildId: string, messageSearchEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { messageSearchEnabled })),
-    ),
-    setDiscordToolsEnabled: mock((guildId: string, discordToolsEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { discordToolsEnabled })),
-    ),
-    setCodeExecutionEnabled: mock((guildId: string, codeExecutionEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { codeExecutionEnabled })),
-    ),
-    setCodeExecutionNetworkEnabled: mock((guildId: string, codeExecutionNetworkEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { codeExecutionNetworkEnabled })),
-    ),
-    setCronEnabled: mock((guildId: string, cronEnabled: boolean) =>
-      Promise.resolve(settings(guildId, { cronEnabled })),
-    ),
   };
 }
 

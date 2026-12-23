@@ -263,9 +263,7 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
       const tools = request.tool_choice === "none" ? undefined : toolTurns[turn];
       return stream(tools, turn, signal ?? new AbortController().signal);
     },
-    listModels: unused,
     listModelsWithPricing: unused,
-    getCredits: unused,
     isRateLimited: () => false,
   };
 
