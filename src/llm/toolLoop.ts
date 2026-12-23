@@ -879,7 +879,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
       if (isServerToolChunk(chunk)) {
         // Not charged to `accumBytes`: the run is over on OpenRouter's side,
         // and failing the turn for its size would lose the answer about it.
-        await safeCall(() => onServerTool(chunk.serverTool));
+        await safeCall("onServerTool", () => onServerTool(chunk.serverTool));
         continue;
       }
 
@@ -986,7 +986,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         if (accumBytes + chunkBytes > MAX_TURN_ACCUM_BYTES) return violate(OVER_BYTE_BUDGET);
         accumBytes += chunkBytes;
         content += chunk.content;
-        await safeCall(() => onContent(content));
+        await safeCall("onContent", () => onContent(content));
       }
     }
   } catch (error) {
@@ -1059,11 +1059,11 @@ async function boundedIteratorReturn(
 }
 
 /** Wraps a caller-supplied side-effecting callback so it can never break stream draining. */
-async function safeCall(fn: () => void | Promise<void>): Promise<void> {
+async function safeCall(name: string, fn: () => void | Promise<void>): Promise<void> {
   try {
     await fn();
   } catch (error) {
-    logger.error("[toolLoop] onContent callback threw", { error });
+    logger.error(`[toolLoop] ${name} callback threw`, { error });
   }
 }
 
@@ -1086,7 +1086,7 @@ function normalizeToolCalls(
   const withNames = sorted.filter((call) => {
     const hasName = call.name !== undefined && call.name.trim().length > 0;
     if (!hasName) {
-      console.warn(`[toolLoop] dropping tool call at index ${call.index}: missing function.name`);
+      logger.warn(`[toolLoop] dropping tool call at index ${call.index}: missing function.name`);
     }
     return hasName;
   });
@@ -1308,7 +1308,7 @@ async function runTurns(
   // Offering the client tools with no room for a single result would only
   // let the model spend a turn on calls that come back empty.
   if (clientTools.length > 0 && budget.finishing) {
-    console.info("[toolLoop] context budget too small for client tools; not offering them");
+    logger.info("[toolLoop] context budget too small for client tools; not offering them");
     clientTools = [];
   }
   const frozenToolNames = new Set(clientTools.map((t) => t.function.name));
@@ -1669,7 +1669,7 @@ async function runTurns(
           }
         }
         for (const entry of resentShellItems) entry.item = dropShellOutput(entry.item);
-        console.warn(
+        logger.warn(
           "[toolLoop] context length exceeded; dropping the last tool results and resending",
         );
         await decideAbort("context length exceeded");
@@ -1688,7 +1688,7 @@ async function runTurns(
         request.tool_choice === "none" &&
         !textReceived
       ) {
-        console.warn('[toolLoop] final turn rejected; resending with tool_choice "auto"');
+        logger.warn('[toolLoop] final turn rejected; resending with tool_choice "auto"');
         await decideAbort("final turn rejected");
         if (requestSignal?.aborted) return cancelledOutcome();
         noneRejected = true;
@@ -1716,7 +1716,7 @@ async function runTurns(
           const { reasoningItems: _dropped, ...rest } = message;
           history[index] = rest;
         }
-        console.warn("[toolLoop] no endpoint for the turn; resending without reasoning items");
+        logger.warn("[toolLoop] no endpoint for the turn; resending without reasoning items");
         await decideAbort("no endpoint for the turn");
         if (requestSignal?.aborted) return cancelledOutcome();
         reasoningDropped = true;

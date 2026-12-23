@@ -547,7 +547,7 @@ export class ChatService implements IChatService {
           );
         } catch (error) {
           if (withFetch && error instanceof ModerationError) {
-            console.warn("[chatService] retrying without page fetches after a 403");
+            logger.warn("[chatService] retrying without page fetches after a 403");
           } else if (search && !webSearchSkipped && error instanceof WebSearchFailedError) {
             webSearchSkipped = true;
           } else {
@@ -1077,7 +1077,7 @@ export class ChatService implements IChatService {
             !dropTweetImages &&
             (expansion?.imageParts.length ?? 0) > 0
           ) {
-            console.warn("[chatService] retrying after removing tweet images");
+            logger.warn("[chatService] retrying after removing tweet images");
             dropTweetImages = true;
             dropShell = true;
             if (countFetchedPages(webFetches) > 0) dropWebFetch = true;
@@ -1097,7 +1097,7 @@ export class ChatService implements IChatService {
             (offeredFetch || (shellNetwork && !dropShell)) &&
             countFetchedPages(webFetches) === 0
           ) {
-            console.warn("[chatService] retrying without the shell and page fetches after a 403");
+            logger.warn("[chatService] retrying without the shell and page fetches after a 403");
             dropShell = true;
             dropWebFetch = true;
             if (serverToolCallsLeft === 0) dropWebSearch = settings.webSearchEnabled;
@@ -1108,7 +1108,7 @@ export class ChatService implements IChatService {
             !dropWebSearch &&
             settings.webSearchEnabled
           ) {
-            console.warn("[chatService] retrying without web search after it failed");
+            logger.warn("[chatService] retrying without web search after it failed");
             dropShell = true;
             dropWebSearch = true;
             dropWebFetch = true;
