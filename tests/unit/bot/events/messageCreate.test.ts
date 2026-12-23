@@ -494,6 +494,35 @@ describe("createMessageCreateHandler", () => {
     mockMessage.content = "hello";
   }
 
+  test.each([
+    ["<@123456789> <@1> の言ってたこと要約して", "@アリス の言ってたこと要約して"],
+    ["<@!1> と <@2> の話を <@!123456789> まとめて", "@アリス と @bob の話を  まとめて"],
+    ["<@123456789> <@3> は誰？", "<@3> は誰？"],
+    ["<@123456789> <@1>", "@アリス"],
+  ])("Bot 宛ての発言にある、ほかの人へのメンションを名前にする: %s", async (content, expected) => {
+    mockMessage.content = content;
+    Object.assign(mockMessage.mentions, {
+      users: new Map([
+        ["123456789", { username: "DisQord", globalName: null }],
+        ["1", { username: "alice", globalName: "アリス" }],
+        ["2", { username: "bob", globalName: null }],
+      ]),
+    });
+    await createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+    )(mockMessage as never);
+    expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
+      "guild-123",
+      expect.objectContaining({ text: expected }),
+      mockMessage.id,
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
   test.each(["direct", "role", "auto"])("BYOK payer for %s mention", async (kind) => {
     await enableGate();
     mockMessage.mentions.has = mock(
