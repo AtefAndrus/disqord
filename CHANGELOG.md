@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.25.1] - 2026-12-23
+
+
+### Fixed
+
+- 読み取れない解除時刻を受け取ると返答できなくなる不具合を直す ([#334](https://github.com/AtefAndrus/disqord/pull/334))
+- 例外で落ちた Bot が終了コード 0 で終わらないようにする ([#335](https://github.com/AtefAndrus/disqord/pull/335))
+- Web 検索なしで再送するときの日時の案内を直す ([#340](https://github.com/AtefAndrus/disqord/pull/340))
+- 発言が多いチャンネルで会話履歴が使えなくなり続ける不具合を直す ([#342](https://github.com/AtefAndrus/disqord/pull/342))
+- 一部のログが管理 API に残らない不具合を直す ([#343](https://github.com/AtefAndrus/disqord/pull/343))
+- Bot への依頼に書いたほかの人へのメンションを名前で伝える ([#344](https://github.com/AtefAndrus/disqord/pull/344))
+
+
 ## [1.25.0] - 2026-12-23
 
 
@@ -564,6 +577,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.25.1]: https://github.com/AtefAndrus/disqord/compare/v1.25.0...v1.25.1
 [1.25.0]: https://github.com/AtefAndrus/disqord/compare/v1.24.1...v1.25.0
 [1.24.1]: https://github.com/AtefAndrus/disqord/compare/v1.24.0...v1.24.1
 [1.24.0]: https://github.com/AtefAndrus/disqord/compare/v1.23.1...v1.24.0
