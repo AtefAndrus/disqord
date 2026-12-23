@@ -361,7 +361,7 @@ async function bootstrap(): Promise<void> {
   );
   reportExpiryTimer.unref();
 
-  const shutdown = async (signal: string): Promise<void> => {
+  const shutdown = async (signal: string, exitCode = 0): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Received ${signal}, shutting down gracefully...`);
@@ -382,7 +382,7 @@ async function bootstrap(): Promise<void> {
     logFileWriter.flush();
     logFileWriter.close();
     logger.info("Shutdown complete");
-    process.exit(0);
+    process.exit(exitCode);
   };
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
@@ -394,7 +394,7 @@ async function bootstrap(): Promise<void> {
 
   process.on("uncaughtException", (error: Error) => {
     logger.error("Uncaught exception, shutting down", { error });
-    void shutdown("uncaughtException");
+    void shutdown("uncaughtException", 1);
   });
 }
 
