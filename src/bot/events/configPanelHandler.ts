@@ -694,9 +694,7 @@ async function handleConfigPanelInteraction(
         return;
       }
       if (action.action === "confirm" && interaction.isButton()) {
-        if (action.key === "code_execution")
-          await settingsService.setCodeExecutionEnabled(guildId, true, actorId);
-        else await settingsService.setCodeExecutionNetworkEnabled(guildId, true, actorId);
+        await settingsService.setSwitch(guildId, CONFIG_SWITCHES[action.key].field, true, actorId);
         await interaction.update(
           toNoticeEditPayload(
             buildSuccessNoticeContainer(
@@ -762,61 +760,20 @@ async function handleConfigPanelInteraction(
         );
       } else if (action.action === "set") {
         const enabled = action.enabled;
-        switch (action.key) {
-          case "free_only": {
-            if (enabled) {
-              await interaction.deferUpdate();
-              const isFree = await modelService.isFreeModel(settings.defaultModel);
-              if (!(await canStillManage())) return;
-              await settingsService.setFreeModelsOnly(
-                guildId,
-                true,
-                { model: settings.defaultModel, isFree },
-                actorId,
-              );
-            } else await settingsService.setFreeModelsOnly(guildId, false, undefined, actorId);
-            break;
-          }
-          case "llm_details":
-            await settingsService.setShowLlmDetails(guildId, enabled, actorId);
-            break;
-          case "reasoning_display":
-            await settingsService.setReasoningDisplayEnabled(guildId, enabled, actorId);
-            break;
-          case "twitter_expand":
-            await settingsService.setTwitterExpandEnabled(guildId, enabled, actorId);
-            break;
-          case "web_search":
-            await settingsService.setWebSearchEnabled(guildId, enabled, actorId);
-            break;
-          case "history":
-            await settingsService.setHistoryEnabled(guildId, enabled, actorId);
-            break;
-          case "message_search":
-            await settingsService.setMessageSearchEnabled(guildId, enabled, actorId);
-            break;
-          case "discord_tools":
-            await settingsService.setDiscordToolsEnabled(guildId, enabled, actorId);
-            break;
-          case "cron":
-            await settingsService.setCronEnabled(guildId, enabled, actorId);
-            break;
-          case "reply_gate":
-            await settingsService.setReplyGateEnabled(guildId, enabled, actorId);
-            break;
-          case "image_generation":
-            await settingsService.setImageGenerationEnabled(guildId, enabled, actorId);
-            break;
-          case "code_execution":
-            await settingsService.setCodeExecutionEnabled(guildId, enabled, actorId);
-            break;
-          case "code_execution_network":
-            await settingsService.setCodeExecutionNetworkEnabled(guildId, enabled, actorId);
-            break;
-          case "transcription":
-            await settingsService.setTranscriptionEnabled(guildId, enabled, actorId);
-            break;
-        }
+        if (action.key !== "free_only") {
+          const { field } = CONFIG_SWITCHES[action.key];
+          await settingsService.setSwitch(guildId, field, enabled, actorId);
+        } else if (enabled) {
+          await interaction.deferUpdate();
+          const isFree = await modelService.isFreeModel(settings.defaultModel);
+          if (!(await canStillManage())) return;
+          await settingsService.setFreeModelsOnly(
+            guildId,
+            true,
+            { model: settings.defaultModel, isFree },
+            actorId,
+          );
+        } else await settingsService.setFreeModelsOnly(guildId, false, undefined, actorId);
       } else if (action.action === "edit" && interaction.isChannelSelectMenu()) {
         // The select was drawn from one version of the settings; against any other the
         // presser's unchecks and checks cannot be told apart from someone else's edit.
