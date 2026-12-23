@@ -198,6 +198,23 @@ export function toRawDiscordPoll(poll: Poll): RawDiscordPoll {
   };
 }
 
+/** Drops the mentions of the bot, and writes the others with the display name that `authorNames` gives. */
+function nameOtherMentions(text: string, message: Message, botId: string): string {
+  return text
+    .replace(/<@!?(\d+)>/g, (mention, id: string) => {
+      if (id === botId) return "";
+      const user = message.mentions.users.get(id);
+      if (!user) return mention;
+      const { displayName } = authorNames({
+        id,
+        username: user.username,
+        global_name: user.globalName,
+      });
+      return `@${displayName}`;
+    })
+    .trim();
+}
+
 export function toRawDiscordMessage(message: Message): RawDiscordMessage {
   const attachments = [...message.attachments.values()].map((attachment) => ({
     id: attachment.id,
@@ -480,7 +497,6 @@ export function createMessageCreateHandler(
       if (last) await onMessageCreate(last.message, undefined, undefined, batch.slice(0, -1));
     };
 
-    // メンションの場合のみメンション部分を除去
     const rawMessage = toRawDiscordMessage(message);
     let fragments = earlier ?? [];
     // Not after the GIF wait below, during which the batch could settle and get a reply of its own.
@@ -491,7 +507,7 @@ export function createMessageCreateHandler(
       !recovered &&
       !regeneration &&
       !earlier &&
-      (message.content.replace(/<@!?\d+>/g, "").trim() ||
+      (nameOtherMentions(message.content, message, botId) ||
         message.attachments.size > 0 ||
         rawMessage.sticker_items?.length ||
         message.poll)
@@ -502,7 +518,9 @@ export function createMessageCreateHandler(
     }
     if (isMention) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
-    const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
+    const content = isMention
+      ? nameOtherMentions(expressions.text, message, botId)
+      : expressions.text;
     const embeddedExpressions = expressions.attachments.filter(
       ({ expression }) => expression?.label !== "絵文字",
     );
