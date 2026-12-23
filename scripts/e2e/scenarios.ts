@@ -1798,7 +1798,8 @@ export const SCENARIOS: Scenario[] = [
     name: "shutdown",
     manual: true,
     stopBotWhileStreaming: true,
-    prompt: "世界の主要な河川20本をそれぞれ500字以上で解説して。",
+    // Asked for an essay or a length, z-ai/glm-5.3-flash can reach the deadline before it writes any text.
+    prompt: "「1番目の数は1です。」「2番目の数は2です。」のように、200番目まで1行ずつ全部書いて。",
     check: (reply) =>
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []
