@@ -872,6 +872,8 @@ export class ChatService implements IChatService {
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
         ...(tweets ? [buildTweetSystemMessage()] : []),
       ];
+      const now = new Date();
+      const dateTimeInstruction = buildDateTimeSystemMessage(now, settings.webSearchEnabled);
       const volatileSystemMessages: ChatMessage[] = [
         ...(input.customEmojiNames?.length
           ? [
@@ -884,7 +886,7 @@ export class ChatService implements IChatService {
         ...(!tweets && expansion && expansion.textParts.length > 0
           ? [buildTweetSystemMessage()]
           : []),
-        buildDateTimeSystemMessage(new Date(), settings.webSearchEnabled),
+        dateTimeInstruction,
         ...(input.autoReply ? [buildAutoReplySystemMessage()] : []),
         ...(input.missedAt !== undefined ? [buildMissedMessageSystemMessage(input.missedAt)] : []),
       ];
@@ -935,6 +937,11 @@ export class ChatService implements IChatService {
           .map((message) =>
             dropWebFetch && message === webSearchInstruction
               ? buildWebSearchStaticSystemMessage(false)
+              : message,
+          )
+          .map((message) =>
+            dropWebSearch && message === dateTimeInstruction
+              ? buildDateTimeSystemMessage(now, false)
               : message,
           )
           .map((message) =>
