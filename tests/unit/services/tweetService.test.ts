@@ -216,6 +216,20 @@ describe("tweetService", () => {
     expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining("bad"));
   });
 
+  test("HTTP 200 で本文の code が失敗を示すとき、その code をログに残す", async () => {
+    const warn = spyOn(console, "warn");
+    mockFetch.mockResolvedValueOnce(jsonResponse({ code: 401, message: "private" }));
+
+    await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+      "https://x.com/a/status/20",
+      new AbortController().signal,
+    );
+
+    expect(warn.mock.calls.map(([line]) => String(line)).join("\n")).toContain(
+      "[WARN] [tweetService] failed to fetch tweet 20: HTTP 200 with code 401",
+    );
+  });
+
   test("HTTP 200 の body 読み取りネットワークエラーは1回だけ再試行する", async () => {
     const brokenResponse = new Response("", { status: 200 });
     brokenResponse.json = (): Promise<unknown> =>

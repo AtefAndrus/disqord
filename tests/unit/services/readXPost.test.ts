@@ -150,7 +150,6 @@ function fixture(
   const modelService = new ModelService(llmClient);
   if (options.images === null) modelService.isMultimodalCapable = mock(async () => null);
   const chat = new ChatService(
-    llmClient,
     settings,
     registry,
     "perplexity",

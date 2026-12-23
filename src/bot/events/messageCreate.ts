@@ -1,5 +1,9 @@
 import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
-import type { CreateReplyRecordInput, ReplyGeneration } from "../../db/repositories/replyRecord";
+import type {
+  CreateReplyRecordInput,
+  ReplyGeneration,
+  ReplyRecordStatus,
+} from "../../db/repositories/replyRecord";
 import type { IReplyResultRepository } from "../../db/repositories/replyResult";
 import { ApiKeyUnreadableError, AppError } from "../../errors";
 import { ContainerFileClient } from "../../llm/containerFileClient";
@@ -192,6 +196,23 @@ export function toRawDiscordPoll(poll: Poll): RawDiscordPoll {
     expiry: poll.expiresTimestamp === null ? null : new Date(poll.expiresTimestamp).toISOString(),
     allow_multiselect: poll.allowMultiselect,
   };
+}
+
+/** Drops the mentions of the bot, and writes the others with the display name that `authorNames` gives. */
+function nameOtherMentions(text: string, message: Message, botId: string): string {
+  return text
+    .replace(/<@!?(\d+)>/g, (mention, id: string) => {
+      if (id === botId) return "";
+      const user = message.mentions.users.get(id);
+      if (!user) return mention;
+      const { displayName } = authorNames({
+        id,
+        username: user.username,
+        global_name: user.globalName,
+      });
+      return `@${displayName}`;
+    })
+    .trim();
 }
 
 export function toRawDiscordMessage(message: Message): RawDiscordMessage {
@@ -476,7 +497,6 @@ export function createMessageCreateHandler(
       if (last) await onMessageCreate(last.message, undefined, undefined, batch.slice(0, -1));
     };
 
-    // メンションの場合のみメンション部分を除去
     const rawMessage = toRawDiscordMessage(message);
     let fragments = earlier ?? [];
     // Not after the GIF wait below, during which the batch could settle and get a reply of its own.
@@ -487,7 +507,7 @@ export function createMessageCreateHandler(
       !recovered &&
       !regeneration &&
       !earlier &&
-      (message.content.replace(/<@!?\d+>/g, "").trim() ||
+      (nameOtherMentions(message.content, message, botId) ||
         message.attachments.size > 0 ||
         rawMessage.sticker_items?.length ||
         message.poll)
@@ -498,7 +518,9 @@ export function createMessageCreateHandler(
     }
     if (isMention) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
-    const content = isMention ? expressions.text.replace(/<@!?\d+>/g, "").trim() : expressions.text;
+    const content = isMention
+      ? nameOtherMentions(expressions.text, message, botId)
+      : expressions.text;
     const embeddedExpressions = expressions.attachments.filter(
       ({ expression }) => expression?.label !== "絵文字",
     );
@@ -983,10 +1005,10 @@ export function createMessageCreateHandler(
                 : undefined,
             )
         : undefined;
-    const transformText = transformWithPositions
-      ? (text: string): string =>
-          rewriteOutsideMath(text, (prose) => transformWithPositions(prose).text)
-      : undefined;
+    const transformText = (text: string): string =>
+      transformWithPositions
+        ? rewriteOutsideMath(text, (prose) => transformWithPositions(prose).text)
+        : text;
 
     // Keep all reply-page writes behind this callback so sends from the initial,
     // streaming, final, stopped, and fatal-cleanup paths have identical ordering.
@@ -1039,6 +1061,16 @@ export function createMessageCreateHandler(
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
     }
     let generations: ReplyGeneration[] | undefined;
+    const settleRecord = async (
+      status: Exclude<ReplyRecordStatus, "pending">,
+      pageCount: number,
+      model: string,
+    ): Promise<void> => {
+      if (!replyRecordCreated) return;
+      await options.replyRecordService?.finalize(message.id, status, pageCount, model);
+      if (generations?.length)
+        await options.replyRecordService?.saveGenerations(message.id, generations);
+    };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
@@ -1167,25 +1199,14 @@ export function createMessageCreateHandler(
           ? destination.messages.length
           : await updateStoppedMessages(
               destination,
-              transformText
-                ? transformText(updater.text || "（応答なし）")
-                : updater.text || "（応答なし）",
+              transformText(updater.text || "（応答なし）"),
               modelName,
               color,
               elapsedSeconds,
               receivedChars,
               reason,
             );
-        if (replyRecordCreated) {
-          await options.replyRecordService?.finalize(
-            message.id,
-            "stopped",
-            renderedPageCount,
-            selectedModel,
-          );
-          if (generations?.length)
-            await options.replyRecordService?.saveGenerations(message.id, generations);
-        }
+        await settleRecord("stopped", renderedPageCount, selectedModel);
         return;
       }
 
@@ -1255,7 +1276,7 @@ export function createMessageCreateHandler(
 
       const renderedPageCount = await updateFinalMessages(
         destination,
-        transformText ? transformText(finalText) : finalText,
+        transformText(finalText),
         answeredModelName,
         color,
         metadata,
@@ -1263,16 +1284,7 @@ export function createMessageCreateHandler(
         result.model ?? selectedModel,
         { artifacts: result.artifacts, warnings: result.warnings },
       );
-      if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(
-          message.id,
-          "completed",
-          renderedPageCount,
-          result.model ?? selectedModel,
-        );
-        if (generations?.length)
-          await options.replyRecordService?.saveGenerations(message.id, generations);
-      }
+      await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）
       const errorId = crypto.randomUUID().slice(0, 8);
@@ -1291,11 +1303,7 @@ export function createMessageCreateHandler(
       updater?.markFinalized();
 
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
-      const partialText = updater
-        ? transformText
-          ? transformText(updater.text)
-          : updater.text
-        : "";
+      const partialText = updater ? transformText(updater.text) : "";
       const renderedPageCount =
         destination && updater && !isDeleted()
           ? await cleanupBotMessagesOnFatalError(
@@ -1306,16 +1314,7 @@ export function createMessageCreateHandler(
               color,
             )
           : 0;
-      if (replyRecordCreated) {
-        await options.replyRecordService?.finalize(
-          message.id,
-          isDeleted() ? "stopped" : "failed",
-          renderedPageCount,
-          selectedModel,
-        );
-        if (generations?.length)
-          await options.replyRecordService?.saveGenerations(message.id, generations);
-      }
+      await settleRecord(isDeleted() ? "stopped" : "failed", renderedPageCount, selectedModel);
 
       // The pages were edited or sent after their trigger had gone, which nobody needs to hear of.
       if (isDeleted()) return;

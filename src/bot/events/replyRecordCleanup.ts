@@ -47,7 +47,7 @@ export function createReplyRecordCleanupHandlers(
 ): ReplyRecordCleanupHandlers {
   const log = (scope: string, id: string, removed: number): void => {
     if (removed > 0)
-      console.info(
+      logger.info(
         `[replyRecord] removed ${removed} records ${id ? `for ${scope} ${id}` : `of ${scope}`}`,
       );
   };
@@ -66,7 +66,7 @@ export function createReplyRecordCleanupHandlers(
     if (apiKeyResult.status === "rejected") logger.error("API key cleanup failed", { scope, id });
     if (reply.status === "fulfilled") log(scope, id, reply.value);
     if (cronResult.status === "fulfilled" && cronResult.value !== undefined && cronResult.value > 0)
-      console.info(
+      logger.info(
         `[cron] removed ${cronResult.value} records ${id ? `for ${scope} ${id}` : `of ${scope}`}`,
       );
     if (reply.status === "rejected") {

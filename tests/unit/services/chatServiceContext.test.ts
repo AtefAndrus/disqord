@@ -150,7 +150,6 @@ function createRetryFixture(
   registry.register(createPinMessageTool());
   const requests: ChatCompletionRequest[] = [];
   const chatService = new ChatService(
-    llmClient,
     settingsService,
     registry,
     "perplexity",
@@ -290,7 +289,6 @@ describe("conversation-context request construction", () => {
   test("without history, an auto-reply still gets the instruction", async () => {
     const llmClient = createMockLLMClient();
     const chatService = new ChatService(
-      llmClient,
       createMockSettingsService(),
       new ToolRegistry(),
       "perplexity",
@@ -351,7 +349,6 @@ describe("conversation-context request construction", () => {
   test("history-off generation does not forward a supplied window, tools, or session_id", async () => {
     const llmClient = createMockLLMClient();
     const chatService = new ChatService(
-      llmClient,
       createMockSettingsService(),
       new ToolRegistry(),
       "perplexity",

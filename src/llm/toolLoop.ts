@@ -16,7 +16,6 @@ import type {
   ReasoningDisplayText,
   ResponsesReasoningItem,
   ServerTool,
-  StreamChunk,
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
@@ -28,6 +27,7 @@ import type {
   WebSearchTrace,
 } from "../types";
 import { logger } from "../utils/logger";
+import { isPlainObject } from "../utils/plainObject";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
   CONTEXT_BUDGET_SAFETY_FACTOR,
@@ -37,8 +37,8 @@ import {
   estimateToolsTokens,
   FIXED_RESULT_TOKENS,
 } from "./contextBudget";
-import type { ILLMClient } from "./openrouter";
-import { isPlainObject, MAX_TOOL_CALL_INDEX } from "./openrouter";
+import type { ILLMClient, StreamYield } from "./openrouter";
+import { MAX_TOOL_CALL_INDEX } from "./openrouter";
 import {
   countFailedCommands,
   dropShellOutput,
@@ -180,7 +180,7 @@ interface ToolLoopAccounting {
 export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
 
 export interface IToolLoopParams {
-  llmClient: ILLMClient;
+  llmClient: Pick<ILLMClient, "chatStream">;
   model: string;
   /** Initial history. The caller's array is copied, never mutated. */
   messages: ChatMessage[];
@@ -341,14 +341,6 @@ function byteLen(text: string): number {
   return utf8Encoder.encode(text).length;
 }
 
-type StreamYield =
-  | StreamChunk
-  | StreamToolCallChunk
-  | StreamReasoningItemChunk
-  | StreamServerToolChunk
-  | StreamHeartbeatChunk
-  | StreamFinalResult;
-
 function isToolCallChunk(chunk: StreamYield): chunk is StreamToolCallChunk {
   return "toolCall" in chunk;
 }
@@ -447,80 +439,6 @@ async function invokeUpdater(
       requestSignal.removeEventListener("abort", cancelListener);
     }
   }
-}
-
-async function decideCommit(
-  updater: IToolLoopUpdater,
-  kind: "tool_calls" | "final",
-  requestSignal: AbortSignal | undefined,
-  updaterCallMs: number,
-): Promise<void> {
-  await invokeUpdater(() => updater.commitTurn(kind), requestSignal, updaterCallMs);
-}
-
-async function decideAbort(
-  updater: IToolLoopUpdater,
-  reason: string,
-  requestSignal: AbortSignal | undefined,
-  updaterCallMs: number,
-): Promise<void> {
-  await invokeUpdater(() => updater.abortTurn(reason), requestSignal, updaterCallMs);
-}
-
-/**
- * Aborts the current turn via `decideAbort()` and, if the request was
- * cancelled while that bounded wait was in flight, returns `cancelled`
- * instead of the caller's prepared `error`. `abortTurn()` is never called
- * twice for the same turn here: `decideAbort()` itself is never skipped
- * (only the `await` on it may be cut short — see `invokeUpdater()`), so the
- * terminal abort decision has already been made exactly once by the time
- * this checks `requestSignal`; this only decides which `ToolLoopResult` to
- * surface. Without this recheck, a slow/hung `abortTurn()` that only settles
- * because the request was cancelled (not because the abort genuinely
- * completed) would still be reported as `status:"error"` even though the
- * stop button succeeded.
- */
-async function abortToErrorOrCancelled(
-  updater: IToolLoopUpdater,
-  reason: string,
-  requestSignal: AbortSignal | undefined,
-  updaterCallMs: number,
-  history: ChatMessage[],
-  usage: AggregatedUsage | undefined,
-  error: unknown,
-): Promise<ToolLoopOutcome> {
-  await decideAbort(updater, reason, requestSignal, updaterCallMs);
-  if (requestSignal?.aborted) {
-    return { status: "cancelled", history, usage };
-  }
-  return { status: "error", error, history, usage };
-}
-
-/**
- * Commits a "final" turn via `decideCommit()` and, if the request was
- * cancelled while that bounded wait was in flight, returns `cancelled`
- * instead of the caller's prepared `final` result. `abortTurn()` is
- * deliberately not called in that case: `commitTurn("final")` itself is
- * never skipped (only the `await` on it may be cut short — see
- * `invokeUpdater()`), so the turn's terminal commit/abort decision has
- * already been made exactly once; calling `abortTurn()` too would decide it
- * twice. The assistant message already pushed to `history` by the caller is
- * intentionally left in place — the stop button no longer promises "nothing
- * was said", only "nothing further will happen".
- */
-async function commitFinalOrCancelled(
-  updater: IToolLoopUpdater,
-  requestSignal: AbortSignal | undefined,
-  updaterCallMs: number,
-  history: ChatMessage[],
-  usage: AggregatedUsage | undefined,
-  finalResult: Extract<ToolLoopOutcome, { status: "final" }>,
-): Promise<ToolLoopOutcome> {
-  await decideCommit(updater, "final", requestSignal, updaterCallMs);
-  if (requestSignal?.aborted) {
-    return { status: "cancelled", history, usage };
-  }
-  return finalResult;
 }
 
 /**
@@ -772,7 +690,7 @@ type TurnOutcome =
     };
 
 interface RunTurnParams {
-  llmClient: ILLMClient;
+  llmClient: Pick<ILLMClient, "chatStream">;
   request: ChatCompletionRequest;
   requestSignal: AbortSignal | undefined;
   idleMs: number;
@@ -781,6 +699,8 @@ interface RunTurnParams {
   onGeneratedOutput: () => void;
   onServerTool: (event: StreamServerToolChunk["serverTool"]) => Promise<void>;
 }
+
+const OVER_BYTE_BUDGET = "Turn accumulation exceeded the maximum byte budget.";
 
 /**
  * Drains one turn's stream, accumulating content/tool_call deltas and
@@ -851,6 +771,11 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
       resolve();
     }, wallMs);
   });
+
+  const violate = (message: string): TurnOutcome => {
+    transportController.abort();
+    return { kind: "guard-violation", message, usage: lastHeartbeatUsage };
+  };
 
   try {
     iterator = llmClient.chatStream(request, combinedSignal);
@@ -954,7 +879,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
       if (isServerToolChunk(chunk)) {
         // Not charged to `accumBytes`: the run is over on OpenRouter's side,
         // and failing the turn for its size would lose the answer about it.
-        await safeCall(() => onServerTool(chunk.serverTool));
+        await safeCall("onServerTool", () => onServerTool(chunk.serverTool));
         continue;
       }
 
@@ -965,14 +890,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         // Defence in depth: once charged, the content and tool_call guards
         // below also trip on the next fragment; the test pins the charge.
         const itemBytes = byteLen(JSON.stringify(chunk.reasoningItem));
-        if (accumBytes + itemBytes > MAX_TURN_ACCUM_BYTES) {
-          transportController.abort();
-          return {
-            kind: "guard-violation",
-            message: "Turn accumulation exceeded the maximum byte budget.",
-            usage: lastHeartbeatUsage,
-          };
-        }
+        if (accumBytes + itemBytes > MAX_TURN_ACCUM_BYTES) return violate(OVER_BYTE_BUDGET);
         accumBytes += itemBytes;
         reasoningItems.push(chunk.reasoningItem);
         continue;
@@ -994,22 +912,12 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
           delta.index < 0 ||
           delta.index > MAX_TOOL_CALL_INDEX
         ) {
-          transportController.abort();
-          return {
-            kind: "guard-violation",
-            message: `invalid tool_call index: ${delta.index}`,
-            usage: lastHeartbeatUsage,
-          };
+          return violate(`invalid tool_call index: ${delta.index}`);
         }
 
         const existingCall = calls.get(delta.index);
         if (!existingCall && calls.size >= MAX_DISTINCT_TOOL_CALLS_HARD_CAP) {
-          transportController.abort();
-          return {
-            kind: "guard-violation",
-            message: "Too many distinct tool calls accumulated in a single turn.",
-            usage: lastHeartbeatUsage,
-          };
+          return violate("Too many distinct tool calls accumulated in a single turn.");
         }
 
         // A later fragment at an already-seen index carrying a *different*
@@ -1026,28 +934,20 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
             existingCall.id !== undefined &&
             delta.id !== existingCall.id
           ) {
-            transportController.abort();
-            return {
-              kind: "guard-violation",
-              message:
-                `Conflicting tool_call id at index ${delta.index}: ` +
+            return violate(
+              `Conflicting tool_call id at index ${delta.index}: ` +
                 `"${existingCall.id}" then "${delta.id}".`,
-              usage: lastHeartbeatUsage,
-            };
+            );
           }
           if (
             delta.name !== undefined &&
             existingCall.name !== undefined &&
             delta.name !== existingCall.name
           ) {
-            transportController.abort();
-            return {
-              kind: "guard-violation",
-              message:
-                `Conflicting tool_call name at index ${delta.index}: ` +
+            return violate(
+              `Conflicting tool_call name at index ${delta.index}: ` +
                 `"${existingCall.name}" then "${delta.name}".`,
-              usage: lastHeartbeatUsage,
-            };
+            );
           }
         }
 
@@ -1069,14 +969,7 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         const hasArgsDelta = delta.argumentsDelta !== undefined && delta.argumentsDelta.length > 0;
         if (hasArgsDelta) additionalBytes += byteLen(delta.argumentsDelta as string);
 
-        if (accumBytes + additionalBytes > MAX_TURN_ACCUM_BYTES) {
-          transportController.abort();
-          return {
-            kind: "guard-violation",
-            message: "Turn accumulation exceeded the maximum byte budget.",
-            usage: lastHeartbeatUsage,
-          };
-        }
+        if (accumBytes + additionalBytes > MAX_TURN_ACCUM_BYTES) return violate(OVER_BYTE_BUDGET);
 
         const call = existingCall ?? { index: delta.index, argsParts: [] };
         if (!existingCall) calls.set(delta.index, call);
@@ -1090,17 +983,10 @@ async function runTurn(params: RunTurnParams): Promise<TurnOutcome> {
         // `content`/`onContent` (which stages it to Discord) in the first
         // place, even if the chunk itself is individually under the limit.
         const chunkBytes = byteLen(chunk.content);
-        if (accumBytes + chunkBytes > MAX_TURN_ACCUM_BYTES) {
-          transportController.abort();
-          return {
-            kind: "guard-violation",
-            message: "Turn accumulation exceeded the maximum byte budget.",
-            usage: lastHeartbeatUsage,
-          };
-        }
+        if (accumBytes + chunkBytes > MAX_TURN_ACCUM_BYTES) return violate(OVER_BYTE_BUDGET);
         accumBytes += chunkBytes;
         content += chunk.content;
-        await safeCall(() => onContent(content));
+        await safeCall("onContent", () => onContent(content));
       }
     }
   } catch (error) {
@@ -1173,11 +1059,11 @@ async function boundedIteratorReturn(
 }
 
 /** Wraps a caller-supplied side-effecting callback so it can never break stream draining. */
-async function safeCall(fn: () => void | Promise<void>): Promise<void> {
+async function safeCall(name: string, fn: () => void | Promise<void>): Promise<void> {
   try {
     await fn();
   } catch (error) {
-    logger.error("[toolLoop] onContent callback threw", { error });
+    logger.error(`[toolLoop] ${name} callback threw`, { error });
   }
 }
 
@@ -1200,7 +1086,7 @@ function normalizeToolCalls(
   const withNames = sorted.filter((call) => {
     const hasName = call.name !== undefined && call.name.trim().length > 0;
     if (!hasName) {
-      console.warn(`[toolLoop] dropping tool call at index ${call.index}: missing function.name`);
+      logger.warn(`[toolLoop] dropping tool call at index ${call.index}: missing function.name`);
     }
     return hasName;
   });
@@ -1273,19 +1159,20 @@ async function dispatchCalls(
     updaterCallMs,
   } = params;
   let stopped = false;
+  const fillCancelledFrom = (start: number): void => {
+    for (const call of normalizedCalls.slice(start)) {
+      const cancelled = dispatcher.buildCancelledOutcome(call);
+      dispatcher.logCall(call, cancelled, requestId, 0);
+      history.push(cancelled.toolMessage);
+    }
+  };
 
   for (let i = 0; i < normalizedCalls.length; i++) {
     const call = normalizedCalls[i];
     if (!call) continue;
 
     if (requestSignal?.aborted) {
-      for (let j = i; j < normalizedCalls.length; j++) {
-        const remaining = normalizedCalls[j];
-        if (!remaining) continue;
-        const cancelled = dispatcher.buildCancelledOutcome(remaining);
-        dispatcher.logCall(remaining, cancelled, requestId, 0);
-        history.push(cancelled.toolMessage);
-      }
+      fillCancelledFrom(i);
       return { cancelled: true, stopped };
     }
 
@@ -1317,13 +1204,7 @@ async function dispatchCalls(
     );
 
     if (outcome.status === "cancelled") {
-      for (let j = i + 1; j < normalizedCalls.length; j++) {
-        const remaining = normalizedCalls[j];
-        if (!remaining) continue;
-        const cancelled = dispatcher.buildCancelledOutcome(remaining);
-        dispatcher.logCall(remaining, cancelled, requestId, 0);
-        history.push(cancelled.toolMessage);
-      }
+      fillCancelledFrom(i + 1);
       return { cancelled: true, stopped };
     }
   }
@@ -1427,7 +1308,7 @@ async function runTurns(
   // Offering the client tools with no room for a single result would only
   // let the model spend a turn on calls that come back empty.
   if (clientTools.length > 0 && budget.finishing) {
-    console.info("[toolLoop] context budget too small for client tools; not offering them");
+    logger.info("[toolLoop] context budget too small for client tools; not offering them");
     clientTools = [];
   }
   const frozenToolNames = new Set(clientTools.map((t) => t.function.name));
@@ -1507,6 +1388,69 @@ async function runTurns(
   );
   const resentShellItems: ResentShellItem[] = [];
 
+  const cancelledOutcome = (): ToolLoopOutcome => ({
+    status: "cancelled",
+    history,
+    usage: aggregatedUsage,
+  });
+  const decideCommit = (kind: "tool_calls" | "final"): Promise<void> =>
+    invokeUpdater(() => updater.commitTurn(kind), requestSignal, updaterCallMs);
+  const decideAbort = (reason: string): Promise<void> =>
+    invokeUpdater(() => updater.abortTurn(reason), requestSignal, updaterCallMs);
+
+  /**
+   * Aborts the current turn via `decideAbort()` and, if the request was
+   * cancelled while that bounded wait was in flight, returns `cancelled`
+   * instead of `error`. `abortTurn()` is never called twice for the same turn
+   * here: `decideAbort()` itself is never skipped (only the `await` on it may
+   * be cut short, see `invokeUpdater()`), so the terminal abort decision has
+   * already been made exactly once by the time this checks `requestSignal`;
+   * this only decides which `ToolLoopResult` to surface. Without this recheck,
+   * a slow/hung `abortTurn()` that only settles because the request was
+   * cancelled (not because the abort genuinely completed) would still be
+   * reported as `status:"error"` even though the stop button succeeded.
+   */
+  const abortToErrorOrCancelled = async (
+    reason: string,
+    error: unknown,
+  ): Promise<ToolLoopOutcome> => {
+    await decideAbort(reason);
+    if (requestSignal?.aborted) return cancelledOutcome();
+    return { status: "error", error, history, usage: aggregatedUsage };
+  };
+
+  /**
+   * Appends the answer to `history`, commits a "final" turn via
+   * `decideCommit()` and, if the request was cancelled while that bounded wait
+   * was in flight, returns `cancelled` instead of `final`. `abortTurn()` is
+   * deliberately not called in that case: `commitTurn("final")` itself is
+   * never skipped (only the `await` on it may be cut short, see
+   * `invokeUpdater()`), so the turn's terminal commit/abort decision has
+   * already been made exactly once; calling `abortTurn()` too would decide it
+   * twice. The assistant message is intentionally left in `history` then: the
+   * stop button no longer promises "nothing was said", only "nothing further
+   * will happen".
+   */
+  const commitFinalOrCancelled = async (
+    text: string,
+    finishReason: "stop" | "length" | "content_filter",
+  ): Promise<ToolLoopOutcome> => {
+    history.push({ role: "assistant", content: text });
+    await decideCommit("final");
+    if (requestSignal?.aborted) return cancelledOutcome();
+    const reasoningText = buildReasoningDisplayText(reasoningTurns);
+    return {
+      status: "final",
+      text,
+      finishReason,
+      history,
+      usage: aggregatedUsage,
+      provider: lastObservedProvider,
+      ...(webSearch && { webSearch }),
+      ...(reasoningText !== undefined && { reasoningText }),
+    };
+  };
+
   // None of the recovery turn after a context overflow, the resend of a
   // rejected final turn, and the resend without reasoning items counts
   // toward MAX_TURNS.
@@ -1518,9 +1462,7 @@ async function runTurns(
     // Covers both "before the first request" and "before the next model
     // request after a turn's tool dispatch" — in both cases `beginTurn()`
     // for the *new* turn has not been called yet, so no updater call is made.
-    if (requestSignal?.aborted) {
-      return { status: "cancelled", history, usage: aggregatedUsage };
-    }
+    if (requestSignal?.aborted) return cancelledOutcome();
 
     const finalTurn =
       turn >= MAX_TURNS + (reasoningDropped ? 1 : 0) ||
@@ -1552,8 +1494,8 @@ async function runTurns(
     // report as cancelled, and the updater's beginTurn/commit-or-abort
     // contract would be violated (a begun turn left with no terminal call).
     if (requestSignal?.aborted) {
-      await decideAbort(updater, "request cancelled", requestSignal, updaterCallMs);
-      return { status: "cancelled", history, usage: aggregatedUsage };
+      await decideAbort("request cancelled");
+      return cancelledOutcome();
     }
 
     let textReceived = false;
@@ -1688,40 +1630,23 @@ async function runTurns(
     // branching on `turnResult.kind`, ensures a cancel that arrives during
     // that cleanup window still ends the turn as cancelled instead of
     // committing/returning a "final" the stop button already reports as
-    // succeeded. This subsumes the `kind === "cancelled"` branch below (that
-    // branch's cancel implies `requestSignal.aborted` too), which is kept as
-    // defense in depth — `abortTurn()` is idempotent for the loop's "decide
-    // the turn's outcome exactly once" contract.
-    if (requestSignal?.aborted) {
-      await decideAbort(updater, "request cancelled", requestSignal, updaterCallMs);
-      return { status: "cancelled", history, usage: aggregatedUsage };
-    }
-
-    if (turnResult.kind === "cancelled") {
-      await decideAbort(updater, "request cancelled", requestSignal, updaterCallMs);
-      return { status: "cancelled", history, usage: aggregatedUsage };
+    // succeeded. The cancel check inside `runTurn()` implies `aborted` too, so
+    // `kind === "cancelled"` is tested only as defense in depth.
+    if (requestSignal?.aborted || turnResult.kind === "cancelled") {
+      await decideAbort("request cancelled");
+      return cancelledOutcome();
     }
 
     if (turnResult.kind === "timeout") {
       return await abortToErrorOrCancelled(
-        updater,
         "stream timed out",
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
         new ToolProtocolError("Tool loop turn timed out waiting for the model stream."),
       );
     }
 
     if (turnResult.kind === "guard-violation") {
       return await abortToErrorOrCancelled(
-        updater,
         turnResult.message,
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
         new ToolProtocolError(turnResult.message),
       );
     }
@@ -1744,13 +1669,11 @@ async function runTurns(
           }
         }
         for (const entry of resentShellItems) entry.item = dropShellOutput(entry.item);
-        console.warn(
+        logger.warn(
           "[toolLoop] context length exceeded; dropping the last tool results and resending",
         );
-        await decideAbort(updater, "context length exceeded", requestSignal, updaterCallMs);
-        if (requestSignal?.aborted) {
-          return { status: "cancelled", history, usage: aggregatedUsage };
-        }
+        await decideAbort("context length exceeded");
+        if (requestSignal?.aborted) return cancelledOutcome();
         recovering = true;
         dropFetchToolOnceUsed();
         continue;
@@ -1765,11 +1688,9 @@ async function runTurns(
         request.tool_choice === "none" &&
         !textReceived
       ) {
-        console.warn('[toolLoop] final turn rejected; resending with tool_choice "auto"');
-        await decideAbort(updater, "final turn rejected", requestSignal, updaterCallMs);
-        if (requestSignal?.aborted) {
-          return { status: "cancelled", history, usage: aggregatedUsage };
-        }
+        logger.warn('[toolLoop] final turn rejected; resending with tool_choice "auto"');
+        await decideAbort("final turn rejected");
+        if (requestSignal?.aborted) return cancelledOutcome();
         noneRejected = true;
         dropFetchToolOnceUsed();
         continue;
@@ -1795,29 +1716,18 @@ async function runTurns(
           const { reasoningItems: _dropped, ...rest } = message;
           history[index] = rest;
         }
-        console.warn("[toolLoop] no endpoint for the turn; resending without reasoning items");
-        await decideAbort(updater, "no endpoint for the turn", requestSignal, updaterCallMs);
-        if (requestSignal?.aborted) {
-          return { status: "cancelled", history, usage: aggregatedUsage };
-        }
+        logger.warn("[toolLoop] no endpoint for the turn; resending without reasoning items");
+        await decideAbort("no endpoint for the turn");
+        if (requestSignal?.aborted) return cancelledOutcome();
         reasoningDropped = true;
         dropFetchToolOnceUsed();
         continue;
       }
-      return await abortToErrorOrCancelled(
-        updater,
-        "stream error",
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
-        turnResult.error,
-      );
+      return await abortToErrorOrCancelled("stream error", turnResult.error);
     }
 
     const { final, content, calls, reasoningItems } = turnResult;
     reasoningTurns.push(reasoningItems);
-    const reasoningText = buildReasoningDisplayText(reasoningTurns);
     if (final.webSearch) {
       webSearch = {
         calls: [...(webSearch?.calls ?? []), ...final.webSearch.calls],
@@ -1846,12 +1756,7 @@ async function runTurns(
     // per search).
     if (frozenToolNames.size === 0 && (hasToolFragments || finishReason === "tool_calls")) {
       return await abortToErrorOrCancelled(
-        updater,
         "tool_calls received but no tools were offered",
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
         new ToolProtocolError(
           "Model attempted a tool call but no tools were offered to it in this request.",
         ),
@@ -1860,12 +1765,7 @@ async function runTurns(
 
     if (finishReason === undefined || finishReason === null) {
       return await abortToErrorOrCancelled(
-        updater,
         "stream ended without a terminal finish_reason",
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
         new ToolProtocolError(
           "Stream ended without a terminal finish_reason (disconnect or missing terminal chunk).",
         ),
@@ -1880,33 +1780,9 @@ async function runTurns(
         // ここは正規化 (normalizeToolCalls) より前なので、断片が 0 件や関数名の欠けた
         // tool_calls も本文があれば答えとして返す。最終ターンの要求はどのみち実行しないので、
         // 壊れた要求の形を理由に本文を捨てる必要はない。
-        if (content.length > 0) {
-          history.push({ role: "assistant", content });
-          return await commitFinalOrCancelled(
-            updater,
-            requestSignal,
-            updaterCallMs,
-            history,
-            aggregatedUsage,
-            {
-              status: "final",
-              text: content,
-              finishReason: "stop",
-              history,
-              usage: aggregatedUsage,
-              provider: lastObservedProvider,
-              ...(webSearch && { webSearch }),
-              ...(reasoningText !== undefined && { reasoningText }),
-            },
-          );
-        }
+        if (content.length > 0) return await commitFinalOrCancelled(content, "stop");
         return await abortToErrorOrCancelled(
-          updater,
           "model returned tool_calls on the final turn",
-          requestSignal,
-          updaterCallMs,
-          history,
-          aggregatedUsage,
           new ToolProtocolError(
             noneRejected
               ? 'Model returned "tool_calls" on a final turn resent with tool_choice:"auto".'
@@ -1918,12 +1794,7 @@ async function runTurns(
       const normalizeResult = normalizeToolCalls(calls, MAX_TOOL_CALLS_PER_TURN);
       if (!normalizeResult.ok) {
         return await abortToErrorOrCancelled(
-          updater,
           normalizeResult.reason,
-          requestSignal,
-          updaterCallMs,
-          history,
-          aggregatedUsage,
           new ToolProtocolError(normalizeResult.reason),
         );
       }
@@ -1945,7 +1816,7 @@ async function runTurns(
       budget.chargeShellItems(fitShellItems(resentShellItems.map(({ item }) => item)));
       history.push(assistantMessage);
       budget.charge(assistantMessage);
-      await decideCommit(updater, "tool_calls", requestSignal, updaterCallMs);
+      await decideCommit("tool_calls");
 
       const resultsStart = history.length;
       const dispatchOutcome = await dispatchCalls({
@@ -1962,7 +1833,7 @@ async function runTurns(
       });
 
       if (dispatchOutcome.cancelled) {
-        return { status: "cancelled", history, usage: aggregatedUsage };
+        return cancelledOutcome();
       }
       if (dispatchOutcome.stopped) clientToolsStopped = true;
       lastToolResultsStart = resultsStart;
@@ -1970,61 +1841,13 @@ async function runTurns(
       continue;
     }
 
-    if (finishReason === "stop") {
-      if (hasToolFragments) {
+    if (finishReason === "stop" || finishReason === "length" || finishReason === "content_filter") {
+      // As above, the text of a final turn is the answer whatever call came with it,
+      // except on "stop": `openrouter.ts` reports a completed turn with a call as "tool_calls".
+      const textIsAnswer = finalTurn && content.length > 0 && finishReason !== "stop";
+      if (hasToolFragments && !textIsAnswer) {
         return await abortToErrorOrCancelled(
-          updater,
-          'received tool_call fragments with finish_reason "stop"',
-          requestSignal,
-          updaterCallMs,
-          history,
-          aggregatedUsage,
-          new ToolProtocolError('Received tool_call fragments with finish_reason "stop".'),
-        );
-      }
-      if (content.length === 0 && !ctx.images?.hasImages()) {
-        return await abortToErrorOrCancelled(
-          updater,
-          "empty response",
-          requestSignal,
-          updaterCallMs,
-          history,
-          aggregatedUsage,
-          new ToolProtocolError(
-            "The model returned an empty response (no content, no tool calls).",
-          ),
-        );
-      }
-      history.push({ role: "assistant", content });
-      return await commitFinalOrCancelled(
-        updater,
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
-        {
-          status: "final",
-          text: content,
-          finishReason: "stop",
-          history,
-          usage: aggregatedUsage,
-          provider: lastObservedProvider,
-          ...(webSearch && { webSearch }),
-          ...(reasoningText !== undefined && { reasoningText }),
-        },
-      );
-    }
-
-    if (finishReason === "length" || finishReason === "content_filter") {
-      // As above, the text of a final turn is the answer whatever call came with it.
-      if (hasToolFragments && !(finalTurn && content.length > 0)) {
-        return await abortToErrorOrCancelled(
-          updater,
           `received tool_call fragments with finish_reason "${finishReason}"`,
-          requestSignal,
-          updaterCallMs,
-          history,
-          aggregatedUsage,
           new ToolProtocolError(
             `Received tool_call fragments with finish_reason "${finishReason}".`,
           ),
@@ -2032,57 +1855,25 @@ async function runTurns(
       }
       if (content.length === 0 && !ctx.images?.hasImages()) {
         return await abortToErrorOrCancelled(
-          updater,
           "empty response",
-          requestSignal,
-          updaterCallMs,
-          history,
-          aggregatedUsage,
           new ToolProtocolError(
             "The model returned an empty response (no content, no tool calls).",
           ),
         );
       }
-      history.push({ role: "assistant", content });
-      return await commitFinalOrCancelled(
-        updater,
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
-        {
-          status: "final",
-          text: content,
-          finishReason,
-          history,
-          usage: aggregatedUsage,
-          provider: lastObservedProvider,
-          ...(webSearch && { webSearch }),
-          ...(reasoningText !== undefined && { reasoningText }),
-        },
-      );
+      return await commitFinalOrCancelled(content, finishReason);
     }
 
     if (finishReason === "error") {
       return await abortToErrorOrCancelled(
-        updater,
         'model reported finish_reason "error"',
-        requestSignal,
-        updaterCallMs,
-        history,
-        aggregatedUsage,
         new ToolProtocolError('Stream finished with finish_reason "error".'),
       );
     }
 
     // Unknown non-null finish_reason: never treated as an implicit completion.
     return await abortToErrorOrCancelled(
-      updater,
       `unknown finish_reason: "${finishReason}"`,
-      requestSignal,
-      updaterCallMs,
-      history,
-      aggregatedUsage,
       new ToolProtocolError(`Unknown finish_reason: "${finishReason}".`),
     );
   }

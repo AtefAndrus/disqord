@@ -4,6 +4,8 @@ import type {
   SystemChatMessage,
   TextContentPart,
 } from "../types";
+import { logger } from "../utils/logger";
+import { isPlainObject } from "../utils/plainObject";
 
 export const MAX_TWEETS_PER_MESSAGE = 3;
 export const MAX_TWEET_IMAGES = 4;
@@ -117,10 +119,6 @@ export interface TweetStatus {
 
 export type TweetRecord = TweetStatus | TweetTombstone;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function hasOwn(value: Record<string, unknown>, key: string): boolean {
   return Object.hasOwn(value, key);
 }
@@ -155,12 +153,13 @@ export function extractTweetIds(text: string, truncated = false): string[] {
 }
 
 function parseAuthor(value: unknown): TweetAuthor | undefined {
-  if (!isRecord(value) || !isString(value.name) || !isString(value.screen_name)) return undefined;
+  if (!isPlainObject(value) || !isString(value.name) || !isString(value.screen_name))
+    return undefined;
   return { name: value.name, screenName: value.screen_name };
 }
 
 function parseMedia(value: unknown): TweetMedia | undefined {
-  if (!isRecord(value)) return undefined;
+  if (!isPlainObject(value)) return undefined;
 
   const photosValue = value.photos;
   const videosValue = value.videos;
@@ -169,13 +168,13 @@ function parseMedia(value: unknown): TweetMedia | undefined {
 
   const photos: TweetPhoto[] = [];
   for (const photo of photosValue ?? []) {
-    if (!isRecord(photo) || !isString(photo.url)) return undefined;
+    if (!isPlainObject(photo) || !isString(photo.url)) return undefined;
     photos.push({ url: photo.url });
   }
 
   const videos: TweetVideo[] = [];
   for (const video of videosValue ?? []) {
-    if (!isRecord(video)) return undefined;
+    if (!isPlainObject(video)) return undefined;
     if (
       video.thumbnail_url !== undefined &&
       video.thumbnail_url !== null &&
@@ -190,7 +189,7 @@ function parseMedia(value: unknown): TweetMedia | undefined {
 }
 
 function parseCard(value: unknown): TweetCard | undefined {
-  if (!isRecord(value)) return undefined;
+  if (!isPlainObject(value)) return undefined;
   for (const key of ["title", "description", "domain"] as const) {
     if (hasOwn(value, key) && value[key] !== undefined && !isString(value[key])) return undefined;
   }
@@ -203,13 +202,17 @@ function parseCard(value: unknown): TweetCard | undefined {
 }
 
 function parsePoll(value: unknown): TweetPoll | undefined {
-  if (!isRecord(value) || !Array.isArray(value.choices) || !isFiniteNumber(value.total_votes)) {
+  if (
+    !isPlainObject(value) ||
+    !Array.isArray(value.choices) ||
+    !isFiniteNumber(value.total_votes)
+  ) {
     return undefined;
   }
 
   const choices: TweetPollChoice[] = [];
   for (const choice of value.choices) {
-    if (!isRecord(choice) || !isString(choice.label) || !isFiniteNumber(choice.percentage)) {
+    if (!isPlainObject(choice) || !isString(choice.label) || !isFiniteNumber(choice.percentage)) {
       return undefined;
     }
     choices.push({ label: choice.label, percentage: choice.percentage });
@@ -218,7 +221,7 @@ function parsePoll(value: unknown): TweetPoll | undefined {
 }
 
 function parseTweetRecordInternal(value: unknown, allowQuote: boolean): TweetRecord | undefined {
-  if (!isRecord(value) || !isString(value.type)) return undefined;
+  if (!isPlainObject(value) || !isString(value.type)) return undefined;
   if (value.type === "tombstone") {
     return isString(value.reason) ? { type: "tombstone", reason: value.reason } : undefined;
   }
@@ -255,7 +258,7 @@ function parseTweetRecordInternal(value: unknown, allowQuote: boolean): TweetRec
     if (card) status.card = card;
   }
   if (hasOwn(value, "community_note") && value.community_note !== undefined) {
-    if (isRecord(value.community_note) && isString(value.community_note.text)) {
+    if (isPlainObject(value.community_note) && isString(value.community_note.text)) {
       status.communityNote = value.community_note.text;
     }
   }
@@ -662,7 +665,7 @@ async function classifyResponse(response: Response): Promise<AttemptResult> {
     if (!(error instanceof SyntaxError)) throw error;
     return { kind: "dropped", reason: "non-JSON response" };
   }
-  if (!isRecord(body) || !isFiniteNumber(body.code)) {
+  if (!isPlainObject(body) || !isFiniteNumber(body.code)) {
     return { kind: "dropped", reason: "malformed response" };
   }
 
@@ -678,9 +681,8 @@ async function classifyResponse(response: Response): Promise<AttemptResult> {
       retryAllowed: retry.retryAllowed,
     };
   }
-  if (response.status !== 200 || body.code !== 200) {
-    return { kind: "dropped", reason: `HTTP ${response.status}` };
-  }
+  if (response.status !== 200) return { kind: "dropped", reason: `HTTP ${response.status}` };
+  if (body.code !== 200) return { kind: "dropped", reason: `HTTP 200 with code ${body.code}` };
 
   const record = parseTweetRecord(body.status);
   if (!record) return { kind: "dropped", reason: "malformed status" };
@@ -828,18 +830,18 @@ export class TweetService implements ITweetService {
       const attempt = await this.fetchAttempt(url.id, parentSignal, deadline);
       if (attempt.kind === "cancelled") {
         if (attempt.by === "parent") return { kind: "cancelled" };
-        console.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
+        logger.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
         return { kind: "failed" };
       }
 
       if (attempt.kind === "retryable" && !retried) {
         if (!attempt.retryAllowed) {
-          console.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
+          logger.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
           return { kind: "failed" };
         }
         const delayMs = attempt.delayMs ?? 500;
         if (!deadline.canWait(delayMs)) {
-          console.warn(`[tweetService] failed to fetch tweet ${url.id}: retry deadline exceeded`);
+          logger.warn(`[tweetService] failed to fetch tweet ${url.id}: retry deadline exceeded`);
           return { kind: "failed" };
         }
         const combined = combineSignals(parentSignal, deadline.signal);
@@ -847,7 +849,7 @@ export class TweetService implements ITweetService {
         combined.dispose();
         if (!waited) {
           if (parentSignal.aborted) return { kind: "cancelled" };
-          console.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
+          logger.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
           return { kind: "failed" };
         }
         retried = true;
@@ -864,7 +866,7 @@ export class TweetService implements ITweetService {
         };
       }
 
-      console.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
+      logger.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
       return { kind: "failed" };
     }
   }

@@ -117,7 +117,6 @@ async function run(options: Options = {}): Promise<{
     generateImage: mock(async () => ({ base64: PNG, cost: 0.02 })),
   });
   const service = new ChatService(
-    defaultClient,
     settingsService,
     registry,
     "perplexity",

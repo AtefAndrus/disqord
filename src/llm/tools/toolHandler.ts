@@ -1,5 +1,6 @@
 import type { ResponsesInputContentPart, ToolChatMessage } from "../../types";
 import { logger } from "../../utils/logger";
+import { isPlainObject } from "../../utils/plainObject";
 import {
   CALL_ID_TOKEN_ALLOWANCE,
   estimateToolResultTokens,
@@ -215,12 +216,8 @@ function summarizeToolResult(outcome: IToolDispatchOutcome): unknown {
   } catch {
     return { chars: content.length };
   }
-  if (!isPlainRecord(parsed)) return { chars: content.length };
+  if (!isPlainObject(parsed)) return { chars: content.length };
   return summarizeRecord(parsed, true);
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function summarizeRecord(record: Record<string, unknown>, nest: boolean): Record<string, unknown> {
@@ -231,7 +228,7 @@ function summarizeRecord(record: Record<string, unknown>, nest: boolean): Record
       summary[key] = value;
     } else if (typeof value === "string" && LOGGED_STRING_KEYS.has(key)) {
       summary[key] = clipLogText(value);
-    } else if (nest && isPlainRecord(value)) {
+    } else if (nest && isPlainObject(value)) {
       summary[key] = summarizeRecord(value, false);
     }
   }
@@ -556,7 +553,7 @@ export class ToolDispatcher {
     estimatedTokens: number,
     budget: number,
   ): IToolDispatchOutcome {
-    console.warn(
+    logger.warn(
       `[tool] result over budget name=${call.name} estimated=${estimatedTokens} budget=${budget}`,
     );
     return {
