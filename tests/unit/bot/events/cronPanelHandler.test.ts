@@ -108,7 +108,7 @@ describe("cron panel interactions", () => {
     applyMigrations(db);
     repo = new CronRepository(db);
     settings = new SettingsService(new GuildSettingsRepository(db, "free/model"));
-    await settings.setCronEnabled("guild", true);
+    await settings.setSwitch("guild", "cronEnabled", true);
     generate = mock(async () => ({ text: "hello", model: "free/model" }));
     cron = new CronService(
       repo,
@@ -256,7 +256,7 @@ describe("cron panel interactions", () => {
 
   test("a disabled guild keeps list, pause and delete but refuses add, edit, run and resume", async () => {
     const job = await add();
-    await settings.setCronEnabled("guild", false);
+    await settings.setSwitch("guild", "cronEnabled", false);
     const list = await press(cronCustomId({ action: "list", page: 0 }));
     expect(text(list.update.mock.calls[0]?.[0])).toContain("定期実行（1 件）");
     for (const customId of [
@@ -459,7 +459,7 @@ describe("cron panel interactions", () => {
 
   test("approval is refused in a disabled guild", async () => {
     const id = await proposal("user");
-    await settings.setCronEnabled("guild", false);
+    await settings.setSwitch("guild", "cronEnabled", false);
     const fixture = await press(
       cronCustomId({ action: "proposal", decision: "approve", proposalId: id }),
     );
