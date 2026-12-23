@@ -291,7 +291,6 @@ async function runCase(
   registry.register(createListEventsTool());
   registry.register(createProposeCronJobTool());
   const service = new ChatService(
-    client,
     settingsService,
     registry,
     "perplexity",

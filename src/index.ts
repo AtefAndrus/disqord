@@ -148,7 +148,6 @@ async function bootstrap(): Promise<void> {
     ...(config.codeExecutionEnabled ? [] : (["code_execution", "code_execution_network"] as const)),
   ]);
   const chatService = new ChatService(
-    llmClient,
     settingsService,
     toolRegistry,
     config.webSearchEngine,

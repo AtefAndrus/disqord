@@ -32,7 +32,6 @@ export function createMockLLMClient(): ILLMClient {
         finishReason: "stop" as const,
       };
     }),
-    listModels: mock(() => Promise.resolve(["model-1", "model-2"])),
     listModelsWithPricing: mock(() =>
       Promise.resolve([
         {
@@ -55,7 +54,6 @@ export function createMockLLMClient(): ILLMClient {
         },
       ]),
     ),
-    getCredits: mock(() => Promise.resolve({ remaining: 100 })),
     isRateLimited: mock(() => false),
   };
 }

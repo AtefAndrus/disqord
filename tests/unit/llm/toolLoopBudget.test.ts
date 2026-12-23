@@ -92,9 +92,7 @@ function makeClient(scripts: TurnScript[]): {
       if (!script) throw new Error(`no scripted turn #${index}`);
       return script();
     },
-    listModels: async () => [],
     listModelsWithPricing: async () => [],
-    getCredits: async () => ({ remaining: 0 }),
     isRateLimited: () => false,
   };
   return { client, requests };

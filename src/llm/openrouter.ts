@@ -452,9 +452,7 @@ export interface ILLMClient {
     void,
     void
   >;
-  listModels(): Promise<string[]>;
   listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]>;
-  getCredits(): Promise<{ remaining: number }>;
   isRateLimited(): boolean;
 }
 
@@ -482,16 +480,6 @@ interface OpenRouterModelResponse {
     default_parameters?: OpenRouterModel["defaultParameters"] | null;
     top_provider?: { max_completion_tokens?: number | null } | null;
   }[];
-}
-
-interface OpenRouterKeyResponse {
-  data: {
-    label: string;
-    limit: number | null;
-    limit_remaining: number | null;
-    usage: number;
-    is_free_tier: boolean;
-  };
 }
 
 interface OpenRouterErrorResponse {
@@ -1842,11 +1830,6 @@ export class OpenRouterClient
     return false;
   }
 
-  async listModels(): Promise<string[]> {
-    const models = await this.listModelsWithPricing();
-    return models.map((model) => model.id);
-  }
-
   async listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]> {
     const response = await fetch(`${OPENROUTER_BASE_URL}/models`, {
       headers: {
@@ -1916,22 +1899,6 @@ export class OpenRouterClient
     const entries = isPlainObject(body) ? body[field] : undefined;
     if (!Array.isArray(entries)) throw new Error(`${path} returned no list`);
     return entries.map((entry) => read(entry)).filter((entry) => entry !== undefined);
-  }
-
-  async getCredits(): Promise<{ remaining: number }> {
-    const response = await fetch(`${OPENROUTER_BASE_URL}/key`, {
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-    });
-
-    if (!response.ok) {
-      logger.error("Failed to fetch credits", { status: response.status });
-      return { remaining: 0 };
-    }
-
-    const data = (await response.json()) as OpenRouterKeyResponse;
-    return { remaining: data.data.limit_remaining ?? Number.POSITIVE_INFINITY };
   }
 
   private async handleErrorResponse(

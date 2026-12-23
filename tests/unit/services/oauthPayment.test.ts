@@ -104,7 +104,6 @@ describe("BYOK payment", () => {
     const keys = createMockApiKeyService(guildClient);
     keys.resolveForGuild = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
     const chat = new ChatService(
-      defaultClient,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -148,7 +147,6 @@ describe("BYOK payment", () => {
     const keys = createMockApiKeyService(guildClient);
     keys.resolveForGuild = mock(() => ({ key: "guild-fixture", source: "guild" as const }));
     const chat = new ChatService(
-      defaultClient,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -197,7 +195,6 @@ describe("BYOK payment", () => {
     });
     const keys = createMockApiKeyService(payerClient);
     const chat = new ChatService(
-      defaultClient,
       settings,
       new ToolRegistry(),
       "perplexity",
