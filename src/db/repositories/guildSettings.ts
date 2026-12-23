@@ -47,7 +47,6 @@ export interface IGuildSettingsRepository {
     updatedBy?: string,
   ): Promise<GuildSettings>;
   delete(guildId: GuildId): Promise<boolean>;
-  setHistoryEnabled(guildId: GuildId, enabled: boolean, updatedBy?: string): Promise<GuildSettings>;
 }
 
 interface RawGuildSettings {
@@ -212,14 +211,6 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
         );
       })
       .immediate();
-  }
-
-  async setHistoryEnabled(
-    guildId: GuildId,
-    enabled: boolean,
-    updatedBy?: string,
-  ): Promise<GuildSettings> {
-    return this.update(guildId, () => ({ historyEnabled: enabled }), updatedBy);
   }
 
   private readRow(guildId: GuildId): GuildSettings | null {
