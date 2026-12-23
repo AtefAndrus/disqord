@@ -16,7 +16,6 @@ import type {
   ReasoningDisplayText,
   ResponsesReasoningItem,
   ServerTool,
-  StreamChunk,
   StreamFinalResult,
   StreamHeartbeatChunk,
   StreamReasoningItemChunk,
@@ -28,6 +27,7 @@ import type {
   WebSearchTrace,
 } from "../types";
 import { logger } from "../utils/logger";
+import { isPlainObject } from "../utils/plainObject";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
   CONTEXT_BUDGET_SAFETY_FACTOR,
@@ -37,8 +37,8 @@ import {
   estimateToolsTokens,
   FIXED_RESULT_TOKENS,
 } from "./contextBudget";
-import type { ILLMClient } from "./openrouter";
-import { isPlainObject, MAX_TOOL_CALL_INDEX } from "./openrouter";
+import type { ILLMClient, StreamYield } from "./openrouter";
+import { MAX_TOOL_CALL_INDEX } from "./openrouter";
 import {
   countFailedCommands,
   dropShellOutput,
@@ -340,14 +340,6 @@ const utf8Encoder = new TextEncoder();
 function byteLen(text: string): number {
   return utf8Encoder.encode(text).length;
 }
-
-type StreamYield =
-  | StreamChunk
-  | StreamToolCallChunk
-  | StreamReasoningItemChunk
-  | StreamServerToolChunk
-  | StreamHeartbeatChunk
-  | StreamFinalResult;
 
 function isToolCallChunk(chunk: StreamYield): chunk is StreamToolCallChunk {
   return "toolCall" in chunk;

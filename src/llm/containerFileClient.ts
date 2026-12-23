@@ -1,4 +1,5 @@
-import { isPlainObject, OPENROUTER_BASE_URL, readBodyBytes } from "./openrouter";
+import { isPlainObject } from "../utils/plainObject";
+import { OPENROUTER_BASE_URL, readBodyBytes } from "./openrouter";
 import type { ShellFileReference } from "./serverTools/shell";
 
 const MAX_METADATA_BYTES = 64 * 1024;
