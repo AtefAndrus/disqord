@@ -40,7 +40,9 @@ describe("GuildSettingsRepository", () => {
         adminRoleId: "role",
       });
       expect(await repo.update("guild", () => ({}), "ignored")).toEqual(changed);
-      expect(await repo.setHistoryEnabled("guild", true, "history-actor")).toMatchObject({
+      expect(
+        await repo.update("guild", () => ({ historyEnabled: true }), "history-actor"),
+      ).toMatchObject({
         settingsVersion: 2,
         updatedBy: "history-actor",
         historyEnabled: true,
@@ -173,10 +175,10 @@ describe("GuildSettingsRepository", () => {
     });
 
     test("会話履歴を切り替えても本文ストアを削除する処理は実行しない", async () => {
-      await repo.setHistoryEnabled("guild-history", true);
+      await repo.update("guild-history", () => ({ historyEnabled: true }));
       expect((await repo.findByGuildId("guild-history"))?.historyEnabled).toBe(true);
 
-      await repo.setHistoryEnabled("guild-history", false);
+      await repo.update("guild-history", () => ({ historyEnabled: false }));
 
       expect((await repo.findByGuildId("guild-history"))?.historyEnabled).toBe(false);
     });

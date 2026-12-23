@@ -22,7 +22,7 @@ describe("cron repository", () => {
     applyMigrations(db);
     repo = new CronRepository(db);
     settings = new SettingsService(new GuildSettingsRepository(db, "free/model"));
-    await settings.setCronEnabled("guild", true);
+    await settings.setSwitch("guild", "cronEnabled", true);
   });
   afterEach(() => db.close());
   function proposal(overrides: Partial<Omit<CronProposal, "id">> = {}): CronProposal {
@@ -90,9 +90,9 @@ describe("cron repository", () => {
     const p = proposal();
     expect(repo.approveProposal(p.id, "guild", "other", actor, null, NOW).ok).toBe(false);
     expect(repo.approveProposal(p.id, "guild", "user", stranger, null, NOW).ok).toBe(false);
-    await settings.setCronEnabled("guild", false);
+    await settings.setSwitch("guild", "cronEnabled", false);
     expect(repo.approveProposal(p.id, "guild", "user", actor, null, NOW).ok).toBe(false);
-    await settings.setCronEnabled("guild", true);
+    await settings.setSwitch("guild", "cronEnabled", true);
     const once = proposal({ kind: "once", expr: new Date(NOW + 1_000).toISOString() });
     expect(repo.approveProposal(once.id, "guild", "user", actor, null, NOW + 2_000).ok).toBe(false);
   });
