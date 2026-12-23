@@ -1915,15 +1915,15 @@ export class OpenRouterClient
     throwIfWebSearchFailed(message);
 
     if (response.status === 429) {
-      const resetHeader = response.headers.get("X-RateLimit-Reset");
+      const resetAt = Number.parseInt(response.headers.get("X-RateLimit-Reset") ?? "", 10);
       let retryAfterSeconds: number | undefined;
-      if (resetHeader) {
+      // NaN or Infinity would never compare as past, so chat() and chatStream() would refuse until a restart.
+      if (Number.isFinite(resetAt)) {
         // ユーザーレベル制限 → グローバルフラグセット
-        const resetAt = Number.parseInt(resetHeader, 10);
         if (sharesRateLimit) this.rateLimitResetAt = resetAt;
         retryAfterSeconds = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000));
       }
-      // ヘッダーなし（プロバイダー制限）→ フラグセットしない
+      // ヘッダーなし（プロバイダー制限）か数値でない → フラグセットしない
       throw new RateLimitError(message, retryAfterSeconds);
     }
 
