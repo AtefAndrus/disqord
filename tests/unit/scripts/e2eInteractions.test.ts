@@ -114,6 +114,21 @@ test("a submitted form is logged with its input, and a failed response with its 
   ]);
 });
 
+test("a response that cannot be recorded still succeeds for the handler", async () => {
+  const lines = await deliver(
+    { type: 2, data: { id: "30", name: "help", type: 1 } },
+    async (interaction) => {
+      if (!interaction.isChatInputCommand()) return;
+      const payload = { content: "x", unknown: 1n };
+      await expect(interaction.reply(payload)).resolves.toBeDefined();
+    },
+  );
+  expect(lines).toEqual([
+    { got: "/help", options: [] },
+    { unrecorded: expect.stringContaining("BigInt"), for: "/help" },
+  ]);
+});
+
 test("the authorization code of the OpenRouter connection is not logged", async () => {
   const lines = await deliver(
     modal("connect:code:user:pending-id", "code", "auth-code"),

@@ -82,22 +82,31 @@ interface CommandOption {
 export function observeInteraction(interaction: Interaction, log: (line: string) => void): void {
   const entry = received(interaction);
   if (!entry) return;
-  const write = (fields: Record<string, unknown>): void =>
-    log(`${INTERACTION_PREFIX}${JSON.stringify(fields)}`);
-  write(entry);
+  // A line that cannot be built is reported as such, so that recording never changes a response.
+  const write = (fields: () => Record<string, unknown>): void => {
+    let line: string;
+    try {
+      line = JSON.stringify(fields());
+    } catch (error) {
+      line = JSON.stringify({ unrecorded: String(error), for: entry.got });
+    }
+    log(`${INTERACTION_PREFIX}${line}`);
+  };
+  write(() => entry);
   const target = interaction as unknown as Record<string, unknown>;
   for (const name of RESPONSES) {
     const original = target[name];
     if (typeof original !== "function") continue;
     target[name] = async (...args: unknown[]): Promise<unknown> => {
+      let result: unknown;
       try {
-        const result: unknown = await original.apply(interaction, args);
-        write({ sent: name, for: entry.got, texts: responseTexts(args[0]) });
-        return result;
+        result = await original.apply(interaction, args);
       } catch (error) {
-        write({ failed: name, for: entry.got, error: String(error) });
+        write(() => ({ failed: name, for: entry.got, error: String(error) }));
         throw error;
       }
+      write(() => ({ sent: name, for: entry.got, texts: responseTexts(args[0]) }));
+      return result;
     };
   }
 }
@@ -109,9 +118,9 @@ export function observeClient(target: Client, log: (line: string) => void): void
   // the bot's own; it wraps that one as it is registered.
   target.on = function (this: Client, event: string, listener: (...args: unknown[]) => void) {
     if (event !== "interactionCreate") return on.call(this, event, listener);
-    return on.call(this, event, (...args) => {
+    return on.call(this, event, function (this: Client, ...args) {
       observeInteraction(args[0] as Interaction, log);
-      return listener(...args);
+      return listener.apply(this, args);
     });
   } as typeof target.on;
 }
