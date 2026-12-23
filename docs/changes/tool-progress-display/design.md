@@ -15,10 +15,10 @@ summary: "返答の生成中に、停止ボタンの横の「生成中...」を�
 
 ## 依存 / 関連 change
 
-- 連携: [コード実行](../code-execution/design.md) — OpenRouter のサーバーツールの開始と終了を、ストリームの `response.output_item.added` と `done` から `StreamServerToolChunk` として取り出し、updater の `beginServerToolBlock` / `endServerToolBlock` でコード実行の進捗を出している。本 change のサーバーツールの表示（Design の第 2 段階）はこの仕組みに載せ、チャンクと hook を増やさない。あちらは `done` で「完了（n コマンド、うち失敗 m）」に変えるが、本 change の Section の文は実行中のツールだけを表すので、完了の件数は Section に出さない（Decisions の「完了したツールの表示」）。完了の件数をどこに出すかは、あちらで決め直す
-- 連携: [画像生成](../image-generation/design.md) — 画像はクライアントツール `generate_image` で作り、生成中に「画像を生成中」の進捗だけを出す設計がある。その文言は、本 change の第 1 段階で `generate_image` の `progressLabel` になる
-- 連携: [openrouter:web_fetch サーバーツール](../web-fetch-tool/design.md) — 加わるサーバーツールに表示の文言が要る
-- 連携: [Web 検索の前後の文章の区切り](../search-text-break/design.md) — 検索の前後でストリームに何が届くかを調べる点が重なる
+- 連携: [コード実行](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/code-execution/design.md) — OpenRouter のサーバーツールの開始と終了を、ストリームの `response.output_item.added` と `done` から `StreamServerToolChunk` として取り出し、updater の `beginServerToolBlock` / `endServerToolBlock` でコード実行の進捗を出している。本 change のサーバーツールの表示（Design の第 2 段階）はこの仕組みに載せ、チャンクと hook を増やさない。あちらは `done` で「完了（n コマンド、うち失敗 m）」に変えるが、本 change の Section の文は実行中のツールだけを表すので、完了の件数は Section に出さない（Decisions の「完了したツールの表示」）。完了の件数をどこに出すかは、あちらで決め直す
+- 連携: [画像生成](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/image-generation/design.md) — 画像はクライアントツール `generate_image` で作り、生成中に「画像を生成中」の進捗だけを出す設計がある。その文言は、本 change の第 1 段階で `generate_image` の `progressLabel` になる
+- 連携: [openrouter:web_fetch サーバーツール](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/web-fetch-tool/design.md) — 加わるサーバーツールに表示の文言が要る
+- 連携: [Web 検索の前後の文章の区切り](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/search-text-break/design.md) — 検索の前後でストリームに何が届くかを調べる点が重なる
 
 ## Goals / Non-Goals
 
@@ -79,7 +79,7 @@ Discord の updater（`DiscordStreamingUpdater`、`src/bot/events/streamingUpdat
 `runToolLoop()` は、このうち shell だけを updater へ渡す。
 `chatService` は updater に渡った時点で「表示した」と見なして再試行をやめるので、ほかのサーバーツールを渡すときは、その扱いを決める必要がある。
 OpenAPI の定義では、`openrouter:web_search` の item の `status` は `in_progress` を取りうる。
-[コード実行](../code-execution/design.md) の design は、`openrouter:shell` では実行の前に `status: "in_progress"` の `added` が届き、完了時に `done` が届くことを実際のリクエストで確認している。
+[コード実行](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/code-execution/design.md) の design は、`openrouter:shell` では実行の前に `status: "in_progress"` の `added` が届き、完了時に `done` が届くことを実際のリクエストで確認している。
 `openrouter:web_search` でも検索の前に `added` が届くかは確認していない（**未確認**）。
 定義には `response.web_search_call.in_progress` などのイベントもあるが、これは OpenAI の `web_search_call` の item のためのもので、OpenRouter の `openrouter:web_search` に対して届くかも確認していない（**未確認**）。
 
@@ -113,7 +113,7 @@ updater は registry を持たないので、`dispatchCalls()` が `dispatcher` 
 ### 第 2 段階: サーバーツール
 
 `openrouter:web_search` などのサーバーツールは、`chatStream()` が `output_item.added` を受け取ったときに始まり、`done` で終わったとみなす。
-[コード実行](../code-execution/design.md) の `StreamServerToolChunk` と `beginServerToolBlock` / `endServerToolBlock` を使い、updater はクライアントツールと同じ状態に文言を入れる。
+[コード実行](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/code-execution/design.md) の `StreamServerToolChunk` と `beginServerToolBlock` / `endServerToolBlock` を使い、updater はクライアントツールと同じ状態に文言を入れる。
 同じターンの中で複数のサーバーツールが重なったときは、最後に始まったものの文言を出し、それが終わったら残っているものの文言に戻す。
 ターンの途中で本文が届いている間も、文言は Section に出し続ける。
 
@@ -137,7 +137,7 @@ updater は registry を持たないので、`dispatchCalls()` が `dispatcher` 
 
 ## Tasks
 
-- [ ] 第 2 段階の前提として、Web 検索を使う応答のストリームを記録し、`openrouter:web_search` の `added` が検索の前に届くかを調べる（[Web 検索の前後の文章の区切り](../search-text-break/design.md) の調査と同じ記録を使える）
+- [ ] 第 2 段階の前提として、Web 検索を使う応答のストリームを記録し、`openrouter:web_search` の `added` が検索の前に届くかを調べる（[Web 検索の前後の文章の区切り](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/search-text-break/design.md) の調査と同じ記録を使える）
 - [ ] 文言の一覧と上限の長さ、分割の予約を決め、`status` を `planned` にする
 - [ ] 第 1 段階を実装し、単体テストとプレビューを足す
 - [ ] `bun run e2e chat` と、`docs/e2e.md` が `read_earlier_messages` と `view_attachment` に挙げる履歴のシナリオを実行する（ツールを使う応答の描画の変更を通す）

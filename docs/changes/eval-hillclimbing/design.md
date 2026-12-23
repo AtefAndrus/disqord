@@ -23,8 +23,8 @@ train だけが上がり test が動かない変更は、例への合わせ込�
 
 ## 依存 / 関連 change
 
-- 連携: [reply-gate-retuning](../reply-gate-retuning/design.md) — 返答判定の問いを直す change で、本 change の分割と手順を最初に当てはめる対象である。本 change の分割を先に入れると、再調整の採否を test で確認できる
-- 後続の条件: [quality-feedback](../quality-feedback/design.md) — 返答の質の評価を作る前提（下の「返答の質の評価を対象外にする理由」）
+- 連携: [reply-gate-retuning](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/reply-gate-retuning/design.md) — 返答判定の問いを直す change で、本 change の分割と手順を最初に当てはめる対象である。本 change の分割を先に入れると、再調整の採否を test で確認できる
+- 後続の条件: [quality-feedback](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/quality-feedback/design.md) — 返答の質の評価を作る前提（下の「返答の質の評価を対象外にする理由」）
 
 ## Goals / Non-Goals
 

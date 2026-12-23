@@ -28,7 +28,7 @@ Collapsible の型は `discord-api-types` 0.38.64 に入っており、#11758 �
 
 対応しているかどうかは、そのリリースを入れて、型の検査で `ContainerBuilder` の `addCollapsibleComponents` が見つかるかで判断する。
 
-- 連携: [画像生成](../image-generation/design.md) — 1 メッセージのコンポーネントを 40 個までに収める計算で、推論の分を Text Display と File の 2 個までと数えている。本 change で Collapsible が加わり、3 個までになる。編集で残す添付の列挙も、`reasoning.md` の File が Container の直下から Collapsible の `items` の中へ移る影響を受ける
+- 連携: [画像生成](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/image-generation/design.md) — 1 メッセージのコンポーネントを 40 個までに収める計算で、推論の分を Text Display と File の 2 個までと数えている。本 change で Collapsible が加わり、3 個までになる。編集で残す添付の列挙も、`reasoning.md` の File が Container の直下から Collapsible の `items` の中へ移る影響を受ける
 
 ## Goals / Non-Goals
 
@@ -88,7 +88,7 @@ Collapsible の型は `discord-api-types` 0.38.64 に入っており、#11758 �
 - `scripts/e2e/scenarios.ts`: `reasoningProblems` を、モデル名の次に目印の ID の Collapsible があり、その中に推論の文章か `reasoning.md` があることの検査に変える。
 - `scripts/preview/`: Collapsible と File を描画し（`payloadToMarkup.ts` は今、File を空文字にする）、見た目の指定と、推論のある返答の例を足す。`README.md` にある、描画できるコンポーネントの一覧も合わせる。
 - `docs/e2e.md`: `reasoning` シナリオの説明にある「推論の TextDisplay」を合わせる。
-- `docs/changes/image-generation/design.md`: 推論の分のコンポーネントの数え方と、`reasoning.md` の File を探す場所を合わせる（その design が残っていれば）。
+- [画像生成の設計](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/image-generation/design.md)に書いてある、推論の分のコンポーネントの数え方と、`reasoning.md` の File を探す場所を合わせる。
 - `tests/unit/` の `utils/chatContainerBuilder.test.ts`、`utils/discordMessageNormalizer.test.ts`、`bot/events/messageCreate.test.ts`、`bot/events/explainCommand.test.ts`、`scripts/e2eScenarios.test.ts`、`scripts/previewMarkup.test.ts`、`scripts/previewFixtures.test.ts` と、`messageText` のテスト
 
 次の 2 ファイルは変更しない。

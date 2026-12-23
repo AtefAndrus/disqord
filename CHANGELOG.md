@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.25.0] - 2026-12-23
+
+
+### Added
+
+- モデル、パラメータ、システムプロンプトをチャンネルと利用者の単位で設定できるようにする ([#309](https://github.com/AtefAndrus/disqord/pull/309))
+- 自動応答で、調べれば答えの出る場への疑問に返答し、しきい値を 0.45 にする ([#311](https://github.com/AtefAndrus/disqord/pull/311))
+- 返答の中で画像を生成できるようにする ([#312](https://github.com/AtefAndrus/disqord/pull/312))
+- Web 検索で見つけたページと貼られた URL を読めるようにする ([#313](https://github.com/AtefAndrus/disqord/pull/313))
+- サーバーの過去の発言を検索して答えられるようにする ([#314](https://github.com/AtefAndrus/disqord/pull/314))
+- 返答の報告と、報告された会話の読み取りを追加する ([#315](https://github.com/AtefAndrus/disqord/pull/315))
+- 停止中に届いた発言に起動後に答える ([#316](https://github.com/AtefAndrus/disqord/pull/316))
+- 音声メッセージを文字起こしして答える ([#319](https://github.com/AtefAndrus/disqord/pull/319))
+- 最後の返答を作り直すボタンを付ける ([#321](https://github.com/AtefAndrus/disqord/pull/321))
+- 返答の数式を画像で表示する ([#322](https://github.com/AtefAndrus/disqord/pull/322))
+- 添付した動画に答える ([#323](https://github.com/AtefAndrus/disqord/pull/323))
+- 分けて送った発言をまとめて 1 回で答える ([#324](https://github.com/AtefAndrus/disqord/pull/324))
+- OpenRouter のサンドボックスでコードを実行する ([#325](https://github.com/AtefAndrus/disqord/pull/325))
+- 画像生成と文字起こしのモデルを選べるようにする ([#326](https://github.com/AtefAndrus/disqord/pull/326))
+- 元の発言を削除すると返答も消え、手動確認で見つけた表示と案内を直す ([#330](https://github.com/AtefAndrus/disqord/pull/330))
+- LLM パラメータを項目ごとの入力欄で編集できるようにする ([#331](https://github.com/AtefAndrus/disqord/pull/331))
+
+
+### Fixed
+
+- Web 検索の前後の文章を空行で区切る ([#308](https://github.com/AtefAndrus/disqord/pull/308))
+
+
+### Performance
+
+- 会話履歴を読む返答でプロンプトキャッシュを使う ([#317](https://github.com/AtefAndrus/disqord/pull/317))
+
+
 ## [1.24.1] - 2026-12-20
 
 
@@ -531,6 +564,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.25.0]: https://github.com/AtefAndrus/disqord/compare/v1.24.1...v1.25.0
 [1.24.1]: https://github.com/AtefAndrus/disqord/compare/v1.24.0...v1.24.1
 [1.24.0]: https://github.com/AtefAndrus/disqord/compare/v1.23.1...v1.24.0
 [1.23.1]: https://github.com/AtefAndrus/disqord/compare/v1.23.0...v1.23.1

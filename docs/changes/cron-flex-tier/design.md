@@ -17,9 +17,9 @@ flex の枠より安い標準のエンドポイントがあるモデルでは、
 
 ## 依存 / 関連 change
 
-- 連携: [プロンプトキャッシュの指定](../prompt-caching/design.md) — 同じ `generateScheduledResponse` のリクエストに手を入れる。定期実行はキャッシュの指定の対象外である
+- 連携: [プロンプトキャッシュの指定](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/prompt-caching/design.md) — 同じ `generateScheduledResponse` のリクエストに手を入れる。定期実行はキャッシュの指定の対象外である
 - 連携: [サーバーツールの費用の上限](../server-tool-cost-limit/design.md) — 定期実行の Web 検索の上限も同じリクエストに載る。費用の上限が flex で下がった推論の費用を数えるかは、同 change の未確認の点に含まれる
-- 関連: [設定階層化 + LLMパラメータ + カスタムプロンプト](../settings-hierarchy/design.md) — LLM のパラメータを guild 設定にする change である。本 change は tier を guild 設定にしない（Decisions）
+- 関連: [設定階層化 + LLMパラメータ + カスタムプロンプト](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/settings-hierarchy/design.md) — LLM のパラメータを guild 設定にする change である。本 change は tier を guild 設定にしない（Decisions）
 
 ## Goals / Non-Goals
 

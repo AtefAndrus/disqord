@@ -16,8 +16,8 @@ summary: "最後の返答に付くボタンで、返答のページを書き換�
 
 - 先行（実装済み）: [conversation-context](https://github.com/AtefAndrus/disqord/blob/5f1bfa49759e1d5ee74e97718d61adff81f2b601/docs/changes/conversation-context/design.md) — 会話の本文は DB に保存せず、応答のたびに Discord から読む（`src/services/conversationWindow.ts`）。DB には返答の管理記録（`reply_records`、`reply_pages`、`reply_generations`、`src/db/schema.ts`）だけがあり、記録は発言 1 件につき 1 行で、発言の message ID が主キーである。本 change はこの記録の状態遷移と、窓（応答のたびにモデルへ渡す会話の範囲）に入れるかの判定（`src/services/messageEligibility.ts`）の上に載る
 - 先行（実装済み）: 画像生成 — 確定した返答のページと添付の割り付け（`src/utils/responseLayoutPlanner.ts` と `src/bot/events/streamingUpdater.ts` の `updateFinalMessages`）を、再生成した返答の描画にもそのまま使う
-- 連携: [code-execution](../code-execution/design.md) — コンテナは生成ごとに採番されるので、再生成が前の生成のコンテナを引き継ぐことは無い。返答の後に別に投稿する実行結果のメッセージは、作り直しが始まるときに削除する
-- 連携: [reply-message-batching](../reply-message-batching/design.md) — 再生成は元の発言 1 件だけを取り直して答える
+- 連携: [code-execution](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/code-execution/design.md) — コンテナは生成ごとに採番されるので、再生成が前の生成のコンテナを引き継ぐことは無い。返答の後に別に投稿する実行結果のメッセージは、作り直しが始まるときに削除する
+- 連携: [reply-message-batching](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/reply-message-batching/design.md) — 再生成は元の発言 1 件だけを取り直して答える
 - 連携: [ギルド設定変更の共通認可](https://github.com/AtefAndrus/disqord/blob/72517eb35f9d3e8928a954f83e12da2f445d9424/docs/changes/permissions/design.md) — 再生成の認可は「元の発言者本人または `ManageMessages`」であり、同 change の設定変更権限とは別の軸である
 - 連携: [usage-stats](https://github.com/AtefAndrus/disqord/blob/ba6200fbfa5516c3a40fbaabdc03ea185a3c60ac/docs/changes/usage-stats/design.md) — 再生成の usage と cost も計上対象である
 
@@ -141,7 +141,7 @@ Discord は、アップロードした画像とファイルを署名付きの CD
 - **再生成の前の報告**: 報告は発言の ID だけを持ち、内容を読むときに Discord から取り直すので、報告の後に再生成すると、報告の理由と新しい回答が並ぶ。
 - **ほぼ同時に送った 2 つの返答**: 先に送ったページの送信の結果が後から戻ると、後の返答のボタンを消すことがある。その返答は作り直せない。
 - **失敗の通知の期限**: interaction のトークンは 15 分で切れる。それより長くかかって失敗すると、理由を押した人に見せられず、ページの「回答を作り直せませんでした」とログだけが残る。
-- **まとめた発言**: 続けて送られた発言をまとめて答える機能（[reply-message-batching](../reply-message-batching/design.md)）が入ると、会話履歴が無効な guild では、再生成の入力に最後の発言しか入らない。
+- **まとめた発言**: 続けて送られた発言をまとめて答える機能（[reply-message-batching](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/reply-message-batching/design.md)）が入ると、会話履歴が無効な guild では、再生成の入力に最後の発言しか入らない。
 - **API の呼び出しの増加**: 返答のたびに、前の返答のボタンを消すための取得と編集が 1 回ずつ増える。
 
 ## 参照

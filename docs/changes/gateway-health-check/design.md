@@ -17,7 +17,7 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 
 ## 依存 / 関連 change
 
-- 連携: [Bot が止まっていた間のメンションに起動後に答える](../missed-mention-recovery/design.md) — 本 change で liveness probe が Bot を起動し直すと、イベントが届かなかった間と起動し直す間のメンションには答えないままになる。その回復はあちらが扱う
+- 連携: [Bot が止まっていた間のメンションに起動後に答える](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/missed-mention-recovery/design.md) — 本 change で liveness probe が Bot を起動し直すと、イベントが届かなかった間と起動し直す間のメンションには答えないままになる。その回復はあちらが扱う
 
 ## Goals / Non-Goals
 
@@ -31,7 +31,7 @@ Bot は Discord の Gateway（WebSocket の接続）でメッセージのイベ�
 **Non-Goals:**
 
 - Bot のプロセスの中で Gateway に再接続し直すこと（理由は Decisions）。
-- 止まっていた間に届かなかったメンションに答えること。[missed-mention-recovery](../missed-mention-recovery/design.md) が扱う。
+- 止まっていた間に届かなかったメンションに答えること。[missed-mention-recovery](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/missed-mention-recovery/design.md) が扱う。
 - デプロイ先の probe の設定そのもの。デプロイ先ごとの手順はこのリポジトリに置かない（AGENTS.md の Release 節）。
 
 ## Decisions
@@ -146,7 +146,7 @@ README の「本番へのデプロイ」節に、次を一般的な形で書く�
 
 - readiness probe に加えて liveness probe に `/health` を使うと、Gateway の接続が戻らないプロセスを起動し直せる。
 - liveness probe の失敗の回数と間隔の積は、普段の再開にかかる時間と、ACK の閾値の判定が戻るまでの時間より長くする。短いと、普段の再接続のたびに起動し直す。
-- 起動し直すと、応答中の返答は打ち切られ、止まっていた間のメンションには答えない（[missed-mention-recovery](../missed-mention-recovery/design.md) が無い場合）。打ち切った返答に `🛑 Stopped by restart` を付ける書き込みは REST で行い、終了処理はその完了を `CHAT_SHUTDOWN_TIMEOUT_MS` までしか待たない（`src/index.ts` の `shutdown`）。Gateway の障害と同時に REST への書き込みも失敗していると、この表示は付かず、返答は最後に書けた生成中の表示のまま残りうる。
+- 起動し直すと、応答中の返答は打ち切られ、止まっていた間のメンションには答えない（[missed-mention-recovery](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/missed-mention-recovery/design.md) が無い場合）。打ち切った返答に `🛑 Stopped by restart` を付ける書き込みは REST で行い、終了処理はその完了を `CHAT_SHUTDOWN_TIMEOUT_MS` までしか待たない（`src/index.ts` の `shutdown`）。Gateway の障害と同時に REST への書き込みも失敗していると、この表示は付かず、返答は最後に書けた生成中の表示のまま残りうる。
 
 `Dockerfile` の `HEALTHCHECK` は `/health` が 200 以外なら失敗とするので、再接続の間に加え、本 change の後は ACK が途絶えた間も unhealthy になる。
 Docker Engine だけで動かす場合、unhealthy になったコンテナを Docker が自動で起動し直すかは確認していない（**未確認**）。
