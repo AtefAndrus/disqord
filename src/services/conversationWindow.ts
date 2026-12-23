@@ -801,7 +801,13 @@ export class ConversationWindowService {
         signal,
       );
       if (signal.aborted) return null;
-      if (page.status !== "ok") return null;
+      if (page.status !== "ok") {
+        // Kept, the window would make every reply walk the same range and fail the same way.
+        if (budget.used >= budget.limit && this.states.get(current.channel_id) === state) {
+          this.states.delete(current.channel_id);
+        }
+        return null;
+      }
       const eligibleRange = page.messages.filter(
         (message) => compareMessageIds(message.id, current.id) < 0,
       );
