@@ -1908,6 +1908,9 @@ describe("ChatService", () => {
         ["openrouter:web_search"],
         [],
       ]);
+      expect(
+        sent.map(({ messages }) => JSON.stringify(messages).includes("最新の情報を問われたら")),
+      ).toEqual([false, true]);
       expect(sent.map(marked)).toEqual([
         ["user: [m3] Prior: before"],
         ["user: [m3] Prior: before"],
