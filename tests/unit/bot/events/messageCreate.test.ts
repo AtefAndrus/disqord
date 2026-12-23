@@ -385,20 +385,13 @@ describe("createMessageCreateHandler", () => {
       getGuildSettings: mock(() => Promise.resolve(mockGuildSettings)),
       setGuildModel: mock(() => Promise.resolve(mockGuildSettings)),
       setFreeModelsOnly: mock(() => Promise.resolve(mockGuildSettings)),
-      setShowLlmDetails: mock(() => Promise.resolve()),
+      setSwitch: mock(() => Promise.resolve(mockGuildSettings)),
       addAllowedChannel: mock(() => Promise.resolve()),
       removeAllowedChannel: mock(() => Promise.resolve(true)),
       changeChannelList: mock(() => Promise.resolve(mockGuildSettings)),
       setAdminRoleId: mock(() => Promise.resolve(mockGuildSettings)),
       addAutoReplyChannel: mock(() => Promise.resolve()),
       removeAutoReplyChannel: mock(() => Promise.resolve(true)),
-      setWebSearchEnabled: mock(() => Promise.resolve(mockGuildSettings)),
-      setReasoningDisplayEnabled: mock(() => Promise.resolve(mockGuildSettings)),
-      setTwitterExpandEnabled: mock(() => Promise.resolve(mockGuildSettings)),
-      setHistoryEnabled: mock(() => Promise.resolve(mockGuildSettings)),
-      setDiscordToolsEnabled: mock(() => Promise.resolve(mockGuildSettings)),
-      setCronEnabled: mock(() => Promise.resolve(mockGuildSettings)),
-      setReplyGateEnabled: mock(() => Promise.resolve(mockGuildSettings)),
     };
 
     mockModelService = {
