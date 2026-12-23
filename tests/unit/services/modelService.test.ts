@@ -65,9 +65,7 @@ describe("ModelService", () => {
           provider: undefined,
         };
       }),
-      listModels: mock(() => Promise.resolve(mockModels.map((m) => m.id))),
       listModelsWithPricing: mock(() => Promise.resolve(mockModels)),
-      getCredits: mock(() => Promise.resolve({ remaining: 100 })),
       isRateLimited: mock(() => false),
     };
     now = 1_000_000;

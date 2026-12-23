@@ -141,9 +141,7 @@ function makeClient(scripts: TurnScript[]): {
       }
       return script(request, signal ?? new AbortController().signal);
     },
-    listModels: async () => [],
     listModelsWithPricing: async () => [],
-    getCredits: async () => ({ remaining: 0 }),
     isRateLimited: () => false,
   };
   return { client, requests, callCount: () => i };
@@ -3546,9 +3544,7 @@ describe("runToolLoop: chatStream() synchronous throw", () => {
       chatStream: () => {
         throw new Error("boom: synchronous chatStream() failure");
       },
-      listModels: async () => [],
       listModelsWithPricing: async () => [],
-      getCredits: async () => ({ remaining: 0 }),
       isRateLimited: () => false,
     };
 

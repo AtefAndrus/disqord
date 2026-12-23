@@ -374,7 +374,6 @@ describe("cron service", () => {
       defaultModel,
     });
     const chat = new ChatService(
-      llm,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -411,7 +410,6 @@ describe("cron service", () => {
       };
     });
     const chat = new ChatService(
-      llm,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -459,7 +457,6 @@ describe("cron service", () => {
     await settings.setSwitch("guild", "webSearchEnabled", false);
     const llm = createMockLLMClient();
     const chat = new ChatService(
-      llm,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -511,7 +508,6 @@ describe("cron service", () => {
       });
     });
     const chat = new ChatService(
-      llm,
       settings,
       new ToolRegistry(),
       "perplexity",

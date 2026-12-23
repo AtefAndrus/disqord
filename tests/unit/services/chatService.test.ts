@@ -96,7 +96,6 @@ function createFixture(overrides: Partial<GuildSettings> = {}): ChatFixture {
   const recordUsage = mock((_log: UsageLog): void => {});
   const modelService = new ModelService(llmClient);
   const chatService = new ChatService(
-    llmClient,
     settingsService,
     toolRegistry,
     "perplexity",
@@ -581,7 +580,6 @@ test("scheduled generation sends the guild prompt and supported parameters for t
     },
   ]);
   const chat = new ChatService(
-    llm,
     settings,
     new ToolRegistry(),
     "perplexity",
@@ -805,7 +803,6 @@ describe("ChatService", () => {
     const models = new ModelService(llm);
     expect((await models.getModelDetails("model-1"))?.defaultParameters?.temperature).toBe(0.7);
     const chat = new ChatService(
-      llm,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -883,7 +880,6 @@ describe("ChatService", () => {
       },
     ]);
     const chat = new ChatService(
-      llm,
       settings,
       new ToolRegistry(),
       "perplexity",
@@ -1128,11 +1124,12 @@ describe("ChatService", () => {
     });
     const thrown = new Error("loop exited without a result");
     // The tool loop reports its own failures as results; this stands in for one that escapes it.
-    spyOn(fixture.chatService as never, "runChatLoop").mockImplementation((async (
-      ...args: unknown[]
-    ) => {
-      const client = args.at(-1) as ILLMClient;
-      await client.chatStream({ model: "m", messages: [] }).next();
+    spyOn(fixture.chatService as never, "runChatLoop").mockImplementation((async ({
+      llmClient,
+    }: {
+      llmClient: Pick<ILLMClient, "chatStream">;
+    }) => {
+      await llmClient.chatStream({ model: "m", messages: [] }).next();
       throw thrown;
     }) as never);
     const result = await fixture.chatService.generateChatResponse(
@@ -1446,7 +1443,6 @@ describe("ChatService", () => {
       },
     ]);
     const service = new ChatService(
-      fixture.llmClient,
       fixture.settingsService,
       new ToolRegistry(),
       "perplexity",
@@ -2216,7 +2212,6 @@ describe("ChatService", () => {
     setSystemTime(new Date("2026-09-22T05:00:00Z"));
     const fixture = createFixture({ webSearchEnabled: true });
     const chatService = new ChatService(
-      fixture.llmClient,
       fixture.settingsService,
       new ToolRegistry(),
       "exa",
@@ -2573,7 +2568,6 @@ describe("ChatService", () => {
     }) as typeof globalThis.setTimeout;
     fixture.llmClient.listModelsWithPricing = mock(() => new Promise<never>(() => {}));
     const realChatService = new ChatService(
-      fixture.llmClient,
       fixture.settingsService,
       new ToolRegistry(),
       "perplexity",
@@ -2643,7 +2637,6 @@ describe("ChatService", () => {
       },
     ]);
     const chatService = new ChatService(
-      fixture.llmClient,
       fixture.settingsService,
       new ToolRegistry(),
       "perplexity",

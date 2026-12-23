@@ -180,7 +180,7 @@ interface ToolLoopAccounting {
 export type ToolLoopResult = ToolLoopOutcome & ToolLoopAccounting;
 
 export interface IToolLoopParams {
-  llmClient: ILLMClient;
+  llmClient: Pick<ILLMClient, "chatStream">;
   model: string;
   /** Initial history. The caller's array is copied, never mutated. */
   messages: ChatMessage[];
@@ -690,7 +690,7 @@ type TurnOutcome =
     };
 
 interface RunTurnParams {
-  llmClient: ILLMClient;
+  llmClient: Pick<ILLMClient, "chatStream">;
   request: ChatCompletionRequest;
   requestSignal: AbortSignal | undefined;
   idleMs: number;
