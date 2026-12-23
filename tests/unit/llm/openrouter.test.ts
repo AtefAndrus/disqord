@@ -1173,6 +1173,23 @@ describe("OpenRouterClient", () => {
       expect(client.isRateLimited()).toBe(false);
     });
 
+    test("429エラーのX-RateLimit-Resetが数値でない場合は次のリクエストを拒否しない", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ "X-RateLimit-Reset": "soon" }),
+        json: () => Promise.resolve({ error: { message: "Rate limit exceeded" } }),
+      });
+
+      const error = await client
+        .chat({ model: "test-model", messages: [{ role: "user", content: "Hi" }] })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(RateLimitError);
+      expect((error as RateLimitError).userMessage).not.toContain("NaN");
+      expect(client.isRateLimited()).toBe(false);
+    });
+
     test("429エラーでヘッダーがない場合のuserMessageにリトライ秒数が含まれない", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,

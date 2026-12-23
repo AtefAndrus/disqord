@@ -1955,15 +1955,15 @@ export class OpenRouterClient
       throw new WebSearchFailedError(message);
 
     if (response.status === 429) {
-      const resetHeader = response.headers.get("X-RateLimit-Reset");
+      const resetAt = Number.parseInt(response.headers.get("X-RateLimit-Reset") ?? "", 10);
       let retryAfterSeconds: number | undefined;
-      if (resetHeader) {
+      // NaN would never compare as past, so the client would refuse every request until a restart.
+      if (!Number.isNaN(resetAt)) {
         // ユーザーレベル制限 → グローバルフラグセット
-        const resetAt = Number.parseInt(resetHeader, 10);
         if (sharesRateLimit) this.rateLimitResetAt = resetAt;
         retryAfterSeconds = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000));
       }
-      // ヘッダーなし（プロバイダー制限）→ フラグセットしない
+      // ヘッダーなし（プロバイダー制限）か数値でない → フラグセットしない
       throw new RateLimitError(message, retryAfterSeconds);
     }
 
