@@ -844,8 +844,8 @@ describe("config panel interactions", () => {
     });
   });
   test("turning code execution off keeps the stored network value", async () => {
-    await service.setCodeExecutionEnabled("guild", true);
-    await service.setCodeExecutionNetworkEnabled("guild", true);
+    await service.setSwitch("guild", "codeExecutionEnabled", true);
+    await service.setSwitch("guild", "codeExecutionNetworkEnabled", true);
     const press = interaction("cfg:features:set:code_execution:off");
     await handler(press as unknown as Interaction);
     expect(await service.getGuildSettings("guild")).toMatchObject({
