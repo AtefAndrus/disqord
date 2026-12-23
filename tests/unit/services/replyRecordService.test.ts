@@ -46,7 +46,9 @@ describe("reply-record send/delete funnel", () => {
     const log = spyOn(console, "error").mockImplementation(() => {});
     try {
       expect(await records.deletePendingWithoutPages("trigger")).toBe(false);
-      expect(log).toHaveBeenCalledWith("[replyRecord] deletePendingWithoutPages failed", "Error");
+      expect(String(log.mock.calls[0]?.[0])).toEndWith(
+        '[ERROR] [replyRecord] deletePendingWithoutPages failed {"error":"Error"}',
+      );
     } finally {
       log.mockRestore();
     }

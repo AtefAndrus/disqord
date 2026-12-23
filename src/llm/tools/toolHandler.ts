@@ -553,7 +553,7 @@ export class ToolDispatcher {
     estimatedTokens: number,
     budget: number,
   ): IToolDispatchOutcome {
-    console.warn(
+    logger.warn(
       `[tool] result over budget name=${call.name} estimated=${estimatedTokens} budget=${budget}`,
     );
     return {

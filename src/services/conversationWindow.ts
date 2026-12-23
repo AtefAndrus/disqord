@@ -20,6 +20,7 @@ import {
   normalizeHumanMessage,
   normalizePollResultNotice,
 } from "../utils/discordMessageNormalizer";
+import { logger } from "../utils/logger";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
   type AttachmentRejectReason,
@@ -675,10 +676,9 @@ export class ConversationWindowService {
         },
       };
     } catch (error) {
-      console.warn(
-        "[conversationWindow] history read failed",
-        error instanceof Error ? error.name : typeof error,
-      );
+      logger.warn("[conversationWindow] history read failed", {
+        error: error instanceof Error ? error.name : typeof error,
+      });
       return null;
     }
   }

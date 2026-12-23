@@ -6,6 +6,7 @@ import type {
   ReplyRecord,
   ReplyRecordStatus,
 } from "../db/repositories/replyRecord";
+import { logger } from "../utils/logger";
 
 export interface AppendReplyPageResult {
   recorded: boolean;
@@ -46,7 +47,7 @@ function guard<T>(name: string, fallback: T, run: () => T): T {
   try {
     return run();
   } catch (error) {
-    console.error(`[replyRecord] ${name} failed`, operationError(error));
+    logger.error(`[replyRecord] ${name} failed`, { error: operationError(error) });
     return fallback;
   }
 }

@@ -4,6 +4,7 @@ import type {
   SystemChatMessage,
   TextContentPart,
 } from "../types";
+import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 
 export const MAX_TWEETS_PER_MESSAGE = 3;
@@ -680,9 +681,8 @@ async function classifyResponse(response: Response): Promise<AttemptResult> {
       retryAllowed: retry.retryAllowed,
     };
   }
-  if (response.status !== 200 || body.code !== 200) {
-    return { kind: "dropped", reason: `HTTP ${response.status}` };
-  }
+  if (response.status !== 200) return { kind: "dropped", reason: `HTTP ${response.status}` };
+  if (body.code !== 200) return { kind: "dropped", reason: `HTTP 200 with code ${body.code}` };
 
   const record = parseTweetRecord(body.status);
   if (!record) return { kind: "dropped", reason: "malformed status" };
@@ -830,18 +830,18 @@ export class TweetService implements ITweetService {
       const attempt = await this.fetchAttempt(url.id, parentSignal, deadline);
       if (attempt.kind === "cancelled") {
         if (attempt.by === "parent") return { kind: "cancelled" };
-        console.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
+        logger.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
         return { kind: "failed" };
       }
 
       if (attempt.kind === "retryable" && !retried) {
         if (!attempt.retryAllowed) {
-          console.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
+          logger.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
           return { kind: "failed" };
         }
         const delayMs = attempt.delayMs ?? 500;
         if (!deadline.canWait(delayMs)) {
-          console.warn(`[tweetService] failed to fetch tweet ${url.id}: retry deadline exceeded`);
+          logger.warn(`[tweetService] failed to fetch tweet ${url.id}: retry deadline exceeded`);
           return { kind: "failed" };
         }
         const combined = combineSignals(parentSignal, deadline.signal);
@@ -849,7 +849,7 @@ export class TweetService implements ITweetService {
         combined.dispose();
         if (!waited) {
           if (parentSignal.aborted) return { kind: "cancelled" };
-          console.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
+          logger.warn(`[tweetService] failed to fetch tweet ${url.id}: deadline exceeded`);
           return { kind: "failed" };
         }
         retried = true;
@@ -866,7 +866,7 @@ export class TweetService implements ITweetService {
         };
       }
 
-      console.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
+      logger.warn(`[tweetService] failed to fetch tweet ${url.id}: ${attempt.reason}`);
       return { kind: "failed" };
     }
   }
