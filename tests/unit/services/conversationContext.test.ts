@@ -11,6 +11,7 @@ import {
 } from "../../../src/llm/contextBudget";
 import {
   type BuildConversationWindowInput,
+  CONVERSATION_REST_LIMIT,
   ConversationWindowService,
   NOTHING_OLDER_NOTE,
   truncateTextByBytes,
@@ -896,6 +897,30 @@ test("stops extending on the page that reaches the current message", async () =>
   expect(first?.windowStartMessageId).toBe("100");
   expect(reader.listQueries).toHaveLength(2);
   expect(second?.messages.map((entry) => entry.id)).not.toContain("500");
+});
+
+test("rebuilds from the newest messages after extending ran out of REST calls", async () => {
+  const reader = new FakeReader();
+  const service = new ConversationWindowService(reader, records(), () => NOW);
+  reader.listResponses.push({ status: "ok", messages: [message("100")] });
+  await service.build(input(message("101")));
+
+  reader.fetchResponses.push({ status: "found", message: message("100") });
+  for (let page = 0; page < CONVERSATION_REST_LIMIT; page++) {
+    reader.listResponses.push({
+      status: "ok",
+      messages: Array.from({ length: 100 }, (_, index) =>
+        message(String(1_000 + page * 100 + index)),
+      ),
+    });
+  }
+  expect(await service.build(input(message("9000")))).toBeNull();
+
+  reader.listQueries.length = 0;
+  reader.listResponses = [{ status: "ok", messages: [message("9000")] }];
+  const context = await service.build(input(message("9001")));
+  expect(reader.listQueries).toEqual([{ before: "9001", limit: 100 }]);
+  expect(context?.messages.map(({ id }) => id)).toEqual(["9000"]);
 });
 
 test("excludes an exchange when the extend anchor is externally deleted", async () => {
