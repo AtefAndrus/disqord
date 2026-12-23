@@ -39,4 +39,4 @@ How a run works, the model it uses, and the rule for choosing scenarios before a
 - `bun run e2e cron-search` runs only when named and needs the tester bot permissions required by `cron`. It inserts a one-off job with `web_search = 1`, waits for its post, checks for `-# 検索結果`, and deletes the job. Run it before merging a PR that changes scheduled Web search.
 - `bun run e2e byok-invalid-key` runs only when named and requires `ENCRYPTION_KEY` to match the spawned bot and the tester bot to have no existing user connection.
   It encrypts an invalid user credential into the bot's database, mentions the bot, requires an authentication error with `/account` guidance, and deletes the inserted row in cleanup.
-  Run it before merging a PR that changes API key resolution or connected-key errors, together with the default scenarios; a successful generated answer fails this scenario.
+  Run it before merging a PR that changes API key resolution, connected-key errors, or how `messageCreate.ts` ends and records a reply that failed, together with the default scenarios; a successful generated answer fails this scenario.

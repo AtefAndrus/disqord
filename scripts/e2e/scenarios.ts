@@ -1798,7 +1798,7 @@ export const SCENARIOS: Scenario[] = [
     name: "shutdown",
     manual: true,
     stopBotWhileStreaming: true,
-    prompt: "世界の主要な河川20本をそれぞれ500字以上で解説して。",
+    prompt: "1から2000までの整数を、1行に1つずつ、省略せずに書いて。",
     check: (reply) =>
       RESTART_STOPPED_FOOTER.test(lastPageFooter(reply) ?? "")
         ? []
