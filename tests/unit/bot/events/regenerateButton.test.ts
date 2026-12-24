@@ -894,7 +894,20 @@ describe("withoutRegenerateButton", () => {
           type: ComponentType.MediaGallery,
           items: [{ media: { url: `${cdn}/img_1_1.png?ex=1`, width: 5 }, description: "絵" }],
         },
-        { type: ComponentType.File, file: { url: `${cdn}/reasoning.md?ex=1` }, name: "x", size: 1 },
+        {
+          type: ComponentType.Collapsible,
+          id: 8,
+          items: [
+            {
+              label: "推論",
+              components: [
+                { type: ComponentType.TextDisplay, content: "考え" },
+                { type: ComponentType.File, file: { url: `${cdn}/reasoning.md?ex=1` }, name: "r" },
+              ],
+            },
+          ],
+        },
+        { type: ComponentType.File, file: { url: `${cdn}/out.csv?ex=1` }, name: "x", size: 1 },
         button("another"),
         button("regenerate_response_1"),
       ),
@@ -907,11 +920,19 @@ describe("withoutRegenerateButton", () => {
           items: [{ media: { url: "attachment://img_1_1.png" }, description: "絵" }],
         },
         {
-          type: ComponentType.File,
-          file: { url: "attachment://reasoning.md" },
-          name: "x",
-          size: 1,
+          type: ComponentType.Collapsible,
+          id: 8,
+          items: [
+            {
+              label: "推論",
+              components: [
+                { type: ComponentType.TextDisplay, content: "考え" },
+                { type: ComponentType.File, file: { url: "attachment://reasoning.md" }, name: "r" },
+              ],
+            },
+          ],
         },
+        { type: ComponentType.File, file: { url: "attachment://out.csv" }, name: "x", size: 1 },
         button("another"),
       ),
     );

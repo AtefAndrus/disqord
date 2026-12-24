@@ -533,36 +533,39 @@ describe("e2e scenarios: check", () => {
     expect(check("search", [page("1", body("2026年8月20日です。"), searched)])).not.toEqual([]);
   });
 
-  test("reasoning: モデル名の直後に spoiler の推論があるときだけ通り、本文には数えない", () => {
-    const withReasoning = (
-      reasoning: Record<string, unknown>,
-      at = 1,
-      extra: unknown[] = [],
-    ): DiscordMessage => {
+  test("reasoning: モデル名の直後に閉じた Collapsible の推論があるときだけ通り、本文には数えない", () => {
+    const text = { type: 10, content: "考えた" };
+    const file = { type: 13, file: {} };
+    const collapsible = (components: object[], item: object = {}): Record<string, unknown> => ({
+      type: 24,
+      id: REASONING_COMPONENT_ID,
+      items: [{ label: "推論", expanded: false, ...item, components }],
+    });
+    const withReasoning = (reasoning: Record<string, unknown>, at = 1): DiscordMessage => {
       const base = page("1", ["**Model:** m", "答え"], USAGE);
       const [container] = (base.components ?? []) as { components: unknown[] }[];
       const children = [...(container?.components ?? [])];
-      children.splice(at, 0, { type: 10, ...reasoning }, ...extra);
+      children.splice(at, 0, reasoning);
       return { ...base, components: [{ ...(container as object), components: children }] };
     };
-    const ok = { id: REASONING_COMPONENT_ID, content: "-# 推論\n||考えた||" };
-    expect(check("reasoning", [withReasoning(ok)])).toEqual([]);
-    expect(toReply([withReasoning(ok)]).body).not.toContain("考えた");
-    expect(check("reasoning", [withReasoning(ok, 2)])).not.toEqual([]);
-    expect(
-      check("reasoning", [
-        withReasoning({ id: REASONING_COMPONENT_ID, content: "-# 推論\n考えた" }),
-      ]),
-    ).not.toEqual([]);
-    const cut = {
-      id: REASONING_COMPONENT_ID,
-      content: "-# 推論\n||考…||\n-# 全文は reasoning.md にあります。",
-    };
-    expect(check("reasoning", [withReasoning(cut)])).not.toEqual([]);
-    expect(check("reasoning", [withReasoning(cut, 1, [{ type: 13 }])])).toEqual([]);
-    expect(
-      check("reasoning", [withReasoning({ id: 7, content: "-# 推論\n||考えた||" })]),
-    ).not.toEqual([]);
+    const problems = (reasoning: Record<string, unknown>, at?: number): string[] =>
+      check("reasoning", [withReasoning(reasoning, at)]);
+    const cut = { description: "全文は reasoning.md にあります。" };
+
+    expect(problems(collapsible([text]))).toEqual([]);
+    expect(problems(collapsible([text, file], cut))).toEqual([]);
+    expect(problems(collapsible([file], cut))).toEqual([]);
+    const { body } = toReply([withReasoning(collapsible([text]))]);
+    expect(body).not.toContain("考えた");
+    expect(body).toContain("答え");
+
+    expect(problems(collapsible([text]), 2)).not.toEqual([]);
+    expect(problems(collapsible([text], cut))).not.toEqual([]);
+    expect(problems(collapsible([text, file]))).not.toEqual([]);
+    expect(problems(collapsible([]))).not.toEqual([]);
+    expect(problems(collapsible([text], { expanded: true }))).not.toEqual([]);
+    expect(problems({ ...collapsible([text]), id: 7 })).not.toEqual([]);
+    expect(problems({ ...text, id: REASONING_COMPONENT_ID })).not.toEqual([]);
   });
 
   test("stop: 本文が停止表示を丸ごと引用していても通らず、footer の component を要求する", () => {

@@ -108,8 +108,10 @@ test.each([{ adminRole: true }, { manageGuild: true }])(
 
 test("registers all three scopes with the available periods", () => {
   const definition = commandDefinitions.find((command) => command.name === "stats")?.toJSON();
-  expect(definition?.options?.map((option) => option.name)).toEqual(["user", "server", "model"]);
-  for (const subcommand of definition?.options ?? []) {
+  // A context menu command's JSON has no options.
+  if (!definition || !("options" in definition)) throw new Error("expected a slash command");
+  expect(definition.options?.map((option) => option.name)).toEqual(["user", "server", "model"]);
+  for (const subcommand of definition.options ?? []) {
     expect(subcommand).toMatchObject({
       options: expect.arrayContaining([
         expect.objectContaining({

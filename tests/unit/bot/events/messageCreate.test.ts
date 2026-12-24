@@ -12,6 +12,7 @@ import {
   type Attachment,
   ChannelType,
   Collection,
+  ComponentType,
   MessageFlags,
   MessageType,
   StickerFormatType,
@@ -71,6 +72,13 @@ interface ContainerComponentJSON {
   divider?: boolean;
   file?: { url?: string };
   components?: ContainerComponentJSON[];
+  items?: CollapsibleItemJSON[];
+}
+
+interface CollapsibleItemJSON {
+  label: string;
+  description?: string;
+  components: ContainerComponentJSON[];
 }
 
 interface ContainerJSON {
@@ -113,6 +121,11 @@ function extractTextContents(container: ContainerJSON): string[] {
     }
   }
   return out;
+}
+
+/** 推論の Collapsible の、ただ 1 つの項目 */
+function reasoningItemOf(container: ContainerJSON | undefined): CollapsibleItemJSON | undefined {
+  return container?.components.find((c) => c.id === REASONING_COMPONENT_ID)?.items?.[0];
 }
 
 /** Container が Section（type 9、停止ボタン用）を含むか */
@@ -1829,7 +1842,7 @@ describe("createMessageCreateHandler", () => {
 
   test("日本語長文応答は、streaming途中を含む全send/edit payloadでUTF-8バイト内部制限に収まるよう分割される", async () => {
     // 文字数上限(3800字)だけで分割すると、日本語(約3bytes/字)は1 chunk ≈ 11.4KBになり、
-    // 実測されたDiscordのUTF-8バイト内部制限(≈10.17KB)を超えてHTTP 500になる。
+    // 実測されたDiscordのUTF-8バイト内部制限(≈10.17KB)を超えてHTTP 413になる。
     // createMockStreamGenerator（時計を進めない）だとupdateStreamingMessagesが一度も走らず
     // 最終renderのeditしか検証できないため、createTimedStreamGeneratorで複数のstreamingサイクルを
     // 実際に発生させ、途中のeditも含めて検証する。
@@ -2748,9 +2761,7 @@ describe("createMessageCreateHandler", () => {
       },
     )(mockMessage as never);
     const payload = lastCallArg(mockBotMessage.edit);
-    const reasoning = toContainerJSON(payload).components.find(
-      (component) => component.id === REASONING_COMPONENT_ID,
-    );
+    const reasoning = reasoningItemOf(toContainerJSON(payload))?.components[0];
     const link = "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)";
     expect(reasoning?.content).toContain(link);
     expect(reasoning?.content).not.toContain("[m12]");
@@ -2760,7 +2771,7 @@ describe("createMessageCreateHandler", () => {
     } else expect(payload.files).toBeUndefined();
   });
 
-  test("推論表示が有効なら、1 ページ目の回答の前に spoiler の推論を同じ Container に入れる", async () => {
+  test("推論表示が有効なら、1 ページ目の回答の前に閉じた Collapsible の推論を同じ Container に入れる", async () => {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     settings.reasoningDisplayEnabled = true;
     settings.showLlmDetails = false;
@@ -2783,10 +2794,10 @@ describe("createMessageCreateHandler", () => {
 
     const payload = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
     expect(payload.components).toHaveLength(1);
-    const reasoning = toContainerJSON(payload).components.find(
-      (component) => component.id === REASONING_COMPONENT_ID,
-    ) as { content?: string } | undefined;
-    expect(reasoning?.content).toContain("||考えた内容||");
+    expect(reasoningItemOf(toContainerJSON(payload))).toEqual({
+      label: "推論",
+      components: [{ type: ComponentType.TextDisplay, content: "考えた内容" }],
+    });
     expect(payload.files).toBeUndefined();
   });
 
@@ -2870,16 +2881,19 @@ describe("createMessageCreateHandler", () => {
     await handler(mockMessage as never);
 
     const payload = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
-    const container = toContainerJSON(payload);
-    const index = container.components.findIndex((c) => c.id === REASONING_COMPONENT_ID);
-    expect(index).toBeGreaterThan(-1);
-    expect(container.components[index + 1]?.type).toBe(13);
+    expect(reasoningItemOf(toContainerJSON(payload))).toMatchObject({
+      description: "長いため途中までです。全文は reasoning.md にあります。",
+      components: [
+        { type: ComponentType.TextDisplay, content: expect.stringMatching(/^考+…$/u) },
+        { type: ComponentType.File, file: { url: "attachment://reasoning.md" } },
+      ],
+    });
     const attachment = payload.files?.[0] as { name?: string; attachment?: Buffer } | undefined;
     expect(attachment?.name).toBe("reasoning.md");
     expect(attachment?.attachment?.toString("utf8")).toBe(`provider/model-id\n\n${longReasoning}`);
   });
 
-  test("長い回答でも 1 ページ目に推論の spoiler が入る余地を残す", async () => {
+  test("長い回答でも 1 ページ目に推論が入る余地を残す", async () => {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     settings.reasoningDisplayEnabled = true;
     settings.showLlmDetails = false;
@@ -2902,11 +2916,9 @@ describe("createMessageCreateHandler", () => {
     const firstPage = (mockBotMessage.edit as ReturnType<typeof mock>).mock.calls
       .map((call) => toContainerJSON(call[0]))
       .find((container) => container.components.some((c) => c.id === REASONING_COMPONENT_ID));
-    const reasoning = firstPage?.components.find((c) => c.id === REASONING_COMPONENT_ID) as
-      | { content?: string }
-      | undefined;
-    expect(reasoning?.content).toContain("||考えた内容||");
-    const texts = (firstPage?.components ?? [])
+    const inside = reasoningItemOf(firstPage)?.components ?? [];
+    expect(inside).toMatchObject([{ content: "考えた内容" }]);
+    const texts = [...(firstPage?.components ?? []), ...inside]
       .map((c) => (c as { content?: string }).content)
       .filter((content): content is string => typeof content === "string");
     expect(texts.join("").length).toBeLessThanOrEqual(MAX_TOTAL_CHARS_PER_MESSAGE);

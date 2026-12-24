@@ -30,7 +30,7 @@ export const MAX_TOTAL_CHARS_PER_MESSAGE = 3800;
 /**
  * 1 message の全 TextDisplay 合計 UTF-8 バイト数上限。
  * 実 API 検証の結果、Discord は文書化された「4000 字」制限とは別に UTF-8 バイト数ベースの内部制限を
- * 持つことが判明した（実測境界 ≈ 10.17KB、超過時は 400 ではなく HTTP 500 を返す）。日本語主体
+ * 持つことが判明した（実測境界 ≈ 10.17KB、超過時は 400 ではなく HTTP 413 を返す）。日本語主体
  * (≈3 bytes/字) の応答は文字数制限だけでは容易に超過するため、バイト予算も併用する。
  * 安全マージンを見て 9000 バイト（旧 embed 実装の MAX_BYTE_LENGTH と同値）とする。
  * 詳細は docs/changes/chat-response-v2/design.md の Open Questions / Risks を参照。
@@ -740,17 +740,22 @@ function addBadgeAndBody(
     container.addTextDisplayComponents((td) => td.setContent(badgeText(params.modelName)));
   }
   if (reasoning) {
-    container.addTextDisplayComponents((td) =>
-      td.setId(REASONING_COMPONENT_ID).setContent(reasoning.text),
+    const { text, description, needsFile } = reasoning;
+    container.addCollapsibleComponents((collapsible) =>
+      collapsible.setId(REASONING_COMPONENT_ID).addItems((item) => {
+        item.setLabel(REASONING_LABEL);
+        if (description) item.setDescription(description);
+        if (text) item.addTextDisplayComponents((td) => td.setContent(text));
+        if (needsFile) item.addFileComponents((file) => file.setURL("attachment://reasoning.md"));
+        return item;
+      }),
     );
-    if (reasoning.needsFile) {
-      container.addFileComponents((file) => file.setURL("attachment://reasoning.md"));
-    }
   }
   // Paging leaves the first page empty when a link at the start of the answer
   // only fits a page without the reasoning; the answer starts on the next page.
+  // `reasoning` can be absent here: nothing of it may fit once its file is refused.
   const isEmpty = body.length === 0 && !params.text.trim();
-  if (isEmpty && (omitEmptyBody || (reasoning && !params.isLast))) return;
+  if (isEmpty && (omitEmptyBody || (params.isFirst && !params.isLast))) return;
   const parts =
     body.length > 0
       ? body
@@ -909,41 +914,28 @@ export function remainingPageBudget(
 }
 
 /**
- * Component id of the reasoning TextDisplay. Readers of the conversation
- * (discordMessageNormalizer) and the e2e reader tell the reasoning from the
- * answer by this id, never by its text, which the model could imitate.
+ * Component id of the reasoning Collapsible, and of the spoiler TextDisplay in replies sent before
+ * it. Readers of the conversation (discordMessageNormalizer) and the e2e reader tell the reasoning
+ * from the answer by this id, never by its text, which the model could imitate.
  */
 export const REASONING_COMPONENT_ID = 1_000_000;
-export const REASONING_HEADING = "-# 推論（クリックで表示）";
-const REASONING_TRUNCATED_NOTE = "\n-# 長いため途中までです。全文は reasoning.md にあります。";
-const REASONING_CUT_NOTE = "\n-# 長いため途中までです。";
-const REASONING_OMITTED_TEXT = "-# 推論は長いため表示していません。";
+export const REASONING_LABEL = "推論";
+const REASONING_TRUNCATED_NOTE = "長いため途中までです。全文は reasoning.md にあります。";
+const REASONING_CUT_NOTE = "長いため途中までです。";
+const REASONING_FILE_ONLY_NOTE = "長いため、全文は reasoning.md にあります。";
 /** Below this many characters of room the reasoning is not worth showing inline; only the file is attached. */
 const REASONING_MIN_INLINE_CHARS = 200;
 
+/** At least one of `text` and `needsFile` is set: a Collapsible item cannot be empty. */
 export interface FittedReasoning {
-  /** Content of the reasoning TextDisplay. */
-  text: string;
+  /** The reasoning, or the part of it that fits; absent when too little fits to be worth showing. */
+  text?: string;
+  /** Shown under the label while the reasoning is closed; says that it was cut. */
+  description?: string;
   /** The reasoning was cut, so the full text must be attached as reasoning.md. */
   needsFile: boolean;
 }
 
-/**
- * `||` inside the reasoning would close the spoiler early, and an odd run of
- * trailing backslashes would escape the closing `||`.
- */
-function escapeSpoiler(text: string): string {
-  return text
-    .replaceAll("||", "\\|\\|")
-    .replace(/\\+$/u, (run) => (run.length % 2 === 1 ? `${run}\\` : run));
-}
-
-/**
- * The provider-authored reasoning as a spoiler inside the answer's Container.
- * It shares the message's TextDisplay budget with the page, so `remaining` is
- * what the page left; reasoning that does not fit is cut there and the full
- * text goes to reasoning.md.
- */
 /** Room kept on the first page for the reasoning, so a long answer does not leave it nothing. */
 const REASONING_RESERVE: TextBudget = { chars: 1500, bytes: 4500 };
 
@@ -952,50 +944,57 @@ const REASONING_RESERVE: TextBudget = { chars: 1500, bytes: 4500 };
  * reasoning will be shown: all of it when short, otherwise REASONING_RESERVE.
  */
 export function reasoningReserve(reasoning: string): TextBudget {
-  const whole = measureTextBudget(`${REASONING_HEADING}\n||${escapeSpoiler(reasoning)}||`);
+  if (!reasoning.trim()) return ZERO_TEXT_BUDGET;
+  const whole = measureTextBudget(reasoning);
   return {
     chars: Math.min(whole.chars, REASONING_RESERVE.chars),
     bytes: Math.min(whole.bytes, REASONING_RESERVE.bytes),
   };
 }
 
-/** Without `canAttach` nothing refers to reasoning.md, for a page Discord refused with its files. */
+/**
+ * The provider-authored reasoning for the Collapsible above the answer. Discord counts the text
+ * inside it, though not its label and description, against the message's TextDisplay budget, so
+ * `remaining` is what the page left; reasoning that does not fit is cut there and the full text
+ * goes to reasoning.md. Without `canAttach` nothing refers to reasoning.md, for a page Discord
+ * refused with its files. Undefined when there is nothing to show.
+ */
 export function fitReasoning(
   reasoning: string,
   remaining: TextBudget,
   canAttach = true,
-): FittedReasoning {
-  const note = canAttach ? REASONING_TRUNCATED_NOTE : REASONING_CUT_NOTE;
-  const escaped = escapeSpoiler(reasoning);
-  const whole = `${REASONING_HEADING}\n||${escaped}||`;
-  const wholeBudget = measureTextBudget(whole);
-  if (wholeBudget.chars <= remaining.chars && wholeBudget.bytes <= remaining.bytes) {
-    return { text: whole, needsFile: false };
+): FittedReasoning | undefined {
+  if (!reasoning.trim()) return undefined;
+  const whole = measureTextBudget(reasoning);
+  if (whole.chars <= remaining.chars && whole.bytes <= remaining.bytes) {
+    return { text: reasoning, needsFile: false };
   }
-  const reserved = measureTextBudget(`${REASONING_HEADING}\n||…||${note}`);
-  const maxChars = remaining.chars - reserved.chars;
-  const maxBytes = remaining.bytes - reserved.bytes;
-  if (maxChars < REASONING_MIN_INLINE_CHARS || maxBytes < REASONING_MIN_INLINE_CHARS) {
-    return {
-      text: canAttach ? `${REASONING_HEADING}${note}` : REASONING_OMITTED_TEXT,
-      needsFile: canAttach,
-    };
+  const ellipsis = measureTextBudget("…");
+  const maxChars = remaining.chars - ellipsis.chars;
+  const maxBytes = remaining.bytes - ellipsis.bytes;
+  const cut =
+    maxChars < REASONING_MIN_INLINE_CHARS || maxBytes < REASONING_MIN_INLINE_CHARS
+      ? ""
+      : cutBeforeSplitLink(reasoning, maxChars, maxBytes);
+  if (!cut.trim()) {
+    return canAttach ? { description: REASONING_FILE_ONLY_NOTE, needsFile: true } : undefined;
   }
-  let cut = splitTextByCharsAndBytes(escaped, maxChars, maxBytes)[0] ?? "";
-  for (let cursor = 0; cursor < cut.length; ) {
-    const link = readLinkAt(escaped, cursor);
-    if (link && cursor + link.length > cut.length) {
-      cut = escaped.slice(0, cursor);
-      break;
-    }
-    cursor += link?.length ?? 1;
-  }
-  // A cut inside an escaped `\|\|` would leave a stray backslash or bar next to the closing `||`.
-  cut = cut.replace(/\\(\|\\?)?$/u, "");
   return {
-    text: `${REASONING_HEADING}\n||${cut}…||${note}`,
+    text: `${cut}…`,
+    description: canAttach ? REASONING_TRUNCATED_NOTE : REASONING_CUT_NOTE,
     needsFile: canAttach,
   };
+}
+
+/** The start of `text` that fits, ending before a link that the cut would split. */
+function cutBeforeSplitLink(text: string, maxChars: number, maxBytes: number): string {
+  const cut = splitTextByCharsAndBytes(text, maxChars, maxBytes)[0] ?? "";
+  for (let cursor = 0; cursor < cut.length; ) {
+    const link = readLinkAt(text, cursor);
+    if (link && cursor + link.length > cut.length) return text.slice(0, cursor);
+    cursor += link?.length ?? 1;
+  }
+  return cut;
 }
 
 export interface StoppedContainerParams extends ChatContainerBaseParams {

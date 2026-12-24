@@ -258,7 +258,24 @@ describe("Discord message normalization", () => {
     });
   });
 
-  test("推論の component id を持つ TextDisplay は本文に入らない", () => {
+  test.each([
+    ["黒塗りの TextDisplay", { type: 10, content: "-# 推論\n||secret||" }],
+    [
+      "Collapsible",
+      {
+        type: 24,
+        items: [
+          {
+            label: "推論",
+            components: [
+              { type: 10, content: "secret" },
+              { type: 13, file: {} },
+            ],
+          },
+        ],
+      },
+    ],
+  ])("推論の component id を持つ%sは本文に入らない", (_name, reasoning) => {
     const page = botPage("1", "answer", "Tokens: 1+1=2");
     const [container] = page.components as { components: unknown[] }[];
     const withReasoning: RawDiscordMessage = {
@@ -268,7 +285,7 @@ describe("Discord message normalization", () => {
           ...(container as object),
           components: [
             container?.components[0],
-            { type: 10, id: REASONING_COMPONENT_ID, content: "-# 推論\n||secret||" },
+            { ...reasoning, id: REASONING_COMPONENT_ID },
             ...(container?.components.slice(1) ?? []),
           ],
         },

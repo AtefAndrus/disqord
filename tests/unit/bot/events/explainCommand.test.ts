@@ -40,7 +40,10 @@ import type { ICronService } from "../../../../src/services/cronService";
 import { DiscordMessageReader } from "../../../../src/services/discordMessageReader";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { GuildSettings } from "../../../../src/types";
-import { buildErrorContainer } from "../../../../src/utils/chatContainerBuilder";
+import {
+  buildErrorContainer,
+  REASONING_COMPONENT_ID,
+} from "../../../../src/utils/chatContainerBuilder";
 import { createInFlightTracker, type IInFlightTracker } from "../../../../src/utils/inFlight";
 import { logger } from "../../../../src/utils/logger";
 import {
@@ -597,6 +600,57 @@ describe("解説する", () => {
     },
   );
 
+  describe("the reasoning above a reply, as a spoiler sent before the Collapsible", () => {
+    const replyOf = (id: string): object => ({
+      type: MessageType.Default,
+      content: "",
+      author: { id, bot: true },
+      components: [
+        {
+          type: ComponentType.Container,
+          components: [
+            { type: ComponentType.TextDisplay, id: REASONING_COMPONENT_ID, content: "||推論||" },
+            { type: ComponentType.TextDisplay, content: "回答" },
+          ],
+        },
+      ],
+    });
+    const { author: _author, ...withoutAuthor } = replyOf("bot") as { author: object };
+
+    test.each([
+      ["left out of the bot's own reply", replyOf("bot"), "対象メッセージ\n回答"],
+      ["kept in another bot's message", replyOf("other"), "対象メッセージ\n||推論||\n回答"],
+      [
+        "kept in a forwarded message, which names no author",
+        {
+          type: MessageType.Default,
+          content: "",
+          author: { id: "bot" },
+          message_reference: { type: MessageReferenceType.Forward },
+          message_snapshots: [{ message: withoutAuthor }],
+        },
+        "転送されたメッセージ\n||推論||\n回答",
+      ],
+    ])("is %s", async (_name, target, text) => {
+      setSystemTime(NOW);
+      const f = fixture(target);
+      await f.run();
+      expect(f.generate.mock.calls[0]?.[1]?.text).toBe(text);
+    });
+
+    test("is left out of the bot's own reply that the target answers", async () => {
+      setSystemTime(NOW);
+      const f = fixture();
+      f.get.mockImplementation(async (route) =>
+        route.endsWith("/target")
+          ? { type: MessageType.Reply, content: "質問", message_reference: { message_id: "1" } }
+          : replyOf("bot"),
+      );
+      await f.run();
+      expect(f.generate.mock.calls[0]?.[1]?.text).toBe("対象メッセージ\n質問\n\n返信先\n回答");
+    });
+  });
+
   test("explains the bot's visible answer alongside its reasoning.md file", async () => {
     setSystemTime(NOW);
     const f = fixture({
@@ -607,17 +661,29 @@ describe("解説する", () => {
         {
           type: ComponentType.Container,
           components: [
-            { type: ComponentType.TextDisplay, content: "Bot の回答本文" },
             {
-              type: ComponentType.File,
-              name: "reasoning.md",
-              size: 100,
-              file: {
-                attachment_id: "reasoning",
-                url: "https://cdn.discordapp.com/attachments/channel/id/reasoning.md",
-                content_type: "text/markdown",
-              },
+              type: ComponentType.Collapsible,
+              id: REASONING_COMPONENT_ID,
+              items: [
+                {
+                  label: "推論",
+                  components: [
+                    { type: ComponentType.TextDisplay, content: "secret" },
+                    {
+                      type: ComponentType.File,
+                      name: "reasoning.md",
+                      size: 100,
+                      file: {
+                        attachment_id: "reasoning",
+                        url: "https://cdn.discordapp.com/attachments/channel/id/reasoning.md",
+                        content_type: "text/markdown",
+                      },
+                    },
+                  ],
+                },
+              ],
             },
+            { type: ComponentType.TextDisplay, content: "Bot の回答本文" },
           ],
         },
       ],
