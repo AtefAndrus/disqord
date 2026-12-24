@@ -726,6 +726,7 @@ export function createMessageCreateHandler(
         channelId: message.channel.id,
         messageId: message.id,
       });
+      if (replyRecordCreated) await endWithoutReply();
       return;
     }
 
@@ -1070,6 +1071,11 @@ export function createMessageCreateHandler(
       await options.replyRecordService?.finalize(message.id, status, pageCount, model);
       if (generations?.length)
         await options.replyRecordService?.saveGenerations(message.id, generations);
+      // A reply that started while this one was drawing its last page found it pending and left the button.
+      const settled = options.replyRecordService?.findByTrigger(message.id);
+      const latest = options.replyRecordService?.findLatestReply(message.channel.id);
+      if (options.replyRecordService && settled && latest && latest.triggerMsgId !== message.id)
+        void clearRegenerateButton(message.channel, options.replyRecordService, settled);
     };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
     try {
