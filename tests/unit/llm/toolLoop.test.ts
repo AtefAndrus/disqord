@@ -3585,9 +3585,10 @@ describe("runToolLoop: model/provider aggregation across turns", () => {
 });
 
 describe("runToolLoop: usage aggregation", () => {
-  test.each<[string, TurnScript]>([
+  test.each<[string, string, TurnScript]>([
     [
       "times out",
+      "timed out",
       async function* (_request, signal) {
         yield { heartbeat: true, done: false, usage: usage1(5) };
         await hangUntilAborted(signal);
@@ -3595,13 +3596,19 @@ describe("runToolLoop: usage aggregation", () => {
     ],
     [
       "breaks a guard",
+      "invalid tool_call index",
       scripted({ heartbeat: true, done: false, usage: usage1(5) }, toolCall({ index: -1 })),
     ],
-    ["ends without a final result", scripted({ heartbeat: true, done: false, usage: usage1(5) })],
-  ])("a turn that %s keeps the usage already reported", async (_name, script) => {
+    [
+      "ends without a final result",
+      "without a final result",
+      scripted({ heartbeat: true, done: false, usage: usage1(5) }),
+    ],
+  ])("a turn that %s keeps the usage already reported", async (_name, reason, script) => {
     const { client } = makeClient([script]);
     const result = await onFakeClock(() => runToolLoop(baseParams({ llmClient: client })));
     expectError(result);
+    expect(String(result.error)).toContain(reason);
     expect(result.usage).toEqual(usage1(5));
   });
 

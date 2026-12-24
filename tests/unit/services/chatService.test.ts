@@ -31,6 +31,7 @@ import { SettingsService } from "../../../src/services/settingsService";
 import { TWEET_FETCH_DEADLINE_MS, TweetService } from "../../../src/services/tweetService";
 import type {
   ChatCompletionRequest,
+  FunctionTool,
   GuildSettings,
   OpenRouterModel,
   StreamChunk,
@@ -1551,27 +1552,37 @@ describe("ChatService", () => {
       channelType: 0,
       propose: async () => '{"ok":true}',
     };
-    const toolsFor = async (cronEnabled: boolean): Promise<string> => {
+    const discord: DiscordToolContext = {
+      channelType: 0,
+      addReaction: async () => '{"ok":true}',
+      createPoll: async () => "{}",
+      createThread: async () => "{}",
+      pinMessage: async () => "{}",
+      createEvent: async () => "{}",
+    };
+    const toolsFor = async (cronEnabled: boolean): Promise<string[]> => {
       const fixture = createFixture({
         historyEnabled: false,
-        // Keeps tools offered without scheduled jobs, so that only their switch can leave this one out.
-        discordToolsEnabled: !cronEnabled,
+        discordToolsEnabled: true,
         cronEnabled,
       });
+      fixture.toolRegistry.register(createAddReactionTool());
       fixture.toolRegistry.register(createProposeCronJobTool());
       fixture.llmClient.listModelsWithPricing = models;
       await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "毎朝挨拶して", cron },
+        { text: "毎朝挨拶して", cron, discord },
         "request",
         createUpdater(),
         { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
       );
       const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-      return JSON.stringify(request.tools ?? []);
+      return (request.tools ?? []).flatMap((tool) =>
+        "function" in tool ? [(tool as FunctionTool).function.name] : [],
+      );
     };
-    expect(await toolsFor(true)).toContain('"name":"propose_cron_job"');
-    expect(await toolsFor(false)).not.toContain("propose_cron_job");
+    expect(await toolsFor(true)).toEqual(["add_reaction", "propose_cron_job"]);
+    expect(await toolsFor(false)).toEqual(["add_reaction"]);
   });
 
   test.each(["missing", "unreadable", "available"] as const)(
