@@ -1,6 +1,9 @@
-/** What a reader cannot see or would take for a plain space: a lone surrogate included, which cannot be sent. */
+/**
+ * What a reader cannot see or would take for a plain space: also a lone surrogate, which cannot be
+ * sent, and U+2800, a Braille pattern without a dot.
+ */
 const INVISIBLE =
-  /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{White_Space}]/gu;
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{White_Space}\u2800]/gu;
 
 /**
  * Writes the characters that a text could hide something with as `\u200b`.

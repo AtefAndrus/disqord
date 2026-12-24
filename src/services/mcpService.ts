@@ -26,6 +26,8 @@ export const MAX_MCP_USERS = 25;
 export const MAX_MCP_DEFINITION_TOKENS = 8_000;
 /** Discord's limit on the label of a select option. */
 const MAX_TOOL_LABEL_CHARS = 100;
+/** Tools with a larger definition could not be chosen anyway: a token stands for at most 4 characters. */
+const MAX_DEFINITION_CHARS = 4 * MAX_MCP_DEFINITION_TOKENS;
 const PERMISSION_TIMEOUT_MS = 5_000;
 const MAX_FUNCTION_NAME_CHARS = 64;
 
@@ -126,17 +128,21 @@ export function describeMcpTool(
 }
 
 /**
- * Leaves out the tools that a menu cannot show, and those whose names look the
- * same there: which of them a user chose could not be told.
+ * Leaves out the tools that a menu cannot show, those whose names look the same
+ * there, since which of them a user chose could not be told, and those too
+ * large to choose. SQLite would store two names with lone surrogates as one.
  */
 function acceptTools(tools: readonly McpToolDefinition[]): McpToolDefinition[] {
   const labels = tools.map(({ name }) => revealInvisible(name));
-  return tools.filter((_, index) => {
-    const label = labels[index];
+  const looks = labels.map((label) => label.trim().replace(/ +/g, " "));
+  return tools.filter((tool, index) => {
+    const look = looks[index];
     return (
-      label.trim().length > 0 &&
-      label.length <= MAX_TOOL_LABEL_CHARS &&
-      labels.indexOf(label) === labels.lastIndexOf(label)
+      look.length > 0 &&
+      labels[index].length <= MAX_TOOL_LABEL_CHARS &&
+      looks.indexOf(look) === looks.lastIndexOf(look) &&
+      tool.name.isWellFormed() &&
+      JSON.stringify(tool).length <= MAX_DEFINITION_CHARS
     );
   });
 }
@@ -261,7 +267,10 @@ export class McpService {
     });
   }
 
-  /** Takes in the server's current list. A chosen tool whose definition changed has to be chosen again. */
+  /**
+   * Takes in the server's current list. A chosen tool whose definition changed has to be chosen
+   * again. The caller checks that the user may still use `/config`, as for a `McpChange`.
+   */
   async refresh(
     guildId: string,
     serverId: string,
@@ -292,10 +301,12 @@ export class McpService {
 
   /** The tools a user may have in one response, in a stable order, which keeps the prompt cache valid. */
   async grantsFor(guildId: string, userId: string): Promise<McpGrant[]> {
-    const usable = this.list(guildId).filter(
-      (view) => isAllowedUser(view, userId) && view.tools.some(({ access }) => access !== "unused"),
-    );
-    const registrants = [...new Set(usable.map(({ server }) => server.registeredBy))];
+    const usable = (): McpServerView[] =>
+      this.list(guildId).filter(
+        (view) =>
+          isAllowedUser(view, userId) && view.tools.some(({ access }) => access !== "unused"),
+      );
+    const registrants = [...new Set(usable().map(({ server }) => server.registeredBy))];
     const allowed = new Set(
       (
         await Promise.all(
@@ -305,7 +316,8 @@ export class McpService {
     );
     const names = new Set<string>();
     const grants: McpGrant[] = [];
-    for (const { server, tools } of usable) {
+    // Read again: the registrant can withdraw a tool or a user during the wait.
+    for (const { server, tools } of usable()) {
       if (!allowed.has(server.registeredBy)) continue;
       for (const { access, definition } of tools) {
         if (access === "unused") continue;
@@ -345,15 +357,17 @@ export class McpService {
     const refusal = this.checkStored(grant);
     if (refusal) return refusal;
     const server = this.repository.find(grant.serverId);
-    return server && (await this.mayManage(grant.guildId, server.registeredBy))
-      ? null
-      : "registrant_not_allowed";
+    if (!server || !(await this.mayManage(grant.guildId, server.registeredBy)))
+      return "registrant_not_allowed";
+    // The registrant can withdraw the tool or the user during the wait.
+    return this.checkStored(grant);
   }
 
   /** Rejects with `McpClientError`. The caller closes the connection. */
   async connect(grant: McpGrant, signal?: AbortSignal): Promise<IMcpConnection> {
     const server = this.repository.find(grant.serverId);
-    const endpoint = server && this.endpointOf(server);
+    if (!server) throw new McpClientError("failed");
+    const endpoint = this.endpointOf(server);
     if (!endpoint) throw new McpClientError("token_unreadable");
     return this.client.open(endpoint, signal);
   }
@@ -496,7 +510,10 @@ export class McpService {
   }
 }
 
-/** A change from a panel: who made it, and the version of the server the panel showed. */
+/**
+ * A change from a panel: who made it, and the version of the server the panel showed. The caller
+ * checks that this user may still use `/config`, as Discord says it with each interaction.
+ */
 export interface McpChange {
   guildId: string;
   serverId: string;

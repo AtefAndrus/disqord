@@ -18,6 +18,7 @@ describe("revealInvisible", () => {
     ["line separator", "\u2028", "\\u2028"],
     ["no-break space", "\u00a0", "\\u00a0"],
     ["ideographic space", "\u3000", "\\u3000"],
+    ["Braille blank", "\u2800", "\\u2800"],
     ["lone surrogate", "\ud800", "\\ud800"],
     ["tab", "\t", "\\u0009"],
     ["newline", "\n", "\\u000a"],

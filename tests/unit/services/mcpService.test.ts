@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { McpServerRepository } from "../../../src/db/repositories/mcpServer";
 import { applyMigrations } from "../../../src/db/schema";
 import {
@@ -9,12 +9,7 @@ import {
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
 import { CryptoService } from "../../../src/services/cryptoService";
-import {
-  describeMcpTool,
-  type McpChange,
-  McpService,
-  serializeDefinition,
-} from "../../../src/services/mcpService";
+import { describeMcpTool, type McpChange, McpService } from "../../../src/services/mcpService";
 import { logger } from "../../../src/utils/logger";
 
 const GUILD = "1";
@@ -231,6 +226,12 @@ describe("McpService", () => {
         // 96 characters, and 101 when the invisible one is written out.
         tool(`${"y".repeat(95)}\u200b`),
         tool("z".repeat(100)),
+        tool("two words"),
+        tool("two  words "),
+        tool("lone\ud800"),
+        tool("lone\ud801"),
+        tool("huge", { description: "x".repeat(32_000) }),
+        tool("large", { description: "x".repeat(31_900) }),
       ];
       const result = await service.register({
         guildId: GUILD,
@@ -239,9 +240,10 @@ describe("McpService", () => {
         url: "https://a.example/",
       });
       if ("error" in result) throw new Error(result.error);
-      expect(result.excluded).toBe(7);
+      expect(result.excluded).toBe(12);
       expect(service.get(GUILD, result.server.id)?.tools.map(({ name }) => name)).toEqual([
         "kept",
+        "large",
         "z".repeat(100),
       ]);
     });
@@ -340,7 +342,11 @@ describe("McpService", () => {
 
   describe("refresh", () => {
     test("withdraws a chosen tool whose definition changed until it is chosen again", async () => {
-      tools = [tool("kept"), tool("edited"), tool("unchosen"), tool("dropped")];
+      const inputSchema = {
+        type: "object" as const,
+        properties: { a: { type: "string", enum: ["y", "x"] }, b: { type: "string" } },
+      };
+      tools = [tool("kept", { inputSchema }), tool("edited"), tool("unchosen"), tool("dropped")];
       const id = await register();
       service.setAccess(
         change(id),
@@ -353,8 +359,15 @@ describe("McpService", () => {
       const before = change(id);
       tools = [
         tool("edited", { description: "new" }),
-        // The same definition with its keys in another order.
-        { inputSchema: { type: "object" }, description: "does kept", name: "kept" },
+        // The same definition with its keys in another order, at every depth.
+        {
+          inputSchema: {
+            properties: { b: { type: "string" }, a: { enum: ["y", "x"], type: "string" } },
+            type: "object",
+          },
+          description: "does kept",
+          name: "kept",
+        },
         tool("unchosen", { description: "new" }),
         tool("added"),
       ];
@@ -428,6 +441,44 @@ describe("McpService", () => {
       expect(await service.check(grant)).toBe("registrant_not_allowed");
     });
 
+    test("end when Discord does not answer about the registrant within 5 seconds", async () => {
+      const id = await register();
+      service.setAccess(change(id), new Map([["search", "read"]]));
+      const [grant] = await service.grantsFor(GUILD, OWNER);
+      jest.useFakeTimers();
+      try {
+        canManage.mockImplementationOnce(() => new Promise(() => {}));
+        const checked = service.check(grant);
+        jest.advanceTimersByTime(4_999);
+        expect(await Promise.race([checked, Promise.resolve("waiting")])).toBe("waiting");
+        jest.advanceTimersByTime(1);
+        expect(await checked).toBe("registrant_not_allowed");
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    test("follow a withdrawal made while Discord is asked about the registrant", async () => {
+      const id = await register();
+      service.setUsers(change(id), { everyone: false, userIds: ["friend"] });
+      service.setAccess(change(id), new Map([["search", "read"]]));
+      const [grant] = await service.grantsFor(GUILD, "friend");
+      const during = (act: () => void): void => {
+        canManage.mockImplementationOnce(async () => {
+          act();
+          return true;
+        });
+      };
+      during(() => service.setAccess(change(id), new Map([["search", "unused"]])));
+      expect(await service.check(grant)).toBe("tool_changed");
+      service.setAccess(change(id), new Map([["search", "read"]]));
+      during(() => service.setAccess(change(id), new Map([["search", "unused"]])));
+      expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+      service.setAccess(change(id), new Map([["search", "read"]]));
+      during(() => service.setUsers(change(id), { everyone: false, userIds: [] }));
+      expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+    });
+
     test("ask nothing of Discord for a user without a usable tool", async () => {
       await register();
       canManage.mockClear();
@@ -451,7 +502,7 @@ describe("McpService", () => {
       expect(service.checkStored(grant)).toBe("user_not_allowed");
       service.remove(GUILD, id);
       expect(service.checkStored(grant)).toBe("server_removed");
-      await expect(service.connect(grant)).rejects.toThrow(McpClientError);
+      await expect(service.connect(grant)).rejects.toMatchObject({ failure: "failed" });
     });
   });
 
@@ -472,17 +523,19 @@ describe("McpService", () => {
       const { id, grant } = await granted();
       expect(service.compareWithCurrent(grant, tools)).toBeNull();
       const edited = tool("search", { description: "new" });
+      const stored = (name: string, description: string): string =>
+        `{"description":"${description}","inputSchema":{"type":"object"},"name":"${name}"}`;
       expect(service.compareWithCurrent(grant, [edited, tool("write")])).toBe("tool_changed");
       expect(service.get(GUILD, id)?.tools).toEqual([
         {
           name: "search",
-          definition: serializeDefinition(edited),
+          definition: stored("search", "new"),
           access: "unused",
           changed: true,
         },
         {
           name: "write",
-          definition: serializeDefinition(tool("write")),
+          definition: stored("write", "does write"),
           access: "write",
           changed: false,
         },
@@ -537,6 +590,8 @@ describe("describeMcpTool", () => {
       "docs の t。説明は提供されていない",
     );
     expect(describeMcpTool("docs", tool("t"), "read").description).toBe("does t");
-    expect(describeMcpTool("docs", tool("t"), "write").description).toStartWith("does t\n\n");
+    expect(describeMcpTool("docs", tool("t"), "write").description).toMatch(
+      /^does t\n\nThis tool does not run now\..* only if the user approves it/,
+    );
   });
 });

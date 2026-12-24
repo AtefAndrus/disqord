@@ -377,7 +377,7 @@ describe("loadConfig: MCP", () => {
     process.env.MCP_ENABLED = "true";
     expect(loadConfig().mcpEnabled).toBe(true);
     process.env.MCP_ENABLED = "yes";
-    expect(() => loadConfig()).toThrow();
+    expect(() => loadConfig()).toThrow("mcpEnabled");
   });
 
   test("groups the private origins by guild", () => {
