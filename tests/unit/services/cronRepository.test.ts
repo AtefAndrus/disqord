@@ -156,6 +156,15 @@ describe("cron repository", () => {
     });
     expect(repo.approveProposal(p.id, "guild", "user", actor, "parent", NOW).ok).toBe(true);
   });
+  test("a failure of an earlier version leaves the job as it is", () => {
+    const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
+    if (!result.ok) throw new Error(result.reason);
+    const { id, version } = result.value;
+    expect(repo.setStatus(id, version, "paused", null, NOW)).toBe(true);
+    const paused = repo.getJob(id);
+    expect(repo.saveFailure(id, version, NOW + 1, "failed")).toBeNull();
+    expect(repo.getJob(id)).toEqual(paused);
+  });
   test("time is consumed before execution and conditional updates reject a changed version", () => {
     const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
     if (!result.ok) throw new Error(result.reason);
