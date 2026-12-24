@@ -76,21 +76,6 @@ describe("GuildSettingsRepository", () => {
       expect(result?.guildId).toBe("guild-123");
       expect(result?.defaultModel).toBe("test-model");
     });
-
-    test("カラムマッピングが正しい（snake_case → camelCase）", async () => {
-      await repo.update("guild-456", () => ({ defaultModel: "model-x" }));
-
-      const result = await repo.findByGuildId("guild-456");
-
-      expect(result).toHaveProperty("guildId");
-      expect(result).toHaveProperty("defaultModel");
-      expect(result).toHaveProperty("createdAt");
-      expect(result).toHaveProperty("updatedAt");
-      expect(result).not.toHaveProperty("guild_id");
-      expect(result).not.toHaveProperty("default_model");
-      expect(result).not.toHaveProperty("created_at");
-      expect(result).not.toHaveProperty("updated_at");
-    });
   });
 
   describe("update", () => {

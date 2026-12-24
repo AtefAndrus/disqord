@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import {
   ChannelType,
   DiscordAPIError,
@@ -142,6 +142,81 @@ describe("cron service", () => {
     expect((await service.setJobWebSearch(once.id, "guild", actor, once.version, true)).ok).toBe(
       false,
     );
+  });
+  test("search setting needs the permission to manage and the feature enabled", async () => {
+    const job = await add();
+    const member = { permissions: new PermissionsBitField(), roleIds: [] };
+    expect((await service.setJobWebSearch(job.id, "guild", member, job.version, true)).ok).toBe(
+      false,
+    );
+    await settings.setSwitch("guild", "cronEnabled", false);
+    expect((await service.setJobWebSearch(job.id, "guild", actor, job.version, true)).ok).toBe(
+      false,
+    );
+    expect(repo.getJob(job.id)).toEqual(job);
+  });
+  test("a job is neither shown, run, nor deleted from another guild", async () => {
+    const job = await add();
+    await settings.setSwitch("other", "cronEnabled", true);
+    const member = { permissions: new PermissionsBitField(), roleIds: [] };
+    for (const viewer of [actor, member]) {
+      expect(await service.listJobs("guild", "user", viewer)).toEqual([job]);
+      expect(await service.listJobs("other", "user", viewer)).toEqual([]);
+    }
+    expect(await service.getJob(job.id, "guild", "user", actor)).toEqual(job);
+    expect(await service.getJob(job.id, "other", "user", actor)).toBeNull();
+    expect((await service.runNow(job.id, "other", actor, job.version)).ok).toBe(false);
+    expect(generate).not.toHaveBeenCalled();
+    expect(await service.deleteJob(job.id, "other", "user", actor, job.version)).toBe(false);
+    expect(repo.getJob(job.id)).toEqual(job);
+  });
+  test("proposal and approval resolve the destination for the proposing user", async () => {
+    await add();
+    expect(resolve.mock.calls).toEqual([
+      ["guild", "channel", "user"],
+      ["guild", "channel", "user"],
+    ]);
+  });
+  test("a proposal expires after a day: it cannot be approved, and the next tick removes it", async () => {
+    const created = await service.createProposal(
+      {
+        guildId: "guild",
+        channelId: "channel",
+        userId: "user",
+        name: "name",
+        prompt: "prompt",
+        schedule: "5m",
+        silent: false,
+      },
+      actor,
+    );
+    if (!created.ok) throw new Error(created.reason);
+    const { id } = created.value.proposal;
+    now += 24 * 60 * 60_000 - 1;
+    await service.tick();
+    expect(repo.getProposal(id)).not.toBeNull();
+    now += 1;
+    expect((await service.approveProposal(id, "guild", "user", actor)).ok).toBe(false);
+    await service.tick();
+    expect(repo.getProposal(id)).toBeNull();
+  });
+  test("the ticker ticks once a minute however often it is started, and never after a stop", async () => {
+    const tick = spyOn(service, "tick").mockResolvedValue();
+    jest.useFakeTimers();
+    try {
+      service.start();
+      service.start();
+      jest.advanceTimersByTime(59_999);
+      expect(tick).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(tick).toHaveBeenCalledTimes(1);
+      await service.stop();
+      service.start();
+      jest.advanceTimersByTime(120_000);
+      expect(tick).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
   test("search failure notice is on page one and links survive the five-page cut", () => {
     const pages = buildScheduledPages(

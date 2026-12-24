@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { ApiKeyRepository } from "../../../src/db/repositories/apiKey";
 import { applyMigrations } from "../../../src/db/schema";
@@ -10,6 +10,7 @@ import {
   type ConnectionOutcome,
   ConnectionSaveError,
   type ConnectionTarget,
+  StaleConnectionError,
 } from "../../../src/services/apiKeyService";
 import { CryptoService } from "../../../src/services/cryptoService";
 import { logger } from "../../../src/utils/logger";
@@ -207,6 +208,65 @@ describe("ApiKeyService", () => {
     await expect(service.completeConnection("u", user, "code", old.requestId)).rejects.toThrow();
     expect(fetch).not.toHaveBeenCalled();
     expect(service.hasPendingConnection("u", user, next.requestId)).toBe(true);
+  });
+  test("a connection saved after the page was shown refuses a new and a started connection", () => {
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(true);
+    const revision = save("u", "user", "other-connection");
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(false);
+    expect(() => service.startConnection("u", user, hooks(), null)).toThrow(StaleConnectionError);
+    expect(() => service.startConnection("u", user, hooks(), revision)).not.toThrow();
+  });
+  test("reconciling the guilds deletes the keys and requests of the guilds left only", () => {
+    const left: ConnectionTarget = { scope: "guild", guildId: "left" };
+    const [revision, leftRevision] = ["g", "left"].map((id) => save(id, "guild", "key"));
+    save("left", "user", "user-key");
+    service.startConnection("admin", guild, hooks(), revision ?? null);
+    service.startConnection("admin", left, hooks(), leftRevision ?? null);
+    service.removeGuildsNotIn(["g"]);
+    expect(repo.find("left", "guild")).toBeNull();
+    expect(repo.find("g", "guild")).not.toBeNull();
+    expect(repo.find("left", "user")).not.toBeNull();
+    expect(service.hasPendingConnection("admin", guild)).toBe(true);
+  });
+  test("callback mode refuses a pasted code and gives up on authorization after five seconds", async () => {
+    const fetch = mockExchange();
+    const callback = new ApiKeyService(
+      repo,
+      crypto,
+      shared,
+      "default-fixture",
+      true,
+      "https://example.com/auth/callback",
+      () => now,
+    );
+    const waiting = { ...hooks(), authorize: mock(() => new Promise<boolean>(() => {})) };
+    const { requestId } = callback.startConnection("u", user, hooks(), null);
+    await expect(callback.completeConnection("u", user, "code", requestId)).rejects.toThrow();
+    const { url } = callback.startConnection("admin", guild, waiting, null);
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    jest.useFakeTimers();
+    try {
+      let outcome: string | undefined;
+      void callback
+        .completeCallback(new URL(url).searchParams.get("state"), "code")
+        .then((result) => {
+          outcome = result;
+        });
+      const settle = async (): Promise<void> => {
+        for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+      };
+      jest.advanceTimersByTime(4_999);
+      await settle();
+      expect(outcome).toBeUndefined();
+      jest.advanceTimersByTime(1);
+      await settle();
+      expect(outcome).toBe("failed");
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+      warn.mockRestore();
+    }
   });
   test("a new connection saved elsewhere during exchange is preserved", async () => {
     const verification = Promise.withResolvers<Response>();

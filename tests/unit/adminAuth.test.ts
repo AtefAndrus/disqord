@@ -71,17 +71,24 @@ describe("verifyAdminRequest", () => {
   it("returns 401 when timestamp header is missing", async () => {
     const req = new Request("https://example.com/admin/metrics");
     const result = await verifyAdminRequest(req, SECRET);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(401);
+    expect(result).toEqual({
+      ok: false,
+      status: 401,
+      reason: "Invalid or missing timestamp",
+    });
   });
 
   it("returns 401 when timestamp is not a positive integer", async () => {
-    const req = new Request("https://example.com/admin/metrics", {
-      headers: { "X-Admin-Timestamp": "NaN", "X-Admin-Signature": "sha256=00" },
-    });
-    const result = await verifyAdminRequest(req, SECRET);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(401);
+    for (const timestamp of ["NaN", `${Date.now()}.0`]) {
+      const req = new Request("https://example.com/admin/metrics", {
+        headers: { "X-Admin-Timestamp": timestamp, "X-Admin-Signature": "sha256=00" },
+      });
+      expect(await verifyAdminRequest(req, SECRET)).toEqual({
+        ok: false,
+        status: 401,
+        reason: "Invalid or missing timestamp",
+      });
+    }
   });
 
   it("returns 401 when timestamp is older than 5 minutes", async () => {
@@ -109,8 +116,11 @@ describe("verifyAdminRequest", () => {
       },
     });
     const result = await verifyAdminRequest(req, SECRET);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(401);
+    expect(result).toEqual({
+      ok: false,
+      status: 401,
+      reason: "Invalid or missing timestamp",
+    });
   });
 
   it("returns 401 when signature header is missing", async () => {
@@ -130,8 +140,11 @@ describe("verifyAdminRequest", () => {
       },
     });
     const result = await verifyAdminRequest(req, SECRET);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(401);
+    expect(result).toEqual({
+      ok: false,
+      status: 401,
+      reason: "Invalid or missing signature",
+    });
   });
 
   it("returns 401 when signature does not match", async () => {

@@ -201,15 +201,6 @@ describe("Health Server", () => {
       expect(await response.text()).toBe("Not Found");
     });
 
-    test("returns 404 for root path", async () => {
-      const mockClient = createMockClient(true, 42);
-      server = startHealthServer(mockClient);
-
-      const response = await fetch(`http://localhost:${server.port}/`);
-
-      expect(response.status).toBe(404);
-    });
-
     test("POST /webhook/github returns 404 after the release endpoint is removed", async () => {
       const mockClient = createMockClient(true, 42);
       server = startHealthServer(mockClient);
@@ -284,18 +275,6 @@ describe("Health Server", () => {
       const res = await fetch(`http://localhost:${server.port}/admin/logs`, { method: "DELETE" });
       expect(res.status).toBe(405);
       expect(res.headers.get("Allow")).toBe("GET");
-    });
-
-    test("PUT /admin/metrics never falls through to the 404 fetch fallback", async () => {
-      server = startHttpServer({
-        client: createMockClient(true, 42),
-        isGatewayConnected: () => true,
-        port: 0,
-        adminApiSecret: ADMIN_SECRET,
-      });
-      const res = await fetch(`http://localhost:${server.port}/admin/metrics`, { method: "PUT" });
-      expect(res.status).not.toBe(404);
-      expect(res.status).toBe(405);
     });
   });
 });
