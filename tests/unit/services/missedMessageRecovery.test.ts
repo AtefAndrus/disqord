@@ -455,6 +455,18 @@ describe("MissedMessageRecovery", () => {
       expect(warnings.join("\n")).toContain('"count":2');
     });
 
+    test("messages answered before do not use up the limit", async () => {
+      const messages = Array.from({ length: MAX_RECOVERED_PER_GUILD + 1 }, (_, index) =>
+        mention(NOW - (10 - index) * MINUTE, `user-${index}`),
+      );
+      discord.add("g1", messages);
+      for (const { id } of messages.slice(0, MAX_RECOVERED_PER_GUILD)) {
+        records.createPending({ triggerMsgId: id, channelId: "general", guildId: "g1" });
+        records.finalize(id, "completed", 1);
+      }
+      expect(await run()).toEqual(messages.slice(MAX_RECOVERED_PER_GUILD).map(({ id }) => id));
+    });
+
     test("messages the handler refuses do not use up the limit", async () => {
       const messages = Array.from({ length: MAX_RECOVERED_PER_GUILD + 1 }, (_, index) =>
         mention(NOW - (10 - index) * MINUTE, `user-${index}`),

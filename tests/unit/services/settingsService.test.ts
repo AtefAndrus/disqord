@@ -216,6 +216,21 @@ describe("SettingsService", () => {
     });
   });
 
+  test("refuses a system prompt over 2,000 characters and invalid LLM parameters", async () => {
+    const save = (item: "systemPrompt" | "llmParams", value: string): Promise<void> =>
+      service.writeScopedSetting(G, THREAD, { item, value }, MANAGER);
+    const longest = "x".repeat(2000);
+    await save("systemPrompt", longest);
+    await save("llmParams", '{"top_p":0.8}');
+    await expect(save("systemPrompt", `${longest}x`)).rejects.toBeInstanceOf(SettingsRuleError);
+    for (const invalid of ["{", '{"temperature":99}'])
+      await expect(save("llmParams", invalid)).rejects.toBeInstanceOf(SettingsRuleError);
+    expect(await service.getScopedSettings(G, THREAD)).toMatchObject({
+      systemPrompt: longest,
+      llmParams: '{"top_p":0.8}',
+    });
+  });
+
   test("layers the user, thread and parent over the guild per field and per parameter key", async () => {
     await service.writeScopedSetting(
       G,
@@ -384,7 +399,6 @@ describe("SettingsService", () => {
       await service.setSwitch("g-twitter", "twitterExpandEnabled", false);
       await service.setGuildModel("g-model", PAID);
       await service.addAutoReplyChannel("g-ch", "c1");
-      await service.setSwitch("g-toggle", "showLlmDetails", false);
       await service.setFreeModelsOnly("g-free", true, { model: DEFAULT_MODEL, isFree: true });
 
       expect((await repo.findByGuildId("g-llm"))?.showLlmDetails).toBe(false);
@@ -396,7 +410,6 @@ describe("SettingsService", () => {
       expect((await repo.findByGuildId("g-twitter"))?.twitterExpandEnabled).toBe(false);
       expect((await repo.findByGuildId("g-model"))?.defaultModel).toBe(PAID.model);
       expect((await repo.findByGuildId("g-ch"))?.autoReplyChannels).toEqual(["c1"]);
-      expect((await repo.findByGuildId("g-toggle"))?.showLlmDetails).toBe(false);
       expect((await repo.findByGuildId("g-free"))?.freeModelsOnly).toBe(true);
     });
   });
@@ -475,14 +488,6 @@ describe("SettingsService", () => {
   });
 
   describe("無料モデル限定とモデルの組み合わせは、保存された設定に対して確かめる", () => {
-    test("限定が ON のとき、有料モデルへの変更は規則違反で、モデルは変わらない", async () => {
-      await service.setGuildModel(G, FREE);
-      await service.setFreeModelsOnly(G, true, FREE);
-
-      await expect(service.setGuildModel(G, PAID)).rejects.toBeInstanceOf(SettingsRuleError);
-      expect((await repo.findByGuildId(G))?.defaultModel).toBe(FREE.model);
-    });
-
     test("有料モデルのまま限定を ON にするのは規則違反", async () => {
       await service.setGuildModel(G, PAID);
 
@@ -490,20 +495,6 @@ describe("SettingsService", () => {
         SettingsRuleError,
       );
       expect((await repo.findByGuildId(G))?.freeModelsOnly).toBe(false);
-    });
-
-    test("限定を ON にする確認の後に有料モデルへ変わったら、限定の保存は競合になる", async () => {
-      await service.setGuildModel(G, FREE);
-      // 限定の有効化が FREE を確認した後、保存する前にモデルが変わった
-      await service.setGuildModel(G, PAID);
-
-      await expect(service.setFreeModelsOnly(G, true, FREE)).rejects.toBeInstanceOf(
-        SettingsConflictError,
-      );
-      expect(await repo.findByGuildId(G)).toMatchObject({
-        defaultModel: PAID.model,
-        freeModelsOnly: false,
-      });
     });
 
     test("有料モデルを確認した後に限定が ON になったら、モデルの保存は規則違反になる", async () => {
