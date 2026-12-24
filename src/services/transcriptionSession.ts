@@ -1,6 +1,7 @@
 import { AppError } from "../errors";
 import type { ITranscriptionClient, TranscriptionRequest } from "../llm/openrouter";
 import { formatTranscript } from "../utils/discordMessageNormalizer";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import {
   type AttachmentRejectReason,
@@ -166,7 +167,7 @@ export class TranscriptionSession {
         attachmentId: audio.id,
         model: request.model,
         // Never the message: a parse error or a provider's refusal can quote what was said.
-        error: error instanceof Error ? error.name : typeof error,
+        error: errorName(error),
         ...(error instanceof AppError && { status: error.statusCode }),
       });
       if (!(error instanceof AppError)) return { error: "TRANSCRIPTION_FAILED" };

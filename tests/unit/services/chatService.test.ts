@@ -142,7 +142,7 @@ function scheduledJob(webSearch: boolean): CronJob {
 }
 
 function respondWith(response: ChatResponse): ILLMClient["chat"] {
-  return async (_request, _signal, _onGenerationId, onResponse) => {
+  return async (_request, _signal, onResponse) => {
     onResponse?.();
     return response;
   };
@@ -2871,7 +2871,7 @@ describe("ChatService", () => {
       yield {
         done: true,
         fullText: "",
-        finishReason: "error",
+        finishReason: "incomplete",
         model: "actual-model",
         usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.125 },
       } satisfies StreamFinalResult;
