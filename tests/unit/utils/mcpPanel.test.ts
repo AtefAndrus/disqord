@@ -182,6 +182,13 @@ describe("text that the MCP server chose", () => {
     expect(menu(container, "read")?.options).toEqual([{ ...option, default: false }]);
   });
 
+  test("the definition file grows with what is stored, however deep a definition nests", () => {
+    const x: unknown = JSON.parse("[".repeat(1000) + "]".repeat(1000));
+    const server = view([tool("deep", "unused", { inputSchema: { type: "object", x } })]);
+    const stored = server.tools[0]?.definition.length ?? 0;
+    expect(formatMcpDefinitions(server).length).toBeLessThan(stored + 100);
+  });
+
   test("the definition file stays valid JSON and shows invisible characters", () => {
     const description = 'line\n"\u200b\u{e0041}\u007f 日本語 \\u{e0041}';
     const server = view([tool("a", "unused", { description }), tool("b", "read")]);
@@ -235,6 +242,14 @@ describe("tool page", () => {
       expect(menu(container, action)).toBeUndefined();
   });
 
+  test("shows others whole names, which no menu shows them", () => {
+    const names = Array.from({ length: 25 }, (_, i) => `${"あ".repeat(98)}${i + 10}`);
+    const annotations = { readOnlyHint: false, destructiveHint: true };
+    const server = view(names.map((name) => tool(name, "write", { annotations })));
+    const pages = [0, 1, 2].map((page) => textOf(buildMcpTools(server, "other", page))).join("\n");
+    for (const name of names) expect(pages).toContain(`\`${name}\``);
+  });
+
   test("a page past the end is the last one", () => {
     const many = Array.from({ length: 26 }, (_, i) => tool(`t${i}`));
     expect(textOf(buildMcpTools(view(many), OWNER, 9))).toContain("`t25`");
@@ -269,7 +284,9 @@ describe("registration screens", () => {
     const withKey = JSON.stringify(buildMcpRegistrationModal(true));
     expect(withKey).toContain('"custom_id":"token"');
     expect(withKey).toContain("Discord を通って Bot に届きます");
-    expect(JSON.stringify(buildMcpRegistrationModal(false))).not.toContain("token");
+    const withoutKey = JSON.stringify(buildMcpRegistrationModal(false));
+    expect(withoutKey).toContain('"custom_id":"url"');
+    expect(withoutKey).not.toContain("token");
     expect(textOf(buildMcpList([], false))).toContain("token の要る MCP サーバは登録できません");
     expect(textOf(buildMcpList([], true))).not.toContain("token");
   });

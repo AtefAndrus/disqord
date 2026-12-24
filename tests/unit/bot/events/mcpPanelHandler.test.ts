@@ -239,7 +239,9 @@ describe("MCP panel", () => {
     expect(noticeOf(opened)).toContain("docs.example");
     expect(payloads([(await send("mcp:add")).showModal])).toContain('"custom_id":"token"');
     build(null);
-    expect(payloads([(await send("mcp:add")).showModal])).not.toContain('"custom_id":"token"');
+    const withoutKey = payloads([(await send("mcp:add")).showModal]);
+    expect(withoutKey).toContain('"custom_id":"url"');
+    expect(withoutKey).not.toContain('"custom_id":"token"');
   });
 
   test("a registration defers before it connects, then shows the server", async () => {
@@ -413,7 +415,9 @@ describe("MCP panel", () => {
     ])
       expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.not_registrant);
     expect(viewOf(id)).toEqual(before);
-    expect(panelOf(await act("users", id, other))).not.toContain("mcp:people:");
+    const users = panelOf(await act("users", id, other));
+    expect(users).toContain("mcp:remove:");
+    expect(users).not.toContain("mcp:people:");
     expect(panelOf(await act("tools", id, other))).toContain("alpha");
     await act("delete", id, other);
     expect(service.list(GUILD)).toEqual([]);

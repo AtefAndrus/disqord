@@ -31,6 +31,8 @@ import { revealInvisible } from "./visibleText";
 
 /** Discord's limit on the options of a select menu. */
 const TOOLS_PER_PAGE = 25;
+/** Without the menus, which show whole names, a page holds few enough tools not to cut a name. */
+const TOOLS_PER_PAGE_WITHOUT_MENUS = 10;
 const MAX_NAME_CHARS = 100;
 const MAX_DESCRIPTION_CHARS = 150;
 /** What a long name leaves for the description of the same tool. */
@@ -318,10 +320,11 @@ export function buildMcpDetail(
 export function mcpToolPage(
   tools: readonly McpToolRecord[],
   requested: number,
+  perPage = TOOLS_PER_PAGE,
 ): { page: number; pages: number; tools: McpToolRecord[]; readable: McpToolRecord[] } {
-  const pages = Math.max(1, Math.ceil(tools.length / TOOLS_PER_PAGE));
+  const pages = Math.max(1, Math.ceil(tools.length / perPage));
   const page = Math.min(requested, pages - 1);
-  const shown = tools.slice(page * TOOLS_PER_PAGE, (page + 1) * TOOLS_PER_PAGE);
+  const shown = tools.slice(page * perPage, (page + 1) * perPage);
   return {
     page,
     pages,
@@ -411,6 +414,7 @@ export function buildMcpTools(
   const { page, pages, tools, readable } = mcpToolPage(
     editable ? view.tools : usedTools(view),
     requestedPage,
+    editable ? TOOLS_PER_PAGE : TOOLS_PER_PAGE_WITHOUT_MENUS,
   );
   const to = serverActions(view, page);
   const heading = [
@@ -427,7 +431,7 @@ export function buildMcpTools(
     "### 使うツール\n新しく選んだツールは、実行の前に、頼んだ人に確認のカードを出します。";
   const readHeading =
     "### 確認なしで使う、読み取りだけのツール\n書き込みをしないと確認したツールだけを選んでください。";
-  const fixed = [heading, useHeading, readHeading].reduce(subtract, {
+  const fixed = [heading, ...(editable ? [useHeading, readHeading] : [])].reduce(subtract, {
     chars: MAX_TOTAL_CHARS_PER_MESSAGE,
     bytes: MAX_TOTAL_BYTES_PER_MESSAGE,
   });
@@ -528,16 +532,19 @@ export function buildMcpRemoval(view: McpServerView): ContainerBuilder {
 }
 
 /**
- * The stored definitions as a JSON file. Characters that a viewer would not
- * show are written as JSON escapes, which keeps the file valid.
+ * The stored definitions as a JSON file, with one field of a tool on a line.
+ * Indenting would let a definition nested thousands deep grow to gigabytes.
+ * Characters that a viewer would not show are written as JSON escapes, which
+ * keeps the file valid.
  */
 export function formatMcpDefinitions({ tools }: McpServerView): string {
-  const json = JSON.stringify(
-    tools.map(({ definition }) => parseDefinition(definition)),
-    null,
-    2,
-  );
-  return json.replace(/[^\n -~]/gu, (character) =>
+  const objects = tools.map(({ definition }) => {
+    const fields = Object.entries(parseDefinition(definition)).map(
+      ([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`,
+    );
+    return `{\n${fields.join(",\n")}\n}`;
+  });
+  return `[${objects.join(",\n")}]`.replace(/[^\n -~]/gu, (character) =>
     revealInvisible(character) === character
       ? character
       : Array.from(
