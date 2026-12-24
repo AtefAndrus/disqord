@@ -44,6 +44,8 @@ export interface McpCallResult {
 export type McpFailure =
   | FetchRefusal
   | "cancelled"
+  /** The stored token cannot be decrypted, so nothing was sent. */
+  | "token_unreadable"
   | "timeout"
   | "unauthorized"
   | "input_required"

@@ -109,7 +109,7 @@ OpenRouter 上に残るキーが不要なら、返答に示されるキー設定
 接続し直す前のキーも OpenRouter に残る。
 
 未接続時にデフォルトキーを使わせない運用では、`ALLOW_UNAUTHENTICATED=false` と `ENCRYPTION_KEY` を設定する。
-`ENCRYPTION_KEY` が無い場合は接続機能を無効にするが、保存済みの接続キーがある状態では起動に失敗する。
+`ENCRYPTION_KEY` が無い場合は接続機能を無効にするが、保存済みの接続キーか MCP サーバの token がある状態では起動に失敗する。
 
 `OAUTH_CALLBACK_URL` を設定するとコードの貼り付けが不要になり、ブラウザで承認すると接続が完了する。
 URL は HTTPS、または `localhost` / `127.0.0.1` の HTTP とし、ユーザー情報、クエリ、フラグメントを含めない。
@@ -145,7 +145,7 @@ bot は Discord との接続が切れている間 `/health` に 503 を返すの
 | DISCORD_TOKEN | Yes | Discord Bot Token |
 | DISCORD_APPLICATION_ID | Yes | Discord Application ID |
 | OPENROUTER_API_KEY | Yes | OpenRouter API Key |
-| ENCRYPTION_KEY | No | OpenRouter 接続キーの暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化 |
+| ENCRYPTION_KEY | No | OpenRouter 接続キーと MCP サーバの token の暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化し、token の要る MCP サーバを登録できない |
 | ALLOW_UNAUTHENTICATED | No | 未接続時にデフォルトキーを使わせる（false には ENCRYPTION_KEY が必要）（デフォルト: `true`） |
 | OAUTH_CALLBACK_URL | No | OpenRouter 接続の公開コールバック URL。未設定ならコードを貼り付けて接続 |
 | NODE_ENV | No | アプリ動作モード（development または production）（デフォルト: `development`） |
@@ -162,6 +162,8 @@ bot は Discord との接続が切れている間 `/health` に 503 を返すの
 | TRANSCRIPTION_ZDR_REQUIRED | No | 音声の文字起こしを、録音を保存しない事業者だけに限る（true または false）。false なら選べるモデルが増えるが、録音を保存する事業者にも送りうる（デフォルト: `true`） |
 | CODE_EXECUTION_ENABLED | No | コード実行を使えるようにする（true または false）。false ならサーバーの設定に関係なく使わず、設定の項目も出さない（デフォルト: `false`） |
 | CODE_EXECUTION_ALLOWED_DOMAINS | No | コード実行に通信を許可したサーバーで、サンドボックスから接続できるホスト名（カンマ区切り。50 件、合計 3,000 文字まで。`*`、スキーム、パス、ポートは書けない）（デフォルト: `pypi.org,files.pythonhosted.org,registry.npmjs.org`） |
+| MCP_ENABLED | No | 外の MCP サーバのツールを使えるようにする（true または false）。true なら、サーバーの管理者が登録した URL へ Bot が接続する（デフォルト: `false`） |
+| MCP_PRIVATE_ORIGINS | No | 公開されていない MCP サーバのうち、登録を許すもの（`<サーバーの ID>=<origin>` をカンマ区切り。例: `123=http://mcp.internal:8080`）。書いたサーバーでだけ、アドレスの検査を外し、HTTP も許す |
 | REPLY_GATE_THRESHOLD | No | 自動応答の取捨選択で返答する確率のしきい値（0〜1）（デフォルト: `0.45`） |
 | FXTWITTER_API_BASE | No | ツイート展開に使う fxtwitter API のベース URL（デフォルト: `https://api.fxtwitter.com`） |
 | E2E_TESTER_BOT_ID | No | e2e 用テスト bot のユーザ ID。この bot からの発言にだけ応答する（NODE_ENV=production では無視） |

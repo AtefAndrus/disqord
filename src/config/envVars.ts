@@ -12,7 +12,8 @@ export const envVarDefinitions: EnvVarDefinition[] = [
   {
     name: "ENCRYPTION_KEY",
     required: false,
-    description: "OpenRouter 接続キーの暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化",
+    description:
+      "OpenRouter 接続キーと MCP サーバの token の暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化し、token の要る MCP サーバを登録できない",
   },
   {
     name: "ALLOW_UNAUTHENTICATED",
@@ -111,6 +112,19 @@ export const envVarDefinitions: EnvVarDefinition[] = [
     description:
       "コード実行に通信を許可したサーバーで、サンドボックスから接続できるホスト名（カンマ区切り。50 件、合計 3,000 文字まで。`*`、スキーム、パス、ポートは書けない）",
     default: "pypi.org,files.pythonhosted.org,registry.npmjs.org",
+  },
+  {
+    name: "MCP_ENABLED",
+    required: false,
+    description:
+      "外の MCP サーバのツールを使えるようにする（true または false）。true なら、サーバーの管理者が登録した URL へ Bot が接続する",
+    default: "false",
+  },
+  {
+    name: "MCP_PRIVATE_ORIGINS",
+    required: false,
+    description:
+      "公開されていない MCP サーバのうち、登録を許すもの（`<サーバーの ID>=<origin>` をカンマ区切り。例: `123=http://mcp.internal:8080`）。書いたサーバーでだけ、アドレスの検査を外し、HTTP も許す",
   },
   {
     name: "REPLY_GATE_THRESHOLD",

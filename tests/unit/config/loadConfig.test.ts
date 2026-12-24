@@ -16,6 +16,8 @@ const KEYS = [
   "FXTWITTER_API_BASE",
   "CODE_EXECUTION_ENABLED",
   "CODE_EXECUTION_ALLOWED_DOMAINS",
+  "MCP_ENABLED",
+  "MCP_PRIVATE_ORIGINS",
 ] as const;
 
 describe("loadConfig: E2E_TESTER_BOT_ID", () => {
@@ -347,5 +349,59 @@ describe("loadConfig: OAuth BYOK", () => {
     process.env.OAUTH_CALLBACK_URL = url;
     process.env.ENCRYPTION_KEY = "12".repeat(32);
     expect(() => loadConfig()).toThrow();
+  });
+});
+
+describe("loadConfig: MCP", () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    process.env.DISCORD_TOKEN = "token";
+    process.env.DISCORD_APPLICATION_ID = "1";
+    process.env.OPENROUTER_API_KEY = "key";
+    process.env.NODE_ENV = "development";
+    delete process.env.MCP_ENABLED;
+    delete process.env.MCP_PRIVATE_ORIGINS;
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  test("is off unless the value is true, and refuses another word", () => {
+    expect(loadConfig()).toMatchObject({ mcpEnabled: false, mcpPrivateOrigins: new Map() });
+    process.env.MCP_ENABLED = "true";
+    expect(loadConfig().mcpEnabled).toBe(true);
+    process.env.MCP_ENABLED = "yes";
+    expect(() => loadConfig()).toThrow();
+  });
+
+  test("groups the private origins by guild", () => {
+    process.env.MCP_PRIVATE_ORIGINS =
+      "1=http://MCP.internal:8080, 1=https://b.internal/,2=https://b.internal:443,";
+    expect(loadConfig().mcpPrivateOrigins).toEqual(
+      new Map([
+        ["1", new Set(["http://mcp.internal:8080", "https://b.internal"])],
+        ["2", new Set(["https://b.internal"])],
+      ]),
+    );
+  });
+
+  test.each([
+    "http://mcp.internal",
+    "guild=http://mcp.internal",
+    "1=mcp.internal",
+    "1=ftp://mcp.internal",
+    "1=http://mcp.internal/path",
+    "1=http://mcp.internal?key=1",
+    "1=http://user@mcp.internal",
+    "1=http://bad:port",
+  ])("refuses to start with %s", (value) => {
+    process.env.MCP_PRIVATE_ORIGINS = value;
+    expect(() => loadConfig()).toThrow("MCP_PRIVATE_ORIGINS");
   });
 });

@@ -17,6 +17,7 @@ import { ApiKeyRepository } from "./db/repositories/apiKey";
 import { BotStateRepository } from "./db/repositories/botState";
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
+import { McpServerRepository } from "./db/repositories/mcpServer";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
 import { ReplyReportRepository } from "./db/repositories/replyReport";
 import { ReplyResultRepository } from "./db/repositories/replyResult";
@@ -290,6 +291,8 @@ async function bootstrap(): Promise<void> {
     replyReportService,
     (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
     batcher,
+    // Also while MCP_ENABLED is false: the rows hold tokens of the guild that was left.
+    new McpServerRepository(db),
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
