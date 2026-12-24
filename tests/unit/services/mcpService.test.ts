@@ -26,13 +26,15 @@ describe("McpService", () => {
   let managers: Set<string>;
   let tools: McpToolDefinition[];
   let opened: McpEndpoint[];
+  let signals: (AbortSignal | undefined)[];
   let onOpen: () => void;
   const canManage = mock(async (_guildId: string, userId: string) => managers.has(userId));
 
   function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))): McpService {
     const client: IMcpClient = {
-      open: async (endpoint) => {
+      open: async (endpoint, signal) => {
         opened.push(endpoint);
+        signals.push(signal);
         onOpen();
         return { tools, callTool: mock(), close: async () => {} };
       },
@@ -71,6 +73,7 @@ describe("McpService", () => {
     managers = new Set([OWNER, "admin"]);
     tools = [tool("search"), tool("write")];
     opened = [];
+    signals = [];
     onOpen = () => {};
     service = build();
   });
@@ -228,6 +231,8 @@ describe("McpService", () => {
         tool("z".repeat(100)),
         tool("two words"),
         tool("two  words "),
+        tool("caf\u00e9"),
+        tool("cafe\u0301"),
         tool("lone\ud800"),
         tool("lone\ud801"),
         tool("huge", { description: "x".repeat(32_000) }),
@@ -240,7 +245,7 @@ describe("McpService", () => {
         url: "https://a.example/",
       });
       if ("error" in result) throw new Error(result.error);
-      expect(result.excluded).toBe(12);
+      expect(result.excluded).toBe(14);
       expect(service.get(GUILD, result.server.id)?.tools.map(({ name }) => name)).toEqual([
         "kept",
         "large",
@@ -449,8 +454,14 @@ describe("McpService", () => {
       try {
         canManage.mockImplementationOnce(() => new Promise(() => {}));
         const checked = service.check(grant);
+        let settled = false;
+        void checked.then(() => {
+          settled = true;
+        });
         jest.advanceTimersByTime(4_999);
-        expect(await Promise.race([checked, Promise.resolve("waiting")])).toBe("waiting");
+        // Far more turns than the check takes to settle once its timer has fired.
+        for (let turn = 0; turn < 100; turn++) await Promise.resolve();
+        expect(settled).toBe(false);
         jest.advanceTimersByTime(1);
         expect(await checked).toBe("registrant_not_allowed");
       } finally {
@@ -477,6 +488,25 @@ describe("McpService", () => {
       service.setAccess(change(id), new Map([["search", "read"]]));
       during(() => service.setUsers(change(id), { everyone: false, userIds: [] }));
       expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+    });
+
+    test("connect with the stored token, and send nothing when it cannot be read", async () => {
+      const id = await register("docs", { token: "secret" });
+      service.setAccess(change(id), new Map([["search", "read"]]));
+      const [grant] = await service.grantsFor(GUILD, OWNER);
+      const { signal } = new AbortController();
+      expect((await service.connect(grant, signal)).tools).toEqual(tools);
+      expect(opened.at(-1)).toEqual({
+        url: "https://docs.example/mcp",
+        token: "secret",
+        allowPrivate: false,
+      });
+      expect(signals.at(-1)).toBe(signal);
+      const before = opened.length;
+      await expect(
+        build(new CryptoService("34".repeat(32))).connect(grant, signal),
+      ).rejects.toMatchObject({ failure: "token_unreadable" });
+      expect(opened).toHaveLength(before);
     });
 
     test("ask nothing of Discord for a user without a usable tool", async () => {
@@ -552,6 +582,13 @@ describe("McpService", () => {
         service.compareWithCurrent(grant, [tool("search", { description: "in between" })]),
       ).toBe("tool_changed");
       expect(service.get(GUILD, id)).toEqual(chosen);
+    });
+
+    test("takes no list longer than a registration may have", async () => {
+      const { grant } = await granted();
+      const list = Array.from({ length: 200 }, (_, index) => tool(index ? `t${index}` : "search"));
+      expect(service.compareWithCurrent(grant, list)).toBeNull();
+      expect(service.compareWithCurrent(grant, [...list, tool("more")])).toBe("tool_unavailable");
     });
 
     test("keeps the choice of a tool that is missing or listed twice", async () => {
