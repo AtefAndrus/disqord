@@ -16,7 +16,7 @@ export interface FakeMcpOptions {
   call?: (name: string, args: unknown, id: unknown) => unknown;
   /** Always names a next page of the tool list. */
   endlessList?: boolean;
-  /** Answers instead of the server, when it returns a response. */
+  /** Answers instead of the server, when it returns a response. `method` is as in `received`. */
   intercept?: (
     method: string,
     request: Request,
@@ -51,6 +51,8 @@ export function startFakeMcpServer(options: FakeMcpOptions = {}): FakeMcpServer 
       fake.headers.push(request.headers);
       if (request.method !== "POST") {
         fake.received.push(request.method);
+        const intercepted = await options.intercept?.(request.method, request);
+        if (intercepted) return intercepted;
         return new Response(null, { status: request.method === "DELETE" ? 200 : 405 });
       }
       const { id, method, params } = (await request.json()) as JsonRpcRequest;

@@ -217,6 +217,15 @@ describe("McpService", () => {
       }
     });
 
+    test("does not convert a name that is too long to show", async () => {
+      const long = "\u200b".repeat(400_000);
+      tools = [tool("search"), ...Array.from({ length: 199 }, (_, index) => tool(long + index))];
+      const before = performance.now();
+      const id = await register();
+      expect(performance.now() - before).toBeLessThan(2_000);
+      expect(service.get(GUILD, id)?.tools.map(({ name }) => name)).toEqual(["search"]);
+    });
+
     test("leaves out the tools that a menu cannot tell apart, and says how many", async () => {
       tools = [
         tool("kept"),
@@ -488,6 +497,21 @@ describe("McpService", () => {
       service.setAccess(change(id), new Map([["search", "read"]]));
       during(() => service.setUsers(change(id), { everyone: false, userIds: [] }));
       expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+    });
+
+    test("read no definition that nobody chose, and none for a user without access", async () => {
+      const id = await register();
+      service.setAccess(change(id), new Map([["search", "read"]]));
+      const listed = spyOn(repository, "listTools");
+      try {
+        expect(await service.grantsFor(GUILD, "stranger")).toEqual([]);
+        expect(listed).not.toHaveBeenCalled();
+        expect(await service.grantsFor(GUILD, OWNER)).toHaveLength(1);
+        expect(listed.mock.results.map(({ value }) => (value as unknown[]).length)).toEqual([1, 1]);
+        expect(repository.listTools(id)).toHaveLength(2);
+      } finally {
+        listed.mockRestore();
+      }
     });
 
     test("connect with the stored token, and send nothing when it cannot be read", async () => {
