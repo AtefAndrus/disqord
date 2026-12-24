@@ -111,6 +111,8 @@ class FakeDiscord {
   readonly denied = new Map<string, bigint>();
   /** The same, for changes that reached Discord only: the cache gets them when the channel is fetched. */
   readonly unseen = new Map<string, bigint>();
+  /** The same, for a role the user lost: the cache gets it when the member is fetched. */
+  readonly unseenRoleLoss = new Map<string, bigint>();
   readonly lockedThreads = new Set<string>();
   /** Channels fetched from Discord rather than taken from the cache. */
   readonly channelReads: string[] = [];
@@ -157,8 +159,8 @@ class FakeDiscord {
         ? this.lastMessageIds.get(id)
         : (inChannel().at(-1)?.id ?? null),
       messages: {
-        fetch: async (query: { after?: string; before?: string; limit: number }) => {
-          const { after, before, limit } = query;
+        fetch: async (query: { after?: string; before?: string; limit?: number }) => {
+          const { after, before, limit = 50 } = query;
           let page: FakeMessage[];
           if (before !== undefined) {
             this.historyReads.push(id);
@@ -172,9 +174,12 @@ class FakeDiscord {
           } else {
             this.checks.push(id);
             this.onCheck();
-            page = inChannel()
-              .filter((item) => BigInt(item.id) > BigInt(after ?? 0))
-              .slice(0, limit);
+            page =
+              after === undefined
+                ? inChannel().slice(-limit)
+                : inChannel()
+                    .filter((item) => BigInt(item.id) > BigInt(after))
+                    .slice(0, limit);
           }
           return new Collection(
             page.reverse().map((item) => [item.id, { ...item, mentions: { has: hasIn(item) } }]),
@@ -193,8 +198,11 @@ class FakeDiscord {
       available: !this.unavailable.has(id),
       members: {
         me: { id: BOT },
-        fetch: async ({ user }: { user: string }) => {
+        fetch: async ({ user, force = false }: { user: string; force?: boolean }) => {
           this.memberReads.push(user);
+          if (force)
+            for (const [key, permission] of this.unseenRoleLoss)
+              if (key.endsWith(`:${user}`)) this.denied.set(key, permission);
           this.onMemberRead();
           return { id: user };
         },
@@ -355,6 +363,19 @@ describe("MissedMessageRecovery", () => {
       expect(discord.historyReads).toEqual([]);
     });
 
+    test("a late shardReady of the session does not handle a refused message again", async () => {
+      const refused = mention(NOW - MINUTE, "alice");
+      discord.add("g1", [refused]);
+      const handled: string[] = [];
+      const { client } = start((id) => {
+        handled.push(id);
+      });
+      await ready(client);
+      client.emit(Events.ShardReady, 0, undefined);
+      await settle();
+      expect(handled).toEqual([refused.id]);
+    });
+
     test("reads only the guilds of the shard, and skips unavailable ones", async () => {
       discord.add("g1", [mention(NOW - MINUTE, "alice")]);
       discord.add("g2", [mention(NOW - MINUTE, "alice", { channelId: "g2-general" })]);
@@ -402,6 +423,33 @@ describe("MissedMessageRecovery", () => {
       expect(await run()).toEqual([]);
     });
 
+    test("answers a mention written as a reply to another message", async () => {
+      const reply = mention(NOW - MINUTE, "alice", {
+        type: MessageType.Reply,
+        reference: { messageId: idAt(NOW - 2 * MINUTE) },
+      });
+      discord.add("g1", [reply]);
+      expect(await run()).toEqual([reply.id]);
+    });
+
+    test("answers only the last message of an author, also when it is on another page", async () => {
+      const last = mention(NOW - MINUTE, "alice");
+      discord.add("g1", [
+        mention(NOW - 10 * MINUTE, "alice"),
+        ...chatter(150, NOW - 2 * MINUTE),
+        last,
+      ]);
+      expect(await run()).toEqual([last.id]);
+      expect(discord.historyReads).toEqual(["general", "general"]);
+    });
+
+    test("an author who wrote again is answered in the order of the last message", async () => {
+      const between = mention(NOW - 3 * MINUTE, "bob");
+      const last = mention(NOW - 2 * MINUTE, "alice");
+      discord.add("g1", [mention(NOW - 4 * MINUTE, "alice"), between, last]);
+      expect(await run()).toEqual([between.id, last.id]);
+    });
+
     test("answers only the last message of an author in a channel", async () => {
       const last = mention(NOW - MINUTE, "alice");
       const elsewhere = mention(NOW - 3 * MINUTE, "alice", { channelId: "random" });
@@ -441,6 +489,34 @@ describe("MissedMessageRecovery", () => {
         }),
       ]);
       expect(await run()).toEqual([othersReacted.id]);
+    });
+
+    test("finds the answer of the previous process behind sixty other messages", async () => {
+      const answered = mention(NOW - 5 * MINUTE, "alice");
+      discord.add("g1", [
+        answered,
+        ...chatter(60, NOW - 2 * MINUTE),
+        mention(NOW - MINUTE, BOT, {
+          author: { id: BOT, bot: true },
+          mentions: [],
+          reference: { messageId: answered.id },
+        }),
+      ]);
+      expect(await run()).toEqual([]);
+      expect(discord.checks).toEqual(["general"]);
+    });
+
+    test("a reply by someone else does not count as the answer", async () => {
+      const missed = mention(NOW - 2 * MINUTE, "alice");
+      discord.add("g1", [
+        missed,
+        mention(NOW - MINUTE, "bob", {
+          type: MessageType.Reply,
+          mentions: [],
+          reference: { messageId: missed.id },
+        }),
+      ]);
+      expect(await run()).toEqual([missed.id]);
     });
 
     test("answers at most the limit in a guild and logs the rest", async () => {
@@ -716,6 +792,13 @@ describe("MissedMessageRecovery", () => {
       expect(discord.historyReads).toContain(channelId);
     });
 
+    test("a message is not answered once its author lost the role to read it, unknown to the cache", async () => {
+      const other = mention(NOW - MINUTE, "bob");
+      discord.add("g1", [mention(NOW - 2 * MINUTE, "alice"), other]);
+      discord.unseenRoleLoss.set("general:alice", ViewChannel);
+      expect(await run()).toEqual([other.id]);
+    });
+
     test("a text channel does not need Connect", async () => {
       const missed = mention(NOW - MINUTE, "alice");
       discord.denied.set("general:alice", Connect);
@@ -859,6 +942,14 @@ describe("MissedMessageRecovery", () => {
       recovery.recordReceipt();
       expect(botState.readLastReceivedAt()).toBe(NOW);
       expect(RECEIPT_MARGIN_MS).toBeGreaterThan(HEARTBEAT_ACK_LIMIT_MS);
+    });
+
+    test("is not written while the heartbeat of one of the shards is dead", () => {
+      const { client, recovery } = start(() => {});
+      const silent = { id: 1, lastPingTimestamp: NOW - HEARTBEAT_ACK_LIMIT_MS - 1 };
+      (client.ws.shards as unknown as Map<number, unknown>).set(1, silent);
+      recovery.recordReceipt();
+      expect(botState.readLastReceivedAt()).toBeNull();
     });
 
     test("a failed write does not throw", () => {
