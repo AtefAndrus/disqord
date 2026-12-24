@@ -26,8 +26,8 @@ export const MAX_MCP_USERS = 25;
 export const MAX_MCP_DEFINITION_TOKENS = 8_000;
 /** Discord's limit on the label of a select option. */
 const MAX_TOOL_LABEL_CHARS = 100;
-/** Tools with a larger definition could not be chosen anyway: a token stands for at most 4 characters. */
-const MAX_DEFINITION_CHARS = 4 * MAX_MCP_DEFINITION_TOKENS;
+/** Bounds what a guild can store. A larger definition would hardly fit `MAX_MCP_DEFINITION_TOKENS` either. */
+const MAX_DEFINITION_CHARS = 32_000;
 const PERMISSION_TIMEOUT_MS = 5_000;
 const MAX_FUNCTION_NAME_CHARS = 64;
 
@@ -130,11 +130,11 @@ export function describeMcpTool(
 /**
  * Leaves out the tools that a menu cannot show, those whose names look the same
  * there, since which of them a user chose could not be told, and those too
- * large to choose. SQLite would store two names with lone surrogates as one.
+ * large to store. SQLite would store two names with lone surrogates as one.
  */
 function acceptTools(tools: readonly McpToolDefinition[]): McpToolDefinition[] {
   const labels = tools.map(({ name }) => revealInvisible(name));
-  const looks = labels.map((label) => label.trim().replace(/ +/g, " "));
+  const looks = labels.map((label) => label.normalize("NFC").trim().replace(/ +/g, " "));
   return tools.filter((tool, index) => {
     const look = looks[index];
     return (
@@ -382,6 +382,8 @@ export class McpService {
     grant: McpGrant,
     current: readonly McpToolDefinition[],
   ): "tool_changed" | "tool_unavailable" | null {
+    // As at the registration. `acceptTools` would block the process over a list of any length.
+    if (current.length > MAX_MCP_TOOLS_PER_SERVER) return "tool_unavailable";
     const tool = acceptTools(current).find(({ name }) => name === grant.tool.name);
     if (!tool) return "tool_unavailable";
     const definition = serializeDefinition(tool);
