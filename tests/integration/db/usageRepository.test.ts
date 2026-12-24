@@ -177,6 +177,9 @@ test("filters ranges in Japan time and ranks only matching rows from the current
     topModels: [{ id: "model-a", requests: 1 }],
     topUsers: [],
   });
+  expect(stats.getStats("guild", { type: "user", userId: "alice" }, "month").totals.requests).toBe(
+    2,
+  );
   expect(stats.getStats("guild", { type: "server" }, "week").totals.requests).toBe(3);
   expect(stats.getStats("guild", { type: "server" }, "month")).toMatchObject({
     totals: { requests: 5 },

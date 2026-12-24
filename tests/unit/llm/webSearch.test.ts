@@ -24,6 +24,9 @@ describe("formatSearchResultLinks", () => {
     expect(
       formatSearchResultLinks({ calls: [], results: [{ url: "javascript:alert(1)", title: "x" }] }),
     ).toBeUndefined();
+    expect(
+      formatSearchResultLinks({ calls: [], results: [{ url: "ftp://a.test/x", title: "x" }] }),
+    ).toBeUndefined();
     expect(formatSearchResultLinks({ calls: [], results: [{ url: "not a url" }] })).toBeUndefined();
   });
 

@@ -1,12 +1,14 @@
 import { describe, expect, mock, test } from "bun:test";
 import {
   type APIInteractionGuildMember,
+  type Client,
   type GuildMember,
   PermissionFlagsBits,
-  type PermissionsBitField,
+  PermissionsBitField,
 } from "discord.js";
 import {
   canManageGuildSettings,
+  fetchSettingsActor,
   settingsActorFromInteraction,
   settingsPermissionDeniedMessage,
 } from "../../../src/services/settingsAuthorization";
@@ -95,6 +97,32 @@ describe("settingsActorFromInteraction", () => {
       permissions: null,
       roleIds: [],
     });
+  });
+});
+
+describe("fetchSettingsActor", () => {
+  test("does not take a permission that the role has lost from the cached guild", async () => {
+    // discord.js works out a member's permissions from the roles of the guild object it came from.
+    const guildWhoseRoleAllows = (...allowed: bigint[]): unknown => ({
+      members: {
+        fetch: async () => ({
+          permissions: new PermissionsBitField(allowed),
+          roles: { cache: new Map([["staff", {}]]) },
+        }),
+      },
+    });
+    const cached = guildWhoseRoleAllows(PermissionFlagsBits.ManageGuild);
+    const current = guildWhoseRoleAllows(PermissionFlagsBits.SendMessages);
+    const client = {
+      guilds: {
+        fetch: async ({ force = false }: { force?: boolean }) => (force ? current : cached),
+      },
+    } as unknown as Client;
+
+    const actor = await fetchSettingsActor(client, "guild", "user");
+
+    expect(actor.roleIds).toEqual(["staff"]);
+    expect(canManageGuildSettings(actor, { adminRoleId: null })).toBe(false);
   });
 });
 
