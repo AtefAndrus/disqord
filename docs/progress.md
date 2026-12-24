@@ -11,7 +11,7 @@
 | ---- | ------ | ---------- | ---- |
 | [回答の再生成](changes/conversation-regeneration/design.md) | 中 | in-progress | 最後の返答に付くボタンで、返答のページを書き換えて同じ発言に答え直す |
 | [判定とツール選択の評価を分割し、1 変更ずつ改善する](changes/eval-hillclimbing/design.md) | 中 | in-progress | 返答判定と反応判定の評価の例を train と test に分け、ツール選択の評価を足し、1 回に 1 つの変更を両方の集合で測って採否を決める手順を定める |
-| [外の MCP サーバのツールを会話から使う](changes/mcp-client/design.md) | 中 | planned | サーバーの管理者が /config で MCP サーバを登録し、許可された人が Bot にメンションしたとき、モデルがそのツールを呼ぶ。書き込むツールは、頼んだ本人がボタンを押すまで実行しない |
+| [外の MCP サーバのツールを会話から使う](changes/mcp-client/design.md) | 中 | in-progress | サーバーの管理者が /config で MCP サーバを登録し、許可された人が Bot にメンションしたとき、モデルがそのツールを呼ぶ。書き込むツールは、頼んだ本人がボタンを押すまで実行しない |
 | [推論を折りたたみで表示する](changes/reasoning-collapsible/design.md) | 中 | planned | 返答の推論を、黒塗りの文字の代わりに Discord の折りたたみコンポーネント（Collapsible）で表示する |
 | [生成中に同じ人が送った追加の発言の扱い](changes/busy-followup-handling/design.md) | 低 | investigating | 返答の生成中に同じ人が訂正や追加を送ったとき、前の生成を止めて、両方の発言に 1 つの返答で答え直す |
 | [選択肢のボタンで利用者に聞き返すツール](changes/clarify-choice-tool/design.md) | 低 | investigating | 依頼が曖昧なとき、モデルが選択肢のボタンの付いた質問を出し、依頼した人が押すと、その選択を受けて次の返答を始める |
