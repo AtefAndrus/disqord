@@ -27,6 +27,7 @@ import {
   toComponentsV2Payload,
   ZERO_TEXT_BUDGET,
 } from "../../utils/chatContainerBuilder";
+import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 import { splitMathAsCode, splitMathIntoPages } from "../../utils/mathPaging";
 import { drawMathImages } from "../../utils/mathRenderer";
@@ -109,7 +110,7 @@ export class ChannelReplyDestination implements IReplyDestination<Message> {
         () => {},
         (error: unknown) => {
           logger.warn("Failed to edit a page in the background", {
-            error: error instanceof Error ? error.name : typeof error,
+            error: errorName(error),
             messageId: page.id,
           });
         },

@@ -46,7 +46,6 @@ export interface IGuildSettingsRepository {
     mutate: (current: GuildSettings) => GuildSettingsChanges,
     updatedBy?: string,
   ): Promise<GuildSettings>;
-  delete(guildId: GuildId): Promise<boolean>;
 }
 
 interface RawGuildSettings {
@@ -200,17 +199,6 @@ export class GuildSettingsRepository implements IGuildSettingsRepository {
     updatedBy?: string,
   ): Promise<GuildSettings> {
     return this.updateInTransaction.immediate(guildId, mutate, updatedBy);
-  }
-
-  async delete(guildId: GuildId): Promise<boolean> {
-    return this.db
-      .transaction(() => {
-        this.scoped.deleteForGuild(guildId);
-        return (
-          this.db.query("DELETE FROM guild_settings WHERE guild_id = ?").run(guildId).changes > 0
-        );
-      })
-      .immediate();
   }
 
   private readRow(guildId: GuildId): GuildSettings | null {
