@@ -180,6 +180,11 @@ describe("cron repository", () => {
     expect(repo.consume(job, null, NOW + 60_000)).toBe(true);
     expect(repo.getJob(job.id)).toMatchObject({ status: "done", nextRunAt: null });
   });
+  test("a status change says whether the version was still there", () => {
+    const job = approve(proposal());
+    expect(repo.setStatus(job.id, job.version + 1, "paused", null, NOW)).toBe(false);
+    expect(repo.getJob(job.id)).toEqual(job);
+  });
   test("a deletion says whether the version was still there", () => {
     const job = approve(proposal());
     expect(repo.deleteJob(job.id, job.version + 1)).toBe(false);

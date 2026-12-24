@@ -1,5 +1,5 @@
 // Breaks the code in small ways with StrykerJS and prints the changes that no given test noticed.
-//   bun run mutation src/services/cronService.ts:580-868 tests/unit/services/cronService.test.ts
+//   bun run mutation src/services/cronService.ts:<from>-<to> tests/unit/services/cronService.test.ts
 // Arguments under src/ say what to break (a whole file, or lines of it), the others are test files.
 // Only what lies wholly within the lines is broken, so give the lines of the whole function.
 // It works on a copy of the working tree, so the code here is never changed. Stryker is kept in the
@@ -44,12 +44,20 @@ if (targets.length === 0 || tests.length === 0) {
   console.error("Usage: bun run mutation <src file[:from-to]>... <test file>...");
   process.exit(2);
 }
+// Stryker takes a target with another form of range as a file name and breaks nothing in it.
+const malformed = targets.find((target) => !/^[^:]+(:\d+-\d+)?$/.test(target));
+if (malformed) {
+  console.error(`${malformed}: write the lines as <from>-<to>`);
+  process.exit(2);
+}
 for (const path of [...targets.map((target) => target.split(":")[0]), ...tests])
   if (!existsSync(join(root, path))) {
     console.error(`${path} does not exist`);
     process.exit(2);
   }
 
+// Ctrl-C ends the command that runs, and then its directory is removed below.
+process.on("SIGINT", () => {});
 const tool = join(
   process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"),
   "disqord",
@@ -60,9 +68,13 @@ if (!existsSync(cli)) {
   // Under its final name only once complete, so an interrupted installation is not used.
   mkdirSync(join(tool, ".."), { recursive: true });
   const partial = mkdtempSync(`${tool}-`);
-  await Bun.write(join(partial, "package.json"), '{"private":true}');
-  await $`bun add --exact @stryker-mutator/core@${STRYKER}`.cwd(partial).quiet();
-  renameSync(partial, tool);
+  try {
+    await Bun.write(join(partial, "package.json"), '{"private":true}');
+    await $`bun add --exact @stryker-mutator/core@${STRYKER}`.cwd(partial).quiet();
+    renameSync(partial, tool);
+  } finally {
+    rmSync(partial, { recursive: true, force: true });
+  }
 }
 
 /** The part where two versions of the code differ, with a little of what surrounds it. */
@@ -86,8 +98,6 @@ function difference(before: string, after: string): string {
   return `${show(a)}  ->  ${show(b)}`;
 }
 
-// Ctrl-C ends Stryker, and then the copy is removed below.
-process.on("SIGINT", () => {});
 const copy = mkdtempSync(join(tmpdir(), "disqord-mutation-"));
 try {
   // Without links, because Stryker fails on one that points to a directory.
@@ -105,7 +115,6 @@ try {
       concurrency: Number(process.env.JOBS ?? 4),
       reporters: ["progress-append-only", "json"],
       jsonReporter: { fileName: "report.json" },
-      allowEmpty: false,
     }),
   );
   // Not the whole environment: mise puts the tokens of .env there, which broken code must not have.
@@ -120,13 +129,13 @@ try {
     );
     const lines = source.split("\n");
     for (const { status, mutatorName, replacement, location } of mutants) {
-      if (status !== "Survived") continue;
+      if (status === "Killed") continue;
       const { start, end } = location;
       const original = lines.slice(start.line - 1, end.line);
       original.push((original.pop() ?? "").slice(0, end.column - 1));
       original[0] = (original[0] ?? "").slice(start.column - 1);
       console.log(
-        `  ${path}:${start.line} ${mutatorName}: ${difference(original.join("\n"), replacement)}`,
+        `  ${path}:${start.line} ${LABELS[status] ?? status}, ${mutatorName}: ${difference(original.join("\n"), replacement)}`,
       );
     }
   }
