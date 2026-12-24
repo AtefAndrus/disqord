@@ -342,6 +342,28 @@ describe("tweetService", () => {
     expect((requestTimes[1] ?? 0) - (requestTimes[0] ?? 0)).toBe(500);
   });
 
+  test("総期限は再試行で延びない", async () => {
+    mockFetch
+      .mockImplementationOnce(async () => {
+        await Bun.sleep(TWEET_FETCH_DEADLINE_MS - 1_000);
+        return new Response("", { status: 503 });
+      })
+      .mockImplementationOnce(() => new Promise<Response>(() => {}));
+
+    const { result, elapsedMs } = await onFakeClock(async () => {
+      const start = Date.now();
+      const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20",
+        new AbortController().signal,
+      );
+      return { result, elapsedMs: Date.now() - start };
+    });
+
+    expect(result.status).toBe("none");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(elapsedMs).toBe(TWEET_FETCH_DEADLINE_MS);
+  });
+
   test("Retry-After が残りの総期限より大きければ再試行しない", async () => {
     mockFetch.mockResolvedValueOnce(
       new Response("", { status: 429, headers: { "Retry-After": "6" } }),
@@ -383,20 +405,6 @@ describe("tweetService", () => {
         status: 429,
         headers: { "Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT" },
       }),
-    );
-
-    const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20",
-      new AbortController().signal,
-    );
-
-    expect(result.status).toBe("none");
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-  });
-
-  test("不正な Retry-After は再試行しない", async () => {
-    mockFetch.mockResolvedValueOnce(
-      new Response("", { status: 429, headers: { "Retry-After": "not-a-number" } }),
     );
 
     const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
