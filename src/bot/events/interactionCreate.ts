@@ -10,6 +10,7 @@ import type { WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IChatService } from "../../services/chatService";
 import type { ICronService } from "../../services/cronService";
+import type { McpService } from "../../services/mcpService";
 import type { IMediaModelService } from "../../services/mediaModelService";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
@@ -33,6 +34,7 @@ import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
+import { createMcpPanelHandler } from "./mcpPanelHandler";
 import { REPORT_REPLY_PREFIX, type ReportReplyInteraction } from "./reportReplyCommand";
 
 /**
@@ -73,6 +75,8 @@ export function createInteractionCreateHandler(
   codeExecutionAllowedDomains?: readonly string[],
   regenerate?: (interaction: ButtonInteraction) => Promise<void>,
   mediaModels?: IMediaModelService,
+  /** Absent while the operator has MCP turned off. */
+  mcpService?: McpService,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -84,7 +88,9 @@ export function createInteractionCreateHandler(
     hiddenSwitches,
     codeExecutionAllowedDomains,
     mediaModels,
+    mcpService !== undefined,
   );
+  const handleMcp = mcpService && createMcpPanelHandler(mcpService, settingsService);
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
       (interaction.isButton() || interaction.isModalSubmit()) &&
@@ -117,6 +123,18 @@ export function createInteractionCreateHandler(
       interaction.customId.startsWith("cfg:")
     ) {
       await handleConfig(interaction);
+      return;
+    }
+
+    if (
+      handleMcp &&
+      (interaction.isButton() ||
+        interaction.isStringSelectMenu() ||
+        interaction.isUserSelectMenu() ||
+        interaction.isModalSubmit()) &&
+      interaction.customId.startsWith("mcp:")
+    ) {
+      await handleMcp(interaction);
       return;
     }
 
