@@ -243,12 +243,13 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
         controller.signal.addEventListener("abort", () => resolve(), { once: true });
       });
       const text = `answer ${begun} ${long ? "long text ".repeat(500) : ""}`;
-      // As runToolLoop() does: a page is drawn at the end of a turn with tools, and a stop leaves a
-      // drawing that is under way behind.
+      // As runToolLoop() does: a page is drawn at the end of a turn with tools, and a stop or
+      // a timeout leaves a drawing that is under way behind.
       updater.beginTurn();
       if (ends !== "failed without text") {
         await updater.stageContent(text);
-        await Promise.race([updater.commitTurn("tool_calls"), stopped]);
+        const drawn = updater.commitTurn("tool_calls");
+        await Promise.race([drawn, stopped, s.schedule(Promise.resolve(), "drawing times out")]);
       }
       if (!controller.signal.aborted) {
         updater.beginTurn();
