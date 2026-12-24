@@ -186,6 +186,8 @@ class Bot {
     } else if (action === "Pause")
       await this.panel.pauseJob(this.jobId, "guild", "user", actor, version);
     else if (action === "Resume") await this.panel.resumeJob(this.jobId, "guild", actor, version);
+    else if (action === "WebSearch")
+      await this.panel.setJobWebSearch(this.jobId, "guild", actor, version, !this.job?.webSearch);
     else if (action === "Delete")
       await this.panel.deleteJob(this.jobId, "guild", "user", actor, version);
     else throw new Error(`No step for the action ${action}`);
@@ -276,7 +278,12 @@ function processOf(before: ModelState, after: ModelState): number | undefined {
   return index < 0 ? undefined : index;
 }
 
-for (const level of ["info", "warn", "error"] as const) console[level] = () => {};
+for (const level of ["info", "warn"] as const) console[level] = () => {};
+/** tick() catches and logs an error, and could then still end in the state that the model expects. */
+const errors: unknown[] = [];
+console.error = (line: unknown) => {
+  errors.push(line);
+};
 
 const [path, kind] = process.argv.slice(2);
 const graph = parseStateGraph(await Bun.file(path).text());
@@ -297,9 +304,10 @@ for (const { start, edges } of coveringWalks(graph)) {
     taken.push(action);
     const actual = await bot.observe();
     const wanted = expected(stateOf(id));
-    if (isDeepStrictEqual(actual, wanted)) return;
+    if (errors.length === 0 && isDeepStrictEqual(actual, wanted)) return;
     console.log(`The code left the model after: ${taken.join(", ")}`);
     console.log(`model: ${JSON.stringify(wanted)}\ncode:  ${JSON.stringify(actual)}`);
+    for (const error of errors) console.log(`logged: ${error}`);
     process.exit(1);
   };
   /** Where the model lets no tick begin, the next interval must change nothing. */

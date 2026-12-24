@@ -10,15 +10,24 @@
 (*   "generate"  perform() waits for the model's answer                    *)
 (*   "send"      perform() posts the page                                   *)
 (*                                                                         *)
-(* scripts/formal/cronRuns.ts takes every transition TLC finds and makes    *)
-(* the same step with the real CronService and CronRepository, comparing    *)
-(* the state after it.  A change to the code that this model does not       *)
-(* describe fails there; change both.                                       *)
+(* Another process can act between two statements of a step.  The model     *)
+(* takes a step as indivisible, which holds for the database as long as     *)
+(* each change to the row is one statement or one immediate transaction     *)
+(* that checks its own conditions.  Nothing here checks that.               *)
 (*                                                                         *)
-(* Left out: proposals, permissions, the allowed channels, answers of more  *)
-(* than one page, silent jobs, startup, and a destination that no longer    *)
-(* exists.  The settings that perform() reads after resolving the           *)
-(* destination are read in the same step.                                   *)
+(* For the smaller configurations, scripts/formal/cronRuns.ts makes each    *)
+(* transition that TLC finds with the real CronService and CronRepository   *)
+(* and compares the state after it, so a step that the code takes           *)
+(* differently fails there.  Of the operations that the model does not      *)
+(* allow in a state, it tries only another tick().                          *)
+(*                                                                         *)
+(* Left out: proposals and edits, permissions, the allowed channels,        *)
+(* answers of more than one page, silent jobs, startup, cron expressions    *)
+(* and pauseInvalid(), a destination that no longer exists, resuming a job  *)
+(* that runs a single time, a second runNow() while one is under way, and   *)
+(* the wait for the notice after the third failure, during which the code   *)
+(* still counts the run as under way.  The settings that perform() reads    *)
+(* after resolving the destination are read in the same step.               *)
 (*                                                                         *)
 (* Each MUT_ constant removes one guard; its configuration must then        *)
 (* violate the property that the guard keeps.                               *)
@@ -32,6 +41,7 @@ CONSTANTS
   Once,       \* TRUE for a job that runs a single time
   StartFails, \* the failure counts to begin with; the third failure in a row pauses the job
   Lifecycle,  \* FALSE leaves out resuming and turning the feature off and on
+  Search,     \* FALSE leaves out switching the job's web search
   MUT_NO_CONSUME_CHECK, MUT_NO_RUNNING_CHECK, MUT_NO_VERSION_CHECK
 
 VARIABLES
@@ -79,6 +89,13 @@ Resume ==
   /\ Lifecycle /\ ~Once
   /\ job.status = "paused" /\ enabled /\ job.ver < MaxVer
   /\ job' = [status |-> "active", ver |-> job.ver + 1, next |-> clock + 1, fails |-> 0]
+  /\ UNCHANGED <<clock, enabled, tick, manual, closing, started>>
+
+\* setJobWebSearch(): a new version of the row with the same next time.
+WebSearch ==
+  /\ Search /\ enabled
+  /\ job.status \in {"active", "paused"} /\ job.ver < MaxVer
+  /\ job' = [job EXCEPT !.ver = @ + 1]
   /\ UNCHANGED <<clock, enabled, tick, manual, closing, started>>
 
 Delete ==
@@ -180,7 +197,7 @@ Stop(p) ==
      /\ UNCHANGED <<clock, enabled, job, started>>
 
 Next ==
-  \/ Advance \/ Toggle \/ Pause \/ Resume \/ Delete
+  \/ Advance \/ Toggle \/ Pause \/ Resume \/ WebSearch \/ Delete
   \/ \E p \in Procs :
        \/ TickStart(p) \/ TickSettings(p) \/ TickResolved(p) \/ TickGenerated(p) \/ TickSent(p) \/ TickFail(p)
        \/ ManualStart(p) \/ ManualSettings(p) \/ ManualResolved(p) \/ ManualGenerated(p) \/ ManualSent(p)
@@ -194,7 +211,7 @@ Spec == Init /\ [][Next]_vars
 \* A time runs at most once, also when two processes share the database.
 RunsOnce == \A s \in DOMAIN started : started[s] <= 1
 
-\* One process never has two runs of the job at a time.
+\* In one process, a scheduled and a manual run of the job are never under way together.
 OneAtATime == \A p \in Procs : ~(tick[p].pc \in Running /\ manual[p].pc \in Running)
 
 \* tick() picks a job by its next time, so an active row must have one, and no other row may.
