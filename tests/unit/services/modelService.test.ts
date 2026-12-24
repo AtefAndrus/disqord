@@ -66,7 +66,6 @@ describe("ModelService", () => {
         };
       }),
       listModelsWithPricing: mock(() => Promise.resolve(mockModels)),
-      isRateLimited: mock(() => false),
     };
     now = 1_000_000;
     modelService = new ModelService(mockLLMClient, () => now);

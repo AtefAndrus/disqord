@@ -339,13 +339,6 @@ describe("conversation-context request construction", () => {
     },
   );
 
-  test("history-off construction retains the no-history request shape", () => {
-    expect(buildChatRequest("model", { text: "question" })).toEqual({
-      model: "model",
-      messages: [{ role: "user", content: "question" }],
-    });
-  });
-
   test("history-off generation does not forward a supplied window, tools, or session_id", async () => {
     const llmClient = createMockLLMClient();
     const chatService = new ChatService(

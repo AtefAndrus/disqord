@@ -6,6 +6,7 @@ import type {
   ReplyRecord,
   ReplyRecordStatus,
 } from "../db/repositories/replyRecord";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 
 export interface AppendReplyPageResult {
@@ -38,16 +39,12 @@ export interface IReplyRecordService {
   deleteGuildsNotIn(guildIds: readonly string[]): Promise<number>;
 }
 
-function operationError(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
-}
-
 /** A database error is logged under the method's name and answered with `fallback`, so a reply goes on without its record. */
 function guard<T>(name: string, fallback: T, run: () => T): T {
   try {
     return run();
   } catch (error) {
-    logger.error(`[replyRecord] ${name} failed`, { error: operationError(error) });
+    logger.error(`[replyRecord] ${name} failed`, { error: errorName(error) });
     return fallback;
   }
 }

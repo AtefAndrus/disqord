@@ -5,6 +5,7 @@ import {
   type NormalizedAttachment,
   type NormalizedMessage,
 } from "../utils/discordMessageNormalizer";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 
@@ -249,8 +250,7 @@ export class ReplyGateService implements IReplyGateService {
         decision: silent ? "silent" : "error",
         elapsed: this.now() - startedAt,
         model: REPLY_GATE_MODEL,
-        error:
-          typeof status === "number" ? status : error instanceof Error ? error.name : typeof error,
+        error: typeof status === "number" ? status : errorName(error),
       });
       (silent ? this.silenced : this.answered).set(input.messageId, this.now() + REMEMBER_MS);
       return silent ? "silent" : "reply";

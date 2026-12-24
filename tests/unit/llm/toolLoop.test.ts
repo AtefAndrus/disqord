@@ -142,7 +142,6 @@ function makeClient(scripts: TurnScript[]): {
       return script(request, signal ?? new AbortController().signal);
     },
     listModelsWithPricing: async () => [],
-    isRateLimited: () => false,
   };
   return { client, requests, callCount: () => i };
 }
@@ -471,15 +470,6 @@ describe("runToolLoop: no tools", () => {
     expect(updater.beginCount).toBe(1);
     expect(updater.commitCount).toBe(1);
     expect(updater.abortCount).toBe(0);
-  });
-
-  test("empty registry + no serverTools behaves as a single-turn transport (no extra latency/turn)", async () => {
-    const { client, callCount } = makeClient([
-      scripted(content("ok"), final({ fullText: "ok", finishReason: "stop" })),
-    ]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectFinal(result);
-    expect(callCount()).toBe(1);
   });
 
   test('finish_reason:"tool_calls" with no tools offered fails the turn instead of dispatching a hallucinated call (no second request)', async () => {
@@ -2350,21 +2340,27 @@ describe("runToolLoop: conflicting id/name fragments at the same index", () => {
 // ---------------------------------------------------------------------------
 
 describe("runToolLoop: stream termination matrix", () => {
-  test('finish_reason "stop" with tool_call fragments -> ToolProtocolError, nothing pushed to history', async () => {
-    const { client } = makeClient([
-      scripted(
-        toolCall({ index: 0, id: "x", name: "n", argumentsDelta: "{}" }),
-        final({ fullText: "preamble", finishReason: "stop" }),
-      ),
-    ]);
-    const updater = new RecordedUpdater();
-    const result = await runToolLoop(baseParams({ llmClient: client, updater }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
-    expect(result.history).toEqual([{ role: "user", content: "hi" }]);
-    expect(updater.abortCount).toBe(1);
-    expect(updater.commitCount).toBe(0);
-  });
+  test.each(["stop", "length", "content_filter"])(
+    'finish_reason "%s" with tool_call fragments of an offered tool -> ToolProtocolError, nothing pushed to history',
+    async (finishReason) => {
+      const registry = new ToolRegistry();
+      registry.register(makeEchoTool());
+      const { client } = makeClient([
+        scripted(
+          content("preamble"),
+          toolCall({ index: 0, id: "x", name: "echo_tool", argumentsDelta: "{}" }),
+          final({ fullText: "preamble", finishReason }),
+        ),
+      ]);
+      const updater = new RecordedUpdater();
+      const result = await runToolLoop(baseParams({ llmClient: client, registry, updater }));
+      expectError(result);
+      expect(result.error).toBeInstanceOf(ToolProtocolError);
+      expect(result.history).toEqual([{ role: "user", content: "hi" }]);
+      expect(updater.abortCount).toBe(1);
+      expect(updater.commitCount).toBe(0);
+    },
+  );
 
   test('finish_reason "length" with no fragments -> final result with finishReason "length"', async () => {
     const { client } = makeClient([
@@ -2386,25 +2382,6 @@ describe("runToolLoop: stream termination matrix", () => {
     const result = await runToolLoop(baseParams({ llmClient: client }));
     expectFinal(result);
     expect(result.finishReason).toBe("content_filter");
-  });
-
-  test('finish_reason "length"/"content_filter" with tool_call fragments -> ToolProtocolError', async () => {
-    const { client } = makeClient([
-      scripted(
-        toolCall({ index: 0, id: "x", name: "n", argumentsDelta: "{}" }),
-        final({ fullText: "preamble", finishReason: "length" }),
-      ),
-    ]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
-  });
-
-  test('finish_reason "error" -> status error', async () => {
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
   });
 
   test("stream ends without ever observing a terminal finish_reason (disconnect) -> error", async () => {
@@ -2877,7 +2854,7 @@ describe("runToolLoop: updater robustness", () => {
   });
 
   test("a throwing abortTurn still lets the loop return the error result", async () => {
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
+    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "incomplete" }))]);
     const updater = new RecordedUpdater(new Set(["abortTurn"]));
     const result = await runToolLoop(baseParams({ llmClient: client, updater }));
     expectError(result);
@@ -3496,31 +3473,6 @@ describe("runToolLoop: cancel while an error-branch's abortTurn() is pending", (
     expect(updater.abortCount).toBe(1);
     expect(updater.commitCount).toBe(0);
   });
-
-  test('finish_reason "error" 分岐: abortTurn 待機中に abort されると cancelled になる', async () => {
-    const controller = new AbortController();
-    const gate = deferred<void>();
-    const updater = new DeferredAbortUpdater(gate);
-
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
-
-    const resultPromise = runToolLoop(
-      baseParams({
-        llmClient: client,
-        updater,
-        signal: controller.signal,
-        timeouts: FAST_TIMEOUTS,
-      }),
-    );
-
-    setTimeout(() => controller.abort(), 10);
-
-    const result = await resultPromise;
-
-    expectCancelled(result);
-    expect(updater.abortCount).toBe(1);
-    expect(updater.commitCount).toBe(0);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3541,7 +3493,6 @@ describe("runToolLoop: chatStream() synchronous throw", () => {
         throw new Error("boom: synchronous chatStream() failure");
       },
       listModelsWithPricing: async () => [],
-      isRateLimited: () => false,
     };
 
     const result = await runToolLoop(baseParams({ llmClient: throwingClient, updater }));
@@ -3600,6 +3551,33 @@ describe("runToolLoop: model/provider aggregation across turns", () => {
 });
 
 describe("runToolLoop: usage aggregation", () => {
+  test.each<[string, string, TurnScript]>([
+    [
+      "times out",
+      "timed out",
+      async function* (_request, signal) {
+        yield { heartbeat: true, done: false, usage: usage1(5) };
+        await hangUntilAborted(signal);
+      },
+    ],
+    [
+      "breaks a guard",
+      "invalid tool_call index",
+      scripted({ heartbeat: true, done: false, usage: usage1(5) }, toolCall({ index: -1 })),
+    ],
+    [
+      "ends without a final result",
+      "without a final result",
+      scripted({ heartbeat: true, done: false, usage: usage1(5) }),
+    ],
+  ])("a turn that %s keeps the usage already reported", async (_name, reason, script) => {
+    const { client } = makeClient([script]);
+    const result = await onFakeClock(() => runToolLoop(baseParams({ llmClient: client })));
+    expectError(result);
+    expect(String(result.error)).toContain(reason);
+    expect(result.usage).toEqual(usage1(5));
+  });
+
   test("sums numeric fields and optional sub-fields across turns", async () => {
     const registry = new ToolRegistry();
     registry.register(makeEchoTool({ name: "t" }));

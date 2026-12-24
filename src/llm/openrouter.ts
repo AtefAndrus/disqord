@@ -442,7 +442,6 @@ export interface ILLMClient {
   chat(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
-    onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): Promise<ChatResponse>;
   chatStream(
@@ -452,7 +451,6 @@ export interface ILLMClient {
     onResponse?: () => void,
   ): AsyncGenerator<StreamYield, void, void>;
   listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]>;
-  isRateLimited(): boolean;
 }
 
 interface OpenRouterModelResponse {
@@ -994,7 +992,6 @@ export class OpenRouterClient
   async chat(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
-    onGenerationId?: (id: string) => void,
     onResponse?: () => void,
   ): Promise<ChatResponse> {
     this.throwIfRateLimited();
@@ -1002,14 +999,6 @@ export class OpenRouterClient
     metrics.increment("openrouter.requests");
     try {
       const response = await this.postResponses(request, false, signal, onResponse);
-      const generationId = onGenerationId ? response.headers.get("x-generation-id") : null;
-      if (generationId !== null) {
-        try {
-          onGenerationId?.(generationId);
-        } catch {
-          // Observing the request must not interrupt its generation.
-        }
-      }
 
       if (!response.ok) {
         await this.handleErrorResponse(response);
@@ -1018,13 +1007,6 @@ export class OpenRouterClient
       const data: unknown = await response.json();
       if (!isPlainObject(data)) {
         throw new StreamProtocolError(`Response body is not an object: ${JSON.stringify(data)}`);
-      }
-      if (generationId === null && typeof data.id === "string") {
-        try {
-          onGenerationId?.(data.id);
-        } catch {
-          // Observing the request must not interrupt its generation.
-        }
       }
       // A generation that failed after the request was accepted comes back
       // as HTTP 200 with `status:"failed"`, so `handleErrorResponse()` above

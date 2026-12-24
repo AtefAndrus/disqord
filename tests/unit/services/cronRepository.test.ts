@@ -57,13 +57,13 @@ describe("cron repository", () => {
     const first = repo.approveProposal(input.id, "guild", "user", actor, null, NOW);
     expect(first.ok).toBe(true);
     expect(repo.approveProposal(input.id, "guild", "user", actor, null, NOW).ok).toBe(false);
-    expect(repo.countJobs("guild")).toBe(1);
+    expect(repo.listJobs("guild")).toHaveLength(1);
   });
   test("approval refuses a card whose shown search value changed", () => {
     const input = proposal();
     expect(repo.setProposalWebSearch(input.id, false)).toBe(true);
     expect(repo.approveProposal(input.id, "guild", "user", actor, null, NOW, false).ok).toBe(false);
-    expect(repo.countJobs("guild")).toBe(0);
+    expect(repo.listJobs("guild")).toHaveLength(0);
     const approved = repo.approveProposal(input.id, "guild", "user", actor, null, NOW, true);
     expect(approved.ok && approved.value.webSearch).toBe(true);
   });

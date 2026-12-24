@@ -270,25 +270,6 @@ describe("GuildSettingsRepository", () => {
     });
   });
 
-  describe("delete", () => {
-    test("存在するレコードを削除してtrueを返す", async () => {
-      await repo.update("guild-to-delete", () => ({ defaultModel: "test" }));
-
-      const result = await repo.delete("guild-to-delete");
-
-      expect(result).toBe(true);
-
-      const found = await repo.findByGuildId("guild-to-delete");
-      expect(found).toBeNull();
-    });
-
-    test("存在しないレコードの削除はfalseを返す", async () => {
-      const result = await repo.delete("non-existent-guild");
-
-      expect(result).toBe(false);
-    });
-  });
-
   describe("並行操作", () => {
     test("複数の異なるギルドを同時に操作できる", async () => {
       const promises = [

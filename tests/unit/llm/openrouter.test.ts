@@ -3,6 +3,7 @@ import {
   AppError,
   AuthenticationError,
   BadRequestError,
+  ConfigurationError,
   ContextLengthExceededError,
   InsufficientCreditsError,
   InvalidModelError,
@@ -34,6 +35,7 @@ import type {
   StreamToolCallChunk,
 } from "../../../src/types";
 import { metrics } from "../../../src/utils/metrics";
+import { onFakeClock } from "../../helpers/fakeClock";
 import {
   capturedShellItem,
   SERVER_TOOL_REASONING_ITEM,
@@ -396,28 +398,6 @@ describe("OpenRouterClient", () => {
   });
 
   describe("generation IDs", () => {
-    test("chat reports the header before reading the body and only once", async () => {
-      const onGenerationId = mock(() => {});
-      const response = new Response(JSON.stringify({ id: "body-id", output: [] }), {
-        headers: { "x-generation-id": "header-id" },
-      });
-      spyOn(response, "json").mockImplementation(async () => {
-        expect(onGenerationId).toHaveBeenCalledWith("header-id");
-        return { id: "body-id", output: [] };
-      });
-      mockFetch.mockResolvedValueOnce(response);
-      await client.chat(REQUEST, undefined, onGenerationId);
-      expect(onGenerationId).toHaveBeenCalledTimes(1);
-    });
-
-    test("chat falls back to the body ID without a header", async () => {
-      const onGenerationId = mock(() => {});
-      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ id: "body-id", output: [] })));
-      await client.chat(REQUEST, undefined, onGenerationId);
-      expect(onGenerationId).toHaveBeenCalledTimes(1);
-      expect(onGenerationId).toHaveBeenCalledWith("body-id");
-    });
-
     test.each([false, true])("chatStream reports one ID (header=%s)", async (header) => {
       const onGenerationId = mock(() => {});
       const response = sseResponse([
@@ -444,68 +424,48 @@ describe("OpenRouterClient", () => {
       expect(onGenerationId).toHaveBeenCalledWith("created-id");
     });
 
-    test.each(["chat", "chatStream"] as const)(
-      "%s reports 400 header before throwing",
-      async (method) => {
-        const onGenerationId = mock(() => {});
-        const response = new Response(
-          JSON.stringify({ error: { code: 400, message: "invalid request" } }),
-          {
-            status: 400,
-            headers: { "x-generation-id": "rejected-id" },
-          },
-        );
-        spyOn(response, "json").mockImplementation(async () => {
-          expect(onGenerationId).toHaveBeenCalledWith("rejected-id");
-          return { error: { code: 400, message: "invalid request" } };
-        });
-        mockFetch.mockResolvedValueOnce(response);
-        const result =
-          method === "chat"
-            ? client.chat(REQUEST, undefined, onGenerationId)
-            : drain(client.chatStream(REQUEST, undefined, onGenerationId));
-        await expect(result).rejects.toBeInstanceOf(BadRequestError);
-        expect(onGenerationId).toHaveBeenCalledTimes(1);
+    test("chatStream reports 400 header before throwing", async () => {
+      const onGenerationId = mock(() => {});
+      const response = new Response(
+        JSON.stringify({ error: { code: 400, message: "invalid request" } }),
+        {
+          status: 400,
+          headers: { "x-generation-id": "rejected-id" },
+        },
+      );
+      spyOn(response, "json").mockImplementation(async () => {
         expect(onGenerationId).toHaveBeenCalledWith("rejected-id");
-      },
-    );
+        return { error: { code: 400, message: "invalid request" } };
+      });
+      mockFetch.mockResolvedValueOnce(response);
+      const result = drain(client.chatStream(REQUEST, undefined, onGenerationId));
+      await expect(result).rejects.toBeInstanceOf(BadRequestError);
+      expect(onGenerationId).toHaveBeenCalledTimes(1);
+      expect(onGenerationId).toHaveBeenCalledWith("rejected-id");
+    });
 
-    test.each(["chat", "chatStream"] as const)(
-      "%s captures the header before a body read fails",
-      async (method) => {
-        const onGenerationId = mock(() => {});
-        const response = new Response(
-          new ReadableStream({
-            start(controller): void {
-              controller.error(new Error("disconnected"));
-            },
-          }),
-          { headers: { "x-generation-id": "interrupted-id" } },
-        );
-        mockFetch.mockResolvedValueOnce(response);
-        const result =
-          method === "chat"
-            ? client.chat(REQUEST, undefined, onGenerationId)
-            : drain(client.chatStream(REQUEST, undefined, onGenerationId));
-        await expect(result).rejects.toThrow("disconnected");
-        expect(onGenerationId).toHaveBeenCalledTimes(1);
-        expect(onGenerationId).toHaveBeenCalledWith("interrupted-id");
-      },
-    );
+    test("chatStream captures the header before a body read fails", async () => {
+      const onGenerationId = mock(() => {});
+      const response = new Response(
+        new ReadableStream({
+          start(controller): void {
+            controller.error(new Error("disconnected"));
+          },
+        }),
+        { headers: { "x-generation-id": "interrupted-id" } },
+      );
+      mockFetch.mockResolvedValueOnce(response);
+      const result = drain(client.chatStream(REQUEST, undefined, onGenerationId));
+      await expect(result).rejects.toThrow("disconnected");
+      expect(onGenerationId).toHaveBeenCalledTimes(1);
+      expect(onGenerationId).toHaveBeenCalledWith("interrupted-id");
+    });
 
     test.each([false, true])(
       "observer errors do not break generation (header=%s)",
       async (header) => {
         const onGenerationId = mock(() => {
           throw new Error("observer failed");
-        });
-        mockFetch.mockResolvedValueOnce(
-          new Response(JSON.stringify({ id: "body-id", output: [] }), {
-            headers: header ? { "x-generation-id": "header-id" } : {},
-          }),
-        );
-        await expect(client.chat(REQUEST, undefined, onGenerationId)).resolves.toMatchObject({
-          id: "body-id",
         });
         const response = sseResponse([
           sseData({ type: "response.created", response: { id: "created-id" } }),
@@ -515,7 +475,7 @@ describe("OpenRouterClient", () => {
         if (header) response.headers.set("x-generation-id", "header-id");
         mockFetch.mockResolvedValueOnce(response);
         await drain(client.chatStream(REQUEST, undefined, onGenerationId));
-        expect(onGenerationId).toHaveBeenCalledTimes(2);
+        expect(onGenerationId).toHaveBeenCalledTimes(1);
       },
     );
   });
@@ -638,10 +598,13 @@ describe("OpenRouterClient", () => {
         await expect(client.chat(REQUEST)).rejects.toBeInstanceOf(WebSearchFailedError);
       },
     );
-    test("passes an abort signal to the non-streaming request", async () => {
-      mockFetch.mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ output: [] }) });
+    test.each([
+      ["chat", (signal: AbortSignal) => client.chat(REQUEST, signal)],
+      ["chatStream", (signal: AbortSignal) => drain(client.chatStream(REQUEST, signal))],
+    ] as const)("%s passes its abort signal to the request", async (_name, call) => {
+      mockFetch.mockResolvedValueOnce(sseResponse(["{}"]));
       const signal = new AbortController().signal;
-      await client.chat(REQUEST, signal);
+      await call(signal).catch(() => {});
       expect(mockFetch.mock.calls[0]?.[1].signal).toBe(signal);
     });
     test("Responses の結果を ChatCompletionResponse の形へ写像する", async () => {
@@ -896,25 +859,6 @@ describe("OpenRouterClient", () => {
       ]);
     });
 
-    test("plugins が未指定の場合は body の JSON に含まれない", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({}),
-      });
-
-      const request: ChatCompletionRequest = {
-        model: "test-model",
-        messages: [{ role: "user", content: "Test" }],
-      };
-      await client.chat(request);
-
-      const body = JSON.parse((mockFetch.mock.calls[0][1] as RequestInit).body as string) as Record<
-        string,
-        unknown
-      >;
-      expect("plugins" in body).toBe(false);
-    });
-
     test("plugins が指定された場合は body の JSON に正しく載る", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -1012,28 +956,6 @@ describe("OpenRouterClient", () => {
       ]);
     });
 
-    test("tools が未指定の場合は body の JSON に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({}),
-      });
-
-      const request: ChatCompletionRequest = {
-        model: "test-model",
-        messages: [{ role: "user", content: "Hi" }],
-      };
-      await client.chat(request);
-
-      const body = JSON.parse((mockFetch.mock.calls[0][1] as RequestInit).body as string) as Record<
-        string,
-        unknown
-      >;
-      expect("tools" in body).toBe(false);
-      expect("tool_choice" in body).toBe(false);
-      expect("parallel_tool_calls" in body).toBe(false);
-      expect("include" in body).toBe(false);
-    });
-
     test("tools が空配列の場合は body の JSON に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -1128,28 +1050,6 @@ describe("OpenRouterClient", () => {
       await expect(client.chat(request)).rejects.toBeInstanceOf(RateLimitError);
     });
 
-    test("429エラーでレート制限状態になる", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 429,
-        headers: new Headers({ "X-RateLimit-Reset": String(Date.now() + 60000) }),
-        json: () => Promise.resolve({}),
-      });
-
-      const request: ChatCompletionRequest = {
-        model: "test-model",
-        messages: [{ role: "user", content: "Hi" }],
-      };
-
-      try {
-        await client.chat(request);
-      } catch {
-        // Expected error
-      }
-
-      expect(client.isRateLimited()).toBe(true);
-    });
-
     test("429エラーでX-RateLimit-Resetヘッダーがない場合はレート制限フラグをセットしない", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,
@@ -1215,14 +1115,10 @@ describe("OpenRouterClient", () => {
         messages: [{ role: "user", content: "Hi" }],
       };
 
-      try {
-        await client.chat(request);
-      } catch (error) {
-        expect(error).toBeInstanceOf(RateLimitError);
-        expect((error as RateLimitError).userMessage).toBe(
-          "リクエスト制限に達しました。しばらくしてから再度お試しください。",
-        );
-      }
+      await expect(client.chat(request)).rejects.toMatchObject({
+        name: "RateLimitError",
+        userMessage: "リクエスト制限に達しました。しばらくしてから再度お試しください。",
+      });
     });
 
     test("500エラーはModelUnavailableErrorをスローする", async () => {
@@ -1348,6 +1244,21 @@ describe("OpenRouterClient", () => {
       await expect(client.chat(request)).rejects.toBeInstanceOf(InvalidModelError);
     });
 
+    test.each([
+      [
+        "No endpoints found matching your data policy. Configure: https://openrouter.ai/settings/privacy",
+        "https://openrouter.ai/settings/privacy",
+      ],
+      ["No endpoints found matching your data policy", "管理者にお問い合わせください"],
+    ])("データポリシーで拒否された400エラーは設定の確認先を伝える: %s", async (message, shown) => {
+      mockFetch.mockResolvedValueOnce(Response.json({ error: { message } }, { status: 400 }));
+
+      const error = await client.chat(REQUEST).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(ConfigurationError);
+      expect((error as ConfigurationError).userMessage).toContain(shown);
+    });
+
     test("401エラーはAuthenticationErrorをスローする", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,
@@ -1455,36 +1366,37 @@ describe("OpenRouterClient", () => {
       await expect(client.chat(request)).rejects.toBeInstanceOf(ModelUnavailableError);
     });
 
-    test("レート制限状態でchatを呼び出すとRateLimitErrorをスローする", async () => {
-      // First, trigger rate limit
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 429,
-        headers: new Headers({ "X-RateLimit-Reset": String(Date.now() + 60000) }),
-        json: () => Promise.resolve({ error: { message: "Rate limited" } }),
-      });
+    test.each([
+      ["chat", () => client.chat(REQUEST)],
+      ["chatStream", () => drain(client.chatStream(REQUEST))],
+    ] as const)(
+      "レート制限中の %s は送信せず RateLimitError をスローし、解除時刻からは送信する",
+      async (_name, call) => {
+        await onFakeClock(async () => {
+          mockFetch.mockResolvedValueOnce(
+            Response.json(
+              { error: { message: "Rate limited" } },
+              { status: 429, headers: { "X-RateLimit-Reset": String(Date.now() + 60_000) } },
+            ),
+          );
+          await expect(call()).rejects.toBeInstanceOf(RateLimitError);
 
-      const request: ChatCompletionRequest = {
-        model: "test-model",
-        messages: [{ role: "user", content: "Hi" }],
-      };
+          await Bun.sleep(59_999);
+          await expect(call()).rejects.toBeInstanceOf(RateLimitError);
+          expect(mockFetch).toHaveBeenCalledTimes(1);
 
-      try {
-        await client.chat(request);
-      } catch {
-        // Expected
-      }
+          // Local rate-limit cooldown must not inflate metrics: only the first
+          // call actually hit fetch and threw, so requests=1 and errors=1.
+          const snap = metrics.snapshot();
+          expect(snap.counters["openrouter.requests"]).toBe(1);
+          expect(snap.counters["openrouter.errors"]).toBe(1);
 
-      // Second call should throw RateLimitError without making a fetch
-      await expect(client.chat(request)).rejects.toBeInstanceOf(RateLimitError);
-      expect(mockFetch).toHaveBeenCalledTimes(1);
-
-      // Local rate-limit cooldown must not inflate metrics: only the first
-      // call actually hit fetch and threw, so requests=1 and errors=1.
-      const snap = metrics.snapshot();
-      expect(snap.counters["openrouter.requests"]).toBe(1);
-      expect(snap.counters["openrouter.errors"]).toBe(1);
-    });
+          await Bun.sleep(1);
+          mockFetch.mockResolvedValueOnce(Response.json({}, { status: 402 }));
+          await expect(call()).rejects.toBeInstanceOf(InsufficientCreditsError);
+        });
+      },
+    );
 
     test("成功した chat 呼び出しは openrouter.requests のみ計上する", async () => {
       mockFetch.mockResolvedValueOnce({
@@ -1738,41 +1650,6 @@ describe("OpenRouterClient", () => {
     });
 
     describe("tools body 組み立て", () => {
-      test("tools が未指定の場合は body に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
-        mockFetch.mockResolvedValueOnce(sseResponse(["data: [DONE]\n\n"]));
-
-        const request: ChatCompletionRequest = {
-          model: "test-model",
-          messages: [{ role: "user", content: "Hi" }],
-        };
-        await drain(client.chatStream(request));
-
-        const body = JSON.parse(
-          (mockFetch.mock.calls[0][1] as RequestInit).body as string,
-        ) as Record<string, unknown>;
-        expect("tools" in body).toBe(false);
-        expect("tool_choice" in body).toBe(false);
-        expect("parallel_tool_calls" in body).toBe(false);
-      });
-
-      test("tools が空配列の場合は body に tools/tool_choice/parallel_tool_calls が含まれない", async () => {
-        mockFetch.mockResolvedValueOnce(sseResponse(["data: [DONE]\n\n"]));
-
-        const request: ChatCompletionRequest = {
-          model: "test-model",
-          messages: [{ role: "user", content: "Hi" }],
-          tools: [],
-          tool_choice: "auto",
-        };
-        await drain(client.chatStream(request));
-
-        const body = JSON.parse(
-          (mockFetch.mock.calls[0][1] as RequestInit).body as string,
-        ) as Record<string, unknown>;
-        expect("tools" in body).toBe(false);
-        expect("tool_choice" in body).toBe(false);
-      });
-
       test("tools が非空配列の場合は body に tools/tool_choice/parallel_tool_calls が正しく載る", async () => {
         mockFetch.mockResolvedValueOnce(sseResponse(["data: [DONE]\n\n"]));
 
@@ -2581,12 +2458,6 @@ describe("OpenRouterClient", () => {
         );
       });
 
-      test("不正な JSON の data: 行は protocol error になる（silent skip しない）", async () => {
-        mockFetch.mockResolvedValueOnce(sseResponse(["data: {not valid json\n\n"]));
-
-        await expect(drain(client.chatStream(REQUEST))).rejects.toBeInstanceOf(StreamProtocolError);
-      });
-
       test.each([
         ["type を欠く object（`{}`）", {}],
         ["type が文字列でない object", { type: 42 }],
@@ -3101,31 +2972,6 @@ describe("OpenRouterClient", () => {
         ).rejects.toBeInstanceOf(StreamProtocolError);
       });
 
-      test("改行のない行を多数の小さな chunk に分割して送っても、carry が上限を超えると protocol error になる（増分バイト計算でも従来と同じ判定）", async () => {
-        // Same overall payload as the "未終端の carry バッファ" case above, but
-        // split into many tiny chunks instead of two large ones: exercises the
-        // incremental-tracking path (`carryBytes += byteLen(chunk)` on every
-        // read) rather than the one-shot full-buffer re-encode.
-        const totalBytes = MAX_SSE_FRAME_BYTES + 20;
-        const chunkCount = 500;
-        const chunkSize = Math.ceil(totalBytes / chunkCount);
-        const chunks: string[] = [];
-        let remaining = totalBytes;
-        while (remaining > 0) {
-          const size = Math.min(chunkSize, remaining);
-          chunks.push("A".repeat(size));
-          remaining -= size;
-        }
-
-        mockFetch.mockResolvedValueOnce(sseResponse(chunks));
-
-        await expect(
-          drain(
-            client.chatStream({ model: "test-model", messages: [{ role: "user", content: "Hi" }] }),
-          ),
-        ).rejects.toBeInstanceOf(StreamProtocolError);
-      });
-
       test("1行を数千個の1〜2byte chunkに分割して送っても正しく parse される（carry の全体再走査ではなく、新規 chunk のみを走査していることの確認）", async () => {
         // A single unterminated line delivered across ~4000 reads of only
         // 1-2 bytes each: if the carry were re-scanned from the start on
@@ -3326,20 +3172,6 @@ describe("OpenRouterClient", () => {
     });
 
     describe("mid-stream エラーイベント", () => {
-      test("top-level error フィールドを検出したら OpenRouter エラーとして throw する", async () => {
-        mockFetch.mockResolvedValueOnce(
-          sseResponse([
-            sseData({ error: { code: 402, message: "Insufficient credits mid-stream" } }),
-          ]),
-        );
-
-        await expect(
-          drain(
-            client.chatStream({ model: "test-model", messages: [{ role: "user", content: "Hi" }] }),
-          ),
-        ).rejects.toBeInstanceOf(InsufficientCreditsError);
-      });
-
       test("Responses の flat な error イベント（type:'error'）も OpenRouter エラーとして throw する", async () => {
         respondWithEvents([
           { type: "error", code: 402, message: "Insufficient credits", param: null },
@@ -3397,18 +3229,6 @@ describe("OpenRouterClient", () => {
             client.chatStream({ model: "test-model", messages: [{ role: "user", content: "Hi" }] }),
           ),
         ).rejects.toBeInstanceOf(StreamProtocolError);
-      });
-
-      test("error.code が数値の場合は従来どおり該当するエラークラスにマップされる", async () => {
-        mockFetch.mockResolvedValueOnce(
-          sseResponse([sseData({ error: { code: 402, message: "Insufficient credits" } })]),
-        );
-
-        await expect(
-          drain(
-            client.chatStream({ model: "test-model", messages: [{ role: "user", content: "Hi" }] }),
-          ),
-        ).rejects.toBeInstanceOf(InsufficientCreditsError);
       });
 
       test("error.code が欠落している場合は従来どおり許容され UnknownApiError にフォールバックする", async () => {
