@@ -1,6 +1,6 @@
 ---
 title: "推論を折りたたみで表示する"
-status: in-progress
+status: implemented
 priority: medium
 summary: "返答の推論を、黒塗りの文字の代わりに Discord の折りたたみコンポーネント（Collapsible）で表示する"
 ---
@@ -102,7 +102,7 @@ Container の中に Collapsible を置いたメッセージを REST API で送�
 - [x] 「解説する」の入力から推論を除く
 - [x] 単体テスト、e2e の検査、プレビューを更新する
 - [x] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e chat tweet reasoning` を実行する（`reasoning` の条件は `docs/e2e.md` にある）
-- [ ] 手動確認: PC とスマートフォンの Discord で、推論が閉じた状態で表示され、押すと開き、長い推論では `reasoning.md` を開ける
+- [x] 手動確認: PC とスマートフォンの Discord で、推論が閉じた状態で表示され、押すと開き、長い推論では `reasoning.md` を開ける
 - [ ] `docs/changes/reasoning-collapsible/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
