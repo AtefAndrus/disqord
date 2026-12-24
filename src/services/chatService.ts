@@ -539,12 +539,7 @@ export class ChatService implements IChatService {
     try {
       while (!response) {
         try {
-          response = await client.chat(
-            request(search && !webSearchSkipped),
-            signal,
-            undefined,
-            onResponse,
-          );
+          response = await client.chat(request(search && !webSearchSkipped), signal, onResponse);
         } catch (error) {
           if (withFetch && error instanceof ModerationError) {
             logger.warn("[chatService] retrying without page fetches after a 403");

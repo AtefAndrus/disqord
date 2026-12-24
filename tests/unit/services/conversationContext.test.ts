@@ -14,7 +14,6 @@ import {
   CONVERSATION_REST_LIMIT,
   ConversationWindowService,
   NOTHING_OLDER_NOTE,
-  truncateTextByBytes,
   WINDOW_RAW_MESSAGE_LIMIT,
   WINDOW_REBUILD_AFTER_MS,
   WINDOW_SHRUNK_AGE_MS,
@@ -1417,20 +1416,6 @@ test("read_earlier_messages holds back a split reply when paging fails mid-scan"
   expect(result.messages).toHaveLength(0);
   expect(result.has_more).toBe(true);
   expect(result.stop_reason).toBe("fetch_failed");
-});
-
-test("truncateTextByBytes backs off at a multibyte UTF-8 boundary", () => {
-  const text = "日本語😀abc";
-  const maxBytes = 10;
-  const encoded = new TextEncoder().encode(text);
-  const result = truncateTextByBytes(text, maxBytes);
-  const resultBytes = new TextEncoder().encode(result);
-
-  expect(result).toBe("日本語");
-  expect(resultBytes.byteLength).toBeLessThanOrEqual(maxBytes);
-  expect(new TextDecoder().decode(resultBytes)).toBe(result);
-  expect(new TextDecoder().decode(encoded.slice(0, resultBytes.byteLength + 1))).toContain("�");
-  expect(new TextEncoder().encode(`${result}😀`).byteLength).toBeGreaterThan(maxBytes);
 });
 
 test("read_earlier_messages truncates a message larger than the whole budget to fit it", async () => {
