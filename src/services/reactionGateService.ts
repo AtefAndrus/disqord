@@ -5,6 +5,7 @@ import type {
 } from "../llm/openrouter";
 import type { ApiKeySource } from "../types";
 import type { NormalizedMessage } from "../utils/discordMessageNormalizer";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import { REACTION_EMOJI } from "./reactionEmoji";
 import { REPLY_GATE_MODEL } from "./replyGateService";
@@ -183,8 +184,7 @@ export class ReactionGateService implements IReactionGateService {
         decision: "error",
         elapsed: this.now() - startedAt,
         keySource: source,
-        error:
-          typeof status === "number" ? status : error instanceof Error ? error.name : typeof error,
+        error: typeof status === "number" ? status : errorName(error),
       });
       return null;
     }

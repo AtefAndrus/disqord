@@ -445,10 +445,6 @@ export class TweetRequestLimiter {
     return this.active;
   }
 
-  get queuedCount(): number {
-    return this.queue.filter((waiter) => !waiter.settled).length;
-  }
-
   acquire(signal: AbortSignal): Promise<(() => void) | undefined> {
     if (signal.aborted) return Promise.resolve(undefined);
     if (this.active < this.limit) return Promise.resolve(this.grant());

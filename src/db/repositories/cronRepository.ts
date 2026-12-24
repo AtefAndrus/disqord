@@ -99,8 +99,6 @@ export interface ICronRepository {
   rejectProposal(id: number, guildId: string, userId: string): boolean;
   getJob(id: number): CronJob | null;
   listJobs(guildId: string, userId?: string): CronJob[];
-  countJobs(guildId: string): number;
-  countUserJobs(guildId: string, userId: string): number;
   dueJobs(now: number): CronJob[];
   allActiveJobs(): CronJob[];
   consume(job: CronJob, next: number | null, now: number): boolean;
@@ -315,24 +313,6 @@ export class CronRepository implements ICronRepository {
             )
             .all(guildId, userId);
     return rows.map(jobFrom);
-  }
-  countJobs(guildId: string): number {
-    return (
-      this.db
-        .query<{ count: number }, [string]>(
-          "SELECT COUNT(*) AS count FROM cron_jobs WHERE guild_id=? AND status IN ('active','paused')",
-        )
-        .get(guildId)?.count ?? 0
-    );
-  }
-  countUserJobs(guildId: string, userId: string): number {
-    return (
-      this.db
-        .query<{ count: number }, [string, string]>(
-          "SELECT COUNT(*) AS count FROM cron_jobs WHERE guild_id=? AND user_id=? AND status IN ('active','paused')",
-        )
-        .get(guildId, userId)?.count ?? 0
-    );
   }
   dueJobs(now: number): CronJob[] {
     return this.db

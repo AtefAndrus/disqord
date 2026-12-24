@@ -142,7 +142,6 @@ function makeClient(scripts: TurnScript[]): {
       return script(request, signal ?? new AbortController().signal);
     },
     listModelsWithPricing: async () => [],
-    isRateLimited: () => false,
   };
   return { client, requests, callCount: () => i };
 }
@@ -2385,13 +2384,6 @@ describe("runToolLoop: stream termination matrix", () => {
     expect(result.finishReason).toBe("content_filter");
   });
 
-  test('finish_reason "error" -> status error', async () => {
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
-  });
-
   test("stream ends without ever observing a terminal finish_reason (disconnect) -> error", async () => {
     const { client } = makeClient([
       scripted(content("partial"), final({ fullText: "partial", finishReason: undefined })),
@@ -2862,7 +2854,7 @@ describe("runToolLoop: updater robustness", () => {
   });
 
   test("a throwing abortTurn still lets the loop return the error result", async () => {
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
+    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "incomplete" }))]);
     const updater = new RecordedUpdater(new Set(["abortTurn"]));
     const result = await runToolLoop(baseParams({ llmClient: client, updater }));
     expectError(result);
@@ -3481,31 +3473,6 @@ describe("runToolLoop: cancel while an error-branch's abortTurn() is pending", (
     expect(updater.abortCount).toBe(1);
     expect(updater.commitCount).toBe(0);
   });
-
-  test('finish_reason "error" 分岐: abortTurn 待機中に abort されると cancelled になる', async () => {
-    const controller = new AbortController();
-    const gate = deferred<void>();
-    const updater = new DeferredAbortUpdater(gate);
-
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
-
-    const resultPromise = runToolLoop(
-      baseParams({
-        llmClient: client,
-        updater,
-        signal: controller.signal,
-        timeouts: FAST_TIMEOUTS,
-      }),
-    );
-
-    setTimeout(() => controller.abort(), 10);
-
-    const result = await resultPromise;
-
-    expectCancelled(result);
-    expect(updater.abortCount).toBe(1);
-    expect(updater.commitCount).toBe(0);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3526,7 +3493,6 @@ describe("runToolLoop: chatStream() synchronous throw", () => {
         throw new Error("boom: synchronous chatStream() failure");
       },
       listModelsWithPricing: async () => [],
-      isRateLimited: () => false,
     };
 
     const result = await runToolLoop(baseParams({ llmClient: throwingClient, updater }));

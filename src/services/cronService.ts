@@ -23,6 +23,7 @@ import {
   splitTextIntoMessages,
   toComponentsV2Payload,
 } from "../utils/chatContainerBuilder";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import {
   describeSchedule,
@@ -114,10 +115,6 @@ export interface ICronService {
     userId: string,
     actor: SettingsActor,
   ): Promise<CronJob | null>;
-  checkLimits(
-    guildId: string,
-    userId: string,
-  ): { guildCount: number; userCount: number; guildRemaining: number; userRemaining: number };
   rejectProposal(id: number, guildId: string, userId: string): boolean;
   pauseJob(
     id: number,
@@ -146,7 +143,6 @@ export interface ICronService {
     version: number,
   ): Promise<CronResult<void>>;
   listJobs(guildId: string, userId: string, actor: SettingsActor): Promise<CronJob[]>;
-  countJobs(guildId: string): number;
   catchUpOnStartup(): Promise<void>;
   tick(): Promise<void>;
   start(): void;
@@ -170,7 +166,7 @@ function runErrorCode(error: unknown): string {
     return `discord:${error.code}`;
   if (error instanceof AppError && error.statusCode !== undefined)
     return `http:${error.statusCode}`;
-  return error instanceof Error ? error.name : typeof error;
+  return errorName(error);
 }
 function isUnknownChannel(error: unknown): boolean {
   return (
@@ -491,28 +487,12 @@ export class CronService implements ICronService {
     const settings = await this.settings.getGuildSettings(guildId);
     return job.userId === userId || canManageGuildSettings(actor, settings) ? job : null;
   }
-  checkLimits(
-    guildId: string,
-    userId: string,
-  ): { guildCount: number; userCount: number; guildRemaining: number; userRemaining: number } {
-    const guildCount = this.repo.countJobs(guildId);
-    const userCount = this.repo.countUserJobs(guildId, userId);
-    return {
-      guildCount,
-      userCount,
-      guildRemaining: Math.max(0, 50 - guildCount),
-      userRemaining: Math.max(0, 10 - userCount),
-    };
-  }
   async listJobs(guildId: string, userId: string, actor: SettingsActor): Promise<CronJob[]> {
     const settings = await this.settings.getGuildSettings(guildId);
     return this.repo.listJobs(
       guildId,
       canManageGuildSettings(actor, settings) ? undefined : userId,
     );
-  }
-  countJobs(guildId: string): number {
-    return this.repo.countJobs(guildId);
   }
 
   async pauseJob(

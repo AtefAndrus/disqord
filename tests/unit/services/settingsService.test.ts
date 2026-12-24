@@ -209,11 +209,6 @@ describe("SettingsService", () => {
       systemPrompt: null,
     });
     expect(await service.getScopedSettings(G, USER)).toMatchObject({ model: null });
-    expect(await repo.delete(G)).toBe(true);
-    expect(await service.getScopedSettings(G, THREAD)).toMatchObject({
-      version: 0,
-      systemPrompt: null,
-    });
   });
 
   test("refuses a system prompt over 2,000 characters and invalid LLM parameters", async () => {
