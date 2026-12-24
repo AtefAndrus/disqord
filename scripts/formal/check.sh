@@ -41,7 +41,10 @@ run() {
   shift $(($# < 4 ? $# : 4))
   local out="$work/$config.out"
   [ -z "$replay" ] || dump=(-dump "dot,actionlabels" "$work/$config")
-  (cd "$work" && java -XX:+UseSerialGC -cp "$jar" tlc2.TLC -config "$config.cfg" -workers 2 -deadlock \
+  # TLC unpacks its standard modules into the temporary directory and deletes them at its end, so
+  # checks that share one can lose a module while they parse.
+  mkdir "$work/tmp-$config"
+  (cd "$work" && java -XX:+UseSerialGC -Djava.io.tmpdir="$work/tmp-$config" -cp "$jar" tlc2.TLC -config "$config.cfg" -workers 2 -deadlock \
     -metadir "$work/meta-$config" "${dump[@]}" "$model.tla") >"$out" 2>&1 || status=$?
   # TLC exits 12 for a violated invariant and 13 for a violated action property; anything else is a failure of its own.
   if [ "$expected" != pass ]; then
