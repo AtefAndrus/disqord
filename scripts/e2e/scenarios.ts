@@ -155,6 +155,7 @@ function pollAnswers(poll: NonNullable<PollMessage["poll"]>): string[] {
 // Discord component types.
 const TEXT_DISPLAY = 10;
 const CONTAINER = 17;
+const COLLAPSIBLE = 24;
 const SEPARATOR = 14;
 const FILE = 13;
 const MEDIA_GALLERY = 12;
@@ -221,37 +222,37 @@ function isErrorContainer(message: DiscordMessage): boolean {
 }
 
 /**
- * `fitReasoning`: on the first page the reasoning TextDisplay (found by its
- * component id) comes right after the model badge, before the answer, with
- * its text in a spoiler; when it was cut, a File component for reasoning.md
- * follows it.
+ * `addBadgeAndBody`: on the first page the reasoning Collapsible (found by its
+ * component id) comes right after the model badge, before the answer. Its one
+ * item starts closed and holds the reasoning text, reasoning.md, or both; the
+ * description names reasoning.md when the text was cut.
  */
 function reasoningProblems(message: DiscordMessage | undefined): string[] {
   const children = childrenOf(message ? containerOf(message) : undefined);
   const index = children.findIndex(
-    (c) => c.type === TEXT_DISPLAY && c.id === REASONING_COMPONENT_ID,
+    (c) => c.type === COLLAPSIBLE && c.id === REASONING_COMPONENT_ID,
   );
   if (index === -1) {
     return [
       "the first message shows no reasoning (is reasoning display enabled, and does the model return reasoning text rather than only encrypted reasoning?)",
     ];
   }
-  const reasoning = children[index];
-  const next = children[index + 1];
-  const truncated =
-    typeof reasoning?.content === "string" && reasoning.content.includes("reasoning.md");
+  const items = children[index]?.items;
+  const item = Array.isArray(items) ? items.find(isComponent) : undefined;
+  const inside = childrenOf(item);
+  const hasFile = inside.some((c) => c.type === FILE);
+  const hasText = inside.some(
+    (c) => c.type === TEXT_DISPLAY && typeof c.content === "string" && c.content.trim() !== "",
+  );
+  const namesFile =
+    typeof item?.description === "string" && item.description.includes("reasoning.md");
   return [
     ...(index === 1
       ? []
       : [`the reasoning is component ${index + 1}, not right after the model badge`]),
-    ...(typeof reasoning?.content === "string" && /\|\|[\s\S]+\|\|/u.test(reasoning.content)
-      ? []
-      : truncated
-        ? []
-        : ["the reasoning text is not in a spoiler"]),
-    ...(truncated && next?.type !== FILE
-      ? ["the cut reasoning has no reasoning.md file component"]
-      : []),
+    ...(item?.expanded === true ? ["the reasoning is open from the start"] : []),
+    ...(hasText || hasFile ? [] : ["the reasoning holds neither its text nor reasoning.md"]),
+    ...(namesFile && !hasFile ? ["the cut reasoning has no reasoning.md file component"] : []),
   ];
 }
 

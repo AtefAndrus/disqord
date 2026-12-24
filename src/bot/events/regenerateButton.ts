@@ -1,5 +1,6 @@
 import {
   type APIComponentInContainer,
+  type APIFileComponent,
   type APIMediaGalleryItem,
   type APIMessageTopLevelComponent,
   type APIUnfurledMediaItem,
@@ -43,6 +44,10 @@ function asAttachment({ url }: APIUnfurledMediaItem): APIUnfurledMediaItem {
   return { url: `attachment://${decodeURIComponent(parsed?.pathname.split("/").at(-1) ?? "")}` };
 }
 
+function withAttachmentFile(file: APIFileComponent): APIFileComponent {
+  return { ...file, file: asAttachment(file.file) };
+}
+
 /** The message's components without the regenerate button; undefined when it has none. */
 export function withoutRegenerateButton(
   components: readonly APIMessageTopLevelComponent[],
@@ -72,7 +77,19 @@ export function withoutRegenerateButton(
               },
             ];
           case ComponentType.File:
-            return [{ ...child, file: asAttachment(child.file) }];
+            return [withAttachmentFile(child)];
+          case ComponentType.Collapsible:
+            return [
+              {
+                ...child,
+                items: child.items.map((item) => ({
+                  ...item,
+                  components: item.components.map((inner) =>
+                    inner.type === ComponentType.File ? withAttachmentFile(inner) : inner,
+                  ),
+                })),
+              },
+            ];
           default:
             return [child];
         }

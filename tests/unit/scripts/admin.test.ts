@@ -71,6 +71,22 @@ describe("messageText", () => {
   });
 });
 
+describe("messageText with a Collapsible", () => {
+  test("shows the item's label and description before the text inside it", () => {
+    const item = (description?: string) => ({
+      type: 24,
+      items: [{ label: "推論", description, components: [{ type: 10, content: "考え" }] }],
+    });
+    const answer = { type: 10, content: "回答" };
+    expect(
+      messageText({
+        content: "",
+        components: [{ type: 17, components: [item("途中まで"), item(), answer] }],
+      }),
+    ).toBe("推論 — 途中まで\n考え\n推論\n考え\n回答");
+  });
+});
+
 describe("formatMessage", () => {
   test("marks the linked message and lists its reply target and links", () => {
     const text = formatMessage(

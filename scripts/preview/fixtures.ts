@@ -6,7 +6,7 @@
  * `bun run preview` の出力に即反映される。
  */
 
-import type { ContainerBuilder } from "discord.js";
+import { ComponentType, type ContainerBuilder } from "discord.js";
 import { EXPLAIN_RESTARTING_MESSAGE } from "../../src/bot/commands/explain";
 import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import { buildStatsContainers } from "../../src/bot/commands/stats";
@@ -170,6 +170,25 @@ async function buildFinalMessages(
     embeds: [],
     components: [container.toJSON()],
     images: pngDataUrls(files),
+  }));
+}
+
+/** The same messages with every Collapsible open, as after a press. */
+function withOpenCollapsibles(messages: readonly IRenderMessage[]): IRenderMessage[] {
+  return messages.map((message) => ({
+    ...message,
+    components: message.components.map((component) =>
+      component.type === ComponentType.Container
+        ? {
+            ...component,
+            components: component.components.map((child) =>
+              child.type === ComponentType.Collapsible
+                ? { ...child, items: child.items.map((item) => ({ ...item, expanded: true })) }
+                : child,
+            ),
+          }
+        : component,
+    ),
   }));
 }
 
@@ -819,6 +838,30 @@ export async function buildFixtures(): Promise<IFixture[]> {
       { ...imageMetadata, showDetails: false },
       { artifacts: demoImages(1), warnings: ["画像を 1 枚生成できませんでした"] },
     ),
+  });
+  const reasoned = await Promise.all(
+    [
+      "円順列なので 1 人を固定し、残り 4 人の並べ方を数える。\n\n4! = 24 になる。",
+      "席を順に確かめる。".repeat(600),
+    ].map((text) =>
+      buildFinalMessages(
+        "24 通りです。",
+        { showDetails: false },
+        { reasoning: { text, model: DEMO_MODEL } },
+      ),
+    ),
+  );
+  fixtures.push({
+    id: "chat-final-reasoning",
+    title: "チャット返信: 推論（閉じた状態）",
+    note: "全文が入る推論と、途中で切って reasoning.md を付けた推論",
+    messages: reasoned.flat(),
+  });
+  fixtures.push({
+    id: "chat-final-reasoning-open",
+    title: "チャット返信: 推論（開いた状態）",
+    note: "chat-final-reasoning の折りたたみを開いたところ",
+    messages: withOpenCollapsibles(reasoned.flat()),
   });
   fixtures.push({
     id: "chat-final-image-reasoning",

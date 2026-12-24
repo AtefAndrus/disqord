@@ -18,6 +18,7 @@
  * development machine. `report` takes the messages from the admin API instead,
  * because the deployed bot is the one that is in every server with a report.
  */
+import { type APICollapsibleItem, ComponentType } from "discord.js";
 import type { ReplyReport } from "../src/db/repositories/replyReport";
 import { canonicalizeQuery } from "../src/http/adminAuth";
 import { hmacSha256Hex } from "../src/http/hmac";
@@ -118,13 +119,23 @@ interface DiscordMessage {
   attachments?: { filename: string }[];
 }
 
-/** Components V2 replies carry their text in nested TextDisplay `content` fields, not in `content`. */
+/**
+ * Components V2 replies carry their text in nested TextDisplay `content` fields, not in `content`.
+ * A Collapsible item's label and description tell the reasoning inside it from the answer.
+ */
 export function messageText(message: Pick<DiscordMessage, "content" | "components">): string {
   const texts: string[] = message.content ? [message.content] : [];
   const visit = (node: unknown): void => {
     if (Array.isArray(node)) {
       for (const child of node) visit(child);
     } else if (typeof node === "object" && node !== null) {
+      if ("type" in node && node.type === ComponentType.Collapsible && "items" in node) {
+        for (const item of node.items as APICollapsibleItem[]) {
+          texts.push([item.label, item.description].filter(Boolean).join(" — "));
+          visit(item.components);
+        }
+        return;
+      }
       for (const [key, value] of Object.entries(node)) {
         if (key === "content" && typeof value === "string") texts.push(value);
         else visit(value);

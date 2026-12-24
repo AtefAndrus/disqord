@@ -17,6 +17,7 @@
 import type {
   APIActionRowComponent,
   APIButtonComponent,
+  APICollapsibleComponent,
   APIComponentInContainer,
   APIComponentInMessageActionRow,
   APIContainerComponent,
@@ -406,9 +407,22 @@ function componentInContainerToMarkup(c: APIComponentInContainer): string {
         .join("")}</div>`;
     case ComponentType.File:
       return attachmentToMarkup("ファイル", c.file.url);
+    case ComponentType.Collapsible:
+      return collapsibleToMarkup(c);
     default:
       return "";
   }
+}
+
+/** `<details>` stays closed in the PNG, as in Discord, unless the payload marks the item as expanded. */
+function collapsibleToMarkup(c: APICollapsibleComponent): string {
+  const items = c.items.map(({ label, description, expanded, components }) => {
+    const note = description
+      ? `<span class="dq-collapsible-description">${escapeHtml(description)}</span>`
+      : "";
+    return `<details class="dq-collapsible-item"${expanded ? " open" : ""}><summary>${escapeHtml(label)}${note}</summary>${components.map(componentInContainerToMarkup).join("")}</details>`;
+  });
+  return `<div class="dq-collapsible">${items.join("")}</div>`;
 }
 
 /** The payload names an attachment without its bytes: `messagesToMarkup` puts in the pictures it has, and a labelled box stands in for the rest. */

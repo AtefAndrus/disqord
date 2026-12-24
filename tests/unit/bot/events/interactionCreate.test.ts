@@ -165,6 +165,7 @@ describe("interactionCreate: 停止ボタン", () => {
       user: { id: "person" },
       createdTimestamp: Date.now(),
       client: {
+        user: { id: "bot" },
         channels: { fetch: mock(async () => null) },
         rest: { get: mock(async () => ({ content: "" })) },
       },
