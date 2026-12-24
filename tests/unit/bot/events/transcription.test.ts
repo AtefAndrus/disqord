@@ -272,6 +272,12 @@ describe("audio in a message to the bot", () => {
     },
   );
 
+  test("a missed message in a channel the bot can no longer post in ends as failed", async () => {
+    const result = await run({ recovered: true, permissions: [ViewChannel] });
+    expect(result.transcribe).not.toHaveBeenCalled();
+    expect(result.finalize).toHaveBeenCalledWith("message", "failed", 0);
+  });
+
   test("another attachment that cannot be handled stops the reply before anything is billed", async () => {
     const zip = { ...VOICE, id: "zip", name: "a.zip", contentType: "application/zip" };
     const { transcribe, replied } = await run({ attachments: [VOICE, zip] });

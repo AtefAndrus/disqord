@@ -726,6 +726,7 @@ export function createMessageCreateHandler(
         channelId: message.channel.id,
         messageId: message.id,
       });
+      if (replyRecordCreated) await endWithoutReply();
       return;
     }
 
@@ -1050,7 +1051,7 @@ export function createMessageCreateHandler(
     const isLatestReply = (): boolean =>
       replyRecordCreated &&
       !hasUnrecordedPage &&
-      options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
+      options.replyRecordService?.findLatestReply(message.channelId)?.triggerMsgId === message.id;
     if (isDeleted()) return endDeleted();
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
@@ -1070,6 +1071,11 @@ export function createMessageCreateHandler(
       await options.replyRecordService?.finalize(message.id, status, pageCount, model);
       if (generations?.length)
         await options.replyRecordService?.saveGenerations(message.id, generations);
+      // A reply that started while this one was drawing its last page found it pending and left the button.
+      const settled = options.replyRecordService?.findByTrigger(message.id);
+      const latest = options.replyRecordService?.findLatestReply(message.channelId);
+      if (options.replyRecordService && settled && latest && latest.triggerMsgId !== message.id)
+        void clearRegenerateButton(message.channel, options.replyRecordService, settled);
     };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
     try {
@@ -1099,7 +1105,7 @@ export function createMessageCreateHandler(
         await showRegenerating(destination, initialContainer, modelName, color);
       } else {
         const previous = replyRecordCreated
-          ? options.replyRecordService?.findLatestReply(message.channel.id)
+          ? options.replyRecordService?.findLatestReply(message.channelId)
           : undefined;
         await botMessageCreated(initialPages[0]);
         if (previous && options.replyRecordService)
