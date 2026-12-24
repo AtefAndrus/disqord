@@ -16,6 +16,7 @@ bun run lint       # biome check
 bun run format     # biome format --write
 bun run lint:md    # markdownlint-cli2
 bun run preview    # render the bot's UI to PNG under .preview/
+bun run formal     # model-check formal/ with TLC and make the same transitions with the real code (needs Java 11+)
 bun run e2e        # drive the real bot through Discord with a tester bot (not in CI)
 bun scripts/admin.ts message <link>  # a deployed bot's conversation and logs around a message
 bun scripts/admin.ts channel <id> --since <ISO>  # a channel's messages and the logs since a time
@@ -64,6 +65,13 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 - Replace `fetch` globally with `mock()`, open SQLite as `:memory:`, implement repository and service interfaces with `mock()`, and assert console output with `spyOn()`.
 - A service that reads the current time takes it as a `now: () => number` constructor argument defaulting to `Date.now`, as `ConversationWindowService` and `DiscordInfoService` do, and a test that dates its fixtures from a fixed time passes that time in. A service that reads `Date.now()` directly makes such a test start failing once the fixed date has passed.
 - `src/config/index.ts` loads `.env` when it is imported, so locally every test runs with your `.env` while CI has none, and `bun test` sets `NODE_ENV=test`, which the config schema rejects. A test that calls `loadConfig()` sets every variable it depends on, `NODE_ENV` included. Move `.env` aside and run `bun run test` to reproduce CI.
+
+### Model checks (`bun run formal`)
+
+- `formal/CronRuns.tla` models when a scheduled time is consumed and what stops a run, with one or two processes on the database. Its header lists what a step stands for and what is left out.
+- `scripts/formal/check.sh` holds the list of checks. A configuration named `Mut` removes one guard and must violate the property that the guard keeps, which shows that the property can fail.
+- For the configurations small enough, `scripts/formal/cronRuns.ts` then makes every transition that TLC found with the real `CronService` and `CronRepository` and compares the state after each. It prints the steps and both states where they part. That means either a fault in the code or a deliberate change that the model has to follow, so decide which before editing the model.
+- CI runs it as the `formal` job. It is not part of `bun run test` or the pre-commit hook, which would then need Java.
 
 ### End-to-end (`bun run e2e`)
 
