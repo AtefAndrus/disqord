@@ -30,6 +30,7 @@ import {
   type RawDiscordMessage,
 } from "../../../src/utils/discordMessageNormalizer";
 import { createMessageRefResolver, linkMessageRefs } from "../../../src/utils/messageRefLinks";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 const NOW = Date.parse("2026-09-22T12:00:00.000Z");
 
@@ -2069,16 +2070,18 @@ test("a timed-out build cannot install a late window state", async () => {
     async () => true,
     5,
   );
-  const first = service.build(input(message("1000", new Date(NOW).toISOString())));
-  while (!releaseFirst) await Bun.sleep(0);
-  expect(await first).toBeNull();
-  releaseFirst();
-  await Bun.sleep(20);
-  const states = (service as unknown as { states: Map<string, unknown> }).states;
-  expect(states.size).toBe(0);
+  await onFakeClock(async () => {
+    const first = service.build(input(message("1000", new Date(NOW).toISOString())));
+    expect(await first).toBeNull();
+    expect(listCall).toBe(1);
+    releaseFirst?.();
+    await Bun.sleep(20);
+    const states = (service as unknown as { states: Map<string, unknown> }).states;
+    expect(states.size).toBe(0);
 
-  const second = await service.build(input(message("1001", new Date(NOW).toISOString())));
-  expect(second).not.toBeNull();
+    const second = await service.build(input(message("1001", new Date(NOW).toISOString())));
+    expect(second).not.toBeNull();
+  });
   expect(listCall).toBe(2);
   expect(reader.fetch).not.toHaveBeenCalled();
 });
@@ -2100,15 +2103,17 @@ test("the authorization step is covered by the window-fetch deadline", async () 
     new Promise<boolean>((resolve) => {
       releaseAuthorize = () => resolve(true);
     });
-  const result = await service.build({
-    ...input(message("1000", new Date(NOW).toISOString())),
-    authorize: slowAuthorize,
-  });
+  await onFakeClock(async () => {
+    const result = await service.build({
+      ...input(message("1000", new Date(NOW).toISOString())),
+      authorize: slowAuthorize,
+    });
 
-  expect(result).toBeNull();
-  expect(reader.list).not.toHaveBeenCalled();
-  releaseAuthorize?.();
-  await Bun.sleep(20);
+    expect(result).toBeNull();
+    expect(reader.list).not.toHaveBeenCalled();
+    releaseAuthorize?.();
+    await Bun.sleep(20);
+  });
   const states = (service as unknown as { states: Map<string, unknown> }).states;
   expect(states.size).toBe(0);
 });
@@ -2150,11 +2155,13 @@ test("a timeout during reply-target resolution cannot install a window state", a
   const current = message("1000", new Date(NOW).toISOString(), {
     message_reference: { message_id: "800", channel_id: "channel" },
   });
-  const first = service.build(input(current));
-  while (!releaseTarget) await Bun.sleep(0);
-  expect(await first).toBeNull();
-  releaseTarget();
-  await Bun.sleep(20);
+  await onFakeClock(async () => {
+    const first = service.build(input(current));
+    expect(await first).toBeNull();
+    expect(reader.fetch).toHaveBeenCalledTimes(1);
+    releaseTarget?.();
+    await Bun.sleep(20);
+  });
 
   const states = (service as unknown as { states: Map<string, unknown> }).states;
   expect(states.size).toBe(0);

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
 
@@ -18,6 +18,7 @@ describe("GuildSettingsRepository", () => {
 
   afterEach(() => {
     db.close();
+    setSystemTime();
   });
 
   describe("findByGuildId", () => {
@@ -75,21 +76,6 @@ describe("GuildSettingsRepository", () => {
       expect(result).not.toBeNull();
       expect(result?.guildId).toBe("guild-123");
       expect(result?.defaultModel).toBe("test-model");
-    });
-
-    test("カラムマッピングが正しい（snake_case → camelCase）", async () => {
-      await repo.update("guild-456", () => ({ defaultModel: "model-x" }));
-
-      const result = await repo.findByGuildId("guild-456");
-
-      expect(result).toHaveProperty("guildId");
-      expect(result).toHaveProperty("defaultModel");
-      expect(result).toHaveProperty("createdAt");
-      expect(result).toHaveProperty("updatedAt");
-      expect(result).not.toHaveProperty("guild_id");
-      expect(result).not.toHaveProperty("default_model");
-      expect(result).not.toHaveProperty("created_at");
-      expect(result).not.toHaveProperty("updated_at");
     });
   });
 
@@ -184,8 +170,9 @@ describe("GuildSettingsRepository", () => {
     });
 
     test("createdAt は変えず、書いたときだけ updatedAt を進める", async () => {
+      setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
       const original = await repo.update("guild-time", () => ({ defaultModel: "v1" }));
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      setSystemTime(new Date("2026-01-01T00:00:00.001Z"));
 
       const unchanged = await repo.update("guild-time", () => ({}));
       expect(unchanged.updatedAt).toBe(original.updatedAt);

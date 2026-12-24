@@ -19,6 +19,7 @@
     "changelog": "git-cliff --output CHANGELOG.md",
     "generate:readme": "bun scripts/generate-readme.ts",
     "preview": "playwright install chromium-headless-shell && bun scripts/preview/index.ts",
+    "formal": "scripts/formal/check.sh",
     "e2e": "bun scripts/e2e/index.ts",
     "prepare": "lefthook install"
   },
