@@ -399,6 +399,7 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
 - 新規: `src/db/repositories/mcpServer.ts` — 登録、使える人、ツールの読み書き
 - 新規: `src/llm/mcpClient.ts` — SDK を使った接続、一覧の取得、ツールの呼び出し
 - 新規: `src/utils/publicFetch.ts` — 接続の制限を掛けた `fetch`
+- 新規: `src/utils/abortable.ts` — signal を見ない処理を、signal の中止で終わらせる
 - 新規: `src/services/mcpService.ts` — 登録の検査、token の暗号化、使えるかの判定
 - 新規: `src/services/mcpToolSession.ts` — 返答ごとのツールの組み立て、回数と量の上限、確認待ち
 - 新規: `src/utils/mcpPanel.ts`、`src/bot/events/mcpPanelHandler.ts` — 登録の画面、確認カード、ボタンの処理

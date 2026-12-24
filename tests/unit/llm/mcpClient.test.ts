@@ -148,12 +148,12 @@ describe("failures", () => {
   test("cover the connection and the list with one time limit", async () => {
     const server = start({
       intercept: async () => {
-        await Bun.sleep(150);
+        await Bun.sleep(600);
         return undefined;
       },
     });
     const error = await failureOf(
-      new McpClient({}, 200).open({ url: server.url, allowPrivate: true }),
+      new McpClient({}, 1_000).open({ url: server.url, allowPrivate: true }),
     );
     expect(error.failure).toBe("timeout");
     // The first exchange fits in the limit, and the list does not.
@@ -165,9 +165,16 @@ describe("failures", () => {
     ["legacy", "notifications/initialized"],
     ["modern", "server/discover"],
   ] as const)("end at the limit or the abort when a %s server hangs at %s", async (era, step) => {
+    const dropped: Promise<void>[] = [];
     const server = start({
       era,
-      intercept: (method) => (method === step ? new Promise(() => {}) : undefined),
+      intercept: (method, request) => {
+        if (method !== step) return undefined;
+        dropped.push(
+          new Promise((resolve) => request.signal.addEventListener("abort", () => resolve())),
+        );
+        return new Promise(() => {});
+      },
     });
     const endpoint = { url: server.url, allowPrivate: true };
     const timed = failureOf(new McpClient({}, 200).open(endpoint));
@@ -176,6 +183,17 @@ describe("failures", () => {
     expect((await timed).failure).toBe("timeout");
     controller.abort();
     expect((await stopped).failure).toBe("cancelled");
+    // The requests end too, and do not stay open until the server answers.
+    expect(dropped).toHaveLength(2);
+    await Promise.all(dropped);
+  });
+
+  test("send nothing for a signal that is already aborted", async () => {
+    const server = start();
+    const endpoint = { url: server.url, allowPrivate: true };
+    const error = await failureOf(new McpClient().open(endpoint, AbortSignal.abort()));
+    expect(error.failure).toBe("cancelled");
+    expect(server.received).toEqual([]);
   });
 
   test("stop following a tool list without an end", async () => {
@@ -216,6 +234,13 @@ describe("failures", () => {
     const error = await failureOf(connection.callTool(ECHO_TOOL, {}, TIMEOUT));
     expect(error.failure).toBe("input_required");
     expect(server.calls).toHaveLength(1);
+  });
+
+  test("do not take another kind of result for a request for input", async () => {
+    const server = start({ call: () => ({ resultType: "task", taskId: "1" }) });
+    const connection = await open(server);
+    const error = await failureOf(connection.callTool(ECHO_TOOL, {}, TIMEOUT));
+    expect(error.failure).toBe("failed");
   });
 
   test("do not send the call again after a header mismatch", async () => {

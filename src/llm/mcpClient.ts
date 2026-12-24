@@ -120,7 +120,10 @@ function toClientError(
     return new McpClientError(error.status === 401 ? "unauthorized" : "failed", error.status);
   if (error instanceof SdkError) {
     if (error.code === SdkErrorCode.RequestTimeout) return new McpClientError("timeout");
-    if (error.code === SdkErrorCode.UnsupportedResultType)
+    if (
+      error.code === SdkErrorCode.UnsupportedResultType &&
+      (error.data as { resultType?: unknown } | undefined)?.resultType === "input_required"
+    )
       return new McpClientError("input_required");
   }
   return new McpClientError("failed");
@@ -140,13 +143,18 @@ export class McpClient implements IMcpClient {
       allowPrivate: endpoint.allowPrivate,
       onRefused: (error) => refused.abort(error),
     });
+    // Until the handshake ends, closing the SDK's client does not stop the transport's requests.
+    const closed = new AbortController();
     const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
       fetch: async (url, init) => {
         // The stream for notifications, which the bot does not use. 405 is how a server says it
         // has none. A stream that resumes a response has this header.
         if (init?.method === "GET" && !new Headers(init.headers).has("last-event-id"))
           return new Response(null, { status: 405 });
-        return publicFetch(url, init);
+        return publicFetch(url, {
+          ...init,
+          signal: AbortSignal.any([closed.signal, ...(init?.signal ? [init.signal] : [])]),
+        });
       },
       ...(endpoint.token !== undefined && {
         requestInit: { headers: { Authorization: `Bearer ${endpoint.token}` } },
@@ -170,6 +178,7 @@ export class McpClient implements IMcpClient {
           Bun.sleep(CLOSE_TIMEOUT_MS),
         ]);
       await client.close().catch(() => {});
+      closed.abort();
     };
 
     const deadline = AbortSignal.timeout(this.openTimeoutMs);
@@ -178,6 +187,7 @@ export class McpClient implements IMcpClient {
       timeout: this.openTimeoutMs,
     };
     const connectAndList = async (): Promise<McpToolDefinition[]> => {
+      options.signal.throwIfAborted();
       await client.connect(transport, options);
       const listed = await client.listTools(undefined, { ...options, cacheMode: "refresh" });
       return listed.tools.map(toDefinition);
