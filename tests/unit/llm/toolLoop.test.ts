@@ -20,7 +20,6 @@ import type {
   ToolLoopResult,
 } from "../../../src/llm/toolLoop";
 import {
-  ITERATOR_CLEANUP_TIMEOUT_MS,
   MAX_DISTINCT_TOOL_CALLS_HARD_CAP,
   MAX_SHELL_ITEMS,
   MAX_SHELL_ITEMS_BYTES,
@@ -47,6 +46,7 @@ import type {
 } from "../../../src/types";
 import { createLogFileWriter } from "../../../src/utils/logFile";
 import { logger, setLogFileWriter } from "../../../src/utils/logger";
+import { onFakeClock } from "../../helpers/fakeClock";
 import {
   capturedShellItem,
   failedShellItem,
@@ -3043,8 +3043,10 @@ describe("runToolLoop: heartbeat", () => {
     };
     const { client } = makeClient([heartbeatOnly]);
     const updater = new RecordedUpdater();
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, updater, timeouts: { idleMs: 50, wallMs: 5_000 } }),
+    const result = await onFakeClock(() =>
+      runToolLoop(
+        baseParams({ llmClient: client, updater, timeouts: { idleMs: 50, wallMs: 5_000 } }),
+      ),
     );
     expectFinal(result);
     expect(result.text).toBe("hi");
@@ -3189,39 +3191,34 @@ describe("runToolLoop: generator finalization", () => {
     expect(flag.finalized).toBe(true);
   });
 
-  test(
-    "iterator.return() が settle しなくても ITERATOR_CLEANUP_TIMEOUT_MS で打ち切られ、ターン全体は settle する",
-    async () => {
-      const controller = new AbortController();
-      // chatStream() の finally が壊れている/極端に遅いケース（reader.cancel() の
-      // fire-and-forget 化が退行した場合など）を模す: 生成器自身の finally が
-      // 永久に解決しない promise を await する。
-      const hangingCleanupTurn: TurnScript = async function* (_request, signal) {
-        try {
-          yield content("partial");
-          await hangUntilAborted(signal);
-        } finally {
-          await new Promise<never>(() => {});
-        }
-      };
-      const { client } = makeClient([hangingCleanupTurn]);
-      setTimeout(() => controller.abort(), 15);
+  test("iterator.return() が settle しなくても ITERATOR_CLEANUP_TIMEOUT_MS で打ち切られ、ターン全体は settle する", async () => {
+    const controller = new AbortController();
+    // chatStream() の finally が壊れている/極端に遅いケース（reader.cancel() の
+    // fire-and-forget 化が退行した場合など）を模す: 生成器自身の finally が
+    // 永久に解決しない promise を await する。
+    const hangingCleanupTurn: TurnScript = async function* (_request, signal) {
+      try {
+        yield content("partial");
+        await hangUntilAborted(signal);
+      } finally {
+        await new Promise<never>(() => {});
+      }
+    };
+    const { client } = makeClient([hangingCleanupTurn]);
 
+    const { result, elapsedMs } = await onFakeClock(async () => {
       const start = Date.now();
+      setTimeout(() => controller.abort(), 15);
       const result = await runToolLoop(
         baseParams({ llmClient: client, signal: controller.signal, timeouts: FAST_TIMEOUTS }),
       );
-      const elapsedMs = Date.now() - start;
+      return { result, elapsedMs: Date.now() - start };
+    });
 
-      expectCancelled(result);
-      // ITERATOR_CLEANUP_TIMEOUT_MS で打ち切られる（iterator.return() の解決を無期限に待たない）。
-      // 下限は「待たずに即座に返っていない」こと（打ち切りタイマーを実際に使っている）を確認し、
-      // 上限は素の壁時計比較なので CI/ローカルの負荷変動を吸収できる余裕を大きめに取る。
-      expect(elapsedMs).toBeGreaterThanOrEqual(ITERATOR_CLEANUP_TIMEOUT_MS - 1_000);
-      expect(elapsedMs).toBeLessThan(ITERATOR_CLEANUP_TIMEOUT_MS + 10_000);
-    },
-    ITERATOR_CLEANUP_TIMEOUT_MS + 15_000,
-  );
+    expectCancelled(result);
+    // iterator.return() の解決を無期限に待たず、待たずに即座に返りもしない。
+    expect(elapsedMs).toBe(15 + 5_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3423,21 +3420,20 @@ describe("runToolLoop: cancel while an error-branch's abortTurn() is pending", (
     };
     const { client } = makeClient([neverSends]);
 
-    const resultPromise = runToolLoop(
-      baseParams({
-        llmClient: client,
-        updater,
-        signal: controller.signal,
-        timeouts: { idleMs: 20, wallMs: 5_000 },
-      }),
-    );
-
-    // Comfortably after the idle timeout (20ms) so `turnResult.kind` is
-    // already decided as "timeout" (not "cancelled") by the time abort()
-    // fires — this test targets the timeout branch's own decideAbort() recheck.
-    setTimeout(() => controller.abort(), 150);
-
-    const result = await resultPromise;
+    const result = await onFakeClock(() => {
+      // After the idle timeout (20ms), so `turnResult.kind` is already decided as
+      // "timeout" (not "cancelled") by the time abort() fires — this test targets
+      // the timeout branch's own decideAbort() recheck.
+      setTimeout(() => controller.abort(), 150);
+      return runToolLoop(
+        baseParams({
+          llmClient: client,
+          updater,
+          signal: controller.signal,
+          timeouts: { idleMs: 20, wallMs: 5_000 },
+        }),
+      );
+    });
 
     expectCancelled(result);
     expect(updater.abortCount).toBe(1);
@@ -3889,9 +3885,10 @@ function completedLine(n?: number): string {
 /**
  * Mocks `globalThis.fetch` to resolve with a single streaming response built
  * from `steps`, each chunk enqueued only after its paired `delayMs` (default
- * 0) elapses. Real wall-clock gaps between chunks are the only way to
- * exercise the tool loop's idle-timeout race against a genuine `chatStream()`
- * generator (as opposed to a hand-scripted one that yields synchronously).
+ * 0) elapses. Gaps between chunks are the only way to exercise the tool loop's
+ * idle-timeout race against a genuine `chatStream()` generator (as opposed to a
+ * hand-scripted one that yields synchronously). The first gap starts here, so a
+ * test on the fake clock calls this inside `onFakeClock`.
  */
 function mockDelayedSseFetch(steps: { data: string; delayMs?: number }[]): void {
   const encoder = new TextEncoder();
@@ -3924,24 +3921,26 @@ describe("runToolLoop + real OpenRouterClient: heartbeat-less frames must not id
     // 各フレームの間隔 (12ms) は idleMs (30ms) より短いが、5 回分の合計時間
     // (60ms) は idleMs を超える。reasoning の delta が heartbeat として
     // yield されていなければ、この合計時間だけで idle timeout が発火する。
-    mockDelayedSseFetch([
-      ...Array.from({ length: 5 }, () => ({
-        data: sseLine({
-          type: "response.reasoning_summary_text.delta",
-          output_index: 0,
-          delta: "thinking...",
-        }),
-        delayMs: 12,
-      })),
-      { data: textDeltaLine("hi") },
-      { data: completedLine() },
-      { data: "data: [DONE]\n\n" },
-    ]);
+    const result = await onFakeClock(() => {
+      mockDelayedSseFetch([
+        ...Array.from({ length: 5 }, () => ({
+          data: sseLine({
+            type: "response.reasoning_summary_text.delta",
+            output_index: 0,
+            delta: "thinking...",
+          }),
+          delayMs: 12,
+        })),
+        { data: textDeltaLine("hi") },
+        { data: completedLine() },
+        { data: "data: [DONE]\n\n" },
+      ]);
 
-    const client = new OpenRouterClient("test-api-key");
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, timeouts: { idleMs: 30, wallMs: 5_000 } }),
-    );
+      const client = new OpenRouterClient("test-api-key");
+      return runToolLoop(
+        baseParams({ llmClient: client, timeouts: { idleMs: 30, wallMs: 5_000 } }),
+      );
+    });
     expectFinal(result);
     expect(result.text).toBe("hi");
   }, 2_000);
@@ -3951,16 +3950,18 @@ describe("runToolLoop + real OpenRouterClient: heartbeat-less frames must not id
     // response.completed 自体が何も yield しなければ、「text delta → [DONE]」の
     // 合計ギャップだけで idle timeout が発火する（response.completed 到着時点で
     // タイマーがリセットされないため）。
-    mockDelayedSseFetch([
-      { data: textDeltaLine("hi") },
-      { data: completedLine(1), delayMs: 15 },
-      { data: "data: [DONE]\n\n", delayMs: 15 },
-    ]);
+    const result = await onFakeClock(() => {
+      mockDelayedSseFetch([
+        { data: textDeltaLine("hi") },
+        { data: completedLine(1), delayMs: 15 },
+        { data: "data: [DONE]\n\n", delayMs: 15 },
+      ]);
 
-    const client = new OpenRouterClient("test-api-key");
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
-    );
+      const client = new OpenRouterClient("test-api-key");
+      return runToolLoop(
+        baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
+      );
+    });
     expectFinal(result);
     expect(result.text).toBe("hi");
     expect(result.usage).toEqual({ prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 });
@@ -3969,17 +3970,19 @@ describe("runToolLoop + real OpenRouterClient: heartbeat-less frames must not id
   test("text delta 後の lifecycle イベント（output_text.done 等）も idle timer をリセットする", async () => {
     // lifecycle イベントが自身では何も yield しなければ、その前後の遅延を
     // 合算した時間だけで idle timeout が発火してしまう。
-    mockDelayedSseFetch([
-      { data: textDeltaLine("hi") },
-      { data: sseLine({ type: "response.output_text.done", output_index: 0 }), delayMs: 15 },
-      { data: completedLine(), delayMs: 15 },
-      { data: "data: [DONE]\n\n" },
-    ]);
+    const result = await onFakeClock(() => {
+      mockDelayedSseFetch([
+        { data: textDeltaLine("hi") },
+        { data: sseLine({ type: "response.output_text.done", output_index: 0 }), delayMs: 15 },
+        { data: completedLine(), delayMs: 15 },
+        { data: "data: [DONE]\n\n" },
+      ]);
 
-    const client = new OpenRouterClient("test-api-key");
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
-    );
+      const client = new OpenRouterClient("test-api-key");
+      return runToolLoop(
+        baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
+      );
+    });
     expectFinal(result);
     expect(result.text).toBe("hi");
   }, 2_000);

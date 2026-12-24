@@ -1,6 +1,7 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
 import { liteAdaptor } from "@mathjax/src/js/adaptors/liteAdaptor.js";
 import { TagsFactory } from "@mathjax/src/js/input/tex/Tags.js";
+import { SVG } from "@mathjax/src/js/output/svg.js";
 import type { MathPagePart } from "../../../src/utils/mathPaging";
 import {
   drawMathImages,
@@ -168,11 +169,23 @@ describe("renderMathPng", () => {
       { length: 17 },
       (_, i) => `\\def\\${letters[i]}{\\frac{\\${letters[i + 1]}}{\\${letters[i + 1]}}}`,
     ).join("");
-    const start = performance.now();
-    expect(await render(`${nested}\\def\\R{x}\\A`)).toBeUndefined();
-    // Each macro is within the count here; the body they repeat is what grows.
-    expect(await render(`\\def\\a{${"x".repeat(200)}}${"\\a".repeat(60)}`)).toBeUndefined();
-    expect(performance.now() - start).toBeLessThan(3_000);
+    // Without its guard, each formula is still refused by a later one, but only after seconds of
+    // work that block the thread. The log tells which guard refused it.
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const typeset = spyOn(SVG.prototype, "typeset");
+    try {
+      expect(await render(`${nested}\\def\\R{x}\\A`)).toBeUndefined();
+      // The macro count logs nothing, and the node count does.
+      expect(warn).not.toHaveBeenCalled();
+      typeset.mockClear();
+      // Each macro is within the count here; the body they repeat is what grows.
+      expect(await render(`\\def\\a{${"x".repeat(200)}}${"\\a".repeat(60)}`)).toBeUndefined();
+      expect(warn.mock.calls).toEqual([[expect.stringContaining("too many nodes")]]);
+      expect(typeset).not.toHaveBeenCalled();
+    } finally {
+      typeset.mockRestore();
+      warn.mockRestore();
+    }
   });
 });
 
