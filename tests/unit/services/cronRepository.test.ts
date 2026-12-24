@@ -166,6 +166,14 @@ describe("cron repository", () => {
     expect(repo.setStatus(job.id, job.version, "paused", null, NOW + 300_001)).toBe(true);
     expect(repo.saveSuccess(job.id, job.version, NOW + 300_002)).toBe(false);
   });
+  test("a time is skipped only while the row still has it", () => {
+    const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
+    if (!result.ok) throw new Error(result.reason);
+    const job = result.value;
+    expect(repo.skip(job, NOW + 600_000, NOW + 300_000)).toBe(true);
+    expect(repo.skip(job, NOW + 900_000, NOW + 600_000)).toBe(false);
+    expect(repo.getJob(job.id)).toMatchObject({ nextRunAt: NOW + 600_000, lastRunAt: null });
+  });
   test("three failures pause recurring jobs and increment version", () => {
     const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
     if (!result.ok) throw new Error(result.reason);
