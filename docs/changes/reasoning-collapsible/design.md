@@ -39,7 +39,7 @@ Collapsible に対応した discord.js 14.29.0 を使うので、本 change の 
 
 **将来別 change 候補:**
 
-- ほかの Bot の発言を引用するときに Collapsible の中の文章も読むこと。`normalizeExternalBotMessage`（`src/utils/discordMessageNormalizer.ts`）は `components` だけをたどるので、`items` の中の文章を読まない。「解説する」が発言の文章を集める `collectMessageText`（`src/bot/events/explainCommand.ts`）も同じである。
+- ほかの Bot の発言を引用するときに Collapsible の中の文章も読むこと。`normalizeExternalBotMessage`（`src/utils/discordMessageNormalizer.ts`）は `components` だけをたどるので、`items` の中の文章を読まない。「解説する」が発言の文章を集める `collectMessageText`（`src/bot/events/explainCommand.ts`）も同じで、添付を集める `collectAttachments` は `items` の中の画像やファイルを読まない。
 
 ## Decisions
 
@@ -101,7 +101,7 @@ Container の中に Collapsible を置いたメッセージを REST API で送�
 - [x] 再生成ボタンを外す編集で、Collapsible の中の File を保つ
 - [x] 「解説する」の入力から推論を除く
 - [x] 単体テスト、e2e の検査、プレビューを更新する
-- [ ] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e reasoning` を実行する（`reasoning` の条件は `docs/e2e.md` にある）
+- [x] 「推論表示」を無効にして `bun run e2e chat` を、有効にして `bun run e2e chat tweet reasoning` を実行する（`reasoning` の条件は `docs/e2e.md` にある）
 - [ ] 手動確認: PC とスマートフォンの Discord で、推論が閉じた状態で表示され、押すと開き、長い推論では `reasoning.md` を開ける
 - [ ] `docs/changes/reasoning-collapsible/` 削除（リリース完了時、git 履歴がアーカイブ）
 

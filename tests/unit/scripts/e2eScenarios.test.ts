@@ -555,10 +555,13 @@ describe("e2e scenarios: check", () => {
     expect(problems(collapsible([text]))).toEqual([]);
     expect(problems(collapsible([text, file], cut))).toEqual([]);
     expect(problems(collapsible([file], cut))).toEqual([]);
-    expect(toReply([withReasoning(collapsible([text]))]).body).not.toContain("考えた");
+    const { body } = toReply([withReasoning(collapsible([text]))]);
+    expect(body).not.toContain("考えた");
+    expect(body).toContain("答え");
 
     expect(problems(collapsible([text]), 2)).not.toEqual([]);
     expect(problems(collapsible([text], cut))).not.toEqual([]);
+    expect(problems(collapsible([text, file]))).not.toEqual([]);
     expect(problems(collapsible([]))).not.toEqual([]);
     expect(problems(collapsible([text], { expanded: true }))).not.toEqual([]);
     expect(problems({ ...collapsible([text]), id: 7 })).not.toEqual([]);

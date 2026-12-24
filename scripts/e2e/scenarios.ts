@@ -253,6 +253,9 @@ function reasoningProblems(message: DiscordMessage | undefined): string[] {
     ...(item?.expanded === true ? ["the reasoning is open from the start"] : []),
     ...(hasText || hasFile ? [] : ["the reasoning holds neither its text nor reasoning.md"]),
     ...(namesFile && !hasFile ? ["the cut reasoning has no reasoning.md file component"] : []),
+    ...(hasFile && !namesFile
+      ? ["reasoning.md is attached but the description does not say so"]
+      : []),
   ];
 }
 
