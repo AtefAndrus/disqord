@@ -41,10 +41,12 @@ const BOT = "30";
 type Action =
   | { kind: "ask" }
   | { kind: "press" | "stop" | "delete"; target: number }
+  /** The channel, a thread, is deleted, which leaves the messages held without a channel. */
+  | { kind: "close" }
   /** Lets some of what is under way go on before the actions after it. */
   | { kind: "pause" };
 interface Generation {
-  fails: boolean;
+  ends: "answered" | "failed" | "failed without text";
   /** The answer takes two pages. */
   long: boolean;
 }
@@ -59,10 +61,11 @@ const plans: fc.Arbitrary<Plan> = fc.record({
   rounds: fc.array(
     fc.array(
       fc.oneof(
-        { weight: 2, arbitrary: fc.constant<Action>({ kind: "ask" }) },
-        { weight: 3, arbitrary: fc.constant<Action>({ kind: "pause" }) },
+        { weight: 4, arbitrary: fc.constant<Action>({ kind: "ask" }) },
+        { weight: 6, arbitrary: fc.constant<Action>({ kind: "pause" }) },
+        { weight: 1, arbitrary: fc.constant<Action>({ kind: "close" }) },
         {
-          weight: 5,
+          weight: 10,
           arbitrary: fc.record({
             kind: fc.constantFrom(
               "press" as const,
@@ -79,7 +82,10 @@ const plans: fc.Arbitrary<Plan> = fc.record({
     { minLength: 1, maxLength: 3 },
   ),
   generations: fc.array(
-    fc.record({ fails: fc.constantFrom(false, false, true), long: fc.boolean() }),
+    fc.record({
+      ends: fc.constantFrom("answered", "answered", "failed", "failed without text"),
+      long: fc.boolean(),
+    }),
     { minLength: 1, maxLength: 4 },
   ),
 });
@@ -113,12 +119,19 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
   const pages = new Map<string, string>();
   const triggers = new Map<string, Message>();
   const deleted = new Set<string>();
+  /** The page that each reply showed first. A reply without text takes it away again when it fails. */
+  const firstPages = new Map<string, string>();
+  const withdrawn = new Map<string, string>();
+  /** The replies whose first generation failed without text. */
+  const textless = new Set<string>();
+  let closed = false;
   let nextId = 1000;
   const routes = new Map<string, Promise<void>>();
 
   /** A request takes effect in Discord at one point in time and is answered at a later one. */
   const request = async <T>(label: string, effect: () => T): Promise<T> => {
-    // discord.js sends the requests of one route in a channel one after another.
+    // One after another within a route, as discord.js does once it knows the route's bucket. Before
+    // that it can swap two requests, and the design of the regenerate button accepts what follows.
     const [route] = label.split(" ");
     const earlier = routes.get(route);
     const { promise, resolve: next } = Promise.withResolvers<void>();
@@ -127,6 +140,7 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
     await s.schedule(Promise.resolve(), `${label} arrives`);
     let outcome: () => T;
     try {
+      if (closed) throw unknownMessage();
       const value = effect();
       outcome = () => value;
     } catch (error) {
@@ -150,6 +164,12 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
     }) as unknown as Message;
   const remove = (id: string): void => {
     if (!pages.delete(id)) throw unknownMessage();
+    // A deletion can meet the withdrawal, and the record then keeps the page or loses it.
+    for (const [triggerId, first] of firstPages)
+      if (first === id && (!deleted.has(triggerId) || textless.has(triggerId))) {
+        firstPages.delete(triggerId);
+        withdrawn.set(triggerId, id);
+      }
   };
   const page = (id: string): Message =>
     ({
@@ -182,6 +202,9 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
       request("send", () => {
         const id = String(nextId++);
         show(id, payload);
+        for (const triggerId of triggers.keys())
+          if (pages.get(id)?.includes(stopButtonCustomId(triggerId)) && !firstPages.has(triggerId))
+            firstPages.set(triggerId, id);
         return page(id);
       }),
   };
@@ -200,6 +223,8 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
   /** The handler reports what a generation throws as an error of its own, so these are checked at the end. */
   const faults: string[] = [];
   let begun = 0;
+  /** How the last generation of each reply ended. */
+  const outcomes = new Map<string, "completed" | "failed" | "stopped">();
   const chatService = {
     isClosing: false,
     closingSignal: new AbortController().signal,
@@ -211,7 +236,7 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
     generateChatResponse: async (_guild, _input, id, updater): Promise<GeneratedReply> => {
       if (generating.has(id)) faults.push(`two generations of ${id} at a time`);
       generating.add(id);
-      const { fails, long } = generations[begun++ % generations.length];
+      const { ends, long } = generations[begun++ % generations.length];
       const controller = new AbortController();
       active.set(id, controller);
       const stopped = new Promise<void>((resolve) => {
@@ -221,8 +246,10 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
       // As runToolLoop() does: a page is drawn at the end of a turn with tools, and a stop leaves a
       // drawing that is under way behind.
       updater.beginTurn();
-      await updater.stageContent(text);
-      await Promise.race([updater.commitTurn("tool_calls"), stopped]);
+      if (ends !== "failed without text") {
+        await updater.stageContent(text);
+        await Promise.race([updater.commitTurn("tool_calls"), stopped]);
+      }
       if (!controller.signal.aborted) {
         updater.beginTurn();
         await Promise.race([s.schedule(Promise.resolve(), `generation of ${id} ends`), stopped]);
@@ -230,9 +257,15 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
       active.delete(id);
       generating.delete(id);
       const rest = { history: [], generations: [] };
+      if (!outcomes.has(id) && ends === "failed without text" && !controller.signal.aborted)
+        textless.add(id);
+      outcomes.set(
+        id,
+        controller.signal.aborted ? "stopped" : ends === "answered" ? "completed" : "failed",
+      );
       if (controller.signal.aborted) return { status: "cancelled", ...rest };
       if (deleted.has(id)) faults.push(`the generation of ${id} went on after its deletion`);
-      if (fails) return { status: "error", error: new Error("failed"), ...rest };
+      if (ends !== "answered") return { status: "error", error: new Error("failed"), ...rest };
       updater.commitTurn("final");
       return { status: "final", text, finishReason: "stop", ...rest };
     },
@@ -247,7 +280,10 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
   const onMessage = createMessageCreateHandler(
     chatService,
     { ...createMockSettingsService(), getGuildSettings: async () => settings },
-    { getModelName: async () => "Model" } as unknown as IModelService,
+    {
+      // Lets a later message be answered first.
+      getModelName: () => s.schedule(Promise.resolve("Model"), "model name"),
+    } as unknown as IModelService,
     createMockApiKeyService(),
     { replyRecordService: records, replyResults: results, replyDeletion: deletion },
   );
@@ -256,14 +292,17 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
   );
 
   const act = (action: Action): Promise<unknown> => {
-    if (action.kind === "pause") return Promise.resolve();
+    if (action.kind === "close") closed = true;
+    if (action.kind === "close" || action.kind === "pause" || closed) return Promise.resolve();
     if (action.kind === "ask") {
       const id = String(nextId++);
       const message = {
         id,
         content: `<@${BOT}> question`,
         type: MessageType.Default,
-        channel,
+        get channel() {
+          return closed ? null : channel;
+        },
         channelId: CHANNEL,
         createdTimestamp: Date.now(),
         mentions: { has: () => true, users: new Collection() },
@@ -272,10 +311,13 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
         client: { user: { id: BOT, username: "bot" } },
         guild,
         attachments: new Collection(),
-        reply: async () => {},
+        reply: () => request("notice", () => {}),
       } as unknown as Message;
       triggers.set(id, message);
-      return onMessage(message);
+      return onMessage(message).catch((error: unknown) => {
+        // Without a channel, a message that has no reply yet can fail in any way.
+        if (!closed || records.findByTrigger(id)) throw error;
+      });
     }
     const id = [...triggers.keys()].at(-1 - action.target);
     if (id === undefined || deleted.has(id)) return Promise.resolve();
@@ -324,19 +366,33 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
   database.close();
   function check(): void {
     expect(faults).toEqual([]);
+    for (const id of triggers.keys()) expect(records.findByTrigger(id)?.status).not.toBe("pending");
+    if (closed) return;
     const shown = [...pages];
-    const latest = repository.findLatestReply(CHANNEL);
-    // Nothing says that the bot is still working once it is not.
     for (const id of triggers.keys()) {
-      expect(records.findByTrigger(id)?.status).not.toBe("pending");
+      // Nothing says that the bot is still working once it is not.
       expect(shown.filter(([, json]) => json.includes(stopButtonCustomId(id)))).toEqual([]);
+      if (deleted.has(id)) continue;
+      // Every message has its reply, with all of its pages, unless the only attempt had no text.
+      expect(records.findByTrigger(id)?.status).toBe(outcomes.get(id));
+      const own = records.listPages(id).map(({ pageMsgId }) => pageMsgId);
+      expect(own.filter((pageId) => !pages.has(pageId))).toEqual([]);
+      expect(own.length > 0).toBe(!withdrawn.has(id));
+      if (withdrawn.has(id)) expect(textless.has(id)).toBe(true);
     }
     // The channel's latest reply can be answered again, from its last page, and no other can.
-    const withButton = shown.filter(([, json]) => json.includes(REGENERATE_BUTTON_PREFIX));
-    const lastPage = latest && records.listPages(latest.triggerMsgId).at(-1)?.pageMsgId;
-    expect(withButton.map(([id]) => id)).toEqual(
-      lastPage && !deleted.has(latest.triggerMsgId) ? [lastPage] : [],
+    const [latest, first] = [...firstPages].reduce<[string?, string?]>(
+      (one, other) => (Number(one[1] ?? 0) > Number(other[1]) ? one : other),
+      [],
     );
+    const lastPage =
+      latest && !deleted.has(latest) ? records.listPages(latest).at(-1)?.pageMsgId : undefined;
+    const withButton = shown.filter(([, json]) => json.includes(REGENERATE_BUTTON_PREFIX));
+    // A reply that was withdrawn has already taken the button of the one before it, which the
+    // design of the regenerate button accepts.
+    const taken = [...withdrawn.values()].some((id) => Number(id) > Number(first));
+    if (!taken || withButton.length > 0)
+      expect(withButton.map(([id]) => id)).toEqual(lastPage ? [lastPage] : []);
     // A reply goes with the message it answered, and every page that is left belongs to a record.
     for (const [id] of shown) {
       const owner = records.findByPage(id)?.triggerMsgId;
