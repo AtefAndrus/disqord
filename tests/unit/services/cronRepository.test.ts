@@ -1,7 +1,11 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { PermissionFlagsBits, PermissionsBitField } from "discord.js";
-import { type CronProposal, CronRepository } from "../../../src/db/repositories/cronRepository";
+import {
+  type CronJob,
+  type CronProposal,
+  CronRepository,
+} from "../../../src/db/repositories/cronRepository";
 import { GuildSettingsRepository } from "../../../src/db/repositories/guildSettings";
 import { applyMigrations } from "../../../src/db/schema";
 import { SettingsService } from "../../../src/services/settingsService";
@@ -42,6 +46,11 @@ describe("cron repository", () => {
       createdAt: NOW,
       ...overrides,
     });
+  }
+  function approve(input: CronProposal): CronJob {
+    const result = repo.approveProposal(input.id, input.guildId, input.userId, actor, null, NOW);
+    if (!result.ok) throw new Error(result.reason);
+    return result.value;
   }
   test("approval is atomic, rejects a second click and consumed proposals", () => {
     const input = proposal();
@@ -97,14 +106,19 @@ describe("cron repository", () => {
     expect(repo.approveProposal(once.id, "guild", "user", actor, null, NOW + 2_000).ok).toBe(false);
   });
   test("guild and user limits count active and paused but not done", () => {
-    for (let i = 0; i < 10; i++) {
-      const p = proposal();
-      expect(repo.approveProposal(p.id, "guild", "user", actor, null, NOW).ok).toBe(true);
-    }
-    expect(repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW).ok).toBe(false);
-    expect(
-      repo.approveProposal(proposal({ userId: "other" }).id, "guild", "other", actor, null, NOW).ok,
-    ).toBe(true);
+    const jobs = Array.from({ length: 10 }, () => approve(proposal()));
+    const setStatus = (status: string): void => {
+      db.query("UPDATE cron_jobs SET status=?, next_run_at=NULL WHERE id=?").run(
+        status,
+        jobs[0]?.id ?? 0,
+      );
+    };
+    const extra = proposal();
+    setStatus("paused");
+    expect(repo.approveProposal(extra.id, "guild", "user", actor, null, NOW).ok).toBe(false);
+    expect(() => approve(proposal({ userId: "other" }))).not.toThrow();
+    setStatus("done");
+    expect(repo.approveProposal(extra.id, "guild", "user", actor, null, NOW).ok).toBe(true);
   });
   test("guild limit rejects the fifty-first active job", () => {
     for (let i = 0; i < 50; i++) {
@@ -170,6 +184,41 @@ describe("cron repository", () => {
     expect(failed?.status).toBe("paused");
     expect(failed?.failCount).toBe(3);
     expect(failed?.version).toBe(job.version + 1);
+  });
+  test("resuming and editing a job clear its failures", () => {
+    const job = approve(proposal());
+    repo.saveFailure(job.id, job.version, NOW, "error");
+    expect(repo.setStatus(job.id, job.version, "paused", null, NOW)).toBe(true);
+    expect(repo.getJob(job.id)?.failCount).toBe(1);
+    expect(repo.setStatus(job.id, job.version + 1, "active", NOW + 300_000, NOW)).toBe(true);
+    expect(repo.getJob(job.id)?.failCount).toBe(0);
+    repo.saveFailure(job.id, job.version + 2, NOW, "error");
+    const edited = approve(proposal({ targetJobId: job.id, targetVersion: job.version + 2 }));
+    expect(edited).toMatchObject({ id: job.id, failCount: 0, lastError: null });
+  });
+  test("deleting by guild and reconciling the guilds touch the jobs and proposals of those left only", async () => {
+    await settings.setSwitch("other", "cronEnabled", true);
+    const fill = (guildId: string): void => {
+      approve(proposal({ guildId }));
+      proposal({ guildId });
+    };
+    const rows = (): string[] =>
+      ["cron_jobs", "cron_proposals"].flatMap((table) =>
+        db
+          .query<{ row: string }, []>(`SELECT '${table} ' || guild_id AS row FROM ${table}`)
+          .all()
+          .map(({ row }) => row),
+      );
+    const own = ["cron_jobs guild", "cron_proposals guild"];
+    fill("guild");
+    fill("other");
+    expect(repo.deleteGuildsNotIn(["guild", "third"])).toBe(2);
+    expect(rows()).toEqual(own);
+    fill("other");
+    expect(repo.deleteByGuild("other")).toBe(2);
+    expect(rows()).toEqual(own);
+    expect(repo.deleteGuildsNotIn([])).toBe(2);
+    expect(rows()).toEqual([]);
   });
   test("a completed recurring job stays done when a late failure is recorded", () => {
     const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
