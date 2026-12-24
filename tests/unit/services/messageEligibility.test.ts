@@ -525,6 +525,119 @@ describe("MessageEligibilityService", () => {
     expect(triggerFetches).toBe(2);
   });
 
+  interface World {
+    reply?: Partial<ReplyRecord>;
+    /** Messages that Discord cannot return now, and messages known to be deleted. */
+    unavailable?: string[];
+    deleted?: string[];
+    input?: { nodeEnv?: string; e2eTesterBotId?: string };
+  }
+
+  /** Judges a message where "trigger" was answered by "page", or by nothing without `reply`. */
+  async function judge(
+    message: RawDiscordMessage,
+    { reply, unavailable = [], deleted = [], input = {} }: World = {},
+  ): Promise<Record<"eligible" | "isHuman" | "externallyDeleted" | "reason", unknown>> {
+    const { service, budget } = setup(
+      reply ? { ...record(), ...reply } : null,
+      reply ? [{ pageMsgId: "page", triggerMsgId: "trigger", seq: 0 }] : [],
+      async (id) =>
+        unavailable.includes(id)
+          ? { status: "failed", error: new Error("down") }
+          : { status: "found", message: id === "page" ? botPage(id) : human(id) },
+    );
+    const { eligible, isHuman, externallyDeleted, reason } = await service.evaluate(
+      message,
+      {
+        currentTimestampMs,
+        readStartedAtMs: currentTimestampMs - 100,
+        botUserId: "bot",
+        channelId: "channel",
+        ...input,
+      },
+      budget,
+      new Map(),
+      new Map(),
+      new Set(deleted),
+    );
+    return { eligible, isHuman, externallyDeleted, reason };
+  }
+  const shown = { eligible: true, isHuman: true, externallyDeleted: false, reason: "human" };
+  const hidden = { eligible: false, isHuman: false, externallyDeleted: false };
+  const otherBot = {
+    ...human("message"),
+    author: { id: "tester", username: "tester", bot: true },
+  };
+
+  test("only messages that people wrote are shown without a reply record", async () => {
+    expect(await judge(human("message"))).toEqual(shown);
+    expect(await judge({ ...human("message"), type: 0 })).toEqual(shown);
+    expect(await judge({ ...human("message"), type: 19 })).toEqual(shown);
+    const joined = { ...human("message"), type: 7 };
+    expect(await judge(joined)).toEqual({ ...hidden, reason: "other-bot" });
+    const webhook = { ...human("message"), webhook_id: "webhook" };
+    expect(await judge(webhook)).toEqual({ ...hidden, reason: "webhook" });
+    expect(await judge(otherBot)).toEqual({ ...hidden, reason: "other-bot" });
+    expect(await judge(botPage("page"))).toEqual({ ...hidden, reason: "record-missing" });
+  });
+
+  test("the tester bot counts as a person, but not in production or as another bot", async () => {
+    const e2eTesterBotId = "tester";
+    expect(await judge(otherBot, { input: { e2eTesterBotId } })).toEqual(shown);
+    for (const input of [{ e2eTesterBotId, nodeEnv: "production" }, { e2eTesterBotId: "another" }])
+      expect(await judge(otherBot, { input })).toEqual({ ...hidden, reason: "other-bot" });
+  });
+
+  test("a message known to be deleted is hidden with its whole exchange", async () => {
+    const gone = { eligible: false, externallyDeleted: true, reason: "externally-deleted" };
+    expect(await judge(human("message"), { deleted: ["message"] })).toEqual({
+      ...gone,
+      isHuman: true,
+    });
+    const answered = { reply: {}, deleted: ["trigger"] };
+    expect(await judge(human("trigger"), answered)).toEqual({ ...gone, isHuman: true });
+    expect(await judge(botPage("page"), answered)).toEqual({ ...gone, isHuman: false });
+  });
+
+  test("a finished or stopped reply is shown", async () => {
+    for (const status of ["completed", "stopped"] as const) {
+      expect(await judge(human("trigger"), { reply: { status } })).toEqual(shown);
+      expect(await judge(botPage("page"), { reply: { status } })).toEqual({
+        ...shown,
+        isHuman: false,
+      });
+    }
+  });
+
+  test.each<[string, string, World]>([
+    ["is still made", "pending", { reply: { status: "pending" } }],
+    ["failed", "failed", { reply: { status: "failed" } }],
+    ["has no page count", "record-incomplete", { reply: { pageCount: null } }],
+    ["has no finishing time", "finalized-after-current", { reply: { finalizedAt: null } }],
+    [
+      "was finished at the time of the message being answered",
+      "finalized-after-current",
+      { reply: { finalizedAt: currentTimestampMs } },
+    ],
+    [
+      "was finished again as the reading started",
+      "finalized-after-current",
+      { reply: { settledAt: currentTimestampMs - 100 } },
+    ],
+    ["lacks a page", "unconfirmable", { reply: { pageCount: 2 } }],
+    ["has a page that cannot be read", "unconfirmable", { reply: {}, unavailable: ["page"] }],
+  ])("a reply that %s is hidden, and its question is shown", async (_state, reason, world) => {
+    expect(await judge(human("trigger"), world)).toEqual({ ...shown, reason });
+    expect(await judge(botPage("page"), world)).toEqual({ ...hidden, reason });
+  });
+
+  test("a reply is hidden while its question cannot be read", async () => {
+    expect(await judge(botPage("page"), { reply: {}, unavailable: ["trigger"] })).toEqual({
+      ...hidden,
+      reason: "unconfirmable",
+    });
+  });
+
   test.each(["before the reading", "during the reading", "still running"] as const)(
     "a page read around a regeneration that is %s",
     async (when) => {

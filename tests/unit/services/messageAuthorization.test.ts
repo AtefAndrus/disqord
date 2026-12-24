@@ -10,8 +10,10 @@ import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
 import {
   type AuthorizationMessageLike,
   canReadConversation,
+  checkConversationAccess,
   checkPostAccess,
   hasPostPermissions,
+  reauthorizeConversationAccess,
 } from "../../../src/services/messageAuthorization";
 
 function permission(values: bigint[]): { has: (value: bigint) => boolean } {
@@ -39,6 +41,193 @@ test("a locked thread takes a post only from a holder of ManageThreads", () => {
   expect(canPost(false, post)).toBe(true);
   expect(canPost(true, post)).toBe(false);
   expect(canPost(true, [...post, PermissionFlagsBits.ManageThreads])).toBe(true);
+});
+
+test.each([
+  ["a channel", ChannelType.GuildText, PermissionFlagsBits.SendMessages],
+  ["a public thread", ChannelType.PublicThread, PermissionFlagsBits.SendMessagesInThreads],
+  ["a private thread", ChannelType.PrivateThread, PermissionFlagsBits.SendMessagesInThreads],
+  [
+    "an announcement thread",
+    ChannelType.AnnouncementThread,
+    PermissionFlagsBits.SendMessagesInThreads,
+  ],
+])("a post in %s needs its own send permission and a view of the channel", (_name, type, send) => {
+  const { ViewChannel, SendMessages, SendMessagesInThreads } = PermissionFlagsBits;
+  const canPost = (values: bigint[]): boolean =>
+    hasPostPermissions({ type, permissionsFor: () => permission(values) }, "bot");
+  expect(canPost([ViewChannel, send])).toBe(true);
+  expect(canPost([send])).toBe(false);
+  expect(canPost([ViewChannel])).toBe(false);
+  const other = send === SendMessages ? SendMessagesInThreads : SendMessages;
+  expect(canPost([ViewChannel, other])).toBe(false);
+  expect(hasPostPermissions({ type, permissionsFor: () => null }, "bot")).toBe(false);
+});
+
+describe("checkConversationAccess", () => {
+  test("the bot and the user each need every read permission", async () => {
+    const access = (bot: bigint[], user: bigint[]): Promise<string> =>
+      checkConversationAccess(
+        message({
+          type: ChannelType.GuildText,
+          permissionsFor: (subject) => permission(subject === "bot" ? bot : user),
+        }),
+        "bot",
+        new DiscordRestBudget(0),
+      );
+    expect(await access(read, read)).toBe("allowed");
+    for (const some of [read.slice(0, 1), read.slice(1)]) {
+      expect(await access(some, read)).toBe("denied");
+      expect(await access(read, some)).toBe("denied");
+    }
+  });
+
+  test("only an answer that the user is not in the private thread is a denial", async () => {
+    const access = (error: unknown): Promise<string> =>
+      checkConversationAccess(
+        message({
+          type: ChannelType.PrivateThread,
+          permissionsFor: () => permission(read),
+          members: {
+            fetch: async () => {
+              throw error;
+            },
+          },
+        }),
+        "bot",
+        new DiscordRestBudget(1),
+      );
+    expect(await access(Object.assign(new Error("Unknown Member"), { status: 404 }))).toBe(
+      "denied",
+    );
+    expect(await access(Object.assign(new Error("down"), { status: 503 }))).toBe("failed");
+    expect(await access(new Error("network"))).toBe("failed");
+  });
+});
+
+describe("reauthorizeConversationAccess", () => {
+  interface Setup {
+    type?: ChannelType;
+    parentId?: string | null;
+    missing?: string;
+    memberError?: unknown;
+    user?: bigint[];
+    bot?: bigint[];
+    /** Cancels the check while this request is answered. */
+    cancelDuring?: string;
+  }
+  const inThread = { type: ChannelType.PublicThread, parentId: "parent" };
+
+  /** The guild as Discord answers it now; `requests` lists what was asked, in order. */
+  function guild({
+    type = ChannelType.GuildText,
+    parentId = null,
+    missing,
+    memberError,
+    user = read,
+    bot = read,
+    cancelDuring,
+  }: Setup): {
+    trigger: Parameters<typeof reauthorizeConversationAccess>[0];
+    requests: string[];
+    signal: AbortSignal;
+  } {
+    const requests: string[] = [];
+    const controller = new AbortController();
+    const ask = (id: string, force = false): void => {
+      requests.push(`${id}${force ? "" : " from the cache"}`);
+      if (id === cancelDuring) controller.abort();
+    };
+    const trigger = {
+      author: { id: "user" },
+      channelId: "channel",
+      client: { user: { id: "bot" } },
+      guild: {
+        members: {
+          fetch: async (options: { user: string; force?: boolean }) => {
+            ask(options.user, options.force);
+            if (options.user === "user" && memberError) throw memberError;
+            return { id: options.user };
+          },
+        },
+        channels: {
+          fetch: async (id: string, options?: { force?: boolean }) => {
+            ask(id, options?.force);
+            if (id === missing) return null;
+            return {
+              type,
+              parentId,
+              isThread: () => type !== ChannelType.GuildText,
+              permissionsFor: (subject: { id: string }) =>
+                permission(subject.id === "bot" ? bot : user),
+            };
+          },
+        },
+      },
+    } as unknown as Parameters<typeof reauthorizeConversationAccess>[0];
+    return { trigger, requests, signal: controller.signal };
+  }
+  const check = async (
+    setup: Setup,
+    budget = 10,
+    cancelled?: AbortSignal,
+  ): Promise<{ access: string; requests: string[] }> => {
+    const { trigger, requests, signal } = guild(setup);
+    const access = await reauthorizeConversationAccess(
+      trigger,
+      new DiscordRestBudget(budget),
+      cancelled ?? signal,
+    );
+    return { access, requests };
+  };
+
+  test("asks Discord again for the user, the channel, a thread's parent, and the bot", async () => {
+    expect(await check({}, 3)).toEqual({
+      access: "allowed",
+      requests: ["user", "channel", "bot"],
+    });
+    expect(await check(inThread, 4)).toEqual({
+      access: "allowed",
+      requests: ["user", "channel", "parent", "bot"],
+    });
+  });
+
+  test("a lost permission of the user or of the bot is a denial", async () => {
+    expect((await check({ user: [] })).access).toBe("denied");
+    expect((await check({ bot: [] })).access).toBe("denied");
+  });
+
+  test("a user who left is denied, and a failed question is not", async () => {
+    const failing = (code: number): Setup => ({
+      memberError: Object.assign(new Error("REST"), { code }),
+    });
+    expect((await check(failing(10007))).access).toBe("denied");
+    expect((await check(failing(0))).access).toBe("failed");
+  });
+
+  test("a channel or a parent that is gone leaves the check undone", async () => {
+    expect((await check({ missing: "channel" })).access).toBe("failed");
+    expect((await check({ ...inThread, missing: "parent" })).access).toBe("failed");
+    expect((await check({ ...inThread, parentId: null })).access).toBe("failed");
+  });
+
+  test("no request goes beyond the budget", async () => {
+    for (let budget = 0; budget < 4; budget++) {
+      const { access, requests } = await check(inThread, budget);
+      expect(access).toBe("rest_budget_exhausted");
+      expect(requests).toHaveLength(budget);
+    }
+  });
+
+  test("asks nothing more once the request is cancelled", async () => {
+    expect(await check({}, 10, AbortSignal.abort())).toEqual({ access: "failed", requests: [] });
+    const all = ["user", "channel", "parent"];
+    for (const [index, cancelDuring] of all.entries())
+      expect(await check({ ...inThread, cancelDuring })).toEqual({
+        access: "failed",
+        requests: all.slice(0, index + 1),
+      });
+  });
 });
 
 describe("canReadConversation", () => {
