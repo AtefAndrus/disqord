@@ -58,8 +58,8 @@ export interface IMcpServerRepository {
   deleteGuildsNotIn(guildIds: readonly string[]): number;
   listUsers(id: string): string[];
   setUsers(id: string, everyone: boolean, userIds: readonly string[]): void;
-  /** In the order of the names. */
-  listTools(id: string): McpToolRecord[];
+  /** In the order of the names. With `chosen`, only those that a reply may use. */
+  listTools(id: string, chosen?: boolean): McpToolRecord[];
   findTool(id: string, name: string): McpToolRecord | null;
   putTool(id: string, tool: McpToolRecord): void;
   deleteTool(id: string, name: string): void;
@@ -171,12 +171,13 @@ export class McpServerRepository implements IMcpServerRepository {
         .run(id, userId);
   }
 
-  listTools(id: string): McpToolRecord[] {
+  listTools(id: string, chosen = false): McpToolRecord[] {
     return this.db
-      .query<ToolRow, [string]>(
-        "SELECT name, definition, access, changed FROM mcp_server_tools WHERE server_id = ? ORDER BY name",
+      .query<ToolRow, [string, number]>(
+        `SELECT name, definition, access, changed FROM mcp_server_tools
+         WHERE server_id = ? AND (? = 0 OR access <> 'unused') ORDER BY name`,
       )
-      .all(id)
+      .all(id, chosen ? 1 : 0)
       .map(toTool);
   }
 

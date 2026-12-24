@@ -132,7 +132,9 @@ export function describeMcpTool(
  * there, since which of them a user chose could not be told, and those too
  * large to store. SQLite would store two names with lone surrogates as one.
  */
-function acceptTools(tools: readonly McpToolDefinition[]): McpToolDefinition[] {
+function acceptTools(listed: readonly McpToolDefinition[]): McpToolDefinition[] {
+  // First, because the conversion of a name of any length would block the process. It never shortens one.
+  const tools = listed.filter(({ name }) => name.length <= MAX_TOOL_LABEL_CHARS);
   const labels = tools.map(({ name }) => revealInvisible(name));
   const looks = labels.map((label) => label.normalize("NFC").trim().replace(/ +/g, " "));
   return tools.filter((tool, index) => {
@@ -301,11 +303,12 @@ export class McpService {
 
   /** The tools a user may have in one response, in a stable order, which keeps the prompt cache valid. */
   async grantsFor(guildId: string, userId: string): Promise<McpGrant[]> {
-    const usable = (): McpServerView[] =>
-      this.list(guildId).filter(
-        (view) =>
-          isAllowedUser(view, userId) && view.tools.some(({ access }) => access !== "unused"),
-      );
+    const usable = (): { server: McpServerRecord; tools: McpToolRecord[] }[] =>
+      this.repository
+        .list(guildId)
+        .filter((server) => this.isAllowedUser(server, userId))
+        .map((server) => ({ server, tools: this.repository.listTools(server.id, true) }))
+        .filter(({ tools }) => tools.length > 0);
     const registrants = [...new Set(usable().map(({ server }) => server.registeredBy))];
     const allowed = new Set(
       (
@@ -343,10 +346,10 @@ export class McpService {
 
   /** Whether the database still allows what the grant says. */
   checkStored(grant: McpGrant): McpRefusal | null {
-    const view = this.get(grant.guildId, grant.serverId);
-    if (!view) return "server_removed";
-    if (!isAllowedUser(view, grant.userId)) return "user_not_allowed";
-    const tool = view.tools.find(({ name }) => name === grant.tool.name);
+    const server = this.repository.find(grant.serverId);
+    if (!server) return "server_removed";
+    if (!this.isAllowedUser(server, grant.userId)) return "user_not_allowed";
+    const tool = this.repository.findTool(server.id, grant.tool.name);
     return tool?.definition === grant.definition && tool.access === grant.access
       ? null
       : "tool_changed";
@@ -395,6 +398,14 @@ export class McpService {
       this.repository.bumpVersion(grant.serverId);
     });
     return "tool_changed";
+  }
+
+  private isAllowedUser(server: McpServerRecord, userId: string): boolean {
+    return (
+      server.everyone ||
+      server.registeredBy === userId ||
+      this.repository.listUsers(server.id).includes(userId)
+    );
   }
 
   private view(server: McpServerRecord): McpServerView {
@@ -526,10 +537,6 @@ export interface McpChange {
 /** Bound to the row, so that a ciphertext moved to another row cannot be decrypted. */
 function tokenContext(guildId: string, serverId: string): string {
   return `mcp:${guildId}:${serverId}`;
-}
-
-function isAllowedUser({ server, users }: McpServerView, userId: string): boolean {
-  return server.everyone || server.registeredBy === userId || users.includes(userId);
 }
 
 /** The server itself says that the tool writes, so the registrant cannot say that it only reads. */
