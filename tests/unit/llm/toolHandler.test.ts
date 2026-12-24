@@ -18,6 +18,7 @@ import {
   ToolDispatcher,
 } from "../../../src/llm/tools/toolHandler";
 import { logger } from "../../../src/utils/logger";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 const ctx: IToolContext = { guildId: "g1", channelId: "c1", userId: "u1" };
 const utf8Encoder = new TextEncoder();
@@ -395,22 +396,24 @@ describe("ToolDispatcher.dispatch", () => {
       process.on("unhandledRejection", onUnhandledRejection);
 
       try {
-        const start = Date.now();
-        const outcome = await dispatcher.dispatch(makeCall({ name: "slow" }), {
-          ctx,
-          frozenToolNames: new Set(["slow"]),
-          requestId: "req-1",
+        const { outcome, elapsed } = await onFakeClock(async () => {
+          const start = Date.now();
+          const outcome = await dispatcher.dispatch(makeCall({ name: "slow" }), {
+            ctx,
+            frozenToolNames: new Set(["slow"]),
+            requestId: "req-1",
+          });
+          return { outcome, elapsed: Date.now() - start };
         });
-        const elapsed = Date.now() - start;
 
         expect(outcome.status).toBe("timeout");
         expect(outcome.toolMessage.tool_call_id).toBe("call-1");
-        expect(elapsed).toBeGreaterThanOrEqual(MIN_TOOL_TIMEOUT_MS - 5);
+        expect(elapsed).toBe(1_000);
         expect(observedAbort).toBe(true);
 
         // Now let the abandoned handler promise settle (reject) late.
         rejectLate?.(new Error("late failure after timeout"));
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => setImmediate(resolve));
 
         expect(unhandled).toEqual([]);
       } finally {
@@ -541,11 +544,13 @@ describe("ToolDispatcher tool-call log", () => {
     const { dispatcher } = setup([
       makeTool({ timeoutMs: MIN_TOOL_TIMEOUT_MS, handler: () => new Promise(() => {}) }),
     ]);
-    await dispatcher.dispatch(makeCall(), {
-      ctx,
-      frozenToolNames: new Set(["echo"]),
-      requestId: "msg-1",
-    });
+    await onFakeClock(() =>
+      dispatcher.dispatch(makeCall(), {
+        ctx,
+        frozenToolNames: new Set(["echo"]),
+        requestId: "msg-1",
+      }),
+    );
 
     expect(logged().status).toBe("timeout");
   });
