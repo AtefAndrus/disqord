@@ -175,6 +175,18 @@ describe("cron repository", () => {
     expect(repo.setStatus(job.id, job.version, "paused", null, NOW + 300_001)).toBe(true);
     expect(repo.saveSuccess(job.id, job.version, NOW + 300_002)).toBe(false);
   });
+  test("a job without a next time is done once its time is consumed", () => {
+    const job = approve(proposal({ kind: "once", expr: new Date(NOW + 60_000).toISOString() }));
+    expect(repo.consume(job, null, NOW + 60_000)).toBe(true);
+    expect(repo.getJob(job.id)).toMatchObject({ status: "done", nextRunAt: null });
+  });
+  test("a deletion says whether the version was still there", () => {
+    const job = approve(proposal());
+    expect(repo.deleteJob(job.id, job.version + 1)).toBe(false);
+    expect(repo.getJob(job.id)).not.toBeNull();
+    expect(repo.deleteJob(job.id, job.version)).toBe(true);
+    expect(repo.getJob(job.id)).toBeNull();
+  });
   test("a time is skipped only while the row still has it", () => {
     const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
     if (!result.ok) throw new Error(result.reason);
