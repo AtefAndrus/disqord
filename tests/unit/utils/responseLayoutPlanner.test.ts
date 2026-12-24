@@ -401,6 +401,24 @@ describe("planFinalMessages — math images", () => {
     expectAccepted(rebuilt);
   });
 
+  test("a first page without the answer or any reasoning shows no placeholder after a refusal", () => {
+    // Both start with a link that is too long for the room, so neither has text on the first page.
+    const link = (length: number): string => `https://example.com/${"a".repeat(length)}`;
+    const [first, second] = plan(link(3000), {
+      reasoning: { text: `${link(3900)} 考えた`, model: "demo" },
+    });
+    expect(textsOf(second).join("\n")).toContain(link(3000));
+    expect(namesOf(first)).toEqual(["reasoning.md"]);
+    const rebuilt = first?.withoutFiles?.();
+    if (!rebuilt) throw new Error("no rebuilt page");
+    expect(textsOf(rebuilt)).toEqual([
+      badge,
+      buildWarningText([REASONING_FILE_FAILED_WARNING]) ?? "",
+      "ページ 1/2",
+    ]);
+    expectAccepted(rebuilt);
+  });
+
   test("every loss of a refused page is named once", () => {
     const [message] = planDrawn("$$a$$", {
       reasoning: longReasoning,

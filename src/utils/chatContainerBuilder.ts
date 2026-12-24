@@ -753,8 +753,9 @@ function addBadgeAndBody(
   }
   // Paging leaves the first page empty when a link at the start of the answer
   // only fits a page without the reasoning; the answer starts on the next page.
+  // `reasoning` can be absent here: nothing of it may fit once its file is refused.
   const isEmpty = body.length === 0 && !params.text.trim();
-  if (isEmpty && (omitEmptyBody || (reasoning && !params.isLast))) return;
+  if (isEmpty && (omitEmptyBody || (params.isFirst && !params.isLast))) return;
   const parts =
     body.length > 0
       ? body
