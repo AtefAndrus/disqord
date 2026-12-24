@@ -211,6 +211,15 @@ describe("cron repository", () => {
     expect(failed?.failCount).toBe(3);
     expect(failed?.version).toBe(job.version + 1);
   });
+  test("keeps the first 500 characters of an error, so that the job's panel stays within the limit", () => {
+    const start = "x".repeat(500);
+    const error = `${start}y`;
+    const failed = approve(proposal());
+    repo.saveFailure(failed.id, failed.version, NOW, error);
+    const invalid = approve(proposal());
+    expect(repo.pauseInvalid(invalid, NOW, error)).toBe(true);
+    for (const { id } of [failed, invalid]) expect(repo.getJob(id)?.lastError).toBe(start);
+  });
   test("resuming and editing a job clear its failures", () => {
     const job = approve(proposal());
     repo.saveFailure(job.id, job.version, NOW, "error");
