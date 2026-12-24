@@ -1554,7 +1554,8 @@ describe("ChatService", () => {
     const toolsFor = async (cronEnabled: boolean): Promise<string> => {
       const fixture = createFixture({
         historyEnabled: false,
-        discordToolsEnabled: false,
+        // Keeps tools offered without scheduled jobs, so that only their switch can leave this one out.
+        discordToolsEnabled: !cronEnabled,
         cronEnabled,
       });
       fixture.toolRegistry.register(createProposeCronJobTool());
@@ -3074,26 +3075,30 @@ describe("ChatService", () => {
     expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
-  test("getGuildSettings が pending のままでも cancelRequest 後は settings を待たず解決する", async () => {
+  test("answers without the tweets when their expansion throws", async () => {
     const fixture = createFixture();
-    fixture.settingsService.getGuildSettings = mock(() => new Promise<GuildSettings>(() => {}));
-    const resultPromise = fixture.chatService.generateChatResponse(
-      "guild-123",
-      { text: "Hi" },
-      "req-settings-never",
-      createUpdater(),
-      {
-        channelId: "channel-1",
-        userId: "user-1",
-        payer: { key: "test-default", source: "default" },
-      },
-    );
+    fixture.tweetService.extractTweetIds = mock(() => ["20"]);
+    fixture.tweetService.expandTweets = mock(async () => {
+      throw new Error("expansion failed");
+    });
+    expect(await generate(fixture)).toMatchObject({ status: "final" });
+    expect(fixture.llmClient.chatStream).toHaveBeenCalledTimes(1);
+  });
 
-    await Promise.resolve();
-    expect(fixture.chatService.cancelRequest("req-settings-never")).toBe(true);
-    const result = await resultPromise;
-
-    expect(result.status).toBe("cancelled");
+  test("a model the server may not use is refused with its reason, before any request", async () => {
+    const fixture = createFixture();
+    fixture.settingsService.resolveSettings = mock(async (guild: GuildSettings) => ({
+      model: { value: guild.defaultModel, source: "guild" as const },
+      modelError: "choose a free model",
+      imageModel: null,
+      llmParams: {},
+      systemPrompt: null,
+    }));
+    expect(await generate(fixture)).toMatchObject({
+      status: "error",
+      error: { userMessage: "choose a free model" },
+    });
+    expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
   });
 
   test("設定取得中に cancel された場合でも history には user message が含まれる", async () => {

@@ -1092,35 +1092,54 @@ test("keeps a reply selected by page position stable when its trigger falls befo
   expect(reader.fetchQueries).toContain("100");
 });
 
-test("shrinks one extend directly to all compact limits and renews the session once", async () => {
-  const reader = new FakeReader();
-  reader.listResponses.push({ status: "ok", messages: [message("100")] });
-  const service = new ConversationWindowService(reader, records(), () => NOW);
-  const first = await service.build(input(message("101", new Date(NOW).toISOString())));
-
-  const extension = Array.from({ length: WINDOW_RAW_MESSAGE_LIMIT + 1 }, (_, index) =>
-    message(
-      String(101 + index),
-      new Date(NOW - (WINDOW_RAW_MESSAGE_LIMIT - index) * 1_000).toISOString(),
+test.each<[string, number, RawDiscordMessage[]]>([
+  [
+    "messages",
+    0,
+    Array.from({ length: WINDOW_RAW_MESSAGE_LIMIT + 1 }, (_, index) =>
+      message(
+        String(101 + index),
+        new Date(NOW - (WINDOW_RAW_MESSAGE_LIMIT - index) * 1_000).toISOString(),
+      ),
     ),
-  );
-  reader.fetchResponses.push({ status: "found", message: message("100") });
-  reader.listResponses.push({ status: "ok", messages: extension });
-  const second = await service.build(input(message("150", new Date(NOW).toISOString())));
+  ],
+  [
+    "tokens",
+    0,
+    [101, 102, 103].map((id) => message(String(id), undefined, { content: "あ".repeat(3_500) })),
+  ],
+  ["age", 32 * 60_000, [message("101", new Date(NOW + 31 * 60_000).toISOString())]],
+])(
+  "an extended window over the %s limit shrinks once to all compact limits and renews the session",
+  async (_limit, elapsedMs, extension) => {
+    let now = NOW;
+    const reader = new FakeReader();
+    const oldest = message("100", new Date(NOW - 29 * 60_000).toISOString());
+    reader.listResponses.push({ status: "ok", messages: [oldest] });
+    const service = new ConversationWindowService(reader, records(), () => now);
+    const first = await service.build(input(message("101", new Date(now).toISOString())));
+    expect(first?.windowStartMessageId).toBe("100");
 
-  expect(second?.sessionId).not.toBe(first?.sessionId);
-  expect(second?.windowStartMessageId).not.toBe(first?.windowStartMessageId);
-  expect(second?.messages.length).toBeLessThanOrEqual(20);
-  expect(
-    second?.messages.reduce(
-      (total, entry, index) => total + estimateNormalizedMessageTokens(entry, `m${index + 1}`),
-      0,
-    ),
-  ).toBeLessThanOrEqual(4_000);
-  expect(new Date(second?.messages[0]?.time ?? 0).getTime()).toBeGreaterThanOrEqual(
-    NOW - WINDOW_SHRUNK_AGE_MS,
-  );
-});
+    now += elapsedMs;
+    reader.fetchResponses.push({ status: "found", message: oldest });
+    reader.listResponses.push({ status: "ok", messages: extension });
+    const second = await service.build(input(message("150", new Date(now).toISOString())));
+
+    expect(second?.sessionId).not.toBe(first?.sessionId);
+    expect(second?.windowStartMessageId).not.toBe(first?.windowStartMessageId);
+    expect(second?.messages.at(-1)?.id).toBe(extension.at(-1)?.id);
+    expect(second?.messages.length).toBeLessThanOrEqual(20);
+    expect(
+      second?.messages.reduce(
+        (total, entry, index) => total + estimateNormalizedMessageTokens(entry, `m${index + 1}`),
+        0,
+      ),
+    ).toBeLessThanOrEqual(4_000);
+    expect(new Date(second?.messages[0]?.time ?? 0).getTime()).toBeGreaterThanOrEqual(
+      now - WINDOW_SHRUNK_AGE_MS,
+    );
+  },
+);
 
 test("keeps the extend window state when reply-target deletion removes the over-limit exchange", async () => {
   const reader = new FakeReader();

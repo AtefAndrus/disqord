@@ -14,6 +14,7 @@ import { ToolRegistry } from "../../../src/llm/tools/registry";
 import type { INormalizedToolCall } from "../../../src/llm/tools/toolHandler";
 import {
   clipToolResultBytes,
+  MAX_TOOL_RESULT_PART_BYTES,
   MIN_TOOL_TIMEOUT_MS,
   ToolDispatcher,
 } from "../../../src/llm/tools/toolHandler";
@@ -237,8 +238,10 @@ describe("ToolDispatcher.dispatch", () => {
   test.each([
     ["undefined", undefined],
     ["a number", 42],
+    ["an image without detail auto", [{ type: "input_image", detail: "high", image_url: "data:" }]],
+    ["an unknown part type", [{ type: "input_other", filename: "a.pdf", file_data: "data:" }]],
   ])(
-    "a handler resolving with a non-string llmResult (%s) produces a bounded error result, not a false ok",
+    "a handler resolving with an unusable llmResult (%s) produces a bounded error result, not a false ok",
     async (_label, badLlmResult) => {
       const { dispatcher } = setup([
         makeTool({
@@ -257,6 +260,23 @@ describe("ToolDispatcher.dispatch", () => {
       expect(outcome.render).toBeUndefined();
     },
   );
+
+  test("parts over the multimodal limit are refused instead of sent", async () => {
+    const { dispatcher } = setup([
+      makeTool({
+        handler: async () => ({
+          llmResult: [{ type: "input_video", video_url: "a".repeat(MAX_TOOL_RESULT_PART_BYTES) }],
+        }),
+      }),
+    ]);
+    const outcome = await dispatcher.dispatch(makeCall(), {
+      ctx,
+      frozenToolNames: new Set(["echo"]),
+      requestId: "req-1",
+    });
+    expect(outcome.status).toBe("error");
+    expect(outcome.toolMessage.content).toContain("exceeds the multimodal output limit");
+  });
 
   test("a handler that throws produces a bounded error result", async () => {
     const { dispatcher } = setup([
