@@ -117,6 +117,7 @@ describe("createPublicFetch", () => {
       body: "x",
       redirect: "manual",
       keepalive: false,
+      proxy: false,
       tls: { serverName: "mcp.example.com" },
     });
   });
@@ -245,7 +246,9 @@ describe("a server that drops the connection after it received a POST", () => {
     const publicFetch = createPublicFetch({ allowPrivate: true });
     // The first request would leave a connection to reuse if connections were pooled.
     expect(await (await publicFetch(url, { method: "POST", body: "first" })).text()).toBe("ok");
-    await expect(publicFetch(url, { method: "POST", body: "drop" })).rejects.toThrow();
+    await expect(publicFetch(url, { method: "POST", body: "drop" })).rejects.toMatchObject({
+      code: "ECONNRESET",
+    });
     await Bun.sleep(100);
     expect(received).toBe(2);
   });

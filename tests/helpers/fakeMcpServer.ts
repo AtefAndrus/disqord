@@ -13,7 +13,9 @@ export interface FakeMcpOptions {
   era?: "modern" | "legacy";
   tools?: FakeMcpTool[];
   /** The `tools/call` result, or a whole response. */
-  call?: (name: string, args: unknown) => unknown;
+  call?: (name: string, args: unknown, id: unknown) => unknown;
+  /** Always names a next page of the tool list. */
+  endlessList?: boolean;
   /** Answers instead of the server, when it returns a response. */
   intercept?: (
     method: string,
@@ -85,11 +87,16 @@ export function startFakeMcpServer(options: FakeMcpOptions = {}): FakeMcpServer 
             { "mcp-session-id": "session-1" },
           );
         case "tools/list":
-          return reply({ tools: fake.tools, ttlMs: 3_600_000, cacheScope: "private" });
+          return reply({
+            tools: fake.tools,
+            ...(options.endlessList && { nextCursor: `page-${fake.received.length}` }),
+            ttlMs: 3_600_000,
+            cacheScope: "private",
+          });
         case "tools/call": {
           const call = params as { name: string; arguments: unknown };
           fake.calls.push({ name: call.name, arguments: call.arguments });
-          const result = options.call?.(call.name, call.arguments) ?? {
+          const result = options.call?.(call.name, call.arguments, id) ?? {
             content: [{ type: "text", text: JSON.stringify(call.arguments) }],
           };
           return result instanceof Response ? result : reply(result as object);

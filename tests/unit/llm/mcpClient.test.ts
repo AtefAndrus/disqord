@@ -160,6 +160,30 @@ describe("failures", () => {
     expect(server.received).toContain("tools/list");
   });
 
+  test.each([
+    ["legacy", "initialize"],
+    ["legacy", "notifications/initialized"],
+    ["modern", "server/discover"],
+  ] as const)("end at the limit or the abort when a %s server hangs at %s", async (era, step) => {
+    const server = start({
+      era,
+      intercept: (method) => (method === step ? new Promise(() => {}) : undefined),
+    });
+    const endpoint = { url: server.url, allowPrivate: true };
+    const timed = failureOf(new McpClient({}, 200).open(endpoint));
+    const controller = new AbortController();
+    const stopped = failureOf(new McpClient().open(endpoint, controller.signal));
+    expect((await timed).failure).toBe("timeout");
+    controller.abort();
+    expect((await stopped).failure).toBe("cancelled");
+  });
+
+  test("stop following a tool list without an end", async () => {
+    const server = start({ endlessList: true });
+    expect((await failureOf(open(server))).failure).toBe("failed");
+    expect(server.received.filter((method) => method === "tools/list")).toHaveLength(20);
+  });
+
   test.each(["application/json", "text/event-stream"])(
     "cut off an oversized %s response without waiting for the time limit",
     async (type) => {
@@ -196,17 +220,17 @@ describe("failures", () => {
 
   test("do not send the call again after a header mismatch", async () => {
     const server = start({
-      intercept: (method) =>
-        method === "tools/call"
-          ? Response.json(
-              { jsonrpc: "2.0", id: null, error: { code: -32020, message: "mismatch" } },
-              { status: 400 },
-            )
-          : undefined,
+      call: (_name, _args, id) =>
+        Response.json(
+          { jsonrpc: "2.0", id, error: { code: -32020, message: "mismatch" } },
+          { status: 400 },
+        ),
     });
     const connection = await open(server);
-    await failureOf(connection.callTool(ECHO_TOOL, {}, TIMEOUT));
-    expect(server.received.filter((method) => method === "tools/call")).toHaveLength(1);
+    const error = await failureOf(connection.callTool(ECHO_TOOL, {}, TIMEOUT));
+    expect(error).toMatchObject({ failure: "failed", status: undefined });
+    expect(server.calls).toHaveLength(1);
+    expect(server.received.filter((method) => method === "tools/list")).toHaveLength(1);
   });
 
   test("stop a call at its time limit and at the caller's signal", async () => {

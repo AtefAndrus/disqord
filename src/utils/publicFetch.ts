@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
+import { abortable } from "./abortable";
 
 /** The body of one response, after decompression. */
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -86,16 +87,6 @@ function isNotConnected(error: unknown): boolean {
   return error instanceof Error && "code" in error && NOT_CONNECTED.has(String(error.code));
 }
 
-function abortable<T>(promise: Promise<T>, signal: AbortSignal | null | undefined): Promise<T> {
-  if (!signal) return promise;
-  return new Promise<T>((resolve, reject) => {
-    const abort = (): void => reject(signal.reason);
-    if (signal.aborted) return abort();
-    signal.addEventListener("abort", abort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
-}
-
 function limitBody(response: Response, refuse: (refusal: FetchRefusal) => Error): Response {
   if (!response.body) return response;
   let received = 0;
@@ -152,6 +143,8 @@ export function createPublicFetch({
       redirect: "manual",
       // A pooled connection that the server is closing would lose a write without telling whether it arrived.
       keepalive: false,
+      // A proxy of the environment would be judged by the address, not by the name.
+      proxy: false,
       ...(isIP(host) === 0 && { tls: { serverName: host } }),
     };
     for (let index = 0; ; index++) {
