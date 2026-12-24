@@ -108,7 +108,8 @@ describe("verifyAdminRequest", () => {
   });
 
   it("returns 401 when timestamp has more than 15 digits (regex bound)", async () => {
-    const tooLong = "1".repeat(16);
+    // The current time, which only the bound refuses.
+    const tooLong = String(Date.now()).padStart(16, "0");
     const req = new Request("https://example.com/admin/metrics", {
       headers: {
         "X-Admin-Timestamp": tooLong,

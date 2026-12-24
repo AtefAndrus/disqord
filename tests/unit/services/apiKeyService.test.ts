@@ -218,16 +218,18 @@ describe("ApiKeyService", () => {
     expect(() => service.startConnection("u", user, hooks(), revision)).not.toThrow();
   });
   test("reconciling the guilds deletes the keys and requests of the guilds left only", () => {
-    const left: ConnectionTarget = { scope: "guild", guildId: "left" };
-    const [revision, leftRevision] = ["g", "left"].map((id) => save(id, "guild", "key"));
+    // Without a key, so that only the removal of the request can end it.
+    const left: ConnectionTarget = { scope: "guild", guildId: "left-without-key" };
+    const [revision] = ["g", "left"].map((id) => save(id, "guild", "key"));
     save("left", "user", "user-key");
     service.startConnection("admin", guild, hooks(), revision ?? null);
-    service.startConnection("admin", left, hooks(), leftRevision ?? null);
+    service.startConnection("admin", left, hooks(), null);
     service.removeGuildsNotIn(["g"]);
     expect(repo.find("left", "guild")).toBeNull();
     expect(repo.find("g", "guild")).not.toBeNull();
     expect(repo.find("left", "user")).not.toBeNull();
     expect(service.hasPendingConnection("admin", guild)).toBe(true);
+    expect(service.hasPendingConnection("admin", left)).toBe(false);
   });
   test("callback mode refuses a pasted code and gives up on authorization after five seconds", async () => {
     const fetch = mockExchange();

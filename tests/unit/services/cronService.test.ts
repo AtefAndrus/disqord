@@ -210,10 +210,12 @@ describe("cron service", () => {
       expect(tick).not.toHaveBeenCalled();
       jest.advanceTimersByTime(1);
       expect(tick).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(60_000);
+      expect(tick).toHaveBeenCalledTimes(2);
       await service.stop();
       service.start();
       jest.advanceTimersByTime(120_000);
-      expect(tick).toHaveBeenCalledTimes(1);
+      expect(tick).toHaveBeenCalledTimes(2);
     } finally {
       jest.useRealTimers();
     }
