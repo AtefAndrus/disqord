@@ -15,13 +15,15 @@ export async function onFakeClock<T>(run: () => Promise<T>): Promise<T> {
       settled = true;
     };
     result.then(settle, settle);
-    while (true) {
+    for (let step = 0; step < 10_000; step++) {
       // Bun leaves setImmediate real, and it runs after every microtask.
       await new Promise<void>((resolve) => setImmediate(resolve));
       if (settled) return await result;
       if (jest.getTimerCount() === 0) throw new Error("Nothing is left that could end the wait");
       jest.advanceTimersToNextTimer();
     }
+    // Thrown here, because a test that bun times out leaves the fake timers on for the next one.
+    throw new Error("The timers go on without ending the wait");
   } finally {
     jest.useRealTimers();
   }
