@@ -20,6 +20,7 @@ import type { GenerationLookup } from "../../../../src/llm/generationLog";
 import type { IApiKeyService } from "../../../../src/services/apiKeyService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
 import { logger } from "../../../../src/utils/logger";
+import { onFakeClock } from "../../../helpers/fakeClock";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -400,7 +401,9 @@ describe("LLM 入力を見る", () => {
       },
     });
     const run = h.run();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    while (seen.length === 0) await Bun.sleep(0);
+    // Everything that does not wait for the pending answer has been asked for after this.
+    await new Promise((resolve) => setImmediate(resolve));
     expect(seen).toEqual(["metadata:gen-1", "content:gen-1"]);
     release(METADATA);
     await run;
@@ -413,7 +416,7 @@ describe("LLM 入力を見る", () => {
       timeoutMs: 200,
       content: () => new Promise((resolve) => setTimeout(() => resolve(CONTENT), 5)),
     });
-    await h.run();
+    await onFakeClock(h.run);
     expect(fileJson(payload(h.editReply).files[0]).generations[0].content).toEqual(CONTENT);
   });
 
@@ -721,7 +724,7 @@ describe("LLM 入力を見る: 再取得", () => {
       generation: async () => (++calls === 1 ? stalled : METADATA),
     });
     const first = h.run();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    while (calls === 0) await Bun.sleep(0);
     await h.run();
     expect(h.deferUpdate).toHaveBeenCalledTimes(2);
     expect(h.generation).toHaveBeenCalledTimes(1);
