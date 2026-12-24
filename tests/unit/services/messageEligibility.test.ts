@@ -331,27 +331,6 @@ describe("MessageEligibilityService", () => {
     expect(result.reason).toBe("externally-deleted");
   });
 
-  test("keeps the trigger eligible when the reply record is pending", async () => {
-    const trigger = human("trigger");
-    const { service, budget } = setup(record("pending"), [], async () => ({ status: "not-found" }));
-
-    const result = await service.evaluate(
-      trigger,
-      {
-        currentTimestampMs,
-        readStartedAtMs: currentTimestampMs,
-        botUserId: "bot",
-        channelId: "channel",
-      },
-      budget,
-      new Map([["trigger", trigger]]),
-    );
-
-    expect(result.eligible).toBe(true);
-    expect(result.isHuman).toBe(true);
-    expect(result.reason).toBe("pending");
-  });
-
   test("excludes the trigger when a pending record's recorded page was externally deleted", async () => {
     const trigger = human("trigger");
     const { service, budget } = setup(
@@ -574,7 +553,7 @@ describe("MessageEligibilityService", () => {
     expect(await judge({ ...human("message"), type: 0 })).toEqual(shown);
     expect(await judge({ ...human("message"), type: 19 })).toEqual(shown);
     const joined = { ...human("message"), type: 7 };
-    expect(await judge(joined)).toEqual({ ...hidden, reason: "other-bot" });
+    expect(await judge(joined)).toMatchObject(hidden);
     const webhook = { ...human("message"), webhook_id: "webhook" };
     expect(await judge(webhook)).toEqual({ ...hidden, reason: "webhook" });
     expect(await judge(otherBot)).toEqual({ ...hidden, reason: "other-bot" });

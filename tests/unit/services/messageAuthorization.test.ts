@@ -29,6 +29,11 @@ function message(channel: AuthorizationMessageLike["channel"]): AuthorizationMes
   };
 }
 
+/** An error as `DiscordAPIError` carries it, with the HTTP status and Discord's own code. */
+function restError(status: number, code: number): Error {
+  return Object.assign(new Error("REST"), { status, code });
+}
+
 const read = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory];
 
 test("a locked thread takes a post only from a holder of ManageThreads", () => {
@@ -97,10 +102,8 @@ describe("checkConversationAccess", () => {
         "bot",
         new DiscordRestBudget(1),
       );
-    expect(await access(Object.assign(new Error("Unknown Member"), { status: 404 }))).toBe(
-      "denied",
-    );
-    expect(await access(Object.assign(new Error("down"), { status: 503 }))).toBe("failed");
+    expect(await access(restError(404, 10007))).toBe("denied");
+    expect(await access(restError(503, 0))).toBe("failed");
     expect(await access(new Error("network"))).toBe("failed");
   });
 });
@@ -109,8 +112,9 @@ describe("reauthorizeConversationAccess", () => {
   interface Setup {
     type?: ChannelType;
     parentId?: string | null;
-    missing?: string;
-    memberError?: unknown;
+    /** What Discord answers with an error, and channels of a type that discord.js cannot build. */
+    errors?: Record<string, Error>;
+    unknownType?: string;
     user?: bigint[];
     bot?: bigint[];
     /** Cancels the check while this request is answered. */
@@ -122,8 +126,8 @@ describe("reauthorizeConversationAccess", () => {
   function guild({
     type = ChannelType.GuildText,
     parentId = null,
-    missing,
-    memberError,
+    errors = {},
+    unknownType,
     user = read,
     bot = read,
     cancelDuring,
@@ -137,6 +141,7 @@ describe("reauthorizeConversationAccess", () => {
     const ask = (id: string, force = false): void => {
       requests.push(`${id}${force ? "" : " from the cache"}`);
       if (id === cancelDuring) controller.abort();
+      if (errors[id]) throw errors[id];
     };
     const trigger = {
       author: { id: "user" },
@@ -146,20 +151,20 @@ describe("reauthorizeConversationAccess", () => {
         members: {
           fetch: async (options: { user: string; force?: boolean }) => {
             ask(options.user, options.force);
-            if (options.user === "user" && memberError) throw memberError;
-            return { id: options.user };
+            return { fetched: options.user };
           },
         },
         channels: {
           fetch: async (id: string, options?: { force?: boolean }) => {
             ask(id, options?.force);
-            if (id === missing) return null;
+            if (id === unknownType) return null;
             return {
               type,
               parentId,
               isThread: () => type !== ChannelType.GuildText,
-              permissionsFor: (subject: { id: string }) =>
-                permission(subject.id === "bot" ? bot : user),
+              // The member that the trigger or a cache holds can have permissions of the past.
+              permissionsFor: ({ fetched }: { fetched?: string }) =>
+                permission(fetched === "bot" ? bot : fetched === "user" ? user : []),
             };
           },
         },
@@ -198,16 +203,17 @@ describe("reauthorizeConversationAccess", () => {
   });
 
   test("a user who left is denied, and a failed question is not", async () => {
-    const failing = (code: number): Setup => ({
-      memberError: Object.assign(new Error("REST"), { code }),
-    });
-    expect((await check(failing(10007))).access).toBe("denied");
-    expect((await check(failing(0))).access).toBe("failed");
+    expect((await check({ errors: { user: restError(404, 10007) } })).access).toBe("denied");
+    expect((await check({ errors: { user: restError(503, 0) } })).access).toBe("failed");
+    expect((await check({ errors: { bot: restError(503, 0) } })).access).toBe("failed");
   });
 
-  test("a channel or a parent that is gone leaves the check undone", async () => {
-    expect((await check({ missing: "channel" })).access).toBe("failed");
-    expect((await check({ ...inThread, missing: "parent" })).access).toBe("failed");
+  test("a channel or a parent that cannot be read leaves the check undone", async () => {
+    for (const id of ["channel", "parent"]) {
+      const gone = { [id]: restError(404, 10003) };
+      expect((await check({ ...inThread, errors: gone })).access).toBe("failed");
+      expect((await check({ ...inThread, unknownType: id })).access).toBe("failed");
+    }
     expect((await check({ ...inThread, parentId: null })).access).toBe("failed");
   });
 
@@ -221,7 +227,7 @@ describe("reauthorizeConversationAccess", () => {
 
   test("asks nothing more once the request is cancelled", async () => {
     expect(await check({}, 10, AbortSignal.abort())).toEqual({ access: "failed", requests: [] });
-    const all = ["user", "channel", "parent"];
+    const all = ["user", "channel", "parent", "bot"];
     for (const [index, cancelDuring] of all.entries())
       expect(await check({ ...inThread, cancelDuring })).toEqual({
         access: "failed",
