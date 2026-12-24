@@ -87,7 +87,7 @@ describe("checkConversationAccess", () => {
     }
   });
 
-  test("only an answer that the user is not in the private thread is a denial", async () => {
+  test("a private thread whose membership is not found is denied, and a failed question is not a denial", async () => {
     const access = (error: unknown): Promise<string> =>
       checkConversationAccess(
         message({
@@ -204,6 +204,7 @@ describe("reauthorizeConversationAccess", () => {
 
   test("a user who left is denied, and a failed question is not", async () => {
     expect((await check({ errors: { user: restError(404, 10007) } })).access).toBe("denied");
+    expect((await check({ errors: { user: restError(404, 10004) } })).access).toBe("failed");
     expect((await check({ errors: { user: restError(503, 0) } })).access).toBe("failed");
     expect((await check({ errors: { bot: restError(503, 0) } })).access).toBe("failed");
   });
