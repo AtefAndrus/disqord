@@ -44,7 +44,7 @@ if (targets.length === 0 || tests.length === 0) {
   console.error("Usage: bun run mutation <src file[:from-to]>... <test file>...");
   process.exit(2);
 }
-// Stryker takes a target with another form of range as a file name and breaks nothing in it.
+// Stryker takes a target that ends in one line number as a file name and breaks nothing in it.
 const malformed = targets.find((target) => !/^[^:]+(:\d+-\d+)?$/.test(target));
 if (malformed) {
   console.error(`${malformed}: write the lines as <from>-<to>`);
@@ -100,10 +100,15 @@ function difference(before: string, after: string): string {
 
 const copy = mkdtempSync(join(tmpdir(), "disqord-mutation-"));
 try {
-  // Without links, because Stryker fails on one that points to a directory.
+  // Without links, because Stryker fails on one that points to a directory, and without the files
+  // of tokens: git ignores .env but not .env.local, and the config reads both.
   const listed = await $`git ls-files -co --exclude-standard -z`.cwd(root).text();
   for (const path of listed.split("\0"))
-    if (path && lstatSync(join(root, path), { throwIfNoEntry: false })?.isFile())
+    if (
+      path &&
+      !/(^|\/)\.env(?!\.example$)/.test(path) &&
+      lstatSync(join(root, path), { throwIfNoEntry: false })?.isFile()
+    )
       cpSync(join(root, path), join(copy, path));
   symlinkSync(join(root, "node_modules"), join(copy, "node_modules"));
   await Bun.write(

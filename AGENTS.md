@@ -76,7 +76,7 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 
 ### Mutation testing (`bun run mutation`)
 
-- Use it to look for conditions that no test checks, on the lines you changed or on a part whose tests you doubt. Give the lines of whole functions, because only what lies wholly within the lines is broken. Name every test file that covers the lines: a change that only an unnamed file would notice is printed as not noticed.
+- Use it to look for conditions that no test checks, on the lines you changed or on a part whose tests you doubt. Give the lines of whole functions, because only what lies wholly within the lines is broken. A string is only emptied as a whole, so check a condition inside SQL by removing it yourself. Name every test file that covers the lines: a change that only an unnamed file would notice is printed as not noticed.
 - Read each printed change and ask whether a user, stored data, or cost would be affected by it. Add a test for those. On a busy machine a test that only ran too slowly makes a change count as noticed or timed out; run again with a smaller `JOBS` when a count looks wrong. Leave the rest: the text of a log, a default that the caller always overrides, and code that behaves the same either way.
 - It is run by hand and has no target score, because many of the printed changes are of the kind to leave, and a run takes from seconds to minutes. It is not in CI.
 
