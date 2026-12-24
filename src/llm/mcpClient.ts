@@ -8,6 +8,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/client";
 import packageJson from "../../package.json";
+import { abortable } from "../utils/abortable";
 import {
   createPublicFetch,
   type FetchRefusal,
@@ -18,6 +19,8 @@ import {
 /** Covers the connection and the tool list together. */
 export const MCP_OPEN_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 3_000;
+/** Each page can be as large as a whole response may be. */
+const MAX_LIST_PAGES = 20;
 
 export interface McpEndpoint {
   url: string;
@@ -154,6 +157,7 @@ export class McpClient implements IMcpClient {
       {
         versionNegotiation: { mode: "auto" },
         inputRequired: { autoFulfill: false },
+        listMaxPages: MAX_LIST_PAGES,
         // The default sink is the console, and the messages can quote the server.
         logger: {},
       },
@@ -173,11 +177,15 @@ export class McpClient implements IMcpClient {
       signal: AbortSignal.any([deadline, refused.signal, ...(signal ? [signal] : [])]),
       timeout: this.openTimeoutMs,
     };
-    let tools: McpToolDefinition[];
-    try {
+    const connectAndList = async (): Promise<McpToolDefinition[]> => {
       await client.connect(transport, options);
       const listed = await client.listTools(undefined, { ...options, cacheMode: "refresh" });
-      tools = listed.tools.map(toDefinition);
+      return listed.tools.map(toDefinition);
+    };
+    let tools: McpToolDefinition[];
+    try {
+      // Parts of the SDK's handshake do not watch the signal or the time limit they are given.
+      tools = await abortable(connectAndList(), options.signal);
     } catch (error) {
       void close();
       throw toClientError(error, refused.signal, deadline, signal);
