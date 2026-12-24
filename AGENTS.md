@@ -16,6 +16,7 @@ bun run lint       # biome check
 bun run format     # biome format --write
 bun run lint:md    # markdownlint-cli2
 bun run preview    # render the bot's UI to PNG under .preview/
+bun run mutation <src file[:from-to]>... <test file>...  # break lines of src in small ways and print the changes that the tests did not notice (needs Node.js 22+)
 bun run formal     # model-check formal/ with TLC and make the same transitions with the real code (needs Java 11+)
 bun run e2e        # drive the real bot through Discord with a tester bot (not in CI)
 bun scripts/admin.ts message <link>  # a deployed bot's conversation and logs around a message
@@ -72,6 +73,12 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 - `scripts/formal/check.sh` holds the list of checks. A configuration named `Mut` removes one guard and must violate the property that the guard keeps, which shows that the property can fail.
 - For the configurations small enough, `scripts/formal/cronRuns.ts` then makes every transition that TLC found with the real `CronService` and `CronRepository` and compares the state after each. It prints the steps and both states where they part. That means either a fault in the code or a deliberate change that the model has to follow, so decide which before editing the model.
 - CI runs it as the `formal` job. It is not part of `bun run test` or the pre-commit hook, which would then need Java.
+
+### Mutation testing (`bun run mutation`)
+
+- Use it to look for conditions that no test checks, on the lines you changed or on a part whose tests you doubt. Give the lines of whole functions, because only what lies wholly within the lines is broken. A string is only emptied as a whole, so check a condition inside SQL by removing it yourself. Name every test file that covers the lines: a change that only an unnamed file would notice is printed as not noticed.
+- Read each printed change and ask whether a user, stored data, or cost would be affected by it. Add a test for those. On a busy machine a test that only ran too slowly makes a change count as noticed or timed out; run again with a smaller `JOBS` when a count looks wrong. Leave the rest: the text of a log, a default that the caller always overrides, and code that behaves the same either way.
+- It is run by hand and has no target score, because many of the printed changes are of the kind to leave, and a run takes from seconds to minutes. It is not in CI.
 
 ### End-to-end (`bun run e2e`)
 
