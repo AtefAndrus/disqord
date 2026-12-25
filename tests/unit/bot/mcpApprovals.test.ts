@@ -84,6 +84,7 @@ describe("McpApprovals", () => {
   /** What happens between the arrival of the card and the answer of Discord to the bot. */
   let whileSending: () => unknown;
 
+  const channel = { messages: { delete: deleteMessage } };
   const draw = async (payload: Payload): Promise<void> => {
     card = textOf(payload);
     headings.push(card.match(/### ([^"\\]*)/)?.[1]);
@@ -94,7 +95,7 @@ describe("McpApprovals", () => {
       sentPayload = payload;
       await draw(payload);
       await whileSending();
-      return { id: CARD, edit: draw, channel: { messages: { delete: deleteMessage } } };
+      return { id: CARD, edit: draw, channel };
     },
   } as unknown as Message;
 
@@ -128,7 +129,7 @@ describe("McpApprovals", () => {
       customId: customId || found,
       guildId,
       user: { id: userId },
-      message: { id: CARD, edit: draw },
+      message: { id: CARD, edit: draw, channel },
       update: async (payload: Payload) => update(payload),
       editReply,
       reply: tell,
@@ -305,6 +306,15 @@ describe("McpApprovals", () => {
       "再起動します",
     ],
     [
+      "the permission check was given up for a shutdown",
+      () =>
+        service.check.mockImplementationOnce(() => {
+          approvals.close();
+          return new Promise(() => {});
+        }),
+      "再起動します",
+    ],
+    [
       "the connection was given up for a shutdown",
       () =>
         service.connect.mockImplementationOnce(async (_grant, signal) => {
@@ -443,6 +453,30 @@ describe("McpApprovals", () => {
     expect(append).toHaveBeenCalledWith(TRIGGER, CARD, "mcp_card");
     expect(callTool).not.toHaveBeenCalled();
     card = "";
+  });
+
+  test("a card whose sending seemed to fail goes with a press when its message is gone", async () => {
+    whileSending = () => {
+      throw new Error("SECRET");
+    };
+    await propose();
+    deleted = true;
+    const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("取り消しました");
+    expect(deleteMessage.mock.calls).toEqual([[CARD]]);
+    card = "";
+  });
+
+  test("keeps the arguments only while the card can still be changed", async () => {
+    const kept = (): boolean => Bun.inspect(approvals, { depth: 9 }).includes("SECRET-ARGUMENT");
+    await propose();
+    expect(kept()).toBe(true);
+    await press("stop").done;
+    expect(kept()).toBe(false);
+    await propose();
+    await press("run").done;
+    expect(kept()).toBe(false);
   });
 
   test.each([
