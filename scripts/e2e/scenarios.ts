@@ -32,6 +32,15 @@ import {
   VIDEO_NUMBER,
 } from "./fixtures";
 import type { InputExpectation } from "./input";
+import {
+  MCP_ENTRIES,
+  MCP_REPOSITORY,
+  MCP_TOOL_LABEL,
+  MCP_TOOL_NAME,
+  mcpEntryTitles,
+  registerMcpFixture,
+  removeMcpFixture,
+} from "./mcp";
 import { deleteUnansweredMention } from "./missedMention";
 import type { ScenarioSettings } from "./settings";
 
@@ -100,7 +109,8 @@ export interface Scenario extends ScenarioPost {
     | "propose_cron_job"
     | "list_pins"
     | "read_x_post"
-    | "search_messages";
+    | "search_messages"
+    | typeof MCP_TOOL_NAME;
   /** The bot must download the files of this run's setup post, which its log shows. */
   opensFixture?: boolean;
   timeoutMs?: number;
@@ -795,6 +805,24 @@ export const SCENARIOS: Scenario[] = [
     verify: verifyCron,
     cleanup: (_triggerId, channelId, _request, env, startedAt) =>
       cleanupCron(channelId, env, startedAt),
+  },
+  {
+    name: "mcp",
+    manual: true,
+    prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で必ず 1 回使い、目次の ${MCP_ENTRIES.join(" と ")} の見出しを、英語の原文のまま答えて。`,
+    toolName: MCP_TOOL_NAME,
+    before: registerMcpFixture,
+    check: (reply) => [
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...hasUsageFooter(reply),
+      ...((lastPageFooter(reply) ?? "").includes(MCP_TOOL_LABEL)
+        ? []
+        : [`the last page does not name ${MCP_TOOL_LABEL}`]),
+      ...mcpEntryTitles()
+        .filter((title) => !reply.body.includes(title))
+        .map((title) => `the reply does not have the entry "${title}"`),
+    ],
+    cleanup: (_triggerId, channelId, request, env) => removeMcpFixture(channelId, request, env),
   },
   {
     name: "discord-info",

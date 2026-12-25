@@ -11,6 +11,8 @@ export interface ScenarioEnv {
   imageGenerationEnabled?: boolean;
   /** CODE_EXECUTION_ENABLED of the deployment. */
   codeExecutionEnabled?: boolean;
+  /** MCP_ENABLED of the deployment. */
+  mcpEnabled?: boolean;
   testerBotId: string;
   /** Bot under test's token, used to remove its own scheduled events. */
   botToken?: string;
