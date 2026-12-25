@@ -17,7 +17,7 @@ import {
 } from "../utils/chatContainerBuilder";
 import { ellipsizeUtf16 } from "../utils/message";
 import { revealInvisible } from "../utils/visibleText";
-import { codeBlock } from "./shellResultPublisher";
+import { breakFences, codeBlock } from "./shellResultPublisher";
 
 /** Not `mcp:`, which the panel of `/config` uses. */
 export const MCP_APPROVAL_PREFIX = "mcpw:";
@@ -27,6 +27,7 @@ const CANCEL_REASONS = {
   declined: "「やめる」が押されました。",
   expired: "期限が切れました。",
   stopped: "返答が停止されました。",
+  too_late: "カードを送り終える前に、返答が停止されたか、時間切れになりました。",
   regenerated: "返答が作り直されました。",
   deleted: "元の発言が削除されました。",
   not_sent: "カードを正しく送れませんでした。",
@@ -103,7 +104,7 @@ function describe(state: McpCardState): { heading: string; note?: string; color:
 
 /** Names that an MCP server or a model chose, which could otherwise hold a mention or a link. */
 function codeSpan(name: string): string {
-  return `\`${revealInvisible(name).replaceAll("`", "'")}\``;
+  return `\`${revealInvisible(name).replaceAll("`", "\\u0060")}\``;
 }
 
 /** The arguments as they will be sent. An escape of JSON keeps a run of backticks from closing the block. */
@@ -141,8 +142,10 @@ const ALL_STATES: readonly McpCardState[] = [
 
 /** Whether the card can show all of the arguments, now and after every change of its state. */
 export function fitsInCard(card: McpCard): boolean {
-  // First, because the rest takes long for arguments of any length. No step shortens them.
-  if (JSON.stringify(card.args).length > MAX_TOTAL_CHARS_PER_MESSAGE) return false;
+  // First, because the rest takes long for arguments of any length, and the indent alone grows
+  // with the square of the depth. No step shortens them.
+  for (const indent of [0, 2])
+    if (JSON.stringify(card.args, null, indent).length > MAX_TOTAL_CHARS_PER_MESSAGE) return false;
   return ALL_STATES.every((state) => {
     const { chars, bytes } = measureTextBudget(cardTexts(card, state).join(""));
     return chars <= MAX_TOTAL_CHARS_PER_MESSAGE && bytes <= MAX_TOTAL_BYTES_PER_MESSAGE;
@@ -200,7 +203,11 @@ export function buildMcpOutcome(
   const { heading, note } = describe(state);
   const shown = result?.text
     ? codeBlock(
-        ellipsizeUtf16(revealInvisible(result.text, { keepNewlines: true }), MAX_RESULT_CHARS),
+        // The breaks make the text longer, so they come before the cut.
+        ellipsizeUtf16(
+          breakFences(revealInvisible(result.text, { keepNewlines: true })),
+          MAX_RESULT_CHARS,
+        ),
       )
     : "";
   return {

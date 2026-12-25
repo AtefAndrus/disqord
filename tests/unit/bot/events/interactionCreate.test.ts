@@ -308,7 +308,13 @@ describe("interactionCreate: 停止ボタン", () => {
         enabled ? { press } : undefined,
       );
       const interaction = buttonInteraction("mcpw:run:0");
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      (interaction.reply as ReturnType<typeof mock>).mockImplementation(async () => {
+        throw new Error("Unknown interaction");
+      });
       await handler(interaction as never);
+      expect(warn).toHaveBeenCalledTimes(enabled ? 0 : 1);
+      warn.mockRestore();
       expect(press).toHaveBeenCalledTimes(enabled ? 1 : 0);
       expect(track).toHaveBeenCalledTimes(1);
       const replies = JSON.stringify((interaction.reply as ReturnType<typeof mock>).mock.calls);

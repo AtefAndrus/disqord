@@ -153,7 +153,9 @@ export function createInteractionCreateHandler(
       // Without the feature, a card from before it was turned off can still be pressed.
       const pressing =
         mcpApprovals?.press(interaction) ??
-        interaction.reply(buildMcpNotice(MCP_CARD_GONE_MESSAGE));
+        interaction.reply(buildMcpNotice(MCP_CARD_GONE_MESSAGE)).catch((error: unknown) => {
+          logger.warn("Failed to answer a press on an MCP confirmation card", { error });
+        });
       tracker?.track(pressing);
       await pressing;
       return;

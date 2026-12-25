@@ -243,9 +243,15 @@ async function bootstrap(): Promise<void> {
   replyReportService.deleteExpired();
 
   const batcher = new MessageBatcher();
+  const tracker = createInFlightTracker();
   const mcpApprovals =
     mcpService &&
-    new McpApprovals(mcpService, replyResults, (triggerId) => replyDeletion.isDeleted(triggerId));
+    new McpApprovals(
+      mcpService,
+      replyResults,
+      (triggerId) => replyDeletion.isDeleted(triggerId),
+      tracker.track,
+    );
   const replyDeletion: ReplyDeletion = new ReplyDeletion(
     replyRecordService,
     replyResults,
@@ -276,7 +282,6 @@ async function bootstrap(): Promise<void> {
       ...(mcpService && mcpApprovals && { mcp: { service: mcpService, approvals: mcpApprovals } }),
     },
   );
-  const tracker = createInFlightTracker();
   const interactionCreateHandler = createInteractionCreateHandler(
     commandHandlers,
     settingsService,

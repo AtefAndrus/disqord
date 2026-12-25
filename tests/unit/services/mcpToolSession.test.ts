@@ -235,6 +235,12 @@ describe("McpToolSession", () => {
     expect(total).toBeGreaterThan(24_000 - FIXED_RESULT_TOKENS);
   });
 
+  test("gives the model no half of a character", async () => {
+    const [tool] = await session.load();
+    callTool.mockImplementationOnce(async () => text("cut 😀".slice(0, -1)));
+    expect((await call(tool)).llmResult).toBe("cut \ufffd");
+  });
+
   test("says only that it failed when the permission cannot be checked", async () => {
     const [tool] = await session.load();
     service.check.mockImplementationOnce(async () => {
@@ -258,7 +264,7 @@ describe("McpToolSession", () => {
     await call(tool);
     expect(session.usedTools).toHaveLength(1);
     expect(formatUsedMcpTools(session.usedTools)).toBe(
-      "MCP: `docs/a'b\\u200b\\u000a[c](https://x.example)`",
+      "MCP: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
     );
     expect(formatUsedMcpTools([])).toBeUndefined();
   });

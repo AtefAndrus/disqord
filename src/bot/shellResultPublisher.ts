@@ -56,9 +56,12 @@ const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
 
 /** A zero-width space between the backticks: a run of three would close the fence around it. */
+export function breakFences(text: string): string {
+  return text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
+}
+
 export function codeBlock(text: string, language = ""): string {
-  const safe = text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
-  return `\`\`\`${language}\n${safe || " "}\n\`\`\``;
+  return `\`\`\`${language}\n${breakFences(text) || " "}\n\`\`\``;
 }
 
 /** Keeps the start and the end, where a command says what it does and how it went. */
