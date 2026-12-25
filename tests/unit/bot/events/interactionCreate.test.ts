@@ -283,6 +283,45 @@ describe("interactionCreate: 停止ボタン", () => {
     expect(track).toHaveBeenCalledTimes(1);
   });
 
+  test.each([true, false])(
+    "a button of an MCP confirmation card is answered and tracked (MCP enabled: %p)",
+    async (enabled) => {
+      const press = mock(async () => {});
+      const track = mock((_work: Promise<unknown>) => {});
+      const handler = createInteractionCreateHandler(
+        {} as CommandHandlers,
+        {} as ISettingsService,
+        {} as IModelService,
+        {} as IChatService,
+        "perplexity",
+        {} as ICronService,
+        undefined,
+        undefined,
+        { track, drain: async () => 0 },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        enabled ? { press } : undefined,
+      );
+      const interaction = buttonInteraction("mcpw:run:0");
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      (interaction.reply as ReturnType<typeof mock>).mockImplementation(async () => {
+        throw new Error("Unknown interaction");
+      });
+      await handler(interaction as never);
+      expect(warn).toHaveBeenCalledTimes(enabled ? 0 : 1);
+      warn.mockRestore();
+      expect(press).toHaveBeenCalledTimes(enabled ? 1 : 0);
+      expect(track).toHaveBeenCalledTimes(1);
+      const replies = JSON.stringify((interaction.reply as ReturnType<typeof mock>).mock.calls);
+      expect(replies.includes("実行済みかもしれない")).toBe(!enabled);
+    },
+  );
+
   test("停止対象があれば deferUpdate する", async () => {
     const cancelRequest = mock(() => true);
     const handler = createInteractionCreateHandler(

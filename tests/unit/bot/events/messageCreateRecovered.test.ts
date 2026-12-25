@@ -216,7 +216,7 @@ describe("a message recovered after the bot was down", () => {
     const results = new ReplyResultRepository(database);
     await fixture.recover();
     expect(send).toHaveBeenCalledTimes(1);
-    expect(results.list("trigger")).toEqual(["result"]);
+    expect(results.list("trigger", "shell")).toEqual(["result"]);
     expect(records.listPages("trigger")).toHaveLength(1);
     expect(deleteMessage).not.toHaveBeenCalled();
     await deleteShellResults(fixture.message.id, results, () => fixture.message.channel.messages);

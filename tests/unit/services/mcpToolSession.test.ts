@@ -7,7 +7,11 @@ import {
 } from "../../../src/llm/mcpClient";
 import type { IClientTool, IToolHandlerResult } from "../../../src/llm/tools/registry";
 import type { McpGrant } from "../../../src/services/mcpService";
-import { formatUsedMcpTools, McpToolSession } from "../../../src/services/mcpToolSession";
+import {
+  formatUsedMcpTools,
+  McpToolSession,
+  type McpWriteProposer,
+} from "../../../src/services/mcpToolSession";
 import { logger } from "../../../src/utils/logger";
 
 const CTX = { guildId: "1", channelId: "2", userId: "3" };
@@ -47,6 +51,9 @@ describe("McpToolSession", () => {
     })),
     compareWithCurrent: mock((): "tool_changed" | null => null),
   };
+  const propose = mock(
+    async (..._args: Parameters<McpWriteProposer>): Promise<string> => "awaiting_approval",
+  );
   let session: McpToolSession;
 
   async function call(
@@ -66,14 +73,15 @@ describe("McpToolSession", () => {
     grants = [grant("search")];
     for (const each of [callTool, close, ...Object.values(service)]) each.mockClear();
     callTool.mockImplementation(async () => text("found"));
-    session = new McpToolSession(service, "1", "3", "4");
+    propose.mockClear();
+    session = new McpToolSession(service, "1", "3", "4", propose);
   });
 
-  test("offers the reading tools of the user, without connecting", async () => {
+  test("offers the tools of the user, without connecting", async () => {
     grants = [grant("search"), grant("post", { access: "write" })];
     const tools = await session.load();
     expect(service.grantsFor).toHaveBeenCalledWith("1", "3");
-    expect(tools.map(({ name }) => name)).toEqual(["mcp_docs_search"]);
+    expect(tools.map(({ name }) => name)).toEqual(["mcp_docs_search", "mcp_docs_post"]);
     expect(tools[0]?.isEnabled({ ...CTX, toolsAllowed: false })).toBe(false);
     expect(tools[0]?.isEnabled(CTX)).toBe(true);
     expect(tools[0]?.validate([])).toMatchObject({ ok: false });
@@ -227,6 +235,12 @@ describe("McpToolSession", () => {
     expect(total).toBeGreaterThan(24_000 - FIXED_RESULT_TOKENS);
   });
 
+  test("gives the model no half of a character", async () => {
+    const [tool] = await session.load();
+    callTool.mockImplementationOnce(async () => text("cut 😀".slice(0, -1)));
+    expect((await call(tool)).llmResult).toBe("cut \ufffd");
+  });
+
   test("says only that it failed when the permission cannot be checked", async () => {
     const [tool] = await session.load();
     service.check.mockImplementationOnce(async () => {
@@ -250,8 +264,60 @@ describe("McpToolSession", () => {
     await call(tool);
     expect(session.usedTools).toHaveLength(1);
     expect(formatUsedMcpTools(session.usedTools)).toBe(
-      "MCP: `docs/a'b\\u200b\\u000a[c](https://x.example)`",
+      "MCP: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
     );
     expect(formatUsedMcpTools([])).toBeUndefined();
+  });
+
+  describe("a tool that writes", () => {
+    const AWAITING = {
+      llmResult: '{"ok":true,"status":"awaiting_approval"}',
+      terminal: true,
+    };
+    const error = (code: string): IToolHandlerResult => ({
+      llmResult: JSON.stringify({ error: code }),
+      terminal: true,
+    });
+    const load = async (): Promise<IClientTool | undefined> => {
+      grants = [grant("post", { access: "write" })];
+      return (await session.load())[0];
+    };
+
+    test("asks the user, and neither runs nor counts as used", async () => {
+      const tool = await load();
+      const { signal } = new AbortController();
+      expect(await call(tool, { args: { title: "a" }, signal })).toEqual(AWAITING);
+      expect(propose.mock.calls).toEqual([[grants[0] as McpGrant, { title: "a" }, signal]]);
+      expect(service.connect).not.toHaveBeenCalled();
+      expect(session.usedTools).toEqual([]);
+    });
+
+    test("does not ask when the permission is gone, and passes on why there is no card", async () => {
+      const tool = await load();
+      service.check.mockImplementationOnce(async () => "user_not_allowed");
+      expect(await call(tool)).toEqual(error("user_not_allowed"));
+      expect(propose).not.toHaveBeenCalled();
+      propose.mockImplementationOnce(async () => "discord_failed");
+      expect(await call(tool)).toEqual(error("discord_failed"));
+    });
+
+    test("asks at most three times in a reply, also in calls made at once", async () => {
+      const tool = await load();
+      // Without a card, it does not count.
+      propose.mockImplementationOnce(async () => "arguments_too_long");
+      expect(await call(tool)).toEqual(error("arguments_too_long"));
+      const results = await Promise.all([call(tool), call(tool), call(tool), call(tool)]);
+      expect(results).toEqual([AWAITING, AWAITING, AWAITING, error("limit_reached")]);
+      expect(propose).toHaveBeenCalledTimes(4);
+    });
+
+    test("shares the ten calls of a reply with the tools that read", async () => {
+      grants = [grant("search"), grant("post", { access: "write" })];
+      const [read, write] = await session.load();
+      for (let count = 0; count < 9; count += 1) await call(read);
+      expect(await call(write)).toEqual(AWAITING);
+      expect(await call(write)).toEqual(error("limit_reached"));
+      expect(await call(read)).toEqual(error("limit_reached"));
+    });
   });
 });

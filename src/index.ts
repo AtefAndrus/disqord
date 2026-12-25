@@ -10,6 +10,7 @@ import { onReady } from "./bot/events/ready";
 import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
+import { McpApprovals } from "./bot/mcpApprovals";
 import { ReplyDeletion } from "./bot/replyDeletion";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
@@ -242,10 +243,22 @@ async function bootstrap(): Promise<void> {
   replyReportService.deleteExpired();
 
   const batcher = new MessageBatcher();
-  const replyDeletion = new ReplyDeletion(
+  const tracker = createInFlightTracker();
+  const mcpApprovals =
+    mcpService &&
+    new McpApprovals(
+      mcpService,
+      replyResults,
+      (triggerId) => replyDeletion.isDeleted(triggerId),
+      tracker.track,
+    );
+  const replyDeletion: ReplyDeletion = new ReplyDeletion(
     replyRecordService,
     replyResults,
-    (id) => chatService.cancelRequest(id),
+    (id) => {
+      chatService.cancelRequest(id);
+      void mcpApprovals?.cancel(id, "deleted");
+    },
     (id) => client.channels.fetch(id),
   );
   const messageCreateHandler = createMessageCreateHandler(
@@ -266,10 +279,9 @@ async function bootstrap(): Promise<void> {
       reactionGate: new ReactionGateService(),
       batcher,
       mediaModels,
-      mcpService,
+      ...(mcpService && mcpApprovals && { mcp: { service: mcpService, approvals: mcpApprovals } }),
     },
   );
-  const tracker = createInFlightTracker();
   const interactionCreateHandler = createInteractionCreateHandler(
     commandHandlers,
     settingsService,
@@ -295,6 +307,7 @@ async function bootstrap(): Promise<void> {
     ),
     mediaModels,
     mcpService,
+    mcpApprovals,
   );
 
   const botState = new BotStateRepository(db);
@@ -393,6 +406,7 @@ async function bootstrap(): Promise<void> {
     clearInterval(reportExpiryTimer);
     httpServer.stop();
     chatService.cancelAll();
+    mcpApprovals?.close();
     batcher.close();
     const [unsettled] = await Promise.all([
       tracker.drain(CHAT_SHUTDOWN_TIMEOUT_MS),

@@ -678,7 +678,7 @@ describe("the messages of a publication", () => {
         recorded.push(id);
         return true;
       },
-      list: (_trigger: string): string[] => recorded,
+      list: (_trigger: string, _kind: string): string[] => recorded,
     };
     await publish(runs([run(["x"], [output()], ["a.csv"])]), { results });
     expect(recorded).toEqual(["result-1", "result-2"]);
@@ -691,7 +691,7 @@ describe("the messages of a publication", () => {
     }));
     const deletion = (d: object, t = "MESSAGE_DELETE"): Promise<void> =>
       onPacket({ t, d: { channel_id: "thread", ...d } }, results, find);
-    results.list = (trigger) => (trigger === "trigger" ? recorded : []);
+    results.list = (trigger, kind) => (trigger === "trigger" && kind === "shell" ? recorded : []);
     await deletion({ id: "trigger" }, "MESSAGE_CREATE");
     await deletion({ id: "other" });
     expect(find).not.toHaveBeenCalled();

@@ -56,9 +56,12 @@ const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
 
 /** A zero-width space between the backticks: a run of three would close the fence around it. */
-function codeBlock(text: string, language = ""): string {
-  const safe = text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
-  return `\`\`\`${language}\n${safe || " "}\n\`\`\``;
+export function breakFences(text: string): string {
+  return text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
+}
+
+export function codeBlock(text: string, language = ""): string {
+  return `\`\`\`${language}\n${breakFences(text) || " "}\n\`\`\``;
 }
 
 /** Keeps the start and the end, where a command says what it does and how it went. */
@@ -441,7 +444,7 @@ export async function deleteShellResults(
   findMessages: () => OwnMessages | Promise<OwnMessages>,
 ): Promise<void> {
   publishing.get(triggerId)?.abort();
-  await deleteOwnMessages(triggerId, () => results.list(triggerId), findMessages);
+  await deleteOwnMessages(triggerId, () => results.list(triggerId, "shell"), findMessages);
 }
 
 export interface ShellPublication {
@@ -488,7 +491,7 @@ export async function publishShellResults({
       enforceNonce: true,
     });
     try {
-      if (results && !results.append(trigger.id, id)) throw new Error("no reply record");
+      if (results && !results.append(trigger.id, id, "shell")) throw new Error("no reply record");
     } catch (error) {
       logger.warn("Failed to record a shell result message", {
         messageId: id,
