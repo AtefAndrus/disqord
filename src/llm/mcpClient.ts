@@ -1,6 +1,7 @@
 import {
   type CallToolResult,
   Client,
+  InsufficientScopeError,
   SdkError,
   SdkErrorCode,
   SdkHttpError,
@@ -47,6 +48,8 @@ export interface McpCallResult {
 export type McpFailure =
   | FetchRefusal
   | "cancelled"
+  /** The stored token cannot be decrypted, so nothing was sent. */
+  | "token_unreadable"
   | "timeout"
   | "unauthorized"
   | "input_required"
@@ -116,6 +119,7 @@ function toClientError(
   if (deadline.aborted) return new McpClientError("timeout");
   if (error instanceof SdkHttpError)
     return new McpClientError(error.status === 401 ? "unauthorized" : "failed", error.status);
+  if (error instanceof InsufficientScopeError) return new McpClientError("failed", 403);
   if (error instanceof SdkError) {
     if (error.code === SdkErrorCode.RequestTimeout) return new McpClientError("timeout");
     if (
@@ -185,7 +189,6 @@ export class McpClient implements IMcpClient {
       timeout: this.openTimeoutMs,
     };
     const connectAndList = async (): Promise<McpToolDefinition[]> => {
-      options.signal.throwIfAborted();
       await client.connect(transport, options);
       const listed = await client.listTools(undefined, { ...options, cacheMode: "refresh" });
       return listed.tools.map(toDefinition);

@@ -6,6 +6,11 @@ export function assertEncryptionKeyConfigured(
 ): void {
   if (!encryptionKey && db.query("SELECT 1 FROM api_keys LIMIT 1").get())
     throw new Error("ENCRYPTION_KEY is required while api_keys contains saved keys");
+  if (
+    !encryptionKey &&
+    db.query("SELECT 1 FROM mcp_servers WHERE encrypted_token IS NOT NULL LIMIT 1").get()
+  )
+    throw new Error("ENCRYPTION_KEY is required while mcp_servers contains saved tokens");
 }
 
 export function applyMigrations(db: Database): void {
@@ -382,6 +387,37 @@ export function applyMigrations(db: Database): void {
         `ALTER TABLE ${table} ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0 CHECK (web_search IN (0,1))`,
       );
   }
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_servers (
+      id              TEXT PRIMARY KEY,           -- Bot が作る UUID
+      guild_id        TEXT NOT NULL,
+      name            TEXT NOT NULL,              -- ツール名の一部になる。a-z、0-9 で 1〜16 文字
+      url             TEXT NOT NULL,              -- 暗号化しない。クエリを含む URL は登録できない
+      registered_by   TEXT NOT NULL,              -- 登録した人のユーザー ID
+      everyone        INTEGER NOT NULL DEFAULT 0 CHECK (everyone IN (0,1)),
+      encrypted_token TEXT, iv TEXT, auth_tag TEXT, -- token の無い MCP サーバでは NULL
+      version         INTEGER NOT NULL DEFAULT 1, -- 使える人、ツールの定義、区分を変えるたびに増やす
+      created_at      INTEGER NOT NULL,
+      UNIQUE (guild_id, name)
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_server_users (
+      server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+      user_id   TEXT NOT NULL,
+      PRIMARY KEY (server_id, user_id)
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_server_tools (
+      server_id  TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+      name       TEXT NOT NULL,                   -- MCP サーバでのツール名
+      definition TEXT NOT NULL,                   -- name、description、inputSchema、annotations の JSON
+      access     TEXT NOT NULL DEFAULT 'unused' CHECK (access IN ('unused','read','write')),
+      changed    INTEGER NOT NULL DEFAULT 0 CHECK (changed IN (0,1)), -- 選んだ後に定義が変わり、選び直しを待つ
+      PRIMARY KEY (server_id, name)
+    )
+  `);
   for (const [table, name] of [
     ["guild_settings", "image_model"],
     ["guild_settings", "transcription_model"],

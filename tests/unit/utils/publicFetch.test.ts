@@ -59,6 +59,7 @@ describe("isPublicAddress", () => {
     "172.31.255.255",
     "192.0.0.8",
     "192.0.2.1",
+    "192.88.99.1",
     "192.168.1.1",
     "198.18.0.1",
     "198.51.100.1",
@@ -203,6 +204,12 @@ describe("createPublicFetch", () => {
       "https://93.184.215.14/",
       "https://[2606:4700::6812:1]/",
     ]);
+
+    const down = setup([PUBLIC, PUBLIC_V6], () => {
+      throw codedError("ECONNREFUSED");
+    });
+    await expect(down.publicFetch("https://mcp.example.com/")).rejects.toThrow("ECONNREFUSED");
+    expect(down.sent).toHaveLength(2);
 
     // The server may have received the request before the reset.
     const reset = setup([PUBLIC, PUBLIC_V6], respond("ECONNRESET"));

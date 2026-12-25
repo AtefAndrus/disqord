@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { type IMcpConnection, McpClient, McpClientError } from "../../../src/llm/mcpClient";
 import { MAX_RESPONSE_BYTES } from "../../../src/utils/publicFetch";
 import {
@@ -129,6 +129,31 @@ describe("failures", () => {
     expect(Bun.inspect(error)).not.toContain("private detail");
   });
 
+  test("keep the status when the token lacks a scope", async () => {
+    const server = start({
+      intercept: () =>
+        new Response(null, {
+          status: 403,
+          headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="private"' },
+        }),
+    });
+    const error = await failureOf(open(server, "narrow"));
+    expect(error).toMatchObject({ failure: "failed", status: 403 });
+    expect(Bun.inspect(error)).not.toContain("private");
+  });
+
+  test("do not wait longer than 3 seconds for the end of a session", async () => {
+    const server = start({
+      era: "legacy",
+      intercept: (method) => (method === "DELETE" ? new Promise(() => {}) : undefined),
+    });
+    const connection = await open(server);
+    const before = performance.now();
+    await connection.close();
+    expect(performance.now() - before).toBeWithin(2_900, 4_500);
+    expect(server.received).toContain("DELETE");
+  });
+
   test("do not follow a redirect, even within the origin", async () => {
     const server = start({
       intercept: () => new Response(null, { status: 307, headers: { location: "/other" } }),
@@ -190,9 +215,12 @@ describe("failures", () => {
 
   test("send nothing for a signal that is already aborted", async () => {
     const server = start();
+    const resolve = mock(async () => [{ address: "127.0.0.1", family: 4 }]);
     const endpoint = { url: server.url, allowPrivate: true };
-    const error = await failureOf(new McpClient().open(endpoint, AbortSignal.abort()));
+    const error = await failureOf(new McpClient({ resolve }).open(endpoint, AbortSignal.abort()));
     expect(error.failure).toBe("cancelled");
+    // Not even the name, which would tell the resolver.
+    expect(resolve).not.toHaveBeenCalled();
     expect(server.received).toEqual([]);
   });
 
@@ -259,8 +287,13 @@ describe("failures", () => {
   });
 
   test("stop a call at its time limit and at the caller's signal", async () => {
+    let onCall = (_signal: AbortSignal): void => {};
     const server = start({
-      intercept: (method) => (method === "tools/call" ? new Promise(() => {}) : undefined),
+      intercept: (method, request) => {
+        if (method !== "tools/call") return undefined;
+        onCall(request.signal);
+        return new Promise(() => {});
+      },
     });
     const timed = await open(server);
     expect((await failureOf(timed.callTool(ECHO_TOOL, {}, { timeoutMs: 50 }))).failure).toBe(
@@ -269,11 +302,17 @@ describe("failures", () => {
 
     const stopped = await open(server);
     const controller = new AbortController();
+    const reached = new Promise<AbortSignal>((resolve) => {
+      onCall = resolve;
+    });
     const pending = failureOf(
       stopped.callTool(ECHO_TOOL, {}, { ...TIMEOUT, signal: controller.signal }),
     );
+    const request = await reached;
+    const dropped = new Promise((resolve) => request.addEventListener("abort", resolve));
     controller.abort();
     expect((await pending).failure).toBe("cancelled");
+    await dropped;
   });
 
   test("write nothing to the console", async () => {

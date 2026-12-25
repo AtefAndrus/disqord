@@ -30,6 +30,33 @@ describe("reply record cleanup handlers", () => {
     expect(apiKeys.removeGuild).toHaveBeenCalledTimes(1);
     expect(apiKeys.removeGuildsNotIn).toHaveBeenCalledWith(["kept"]);
   });
+  test("deletes the MCP servers of departed guilds even if another cleanup fails", async () => {
+    const records = service();
+    const mcp = {
+      deleteByGuild: mock((_id: string) => 2),
+      deleteGuildsNotIn: mock((_ids: readonly string[]) => 0),
+    };
+    const handlers = createReplyRecordCleanupHandlers(
+      records,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mcp,
+    );
+    records.deleteByGuild.mockRejectedValueOnce(new Error("fixture"));
+    await expect(handlers.guildDelete({ id: "left" })).rejects.toThrow("fixture");
+    await handlers.channelDelete({ id: "channel" });
+    await handlers.reconcileGuilds(["kept"]);
+    expect(mcp.deleteByGuild.mock.calls).toEqual([["left"]]);
+    expect(mcp.deleteGuildsNotIn.mock.calls).toEqual([[["kept"]]]);
+
+    mcp.deleteByGuild.mockImplementationOnce(() => {
+      throw new Error("locked");
+    });
+    await expect(handlers.guildDelete({ id: "left" })).rejects.toThrow("locked");
+  });
   test("deletes cron jobs and proposals for removed guilds, channels and threads", async () => {
     const cron = {
       deleteByGuild: mock((_id: string) => 1),

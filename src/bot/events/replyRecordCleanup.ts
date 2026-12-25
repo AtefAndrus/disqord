@@ -44,6 +44,10 @@ export function createReplyRecordCleanupHandlers(
   reports?: { deleteByPages(pageMsgIds: readonly string[]): number },
   cachedGuildIds: (shardId: number) => Iterable<string> = () => [],
   waiting?: { delete(messageIds: readonly string[]): void },
+  mcp?: {
+    deleteByGuild(guildId: string): number;
+    deleteGuildsNotIn(guildIds: readonly string[]): number;
+  },
 ): ReplyRecordCleanupHandlers {
   const log = (scope: string, id: string, removed: number): void => {
     if (removed > 0)
@@ -57,12 +61,19 @@ export function createReplyRecordCleanupHandlers(
     replyDelete: () => Promise<number>,
     cronDelete: () => number | undefined,
     apiKeyDelete: () => void = () => {},
+    mcpDelete: () => number | undefined = () => undefined,
   ): Promise<void> => {
-    const [reply, cronResult, apiKeyResult] = await Promise.allSettled([
+    const [reply, cronResult, apiKeyResult, mcpResult] = await Promise.allSettled([
       Promise.resolve().then(replyDelete),
       Promise.resolve().then(cronDelete),
       Promise.resolve().then(apiKeyDelete),
+      Promise.resolve().then(mcpDelete),
     ]);
+    if (mcpResult.status === "rejected") logger.error("MCP server cleanup failed", { scope, id });
+    else if (mcpResult.value)
+      logger.info(
+        `[mcp] removed ${mcpResult.value} servers ${id ? `for ${scope} ${id}` : `of ${scope}`}`,
+      );
     if (apiKeyResult.status === "rejected") logger.error("API key cleanup failed", { scope, id });
     if (reply.status === "fulfilled") log(scope, id, reply.value);
     if (cronResult.status === "fulfilled" && cronResult.value !== undefined && cronResult.value > 0)
@@ -77,6 +88,7 @@ export function createReplyRecordCleanupHandlers(
     }
     if (cronResult.status === "rejected") throw cronResult.reason;
     if (apiKeyResult.status === "rejected") throw apiKeyResult.reason;
+    if (mcpResult.status === "rejected") throw mcpResult.reason;
   };
   const handlers: ReplyRecordCleanupHandlers = {
     guildDelete: async (guild) => {
@@ -86,6 +98,7 @@ export function createReplyRecordCleanupHandlers(
         () => service.deleteByGuild(guild.id),
         () => cron?.deleteByGuild(guild.id),
         () => apiKeys?.removeGuild(guild.id),
+        () => mcp?.deleteByGuild(guild.id),
       );
     },
     channelDelete: async (channel) => {
@@ -128,6 +141,7 @@ export function createReplyRecordCleanupHandlers(
         () => service.deleteGuildsNotIn(ids),
         () => cron?.deleteGuildsNotIn(ids),
         () => apiKeys?.removeGuildsNotIn(ids),
+        () => mcp?.deleteGuildsNotIn(ids),
       );
     },
   };
