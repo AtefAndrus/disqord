@@ -91,7 +91,7 @@ export async function cronPreconditions(
   return canManageGuildSettings(actor, { adminRoleId: settings?.adminRoleId ?? null })
     ? []
     : [
-        "the tester bot has neither ManageGuild nor the admin role set in /config, so it cannot propose a job",
+        "the tester bot has neither ManageGuild nor the admin role set in /config, so it cannot propose a job or register an MCP server",
       ];
 }
 

@@ -44,6 +44,7 @@ describe("e2e: MCP fixture", () => {
     const card = {
       author: { id: "bot" },
       message_reference: { message_id: "9" },
+      referenced_message: { content: "oven-sh/bun" },
       components: [{ custom_id: "mcpw:run:0" }, { content: "oven-sh/bun" }],
     };
     const verify = (messages: unknown[]): Promise<string[]> =>

@@ -140,7 +140,8 @@ export async function verifyMcpCard(
       isMcpCard(message),
   );
   if (cards.length === 0) return ["no card with a 実行 button replied to the request"];
-  return cards.some((card) => JSON.stringify(card).includes(MCP_REPOSITORY))
+  // The message as a whole also holds the request it answers, which names the argument.
+  return cards.some(({ components }) => JSON.stringify(components).includes(MCP_REPOSITORY))
     ? []
     : [`no card shows the argument ${MCP_REPOSITORY}`];
 }

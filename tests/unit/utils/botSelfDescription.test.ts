@@ -155,14 +155,16 @@ describe("buildBotSelfDescription", () => {
   });
 
   test("tells of MCP servers only where the deployment allows them", () => {
-    const describeWith = (mcpEnabled?: boolean): string =>
+    const describeWith = (mcpEnabled?: boolean, supportsTools = true): string =>
       buildBotSelfDescription(
         createMockGuildSettings(),
-        { autoReply: "off", supportsTools: true, mcpEnabled },
+        { autoReply: "off", supportsTools, mcpEnabled },
         "1.20.1",
         commands,
       );
-    expect(describeWith(true)).toContain("MCP サーバを登録し");
+    expect(describeWith(true)).toContain("名前が mcp_ で始まる");
+    expect(describeWith(true, false)).not.toContain("名前が mcp_ で始まる");
+    expect(describeWith(true, false)).toContain("MCP サーバを登録し");
     expect(describeWith()).not.toContain("MCP");
   });
 
