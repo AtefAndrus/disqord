@@ -294,7 +294,7 @@ describe("ChatService with MCP tools", () => {
     expect(late.requests).toHaveLength(2);
     expect(late.read).toHaveBeenCalledTimes(1);
     expect(late.result.mcp).toEqual({ usedTools: ["docs/search"], dropped: false });
-    expect(late.result.generations.every(({ mcp }) => mcp)).toBe(true);
+    expect(late.result.generations).toEqual([expect.objectContaining({ id: "gen-1", mcp: true })]);
   });
 
   test("a stop ends the wait for the tools", async () => {
