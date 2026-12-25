@@ -265,6 +265,7 @@ interface FunctionCallProgress {
 
 /** Mutable per-request state threaded through `processSseLine()` across calls. */
 interface SseStreamState {
+  logDetails: boolean;
   fullText: string;
   lastModel: string | undefined;
   lastProvider: string | undefined;
@@ -439,16 +440,19 @@ export type StreamYield =
   | StreamFinalResult;
 
 export interface ILLMClient {
+  /** `logDetails` false leaves out of the log what an upstream error says, which can quote the request. */
   chat(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onResponse?: () => void,
+    logDetails?: boolean,
   ): Promise<ChatResponse>;
   chatStream(
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
+    logDetails?: boolean,
   ): AsyncGenerator<StreamYield, void, void>;
   listModelsWithPricing(options?: { throwOnFailure?: boolean }): Promise<OpenRouterModel[]>;
 }
@@ -993,6 +997,7 @@ export class OpenRouterClient
     request: ChatCompletionRequest,
     signal?: AbortSignal,
     onResponse?: () => void,
+    logDetails = true,
   ): Promise<ChatResponse> {
     this.throwIfRateLimited();
 
@@ -1001,7 +1006,7 @@ export class OpenRouterClient
       const response = await this.postResponses(request, false, signal, onResponse);
 
       if (!response.ok) {
-        await this.handleErrorResponse(response);
+        await this.handleErrorResponse(response, logDetails);
       }
 
       const data: unknown = await response.json();
@@ -1012,7 +1017,7 @@ export class OpenRouterClient
       // as HTTP 200 with `status:"failed"`, so `handleErrorResponse()` above
       // never sees it.
       if (data.status === "failed") {
-        this.throwForFailedResponse(data);
+        this.throwForFailedResponse(data, logDetails);
       }
       const { model, provider, usage } = readResultMetadata(data);
       const webSearch: WebSearchTrace = { calls: [], results: [] };
@@ -1188,6 +1193,7 @@ export class OpenRouterClient
     signal?: AbortSignal,
     onGenerationId?: (id: string) => void,
     onResponse?: () => void,
+    logDetails = true,
   ): AsyncGenerator<StreamYield, void, void> {
     this.throwIfRateLimited();
 
@@ -1229,7 +1235,7 @@ export class OpenRouterClient
       };
 
       if (!response.ok) {
-        await this.handleErrorResponse(response);
+        await this.handleErrorResponse(response, logDetails);
       }
 
       if (!response.body) {
@@ -1273,6 +1279,7 @@ export class OpenRouterClient
       // carry either.
       let carryBytes = 0;
       const state: SseStreamState = {
+        logDetails,
         fullText: "",
         lastModel: undefined,
         lastProvider: undefined,
@@ -1530,6 +1537,7 @@ export class OpenRouterClient
       }
       this.throwForStreamErrorPayload(
         errorPayload as NonNullable<OpenRouterErrorResponse["error"]>,
+        state.logDetails,
       ); // always throws
     }
 
@@ -1753,7 +1761,7 @@ export class OpenRouterClient
         }
         // As above: `runToolLoop()` takes a failure with no chunk before it for a refused request.
         yield { heartbeat: true, done: false };
-        this.throwForFailedResponse(event.response); // always throws
+        this.throwForFailedResponse(event.response, state.logDetails); // always throws
       }
     }
 
@@ -1891,6 +1899,7 @@ export class OpenRouterClient
    */
   private throwForStreamErrorPayload(
     payload: NonNullable<OpenRouterErrorResponse["error"]>,
+    logDetails: boolean,
     // A `status:"failed"` result (the non-stream `chat()` or a stream's `response.failed`)
     // passes its own label, so a scheduled job's failure is not read as a stream error event.
     logEvent = "OpenRouter stream error event",
@@ -1898,8 +1907,7 @@ export class OpenRouterClient
     const { code, message, metadata } = payload;
     logger.error(logEvent, {
       code,
-      message,
-      ...(metadata && { metadata }),
+      ...(logDetails && { message, ...(metadata && { metadata }) }),
     });
     throwIfWebSearchFailed(message);
     if (typeof code === "string") {
@@ -1914,12 +1922,15 @@ export class OpenRouterClient
    * `error_type` beside it is the only thing that tells a context overflow
    * apart: `error.code` is `invalid_prompt` for that and for other causes.
    */
-  private throwForFailedResponse(response: Record<string, unknown>): never {
+  private throwForFailedResponse(response: Record<string, unknown>, logDetails: boolean): never {
     const error = response.error;
     if (carriesContextLengthExceeded(response)) {
       const message =
         isPlainObject(error) && typeof error.message === "string" ? error.message : "";
-      logger.error("OpenRouter response failed", { error_type: response.error_type, message });
+      logger.error("OpenRouter response failed", {
+        error_type: response.error_type,
+        ...(logDetails && { message }),
+      });
       throw new ContextLengthExceededError(message || CONTEXT_LENGTH_EXCEEDED);
     }
     if (!isPlainObject(error) || typeof error.message !== "string" || !isErrorCode(error.code)) {
@@ -1929,6 +1940,7 @@ export class OpenRouterClient
     }
     this.throwForStreamErrorPayload(
       error as NonNullable<OpenRouterErrorResponse["error"]>,
+      logDetails,
       "OpenRouter response failed",
     );
   }

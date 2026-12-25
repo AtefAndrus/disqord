@@ -65,7 +65,12 @@ export interface ICronChat {
     webFetches?: WebFetchCall[];
     webSearchSkipped?: true;
   }>;
-  interpretCronSchedule(guildId: string, input: string, signal?: AbortSignal): Promise<string>;
+  interpretCronSchedule(
+    guildId: string,
+    input: string,
+    signal?: AbortSignal,
+    logDetails?: boolean,
+  ): Promise<string>;
 }
 export interface CronProposalInput {
   guildId: string;
@@ -79,6 +84,8 @@ export interface CronProposalInput {
   targetJobId?: number;
   targetVersion?: number;
   signal?: AbortSignal;
+  /** As in `ILLMClient.chat()`, for the request that converts the schedule. */
+  logDetails?: boolean;
 }
 export interface ICronService {
   createProposal(
@@ -331,7 +338,8 @@ export class CronService implements ICronService {
       try {
         parsed = parseSchedule(
           await withTimeout(
-            (signal) => this.chat.interpretCronSchedule(input.guildId, schedule, signal),
+            (signal) =>
+              this.chat.interpretCronSchedule(input.guildId, schedule, signal, input.logDetails),
             INTERPRET_TIMEOUT_MS,
             input.signal ?? new AbortController().signal,
           ),

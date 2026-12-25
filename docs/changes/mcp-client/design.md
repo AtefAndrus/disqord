@@ -248,9 +248,11 @@ SDK の診断の出力は、MCP サーバの文を引用することがあるの
 4. 結果の文字列をつなげて返す。文字列が無く `structuredContent` があれば、その JSON を返す。画像などは省き、省いた数を書く。
 
 結果が上限を超えたら、`clipToolResultBytes` で中ほどを省く。
+文脈の残りが固定の結果にも足りないときは、渡せない内容を読まないよう、ツールを呼ばずに `result_budget_exhausted` を返す。
 省かずに渡すと、`toolHandler.ts` が結果を `result_too_large` に替え、その返答ではほかのツールも使えなくなる。
 MCP サーバがツールのエラー（`isError`）を返したときは、モデルが引数を直せるよう、その文を結果としてモデルに渡す。
-接続の失敗は、固定の文に替えて返す。
+接続の失敗は、固定の文に替えて返す。失敗した接続は使い回さず、次の呼び出しでつなぎ直す。
+残った接続は、返答が終わったときに閉じる。
 
 SDK の `callTool` には、保存した定義を `toolDefinition` として渡す。
 保存した定義には `outputSchema` が無いので、SDK は結果の形を検査しない。
@@ -406,7 +408,7 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
 - 新規: `src/utils/mcpPanel.ts`、`src/bot/events/mcpPanelHandler.ts` — 登録の画面、確認カード、ボタンの処理
 - 修正: `src/db/schema.ts`、`src/db/repositories/replyRecord.ts`、`src/db/repositories/replyResult.ts` — 表と、`reply_generations.mcp`、`reply_results.kind` の追加
 - 修正: `src/llm/tools/registry.ts` — 返答ごとのツールを足した registry を作る
-- 修正: `src/llm/tools/toolHandler.ts`、`src/llm/openrouter.ts` — MCP のツールを渡した返答の内容をログに書かない
+- 修正: `src/llm/tools/toolHandler.ts`、`src/llm/openrouter.ts`、`src/services/cronService.ts`、`src/services/cronToolContext.ts` — MCP のツールを渡した返答の内容をログに書かない
 - 修正: `src/services/chatService.ts` — registry の受け渡し、ツールを渡す条件、system メッセージ、`clientToolInvoked`、400 での送り直し、`Web fetch` のログ
 - 修正: `src/bot/events/messageCreate.ts`、`src/bot/events/regenerateButton.ts` — session の作成、再生成を押した人の受け渡し、確認待ちの取り消し、検索語のログ
 - 修正: `src/bot/replyDeletion.ts`、`src/bot/shellResultPublisher.ts` — 返答が終わった後の削除での確認待ちの取り消しと、`kind` ごとのメッセージの削除
@@ -424,9 +426,9 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
 - [x] `@modelcontextprotocol/client` を足し、`mcpClient.ts` と `publicFetch.ts` を実装する。非公開のアドレス、名前解決の変化、リダイレクト、大きすぎる応答を断ることをテストする
 - [x] 表と repository と `mcpService.ts` を実装する。登録した人以外が使える人とツールを変えられないこと、token を別の行へ移すと復号できないことをテストする
 - [ ] `/config` の「MCP」のページを実装し、プレビューを足す
-- [ ] `McpToolSession` の読み取りと、返答ごとの registry を実装する。使えない人、自動応答、ほかの人による再生成でツールが渡らないこと、上限、定義の変化をテストする
+- [x] `McpToolSession` の読み取りと、返答ごとの registry を実装する。使えない人、自動応答、ほかの人による再生成でツールが渡らないこと、上限、定義の変化をテストする
 - [ ] 確認カードを実装する。二度押し、ほかの人、期限切れ、起動し直した後、登録の変更の後、カードの送信中の停止と削除と再生成の後に実行されないことと、送った後の例外が「分かりません」になることをテストする
-- [ ] 「LLM 入力を見る」で、MCP を実行した返答を断る。MCP のツールを渡した返答で、どのツールの引数と結果も、検索語も、上流のエラーの文も、ログに出ないことをテストする
+- [x] 「LLM 入力を見る」で、MCP を実行した返答を断る。MCP のツールを渡した返答で、どのツールの引数と結果も、検索語も、上流のエラーの文も、ログに出ないことをテストする
 - [ ] README に、使い方と、会話の内容の渡り先と、ZDR が及ばない範囲を書く
 - [ ] e2e の `mcp` のシナリオを足す。`MCP_ENABLED=true` の Bot に対し、認証の要らない公開の MCP サーバを「サーバーの全員」で DB に登録し、読み取りの結果が返答に入ることを確認する。`registered_by` には `/config` を操作できる実在の人の ID を、`mcp_server_tools` には実行の直前に取得した定義を `access = 'read'` で入れ、終わったら消す
 - [ ] 手動確認: `/config` で MCP サーバを登録し、読み取りのツールを使った返答が届くこと、書き込みのカードの「実行」で 1 回だけ実行されること、使える人に入っていない人のメンションでは使われないことを確認する
@@ -435,7 +437,6 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
 ## Open Questions / Risks
 
 - **実装で決めること**: 次の点は、設計の判断を変えないので、実装のときに決める。
-  - 1 つの返答の中で使い回した接続を閉じる時点。
   - 1 つの返答で 4 枚目のカードを出そうとしたときに返す値。
   - 「実行中」のカードがもう一度押されたときに、本人へ伝える文。応答しないと Discord が操作の失敗と表示し、利用者が頼み直して二重に書き込みうる。
   - 送信か記録の失敗で `reply_results` に載らなかったカードを、元の発言の削除と一緒に消す方法。ボタンが押されればカードの ID が分かるので、そのときに記録し直せる。

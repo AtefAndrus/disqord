@@ -35,10 +35,11 @@ import type {
   GeneratedReply,
   IChatService,
 } from "../../../../src/services/chatService";
+import type { McpService } from "../../../../src/services/mcpService";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { IReplyGateService } from "../../../../src/services/replyGateService";
 import { ReplyRecordService } from "../../../../src/services/replyRecordService";
-import type { GuildSettings } from "../../../../src/types";
+import type { GuildSettings, WebSearchTrace } from "../../../../src/types";
 import { logger } from "../../../../src/utils/logger";
 import {
   createMockApiKeyService,
@@ -95,6 +96,7 @@ describe("regenerate button", () => {
   let deletion: ReplyDeletion;
   let cancelRequest: ReturnType<typeof mock>;
   const apiKeys = createMockApiKeyService();
+  const grantsFor = mock(async (_guildId: string, _userId: string) => []);
   const judgeReply = mock(async () => "silent" as const);
   let chatService: IChatService;
   let onMessage: ReturnType<typeof createMessageCreateHandler>;
@@ -271,6 +273,7 @@ describe("regenerate button", () => {
         } as unknown as IReplyGateService,
         replyResults,
         replyDeletion: deletion,
+        mcpService: { grantsFor } as unknown as McpService,
       },
     );
     const respond = (message: Message, regeneration: ReplyRegeneration): Promise<void> =>
@@ -854,6 +857,131 @@ describe("regenerate button", () => {
     await onMessage(ask());
     expect(shown()[0]).toContain("Stopped");
     expect(withButton()).toBe(1);
+  });
+
+  describe("MCP tools", () => {
+    let given: ChatUserInput | undefined;
+    // A function, because an assignment narrows the type for the rest of a test.
+    const received = (): ChatUserInput | undefined => given;
+    const capture: Generate = async (updater, input, ctx) => {
+      given = input;
+      return answer("回答")(updater, input, ctx);
+    };
+    beforeEach(() => {
+      given = undefined;
+      generate = capture;
+      grantsFor.mockClear();
+    });
+
+    test("go to a mention with the grants of its author, and to its author's regeneration", async () => {
+      const trigger = ask();
+      await onMessage(trigger);
+      await received()?.mcp?.load();
+      expect(grantsFor).toHaveBeenLastCalledWith("1", ASKER);
+      given = undefined;
+      await onPress(press(trigger.id).interaction);
+      expect(received()?.mcp).toBeDefined();
+    });
+
+    test("do not go to a regeneration by someone else, who would read with the author's grants", async () => {
+      const trigger = ask();
+      await onMessage(trigger);
+      given = undefined;
+      const permissions = PermissionFlagsBits.ManageMessages;
+      await onPress(press(trigger.id, { user: OTHER, permissions }).interaction);
+      expect(received()).toBeDefined();
+      expect(received()?.mcp).toBeUndefined();
+    });
+
+    test("do not go to an automatic reply or to a mention of a role", async () => {
+      settings = createMockGuildSettings({ autoReplyChannels: [CHANNEL] });
+      await onMessage(ask("質問", false));
+      expect(received()).toBeDefined();
+      expect(received()?.mcp).toBeUndefined();
+      given = undefined;
+      const byRole = ask("<@&40> 質問");
+      byRole.mentions.has = mock(
+        (_id: unknown, options?: { ignoreRoles?: boolean }) => !options?.ignoreRoles,
+      ) as never;
+      await onMessage(byRole);
+      expect(received()).toBeDefined();
+      expect(received()?.mcp).toBeUndefined();
+    });
+
+    const usedTools = ["docs/search"];
+    const NOTE = "MCP: `docs/search`";
+    const partly =
+      (text: string, result: Partial<GeneratedReply>): Generate =>
+      async (updater) => {
+        updater.beginTurn();
+        if (text) await updater.stageContent(text);
+        return {
+          history: [],
+          generations: [],
+          mcp: { usedTools, dropped: false },
+          ...result,
+        } as GeneratedReply;
+      };
+    const failed = { status: "error", error: new AppError("boom", "失敗") } as const;
+
+    test("are named under the answer, though the details are off", async () => {
+      generate = async (...args) => ({
+        ...(await answer("回答")(...args)),
+        mcp: { usedTools, dropped: false },
+      });
+      await onMessage(ask());
+      expect(shown()[0]).toContain(NOTE);
+    });
+
+    test("are named on a stopped and on a failed reply", async () => {
+      generate = partly("途中", { status: "cancelled" });
+      await onMessage(ask());
+      generate = partly("途中", failed);
+      await onMessage(ask());
+      expect(shown()).toHaveLength(2);
+      for (const page of shown()) expect(page).toContain(NOTE);
+    });
+
+    test("are named in the error when a failed reply has no page left", async () => {
+      generate = partly("", failed);
+      const trigger = ask();
+      await onMessage(trigger);
+      expect(shown()).toHaveLength(0);
+      expect(JSON.stringify((trigger.reply as ReturnType<typeof mock>).mock.calls)).toContain(NOTE);
+    });
+
+    test("that could not be used are mentioned", async () => {
+      generate = async (...args) => ({
+        ...(await answer("回答")(...args)),
+        mcp: { usedTools: [], dropped: true },
+      });
+      await onMessage(ask());
+      expect(shown()[0]).toContain("MCP のツールを使えなかった");
+    });
+
+    test("keep the search queries out of the log", async () => {
+      const info = spyOn(logger, "info").mockImplementation(() => {});
+      const webSearch = {
+        calls: [{ status: "completed", queries: ["SECRET"] }],
+        results: [],
+      } as unknown as WebSearchTrace;
+      try {
+        generate = async (...args) => ({ ...(await answer("回答")(...args)), webSearch });
+        await onMessage(ask());
+        expect(JSON.stringify(info.mock.calls)).toContain("SECRET");
+        info.mockClear();
+        generate = async (...args) => ({
+          ...(await answer("回答")(...args)),
+          webSearch,
+          mcp: { usedTools: [], dropped: false },
+        });
+        await onMessage(ask());
+        expect(info).toHaveBeenCalledWith("Web search", expect.objectContaining({ searches: 1 }));
+        expect(JSON.stringify(info.mock.calls)).not.toContain("SECRET");
+      } finally {
+        info.mockRestore();
+      }
+    });
   });
 
   test("a reply overtaken while it was generated gets no button", async () => {

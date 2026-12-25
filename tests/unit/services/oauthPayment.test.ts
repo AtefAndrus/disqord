@@ -111,7 +111,9 @@ describe("BYOK payment", () => {
       new ModelService(defaultClient),
       keys,
     );
-    expect(await chat.interpretCronSchedule("g", "every half hour")).toBe("30m");
+    expect(await chat.interpretCronSchedule("g", "every half hour", undefined, false)).toBe("30m");
+    // Whether to log what upstream says.
+    expect((guildClient.chat as ReturnType<typeof mock>).mock.calls[0]?.[3]).toBe(false);
     const job = {
       guildId: "g",
       prompt: "fixture",

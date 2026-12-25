@@ -31,6 +31,8 @@ import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
 import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
+import type { McpService } from "../../services/mcpService";
+import { formatUsedMcpTools, McpToolSession } from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
 import {
   type AuthorizationChannelLike,
@@ -274,6 +276,8 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
 export interface ReplyRegeneration {
   /** The reply's messages, in page order. */
   pages: readonly Message[];
+  /** The person who pressed the button wrote the message, and did not only have the permission to. */
+  byAuthor: boolean;
   /** Takes the reply record back to pending. False, after telling the presser, when it no longer can be. */
   begin(): Promise<boolean>;
   /** Shows a problem to the person who pressed the button only. */
@@ -376,6 +380,8 @@ export function createMessageCreateHandler(
     batcher?: MessageBatcher;
     /** Audio is transcribed only with it. */
     mediaModels?: ITranscriptionModels;
+    /** Undefined when the deployment has MCP off. */
+    mcpService?: McpService;
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
@@ -1062,6 +1068,7 @@ export function createMessageCreateHandler(
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
     }
     let generations: ReplyGeneration[] | undefined;
+    let mcpNote: string | undefined;
     const settleRecord = async (
       status: Exclude<ReplyRecordStatus, "pending">,
       pageCount: number,
@@ -1172,6 +1179,12 @@ export function createMessageCreateHandler(
                 options.webSearchEngine ?? "perplexity",
               ),
             }),
+          // Only for a reply its user asked for: it reads with that user's grants.
+          ...(options.mcpService &&
+            directMention &&
+            regeneration?.byAuthor !== false && {
+              mcp: new McpToolSession(options.mcpService, guildId, message.author.id, message.id),
+            }),
           rendersArtifacts: true,
         },
         message.id,
@@ -1185,6 +1198,7 @@ export function createMessageCreateHandler(
         },
       );
       generations = result.generations;
+      mcpNote = formatUsedMcpTools(result.mcp?.usedTools ?? []);
       if (result.shellRuns && result.status !== "cancelled")
         shell = {
           runs: result.shellRuns,
@@ -1211,6 +1225,7 @@ export function createMessageCreateHandler(
               elapsedSeconds,
               receivedChars,
               reason,
+              mcpNote,
             );
         await settleRecord("stopped", renderedPageCount, selectedModel);
         return;
@@ -1247,7 +1262,11 @@ export function createMessageCreateHandler(
         note:
           [
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
+            result.mcp?.dropped
+              ? "MCP のツールを使えなかったため、使わずに回答しました"
+              : undefined,
             buildFinishReasonNote(result.finishReason),
+            mcpNote,
           ]
             .filter((part): part is string => part !== undefined)
             .join(" / ") || undefined,
@@ -1257,7 +1276,8 @@ export function createMessageCreateHandler(
           guildId: message.guild.id,
           messageId: message.id,
           engine: options.webSearchEngine,
-          searches: result.webSearch.calls,
+          // The model can copy what it read from an MCP server into a query.
+          searches: result.mcp ? result.webSearch.calls.length : result.webSearch.calls,
         });
       }
       const resultLinks = result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined;
@@ -1318,6 +1338,7 @@ export function createMessageCreateHandler(
               regeneration ? appendReplyNotes(partialText, REGENERATION_FAILED_NOTE) : partialText,
               modelName,
               color,
+              mcpNote,
             )
           : 0;
       await settleRecord(isDeleted() ? "stopped" : "failed", renderedPageCount, selectedModel);
@@ -1331,7 +1352,10 @@ export function createMessageCreateHandler(
           : "予期しないエラーが発生しました。問題が続く場合は管理者にお問い合わせください。";
 
       try {
-        const errorContainer = buildErrorContainer(`${userMessage}\n\nエラーID: \`${errorId}\``);
+        const shownNote = renderedPageCount === 0 && mcpNote ? `\n\n${mcpNote}` : "";
+        const errorContainer = buildErrorContainer(
+          `${userMessage}${shownNote}\n\nエラーID: \`${errorId}\``,
+        );
         await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {

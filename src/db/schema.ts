@@ -316,6 +316,10 @@ export function applyMigrations(db: Database): void {
     db.run(
       "ALTER TABLE reply_generations ADD COLUMN key_source TEXT NOT NULL DEFAULT 'default' CHECK (key_source IN ('user','guild','default'))",
     );
+  if (!generationColumns.some((column) => column.name === "mcp"))
+    db.run(
+      "ALTER TABLE reply_generations ADD COLUMN mcp INTEGER NOT NULL DEFAULT 0 CHECK (mcp IN (0,1))",
+    );
   const recordColumns = db.query<{ name: string }, []>("PRAGMA table_info(reply_records)").all();
   if (!recordColumns.some((column) => column.name === "recovered"))
     db.run(

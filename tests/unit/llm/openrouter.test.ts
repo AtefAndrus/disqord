@@ -2123,6 +2123,46 @@ describe("OpenRouterClient", () => {
         },
       );
 
+      const quoting = {
+        code: 400,
+        message: "bad SECRET-INPUT",
+        metadata: { raw: "SECRET-INPUT" },
+      };
+      const refused = (): Response =>
+        new Response(JSON.stringify({ error: quoting }), { status: 400 });
+      const failedResponse = { status: "failed", error_type: "invalid", error: quoting };
+      const viaChat = (log: boolean) => client.chat(REQUEST, undefined, undefined, log);
+      const viaStream = (log: boolean) =>
+        drain(client.chatStream(REQUEST, undefined, undefined, undefined, log));
+      test.each<[string, () => Response, (log: boolean) => Promise<unknown>]>([
+        ["chat, HTTP 400", refused, viaChat],
+        ["chat, a failed response", () => new Response(JSON.stringify(failedResponse)), viaChat],
+        ["chatStream, HTTP 400", refused, viaStream],
+        [
+          "chatStream, response.failed",
+          () => sseResponse([sseData({ type: "response.failed", response: failedResponse })]),
+          viaStream,
+        ],
+        [
+          "chatStream, an error event",
+          () => sseResponse([sseData({ type: "error", ...quoting })]),
+          viaStream,
+        ],
+      ])(
+        "%s: what upstream says is logged unless the caller refuses",
+        async (_, response, call) => {
+          const { calls } = (console.error as ReturnType<typeof mock>).mock;
+          const before = calls.length;
+          const logged = (): string => JSON.stringify(calls.slice(before));
+          mockFetch.mockImplementation(async () => response());
+          await expect(call(false)).rejects.toBeInstanceOf(BadRequestError);
+          expect(logged()).toContain("OpenRouter");
+          expect(logged()).not.toContain("SECRET-INPUT");
+          await expect(call(true)).rejects.toBeInstanceOf(BadRequestError);
+          expect(logged()).toContain("SECRET-INPUT");
+        },
+      );
+
       test("1 MiB を超える shell の item を受け取り、上限を超えるものは protocol error になる", async () => {
         const big = shellItemWithOutput("a".repeat(2 * 1024 * 1024));
         respondWithEvents([shellEvent("added", 0), shellEvent("done", 0, big), completed()]);

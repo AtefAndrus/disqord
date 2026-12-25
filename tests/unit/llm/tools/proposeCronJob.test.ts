@@ -179,6 +179,13 @@ describe("cron tool session", () => {
     expect(reply).not.toHaveBeenCalled();
   });
 
+  test("passes on that the conversion of the schedule must not log what upstream says", async () => {
+    const session = new CronToolSession(trigger, cron, settings);
+    const { signal } = new AbortController();
+    await session.propose({ ...args, schedule: "毎朝 9 時" }, signal, false);
+    expect(interpret.mock.calls[0]?.[3]).toBe(false);
+  });
+
   test("disabling the guild mid-response stops the proposal and the schedule conversion", async () => {
     const session = new CronToolSession(trigger, cron, settings);
     await settings.setSwitch("guild", "cronEnabled", false);

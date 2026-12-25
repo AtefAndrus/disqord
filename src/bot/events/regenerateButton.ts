@@ -222,15 +222,17 @@ export function createRegenerateHandler(
     if ((await checkPostAccess(channel, me)) !== "allowed")
       return refuse("Bot が今このチャンネルに投稿できないため、作り直せません。");
 
+    const byAuthor = interaction.user.id === message.author.id;
     await respond(message, {
       pages,
+      byAuthor,
       notify,
       begin: async () => {
         if (await records.reopenLatest(triggerId, pressed?.settledAt ?? null)) {
           logger.info("Regenerating a reply", {
             guildId: guild.id,
             messageId: triggerId,
-            byAuthor: interaction.user.id === message.author.id,
+            byAuthor,
           });
           return true;
         }
