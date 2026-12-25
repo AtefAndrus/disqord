@@ -27,8 +27,33 @@ export function entryTitles(contents: string): string[] {
   });
 }
 
-export function mcpEntryTitles(): readonly string[] {
-  return titles;
+/** Why the body does not show that the tool's result reached the model. */
+export function missingEntries(body: string, expected: readonly string[] = titles): string[] {
+  if (expected.length === 0) return ["the entries to look for are not known"];
+  return expected
+    .filter((title) => !body.includes(title))
+    .map((title) => `the reply does not have the entry "${title}"`);
+}
+
+/** Why the reply shows that a writing tool ran before anybody approved it. */
+export function resultsShown(
+  { body, footer }: { body: string; footer: string },
+  expected: readonly string[] = titles,
+): string[] {
+  return [
+    ...(footer.includes(MCP_TOOL_LABEL) ? [`the footer names ${MCP_TOOL_LABEL} as used`] : []),
+    ...expected
+      .filter((title) => body.includes(title))
+      .map((title) => `the reply has "${title}", which only the tool returns`),
+  ];
+}
+
+function openDatabase(path: string): Database {
+  const db = new Database(path, { readwrite: true, create: false });
+  // The bot writes to the same file.
+  db.run("PRAGMA busy_timeout = 5000");
+  db.run("PRAGMA foreign_keys = ON");
+  return db;
 }
 
 /**
@@ -46,7 +71,7 @@ export async function registerMcpFixture(
   if (blockers.length > 0) return blockers;
   const guildId = await guildOf(channelId, request);
   // A killed run leaves its row, whose name would be taken.
-  await removeMcpFixture(channelId, request, env);
+  removeMcpFixture(env);
 
   const client = new McpClient();
   const connection = await client.open({ url: URL, allowPrivate: false });
@@ -66,9 +91,8 @@ export async function registerMcpFixture(
   }
 
   if (env.interrupted?.aborted) return ["interrupted before the server was registered"];
-  const db = new Database(env.databasePath, { readwrite: true, create: false });
+  const db = openDatabase(env.databasePath);
   try {
-    db.run("PRAGMA foreign_keys = ON");
     const service = new McpService(
       new McpServerRepository(db),
       client,
@@ -121,17 +145,11 @@ export async function verifyMcpCard(
     : [`no card shows the argument ${MCP_REPOSITORY}`];
 }
 
-export async function removeMcpFixture(
-  channelId: string,
-  request: Request,
-  env: ScenarioEnv,
-): Promise<string[]> {
-  const guildId = await guildOf(channelId, request);
-  const db = new Database(env.databasePath, { readwrite: true, create: false });
+/** Asks Discord nothing, so that it also works when Discord does not answer. No person registers as the tester. */
+export function removeMcpFixture(env: ScenarioEnv): string[] {
+  const db = openDatabase(env.databasePath);
   try {
-    db.run("PRAGMA foreign_keys = ON");
-    db.query("DELETE FROM mcp_servers WHERE guild_id=? AND name=? AND registered_by=?").run(
-      guildId,
+    db.query("DELETE FROM mcp_servers WHERE name=? AND registered_by=?").run(
       SERVER_NAME,
       env.testerBotId,
     );

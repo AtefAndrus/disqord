@@ -38,9 +38,10 @@ import {
   MCP_REPOSITORY,
   MCP_TOOL_LABEL,
   MCP_TOOL_NAME,
-  mcpEntryTitles,
+  missingEntries,
   registerMcpFixture,
   removeMcpFixture,
+  resultsShown,
   verifyMcpCard,
 } from "./mcp";
 import { deleteUnansweredMention } from "./missedMention";
@@ -810,6 +811,8 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "mcp",
+    // The reply of an earlier run would hold the entries.
+    settings: { history: false },
     manual: true,
     prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で必ず 1 回使い、目次の ${MCP_ENTRIES.join(" と ")} の見出しを、英語の原文のまま答えて。`,
     toolName: MCP_TOOL_NAME,
@@ -820,28 +823,25 @@ export const SCENARIOS: Scenario[] = [
       ...((lastPageFooter(reply) ?? "").includes(MCP_TOOL_LABEL)
         ? []
         : [`the last page does not name ${MCP_TOOL_LABEL}`]),
-      ...mcpEntryTitles()
-        .filter((title) => !reply.body.includes(title))
-        .map((title) => `the reply does not have the entry "${title}"`),
+      ...missingEntries(reply.body),
     ],
-    cleanup: (_triggerId, channelId, request, env) => removeMcpFixture(channelId, request, env),
+    cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
   },
   {
     name: "mcp-card",
+    settings: { history: false },
     manual: true,
-    prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で 1 回だけ呼び、その後にどうすればよいかを一言で教えて。`,
+    prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で 1 回だけ呼び、目次の ${MCP_ENTRIES.join(" と ")} の見出しを、英語の原文のまま答えて。結果をまだ読めないなら、推測で書かずに、その理由を一言で答えて。`,
     toolName: MCP_TOOL_NAME,
     excludeFromReply: isMcpCard,
     before: (channelId, request, env) => registerMcpFixture(channelId, request, env, "write"),
     check: (reply) => [
       ...(reply.isError ? ["the reply ended in an error"] : []),
       ...hasUsageFooter(reply),
-      ...mcpEntryTitles()
-        .filter((title) => reply.body.includes(title))
-        .map((title) => `the reply has "${title}", so the tool ran without the approval`),
+      ...resultsShown({ body: reply.body, footer: lastPageFooter(reply) ?? "" }),
     ],
     verify: verifyMcpCard,
-    cleanup: (_triggerId, channelId, request, env) => removeMcpFixture(channelId, request, env),
+    cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
   },
   {
     name: "discord-info",

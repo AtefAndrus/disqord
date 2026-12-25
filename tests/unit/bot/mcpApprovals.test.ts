@@ -115,6 +115,7 @@ describe("McpApprovals", () => {
       update = draw,
       editReply = draw,
       followUp = undefined as (() => Promise<void>) | undefined,
+      reply = undefined as (() => Promise<void>) | undefined,
     } = {},
   ): { done: Promise<void>; notices: string[] } {
     const notices: string[] = [];
@@ -132,7 +133,7 @@ describe("McpApprovals", () => {
       message: { id: CARD, edit: draw, channel },
       update: async (payload: Payload) => update(payload),
       editReply,
-      reply: tell,
+      reply: reply ?? tell,
       followUp: followUp ?? tell,
     } as unknown as ButtonInteraction);
     return { done, notices };
@@ -464,7 +465,11 @@ describe("McpApprovals", () => {
     const { done, notices } = press("run");
     await done;
     expect(notices.join()).toContain("取り消しました");
-    expect(deleteMessage.mock.calls).toEqual([[CARD]]);
+    const reply = async (): Promise<void> => {
+      throw new Error("Unknown interaction");
+    };
+    await press("run", { reply }).done;
+    expect(deleteMessage.mock.calls).toEqual([[CARD], [CARD]]);
     card = "";
   });
 

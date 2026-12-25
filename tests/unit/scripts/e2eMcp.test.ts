@@ -1,6 +1,19 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { entryTitles, registerMcpFixture, verifyMcpCard } from "../../../scripts/e2e/mcp";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  entryTitles,
+  missingEntries,
+  registerMcpFixture,
+  removeMcpFixture,
+  resultsShown,
+  verifyMcpCard,
+} from "../../../scripts/e2e/mcp";
 import { SCENARIOS } from "../../../scripts/e2e/scenarios";
+import { McpServerRepository } from "../../../src/db/repositories/mcpServer";
+import { applyMigrations } from "../../../src/db/schema";
 
 describe("e2e: MCP fixture", () => {
   test("reads the titles of the asked entries, and none of a deeper one", () => {
@@ -47,9 +60,57 @@ describe("e2e: MCP fixture", () => {
     ]);
   });
 
-  test("a reply without the server's text or the tool's name fails", () => {
+  test("a reply without the tool's name fails, and one whose entries are not known", () => {
     const scenario = SCENARIOS.find(({ name }) => name === "mcp");
-    const reply = { messages: [], body: "", footers: [], isError: false };
-    expect(scenario?.check(reply)).toContainEqual(expect.stringContaining("does not name"));
+    const problems = scenario?.check({ messages: [], body: "", footers: [], isError: false });
+    expect(problems).toContainEqual(expect.stringContaining("does not name"));
+    expect(problems).toContainEqual(expect.stringContaining("not known"));
+  });
+
+  test("tells a reply with the server's text from one without it", () => {
+    const entries = ["Global Object", "Lexer"];
+    expect(missingEntries("Global Object, Lexer", entries)).toEqual([]);
+    expect(missingEntries("Lexer", entries)).toEqual([expect.stringContaining("Global Object")]);
+    const footer = "Tokens: 1";
+    expect(resultsShown({ body: "press the button", footer }, entries)).toEqual([]);
+    expect(resultsShown({ body: "Lexer", footer }, entries)).toHaveLength(1);
+    expect(
+      resultsShown({ body: "", footer: "MCP: `e2ewiki/read_wiki_structure`" }, entries),
+    ).toHaveLength(1);
+  });
+
+  test("the cleanup removes the scenario's registration with its tools, and no other", () => {
+    const dir = mkdtempSync(join(tmpdir(), "e2e-mcp-"));
+    try {
+      const databasePath = join(dir, "bot.db");
+      const db = new Database(databasePath);
+      applyMigrations(db);
+      const repository = new McpServerRepository(db);
+      const add = (id: string, guildId: string, name: string, registeredBy: string): void => {
+        repository.insert({
+          id,
+          guildId,
+          name,
+          url: "https://mcp.example/",
+          registeredBy,
+          everyone: false,
+          token: null,
+          version: 1,
+          createdAt: 1,
+        });
+        repository.putTool(id, { name: "t", definition: "{}", access: "read", changed: false });
+      };
+      add("fixture", "guild", "e2ewiki", "tester");
+      add("other-name", "guild", "docs", "tester");
+      add("other-person", "guild2", "e2ewiki", "someone");
+      expect(removeMcpFixture({ databasePath, testerBotId: "tester" })).toEqual([]);
+      expect(repository.list("guild").map(({ id }) => id)).toEqual(["other-name"]);
+      expect(repository.list("guild2").map(({ id }) => id)).toEqual(["other-person"]);
+      expect(repository.listTools("fixture")).toEqual([]);
+      expect(repository.listTools("other-name")).toHaveLength(1);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 });
