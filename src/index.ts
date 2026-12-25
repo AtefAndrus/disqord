@@ -107,6 +107,7 @@ async function bootstrap(): Promise<void> {
   const replyRecordRepository = new ReplyRecordRepository(db);
   const replyResults = new ReplyResultRepository(db);
   const usageRepository = new UsageRepository(db);
+  const mcpServerRepository = new McpServerRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
 
@@ -177,9 +178,23 @@ async function bootstrap(): Promise<void> {
     new StatsService(usageRepository),
     hiddenSwitches,
     mediaModels,
+    config.mcpEnabled,
   );
 
   const client = await createBotClient();
+  const mcpService = config.mcpEnabled
+    ? new McpService(
+        mcpServerRepository,
+        new McpClient(),
+        config.encryptionKey ? new CryptoService(config.encryptionKey) : null,
+        config.mcpPrivateOrigins,
+        async (guildId, userId) =>
+          canManageGuildSettings(
+            await fetchSettingsActor(client, guildId, userId),
+            await settingsService.getGuildSettings(guildId),
+          ),
+      )
+    : undefined;
   const cronService = new CronService(cronRepository, settingsService, chatService, {
     resolve: async (guildId, channelId, userId) => {
       const guild = await client.guilds.fetch(guildId);
@@ -226,20 +241,6 @@ async function bootstrap(): Promise<void> {
   );
   replyReportService.deleteExpired();
 
-  const mcpServerRepository = new McpServerRepository(db);
-  const mcpService = config.mcpEnabled
-    ? new McpService(
-        mcpServerRepository,
-        new McpClient(),
-        config.encryptionKey ? new CryptoService(config.encryptionKey) : null,
-        config.mcpPrivateOrigins,
-        async (guildId, userId) =>
-          canManageGuildSettings(
-            await fetchSettingsActor(client, guildId, userId),
-            await settingsService.getGuildSettings(guildId),
-          ),
-      )
-    : undefined;
   const batcher = new MessageBatcher();
   const replyDeletion = new ReplyDeletion(
     replyRecordService,
@@ -293,6 +294,7 @@ async function bootstrap(): Promise<void> {
       messageCreateHandler(message, undefined, regeneration),
     ),
     mediaModels,
+    mcpService,
   );
 
   const botState = new BotStateRepository(db);
