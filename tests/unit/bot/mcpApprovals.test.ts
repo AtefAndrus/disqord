@@ -1,0 +1,478 @@
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { type ButtonInteraction, type Message, MessageFlags } from "discord.js";
+import { buildMcpApprovalCard, fitsInCard, type McpCard } from "../../../src/bot/mcpApprovalCard";
+import { McpApprovals, type McpProposalOutcome } from "../../../src/bot/mcpApprovals";
+import {
+  type McpCallResult,
+  McpClientError,
+  type McpToolDefinition,
+} from "../../../src/llm/mcpClient";
+import type { McpGrant, McpRefusal } from "../../../src/services/mcpService";
+import {
+  MAX_TOTAL_BYTES_PER_MESSAGE,
+  measureTextBudget,
+} from "../../../src/utils/chatContainerBuilder";
+import { logger } from "../../../src/utils/logger";
+
+const TRIGGER = "100";
+const CARD = "200";
+const TOOL: McpToolDefinition = { name: "post", inputSchema: { type: "object" } };
+const GRANT: McpGrant = {
+  serverId: "s1",
+  serverName: "notes",
+  serverHost: "notes.example",
+  guildId: "1",
+  userId: "3",
+  access: "write",
+  tool: TOOL,
+  definition: JSON.stringify(TOOL),
+};
+const ARGS = { title: "SECRET-ARGUMENT" };
+
+interface Payload {
+  components: { toJSON(): unknown }[];
+  flags?: number;
+}
+const textOf = (payload: Payload): string =>
+  JSON.stringify(payload.components.map((component) => component.toJSON()));
+
+describe("McpApprovals", () => {
+  const callTool = mock(
+    async (..._args: unknown[]): Promise<McpCallResult> => ({
+      isError: false,
+      text: "",
+      omitted: 0,
+    }),
+  );
+  const close = mock(async () => {});
+  const service = {
+    check: mock(async (_grant: McpGrant): Promise<McpRefusal | null> => null),
+    checkStored: mock((_grant: McpGrant): McpRefusal | null => null),
+    connect: mock(async (_grant: McpGrant) => ({ tools: [], callTool, close })),
+    compareWithCurrent: mock((): "tool_changed" | "tool_unavailable" | null => null),
+  };
+  const append = mock((_trigger: string, _card: string, _kind: string) => true);
+  const deleteMessage = mock(async (_id: string) => {});
+  const warn = spyOn(logger, "warn");
+  let card: string;
+  let deleted: boolean;
+  let approvals: McpApprovals;
+  let sentPayload: (Payload & Record<string, unknown>) | undefined;
+  /** What happens between the arrival of the card and the answer of Discord to the bot. */
+  let whileSending: () => unknown;
+
+  const draw = async (payload: Payload): Promise<void> => {
+    card = textOf(payload);
+  };
+  const trigger = {
+    id: TRIGGER,
+    reply: async (payload: Payload & Record<string, unknown>) => {
+      sentPayload = payload;
+      await draw(payload);
+      await whileSending();
+      return { id: CARD, edit: draw, channel: { messages: { delete: deleteMessage } } };
+    },
+  } as unknown as Message;
+
+  function propose(
+    args: Record<string, unknown> = ARGS,
+    { grant = GRANT, signal = new AbortController().signal } = {},
+  ): Promise<McpProposalOutcome> {
+    return approvals.propose({ trigger, grant, args, signal });
+  }
+
+  function press(
+    action: "run" | "stop",
+    { userId = "3", guildId = "1", customId = "", update = draw } = {},
+  ): { done: Promise<void>; notices: string[] } {
+    const notices: string[] = [];
+    const tell = async (payload: Payload): Promise<void> => {
+      expect((payload.flags ?? 0) & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
+      notices.push(textOf(payload));
+    };
+    const found = textOf(sentPayload ?? { components: [] }).match(
+      new RegExp(`mcpw:${action}:[0-9a-f-]+`),
+    )?.[0];
+    const done = approvals.press({
+      customId: customId || found,
+      guildId,
+      user: { id: userId },
+      message: { id: CARD, edit: draw },
+      update: async (payload: Payload) => update(payload),
+      editReply: draw,
+      reply: tell,
+      followUp: tell,
+    } as unknown as ButtonInteraction);
+    return { done, notices };
+  }
+
+  beforeEach(() => {
+    for (const each of [callTool, close, append, deleteMessage, ...Object.values(service)])
+      each.mockClear();
+    callTool.mockImplementation(async () => ({
+      isError: false,
+      text: "SECRET-RESULT",
+      omitted: 0,
+    }));
+    warn.mockClear();
+    warn.mockImplementation(() => {});
+    card = "";
+    deleted = false;
+    sentPayload = undefined;
+    whileSending = () => {};
+    approvals = new McpApprovals(
+      service,
+      { append, list: () => [] },
+      (id) => id === TRIGGER && deleted,
+    );
+  });
+  afterEach(() => {
+    const kept = Bun.inspect(approvals, { depth: 9 });
+    if (!card.includes("mcpw:run:")) expect(kept).not.toContain("SECRET-ARGUMENT");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("SECRET");
+  });
+
+  test("shows what would be sent and where, and runs nothing yet", async () => {
+    expect(await propose()).toBe("awaiting_approval");
+    for (const shown of ["`notes`", "`notes.example`", "`post`", "SECRET-ARGUMENT", "<@3>"])
+      expect(card).toContain(shown);
+    expect(sentPayload).toMatchObject({
+      allowedMentions: { parse: [], repliedUser: false },
+      enforceNonce: true,
+      nonce: expect.any(String),
+    });
+    expect(append).toHaveBeenCalledWith(TRIGGER, CARD, "mcp_card");
+    expect(service.connect).not.toHaveBeenCalled();
+  });
+
+  test("runs once with the shown arguments, however often it is pressed", async () => {
+    await propose();
+    const connecting = Promise.withResolvers<void>();
+    service.connect.mockImplementationOnce(async () => {
+      await connecting.promise;
+      return { tools: [], callTool, close };
+    });
+    const first = press("run");
+    const second = press("run");
+    await second.done;
+    expect(second.notices.join()).toContain("いま実行しています");
+    expect(card).toContain("実行しています");
+    expect(card).not.toContain("mcpw:");
+    connecting.resolve();
+    await first.done;
+    expect(callTool.mock.calls).toEqual([[TOOL, ARGS, { timeoutMs: 60_000 }]]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(card).toContain("実行しました");
+    expect(card).toContain("SECRET-ARGUMENT");
+    // Only the one who pressed sees what came back.
+    expect(card).not.toContain("SECRET-RESULT");
+    expect(first.notices.join()).toContain("SECRET-RESULT");
+    const third = press("run");
+    await third.done;
+    expect(third.notices.join()).toContain("実行しました");
+    expect(callTool).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ["someone else", { userId: "4" }, "本人だけ"],
+    ["someone in another guild", { guildId: "2" }, "実行済みかもしれない"],
+    [
+      "a card from before a restart",
+      { customId: "mcpw:run:00000000-0000-0000-0000-000000000000" },
+      "実行済みかもしれない",
+    ],
+    ["an unknown button", { customId: "mcpw:other" }, "実行済みかもしれない"],
+  ])("refuses %s, and leaves the card as it is", async (_name, options, reason) => {
+    await propose();
+    const before = card;
+    const { done, notices } = press("run", options);
+    await done;
+    expect(notices.join()).toContain(reason);
+    expect(card).toBe(before);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  test("does not run a card that was declined", async () => {
+    await propose();
+    await press("stop").done;
+    expect(card).toContain("取り消しました");
+    expect(card).not.toContain("mcpw:");
+    const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("「やめる」が押されました");
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  test("does not run a card that has expired", async () => {
+    approvals = new McpApprovals(service, { append, list: () => [] }, () => false, 5);
+    await propose();
+    await Bun.sleep(20);
+    expect(card).toContain("期限が切れました");
+    const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("期限が切れました");
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  test.each<[string, () => unknown, string]>([
+    [
+      "the permission is gone",
+      () => service.check.mockImplementationOnce(async () => "user_not_allowed"),
+      "使える人に入っていません",
+    ],
+    [
+      "the server cannot be reached",
+      () =>
+        service.connect.mockImplementationOnce(async () => {
+          throw new McpClientError("unauthorized", 401);
+        }),
+      "認証を断られました",
+    ],
+    [
+      "the definition is another one now",
+      () => service.compareWithCurrent.mockImplementationOnce(() => "tool_changed"),
+      "定義か設定が変わりました",
+    ],
+    [
+      "the registration was removed during the connection",
+      () => service.checkStored.mockImplementationOnce(() => "server_removed"),
+      "登録が削除されました",
+    ],
+    [
+      "the bot began to shut down during the connection",
+      () =>
+        service.connect.mockImplementationOnce(async () => {
+          approvals.close();
+          return { tools: [], callTool, close };
+        }),
+      "再起動します",
+    ],
+    [
+      "something unexpected went wrong",
+      () =>
+        service.check.mockImplementationOnce(async () => {
+          throw new Error("SECRET");
+        }),
+      "接続できませんでした",
+    ],
+  ])("does not run when %s, and says so", async (_name, prepare, reason) => {
+    await propose();
+    prepare();
+    const { done, notices } = press("run");
+    await done;
+    expect(callTool).not.toHaveBeenCalled();
+    for (const shown of [card, notices.join()]) {
+      expect(shown).toContain("実行していません");
+      expect(shown).toContain(reason);
+    }
+  });
+
+  test("does not run when Discord does not take the answer to the press", async () => {
+    await propose();
+    const update = async (): Promise<void> => {
+      throw new Error("Unknown interaction");
+    };
+    await press("run", { update }).done;
+    expect(service.check).not.toHaveBeenCalled();
+    expect(card).toContain("実行していません");
+    expect(card).not.toContain("mcpw:");
+  });
+
+  test("tells an error of the tool from a write whose end is not known", async () => {
+    callTool.mockImplementationOnce(async () => ({
+      isError: true,
+      text: "no such page",
+      omitted: 2,
+    }));
+    await propose();
+    const refused = press("run");
+    await refused.done;
+    expect(card).toContain("失敗しました");
+    expect(refused.notices.join()).toContain("no such page");
+    expect(refused.notices.join()).toContain("2 件");
+    for (const error of [new McpClientError("timeout"), new Error("SECRET")]) {
+      callTool.mockImplementationOnce(async () => {
+        throw error;
+      });
+      await propose();
+      const { done, notices } = press("run");
+      await done;
+      for (const shown of [card, notices.join()])
+        expect(shown).toContain("実行されたか分かりません");
+    }
+  });
+
+  test("shows the result also when the card is gone with its message", async () => {
+    await propose();
+    callTool.mockImplementationOnce(async () => {
+      deleted = true;
+      await approvals.cancel(TRIGGER, "deleted");
+      return { isError: false, text: "SECRET-RESULT", omitted: 0 };
+    });
+    const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("SECRET-RESULT");
+  });
+
+  describe("while the card is being sent", () => {
+    const controller = (): AbortController => new AbortController();
+
+    test.each<[string, (stop: AbortController) => unknown, string]>([
+      ["the reply is stopped", (stop) => stop.abort(), "返答が停止されました"],
+      [
+        "the reply is made again",
+        () => approvals.cancel(TRIGGER, "regenerated"),
+        "返答が作り直されました",
+      ],
+    ])("and %s, the card is disabled", async (_name, act, reason) => {
+      const stop = controller();
+      whileSending = () => act(stop);
+      expect(await propose(ARGS, { signal: stop.signal })).toBe("cancelled");
+      expect(card).toContain(reason);
+      expect(card).not.toContain("mcpw:");
+      await press("run").done;
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    test("and the message is deleted, the card is deleted too", async () => {
+      whileSending = async () => {
+        deleted = true;
+        await approvals.cancel(TRIGGER, "deleted");
+      };
+      expect(await propose()).toBe("cancelled");
+      expect(deleteMessage.mock.calls).toEqual([[CARD]]);
+      expect(append).not.toHaveBeenCalled();
+      card = "";
+    });
+
+    test.each([
+      ["the sending seems to fail", true, true],
+      ["the card cannot be recorded", false, false],
+    ])("and it is pressed, %s does not take it back", async (_name, fails, records) => {
+      append.mockImplementation(() => records);
+      whileSending = async () => {
+        await press("run").done;
+        if (fails) throw new Error("SECRET");
+      };
+      expect(await propose()).toBe("awaiting_approval");
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(card).toContain("実行しました");
+      expect(deleteMessage).not.toHaveBeenCalled();
+      append.mockImplementation(() => true);
+    });
+  });
+
+  test("a card whose sending seemed to fail does not run, and is recorded by a press", async () => {
+    whileSending = () => {
+      throw new Error("SECRET");
+    };
+    expect(await propose()).toBe("discord_failed");
+    expect(append).not.toHaveBeenCalled();
+    const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("取り消しました");
+    expect(append).toHaveBeenCalledWith(TRIGGER, CARD, "mcp_card");
+    expect(callTool).not.toHaveBeenCalled();
+    card = "";
+  });
+
+  test.each([
+    ["is refused", () => false],
+    [
+      "fails",
+      () => {
+        throw new Error("SECRET");
+      },
+    ],
+  ])(
+    "a card whose record %s is taken back, because nothing would delete it",
+    async (_name, act) => {
+      append.mockImplementationOnce(act);
+      expect(await propose()).toBe("discord_failed");
+      expect(deleteMessage.mock.calls).toEqual([[CARD]]);
+      await press("run").done;
+      expect(callTool).not.toHaveBeenCalled();
+      card = "";
+    },
+  );
+
+  test("only what still waits is cancelled with its reply", async () => {
+    await propose();
+    await press("run").done;
+    await approvals.cancel(TRIGGER, "regenerated");
+    const { done, notices } = press("run");
+    await done;
+    for (const shown of [card, notices.join()]) expect(shown).toContain("実行しました");
+    await propose();
+    await approvals.cancel("another", "regenerated");
+    expect(card).toContain("mcpw:run:");
+    await approvals.cancel(TRIGGER, "regenerated");
+    expect(card).toContain("取り消しました");
+  });
+
+  test("a shutdown marks what is running as unknown at once, and the result still replaces it", async () => {
+    await propose();
+    const called = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<void>();
+    callTool.mockImplementationOnce(async () => {
+      called.resolve();
+      await answered.promise;
+      return { isError: false, text: "", omitted: 0 };
+    });
+    const { done } = press("run");
+    await called.promise;
+    approvals.close();
+    await Bun.sleep(0);
+    expect(card).toContain("実行されたか分かりません");
+    answered.resolve();
+    await done;
+    expect(card).toContain("実行しました");
+  });
+
+  test("a shutdown refuses new cards and new runs", async () => {
+    await propose();
+    approvals.close();
+    const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("再起動");
+    expect(service.check).not.toHaveBeenCalled();
+    expect(await propose()).toBe("cancelled");
+  });
+
+  test("shows hidden characters, and lets no name or argument leave its place", async () => {
+    const tool = { ...TOOL, name: "po`st\u202e" };
+    await propose({ text: "a\u200bb ```\n<@9>" }, { grant: { ...GRANT, tool } });
+    expect(card).toContain("`po'st\\\\u202e`");
+    expect(card).toContain("a\\\\u200bb \\\\u0060\\\\u0060\\\\u0060\\\\n<@9>");
+    expect(card.match(/```/g)).toHaveLength(2);
+  });
+
+  test.each([
+    ["ASCII", "a", 3_000, 3_700],
+    ["Japanese", "あ", 2_700, 3_000],
+    ["hidden characters", "\u200b", 500, 640],
+  ])("sends no card that could not show all of the arguments (%s)", async (_name, c, ok, over) => {
+    expect(await propose({ text: c.repeat(ok) })).toBe("awaiting_approval");
+    sentPayload = undefined;
+    expect(await propose({ text: c.repeat(over) })).toBe("arguments_too_long");
+    expect(await propose({ text: c.repeat(100_000) })).toBe("arguments_too_long");
+    expect(sentPayload).toBeUndefined();
+  });
+
+  test("the largest card that is sent still fits when it says how it ended", () => {
+    const cardOf = (chars: number): McpCard => ({
+      id: "0",
+      grant: GRANT,
+      args: { text: "あ".repeat(chars) },
+      expiresAt: 0,
+    });
+    let chars = 2_700;
+    while (fitsInCard(cardOf(chars + 1))) chars += 1;
+    for (const state of [{ kind: "waiting" }, { kind: "unknown" }] as const) {
+      const { components } = buildMcpApprovalCard(cardOf(chars), state).toJSON();
+      const text = components.map((part) => ("content" in part ? part.content : "")).join("");
+      expect(measureTextBudget(text).bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
+      expect(measureTextBudget(text).bytes).toBeGreaterThan(MAX_TOTAL_BYTES_PER_MESSAGE - 100);
+    }
+  });
+});

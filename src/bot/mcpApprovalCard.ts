@@ -1,0 +1,225 @@
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ContainerBuilder,
+  type InteractionReplyOptions,
+  MessageFlags,
+} from "discord.js";
+import type { McpCallResult, McpFailure } from "../llm/mcpClient";
+import type { McpGrant, McpRefusal } from "../services/mcpService";
+import { EmbedColors } from "../types/embed";
+import {
+  MAX_TOTAL_BYTES_PER_MESSAGE,
+  MAX_TOTAL_CHARS_PER_MESSAGE,
+  measureTextBudget,
+  toNoticePayload,
+} from "../utils/chatContainerBuilder";
+import { ellipsizeUtf16 } from "../utils/message";
+import { revealInvisible } from "../utils/visibleText";
+import { codeBlock } from "./shellResultPublisher";
+
+/** Not `mcp:`, which the panel of `/config` uses. */
+export const MCP_APPROVAL_PREFIX = "mcpw:";
+const MAX_RESULT_CHARS = 2_500;
+
+const CANCEL_REASONS = {
+  declined: "「やめる」が押されました。",
+  expired: "期限が切れました。",
+  stopped: "返答が停止されました。",
+  regenerated: "返答が作り直されました。",
+  deleted: "元の発言が削除されました。",
+  not_sent: "カードを正しく送れませんでした。",
+} as const;
+
+const NOT_RUN_REASONS = {
+  server_removed: "MCP サーバの登録が削除されました。",
+  user_not_allowed: "この MCP サーバを使える人に入っていません。",
+  registrant_not_allowed:
+    "MCP サーバを登録した人が、今もサーバーの設定を変えられることを確認できませんでした。",
+  tool_changed: "ツールの定義か設定が変わりました。もう一度頼むと、今の定義で確認できます。",
+  tool_unavailable: "MCP サーバの今の一覧に、このツールがありません。",
+  timeout: "MCP サーバの応答が時間内に終わりませんでした。",
+  unauthorized: "MCP サーバに認証を断られました。",
+  token_unreadable: "保存した token を読み取れません。",
+  failed: "MCP サーバに接続できませんでした。",
+  closing: "Bot が再起動します。起動した後にもう一度頼んでください。",
+  no_response: "ボタンの操作に応答できませんでした。もう一度頼んでください。",
+} as const;
+
+export type McpCancelReason = keyof typeof CANCEL_REASONS;
+export type McpNotRunReason = keyof typeof NOT_RUN_REASONS;
+
+export type McpCardState =
+  | { kind: "waiting" | "running" | "succeeded" | "failed" | "unknown" }
+  | { kind: "cancelled"; reason: McpCancelReason }
+  | { kind: "not_run"; reason: McpNotRunReason };
+
+export interface McpCard {
+  grant: McpGrant;
+  args: Record<string, unknown>;
+  expiresAt: number;
+  id: string;
+}
+
+export function toNotRunReason(failure: McpRefusal | McpFailure): McpNotRunReason {
+  return failure in NOT_RUN_REASONS ? (failure as McpNotRunReason) : "failed";
+}
+
+function describe(state: McpCardState): { heading: string; note?: string; color: number } {
+  switch (state.kind) {
+    case "waiting":
+      return { heading: "この操作を実行しますか？", color: EmbedColors.BLURPLE };
+    case "running":
+      return { heading: "実行しています", color: EmbedColors.BLURPLE };
+    case "succeeded":
+      return { heading: "実行しました", color: EmbedColors.GREEN };
+    case "failed":
+      return {
+        heading: "失敗しました",
+        note: "MCP サーバがエラーを返しました。",
+        color: EmbedColors.RED,
+      };
+    case "unknown":
+      return {
+        heading: "実行されたか分かりません",
+        note: "接続先で確認してください。確認せずに頼み直すと、二重に実行されることがあります。",
+        color: EmbedColors.ORANGE,
+      };
+    case "cancelled":
+      return {
+        heading: "取り消しました",
+        note: CANCEL_REASONS[state.reason],
+        color: EmbedColors.ORANGE,
+      };
+    case "not_run":
+      return {
+        heading: "実行していません",
+        note: NOT_RUN_REASONS[state.reason],
+        color: EmbedColors.RED,
+      };
+  }
+}
+
+/** Names that an MCP server or a model chose, which could otherwise hold a mention or a link. */
+function codeSpan(name: string): string {
+  return `\`${revealInvisible(name).replaceAll("`", "'")}\``;
+}
+
+/** The arguments as they will be sent. An escape of JSON keeps a run of backticks from closing the block. */
+function showArguments(args: Record<string, unknown>): string {
+  const json = JSON.stringify(args, null, 2).replace(/`{3,}/g, (ticks) =>
+    "\\u0060".repeat(ticks.length),
+  );
+  return codeBlock(revealInvisible(json, { keepNewlines: true }), "json");
+}
+
+function cardTexts({ grant, args, expiresAt }: McpCard, state: McpCardState): string[] {
+  const { heading, note } = describe(state);
+  return [
+    `### ${heading}${note ? `\n${note}` : ""}`,
+    `**接続先:** ${codeSpan(grant.serverName)}（${codeSpan(grant.serverHost)}）\n**ツール:** ${codeSpan(grant.tool.name)}\n**引数:**\n${showArguments(args)}`,
+    ...(state.kind === "waiting"
+      ? [
+          `-# <@${grant.userId}> だけが操作できます。<t:${Math.floor(expiresAt / 1000)}:R> に期限が切れます。`,
+        ]
+      : []),
+  ];
+}
+
+const ALL_STATES: readonly McpCardState[] = [
+  ...(["waiting", "running", "succeeded", "failed", "unknown"] as const).map((kind) => ({ kind })),
+  ...(Object.keys(CANCEL_REASONS) as McpCancelReason[]).map((reason) => ({
+    kind: "cancelled" as const,
+    reason,
+  })),
+  ...(Object.keys(NOT_RUN_REASONS) as McpNotRunReason[]).map((reason) => ({
+    kind: "not_run" as const,
+    reason,
+  })),
+];
+
+/** Whether the card can show all of the arguments, now and after every change of its state. */
+export function fitsInCard(card: McpCard): boolean {
+  // First, because the rest takes long for arguments of any length. No step shortens them.
+  if (JSON.stringify(card.args).length > MAX_TOTAL_CHARS_PER_MESSAGE) return false;
+  return ALL_STATES.every((state) => {
+    const { chars, bytes } = measureTextBudget(cardTexts(card, state).join(""));
+    return chars <= MAX_TOTAL_CHARS_PER_MESSAGE && bytes <= MAX_TOTAL_BYTES_PER_MESSAGE;
+  });
+}
+
+export function buildMcpApprovalCard(card: McpCard, state: McpCardState): ContainerBuilder {
+  const container = new ContainerBuilder().setAccentColor(describe(state).color);
+  for (const text of cardTexts(card, state))
+    container.addTextDisplayComponents((display) => display.setContent(text));
+  if (state.kind === "waiting")
+    container.addActionRowComponents(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`${MCP_APPROVAL_PREFIX}run:${card.id}`)
+          .setLabel("実行")
+          .setStyle(ButtonStyle.Danger),
+        new ButtonBuilder()
+          .setCustomId(`${MCP_APPROVAL_PREFIX}stop:${card.id}`)
+          .setLabel("やめる")
+          .setStyle(ButtonStyle.Secondary),
+      ),
+    );
+  return container;
+}
+
+export function parseMcpApprovalId(
+  customId: string,
+): { action: "run" | "stop"; id: string } | undefined {
+  const [, action, id] = /^mcpw:(run|stop):([0-9a-f-]+)$/.exec(customId) ?? [];
+  return action && id ? { action: action as "run" | "stop", id } : undefined;
+}
+
+/** What the person who pressed is told, and nobody else. */
+export function buildMcpNotice(text: string): InteractionReplyOptions {
+  return toNoticePayload(
+    new ContainerBuilder()
+      .setAccentColor(EmbedColors.BLURPLE)
+      .addTextDisplayComponents((display) => display.setContent(text)),
+    true,
+  );
+}
+
+export function describeMcpState(state: McpCardState): string {
+  if (state.kind === "running")
+    return "いま実行しています。結果が出るまで待ってください。もう一度頼むと、二重に実行されることがあります。";
+  const { heading, note } = describe(state);
+  return `このカードはもう操作できません。${heading}。${note ?? ""}`;
+}
+
+export function buildMcpOutcome(
+  state: McpCardState,
+  result: McpCallResult | undefined,
+): InteractionReplyOptions {
+  const { heading, note } = describe(state);
+  const shown = result?.text
+    ? codeBlock(
+        ellipsizeUtf16(revealInvisible(result.text, { keepNewlines: true }), MAX_RESULT_CHARS),
+      )
+    : "";
+  return {
+    ...buildMcpNotice(
+      [
+        `### ${heading}`,
+        note,
+        shown,
+        result && result.omitted > 0
+          ? `-# 画像など、文字列でない内容を ${result.omitted} 件省きました。`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    ),
+    flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+  };
+}
+
+/** For a card whose approval this process does not hold: it cannot tell why. */
+export const MCP_CARD_GONE_MESSAGE =
+  "このカードはもう使えません。実行済みかもしれないので、接続先で確認してから頼み直してください。";

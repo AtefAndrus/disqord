@@ -15,6 +15,16 @@ const MAX_REPLY_RESULT_TOKENS = 24_000;
 const CALL_TIMEOUT_MS = 30_000;
 /** The permission check, the connection, and the call together. */
 const READ_TIMEOUT_MS = 50_000;
+/** The permission check and the sending of the card. */
+const PROPOSE_TIMEOUT_MS = 30_000;
+const MAX_CARDS = 3;
+
+/** Asks the user to approve a write. Resolves to `awaiting_approval`, or to why there is no card. It never rejects. */
+export type McpWriteProposer = (
+  grant: McpGrant,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+) => Promise<string>;
 
 export const MCP_SYSTEM_MESSAGE: ChatMessage = {
   role: "system",
@@ -66,6 +76,7 @@ export class McpToolSession implements IMcpToolSession {
   private readonly used = new Set<string>();
   private readonly connections = new Map<string, IMcpConnection>();
   private callsLeft = MAX_CALLS;
+  private cardsLeft = MAX_CARDS;
   private tokensLeft = MAX_REPLY_RESULT_TOKENS;
 
   constructor(
@@ -73,6 +84,7 @@ export class McpToolSession implements IMcpToolSession {
     private readonly guildId: string,
     private readonly userId: string,
     private readonly requestId: string,
+    private readonly propose: McpWriteProposer,
   ) {}
 
   get usedTools(): readonly string[] {
@@ -82,7 +94,7 @@ export class McpToolSession implements IMcpToolSession {
   async load(): Promise<IClientTool[]> {
     try {
       const grants = await this.service.grantsFor(this.guildId, this.userId);
-      return grants.filter(({ access }) => access === "read").map((grant) => this.readTool(grant));
+      return grants.map((grant) => this.toTool(grant));
     } catch (error) {
       logger.error("Failed to read the MCP tools of a user", {
         messageId: this.requestId,
@@ -97,18 +109,40 @@ export class McpToolSession implements IMcpToolSession {
     this.connections.clear();
   }
 
-  private readTool(grant: McpGrant): IClientTool {
+  private toTool(grant: McpGrant): IClientTool {
     const tool: IClientTool<Record<string, unknown>> = {
       ...describeMcpTool(grant.serverName, grant.tool, grant.access),
-      timeoutMs: READ_TIMEOUT_MS,
+      timeoutMs: grant.access === "write" ? PROPOSE_TIMEOUT_MS : READ_TIMEOUT_MS,
       isEnabled: (ctx) => ctx.toolsAllowed !== false,
       validate: (args) =>
         isPlainObject(args)
           ? { ok: true, value: args }
           : { ok: false, error: "arguments must be an object" },
-      handler: (args, ctx, signal) => this.read(grant, args, signal, ctx.resultBudgetTokens),
+      handler: (args, ctx, signal) =>
+        grant.access === "write"
+          ? this.requestApproval(grant, args, signal)
+          : this.read(grant, args, signal, ctx.resultBudgetTokens),
     };
     return tool as IClientTool;
+  }
+
+  private async requestApproval(
+    grant: McpGrant,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<IToolHandlerResult> {
+    if (this.callsLeft <= 0) return fixed("limit_reached");
+    this.callsLeft -= 1;
+    const refusal = await this.service.check(grant);
+    if (refusal) return fixed(refusal);
+    if (this.cardsLeft <= 0) return fixed("limit_reached");
+    // Taken before the wait, because the model can call several tools at once.
+    this.cardsLeft -= 1;
+    const outcome = await this.propose(grant, args, signal);
+    if (outcome === "arguments_too_long") this.cardsLeft += 1;
+    return outcome === "awaiting_approval"
+      ? { llmResult: JSON.stringify({ ok: true, status: outcome }), terminal: true }
+      : fixed(outcome);
   }
 
   private async read(

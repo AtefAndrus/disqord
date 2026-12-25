@@ -359,11 +359,16 @@ export function applyMigrations(db: Database): void {
   // 1 つでも見つからなければそのやり取りを外すからである。
   db.run(`
     CREATE TABLE IF NOT EXISTS reply_results (
-      result_msg_id   TEXT PRIMARY KEY,         -- コード実行の結果を載せたメッセージ
+      result_msg_id   TEXT PRIMARY KEY,         -- コード実行の結果か、MCP の確認カードを載せたメッセージ
       trigger_msg_id  TEXT NOT NULL REFERENCES reply_records(trigger_msg_id) ON DELETE CASCADE
     )
   `);
   db.run("CREATE INDEX IF NOT EXISTS idx_reply_results_trigger ON reply_results(trigger_msg_id)");
+  const resultColumns = db.query<{ name: string }, []>("PRAGMA table_info(reply_results)").all();
+  if (!resultColumns.some((column) => column.name === "kind"))
+    db.run(
+      "ALTER TABLE reply_results ADD COLUMN kind TEXT NOT NULL DEFAULT 'shell' CHECK (kind IN ('shell','mcp_card'))",
+    );
   db.run(`CREATE TABLE IF NOT EXISTS cron_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,
     user_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL,

@@ -23,6 +23,7 @@ import {
   createRegenerateHandler,
   withoutRegenerateButton,
 } from "../../../../src/bot/events/regenerateButton";
+import type { McpProposal } from "../../../../src/bot/mcpApprovals";
 import { ReplyDeletion } from "../../../../src/bot/replyDeletion";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
 import { ReplyResultRepository } from "../../../../src/db/repositories/replyResult";
@@ -96,6 +97,8 @@ describe("regenerate button", () => {
   let deletion: ReplyDeletion;
   let cancelRequest: ReturnType<typeof mock>;
   const apiKeys = createMockApiKeyService();
+  const propose = mock(async (_proposal: McpProposal) => "awaiting_approval" as const);
+  const cancel = mock(async (_triggerId: string, _reason: string) => {});
   const grantsFor = mock(async (_guildId: string, _userId: string) => []);
   const judgeReply = mock(async () => "silent" as const);
   let chatService: IChatService;
@@ -273,7 +276,7 @@ describe("regenerate button", () => {
         } as unknown as IReplyGateService,
         replyResults,
         replyDeletion: deletion,
-        mcpService: { grantsFor } as unknown as McpService,
+        mcp: { service: { grantsFor } as unknown as McpService, approvals: { propose, cancel } },
       },
     );
     const respond = (message: Message, regeneration: ReplyRegeneration): Promise<void> =>
@@ -283,15 +286,22 @@ describe("regenerate button", () => {
 
   afterEach(() => database.close());
 
-  test("the old answer's shell results go, and stay when the press is refused", async () => {
+  test("the old answer's shell results go, its MCP cards stay but wait no more, and all stay when the press is refused", async () => {
     const trigger = await reply();
     const result = addPage({ components: [] });
-    replyResults.append(trigger.id, result.id);
+    replyResults.append(trigger.id, result.id, "shell");
+    const card = addPage({ components: [] });
+    replyResults.append(trigger.id, card.id, "mcp_card");
+    cancel.mockClear();
     await onPress(press(trigger.id, { user: OTHER }).interaction);
     expect(messages.has(result.id)).toBe(true);
+    expect(cancel).not.toHaveBeenCalled();
     generate = answer("二度目の回答");
     await onPress(press(trigger.id).interaction);
     expect(messages.has(result.id)).toBe(false);
+    // It says what was written, so that nobody asks for it twice.
+    expect(messages.has(card.id)).toBe(true);
+    expect(cancel.mock.calls).toEqual([[trigger.id, "regenerated"]]);
     expect(shown().join()).toContain("二度目の回答");
   });
 
@@ -306,12 +316,13 @@ describe("regenerate button", () => {
     };
 
     test.each([false, true])(
-      "every page and shell result goes with it (bulk: %p)",
+      "every page, shell result, and MCP card goes with it (bulk: %p)",
       async (bulk) => {
         const kept = await reply("ほかの返答");
         const trigger = await reply("a".repeat(5_000));
-        replyResults.append(trigger.id, addPage({ components: [] }).id);
-        expect(shown()).toHaveLength(4);
+        replyResults.append(trigger.id, addPage({ components: [] }).id, "shell");
+        replyResults.append(trigger.id, addPage({ components: [] }).id, "mcp_card");
+        expect(shown()).toHaveLength(5);
         await remove(trigger, bulk);
         expect(shown()).toHaveLength(1);
         expect(shown()[0]).toContain("ほかの返答");
@@ -935,9 +946,14 @@ describe("regenerate button", () => {
 
     test("are named on a stopped and on a failed reply", async () => {
       generate = partly("途中", { status: "cancelled" });
-      await onMessage(ask());
+      const stopped = ask();
+      cancel.mockClear();
+      await onMessage(stopped);
+      expect(cancel.mock.calls).toEqual([[stopped.id, "stopped"]]);
       generate = partly("途中", failed);
       await onMessage(ask());
+      // A failed reply can have asked for a write that is still wanted.
+      expect(cancel).toHaveBeenCalledTimes(1);
       expect(shown()).toHaveLength(2);
       for (const page of shown()) expect(page).toContain(NOTE);
     });

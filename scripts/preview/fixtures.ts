@@ -19,6 +19,7 @@ import {
   layoutFinalMessages,
   SHELL_RUNNING,
 } from "../../src/bot/events/streamingUpdater";
+import { buildMcpApprovalCard, type McpCard } from "../../src/bot/mcpApprovalCard";
 import {
   buildAttachmentMessages,
   buildShellRunContainer,
@@ -28,6 +29,7 @@ import type { ShellCommandOutput, ShellItem } from "../../src/llm/serverTools/sh
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
+import type { McpGrant } from "../../src/services/mcpService";
 import { type McpServerView, serializeDefinition } from "../../src/services/mcpService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
@@ -654,6 +656,34 @@ export async function buildFixtures(): Promise<IFixture[]> {
       ).components,
     ),
   });
+  const mcpGrant: McpGrant = {
+    serverId: "s1",
+    serverName: "notes",
+    serverHost: "mcp.notes.example",
+    guildId: settings.guildId,
+    userId: "200000000000000000",
+    access: "write",
+    tool: { name: "create-page", inputSchema: { type: "object" } },
+    definition: "",
+  };
+  const mcpCard: McpCard = {
+    id: "00000000-0000-0000-0000-000000000000",
+    grant: mcpGrant,
+    args: { title: "12 月の定例の議事録", tags: ["会議"], body: "決めたこと\n- 次回は 1/8" },
+    expiresAt: now + 900_000,
+  };
+  for (const [id, title, state] of [
+    ["waiting", "確認待ち", { kind: "waiting" }],
+    ["succeeded", "実行した後", { kind: "succeeded" }],
+    ["not-run", "実行しなかったとき", { kind: "not_run", reason: "tool_changed" }],
+    ["unknown", "結果が分からないとき", { kind: "unknown" }],
+  ] as const)
+    fixtures.push({
+      id: `mcp-card-${id}`,
+      title: `MCP: 書き込みの確認カード（${title}）`,
+      note: "buildMcpApprovalCard: 接続先、ツール、引数の全体",
+      messages: packContainers([buildMcpApprovalCard(mcpCard, state)]),
+    });
   const previewCronJob = cronJobs[0];
   if (!previewCronJob) throw new Error("cron preview job is missing");
   fixtures.push({

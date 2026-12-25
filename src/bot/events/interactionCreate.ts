@@ -29,6 +29,8 @@ import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/ex
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import { REPORT_REPLY_COMMAND_NAME } from "../commands/reportReply";
+import { buildMcpNotice, MCP_APPROVAL_PREFIX, MCP_CARD_GONE_MESSAGE } from "../mcpApprovalCard";
+import type { IMcpApprovals } from "../mcpApprovals";
 import { createConfigPanelHandler } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
@@ -77,6 +79,7 @@ export function createInteractionCreateHandler(
   mediaModels?: IMediaModelService,
   /** Absent while the operator has MCP turned off. */
   mcpService?: McpService,
+  mcpApprovals?: Pick<IMcpApprovals, "press">,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -143,6 +146,16 @@ export function createInteractionCreateHandler(
       interaction.customId.startsWith("cron:")
     ) {
       await handleCronPanelInteraction(interaction, cronService, settingsService, webSearchEngine);
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith(MCP_APPROVAL_PREFIX)) {
+      // Without the feature, a card from before it was turned off can still be pressed.
+      const pressing =
+        mcpApprovals?.press(interaction) ??
+        interaction.reply(buildMcpNotice(MCP_CARD_GONE_MESSAGE));
+      tracker?.track(pressing);
+      await pressing;
       return;
     }
 

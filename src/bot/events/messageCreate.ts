@@ -88,6 +88,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
+import type { IMcpApprovals } from "../mcpApprovals";
 import type { IReplyDeletion } from "../replyDeletion";
 import {
   deleteShellResults,
@@ -381,12 +382,13 @@ export function createMessageCreateHandler(
     /** Audio is transcribed only with it. */
     mediaModels?: ITranscriptionModels;
     /** Undefined when the deployment has MCP off. */
-    mcpService?: McpService;
+    mcp?: { service: McpService; approvals: Pick<IMcpApprovals, "propose" | "cancel"> };
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
   // a repeated event; these take its place.
   const answeredWithReaction = new Set<string>();
+  const { mcp } = options;
   const getGuildEmojis = createGuildEmojiCache();
 
   /**
@@ -1066,6 +1068,8 @@ export function createMessageCreateHandler(
       // They show what the old answer ran. Not awaited, because it never rejects and the pages come first.
       if (options.replyResults)
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
+      // The cards stay: without them, a user could ask for a write again that was already done.
+      void mcp?.approvals.cancel(message.id, "regenerated");
     }
     let generations: ReplyGeneration[] | undefined;
     let mcpNote: string | undefined;
@@ -1180,10 +1184,17 @@ export function createMessageCreateHandler(
               ),
             }),
           // Only for a reply its user asked for: it reads with that user's grants.
-          ...(options.mcpService &&
+          ...(mcp &&
             directMention &&
             regeneration?.byAuthor !== false && {
-              mcp: new McpToolSession(options.mcpService, guildId, message.author.id, message.id),
+              mcp: new McpToolSession(
+                mcp.service,
+                guildId,
+                message.author.id,
+                message.id,
+                (grant, args, signal) =>
+                  mcp.approvals.propose({ trigger: message, grant, args, signal }),
+              ),
             }),
           rendersArtifacts: true,
         },
@@ -1206,6 +1217,7 @@ export function createMessageCreateHandler(
         };
 
       if (result.status === "cancelled") {
+        const cancelling = mcp?.approvals.cancel(message.id, "stopped");
         const reason = chatService.isClosing ? "shutdown" : "user";
         // 最終描画の直前に必ず finalize する: 放棄された（timeout/cancel で await が打ち切られた）
         // updater 呼び出しがこの後に遅れて解決しても、停止表示を stale な内容で上書きさせない。
@@ -1228,6 +1240,7 @@ export function createMessageCreateHandler(
               mcpNote,
             );
         await settleRecord("stopped", renderedPageCount, selectedModel);
+        await cancelling;
         return;
       }
 
