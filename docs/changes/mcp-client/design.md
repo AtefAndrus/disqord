@@ -178,6 +178,9 @@ CREATE TABLE IF NOT EXISTS mcp_server_tools (
 ### 登録の流れ
 
 `/config` に「MCP」のページを足す。`MCP_ENABLED` が `false` ならページを出さない。
+`/config` の返信はチャンネルを読める全員に見えるので、ページには機能の説明と「登録の一覧を開く」ボタンだけを置く。
+登録の一覧と、そこから開く画面は、押した人にだけ見えるメッセージで出す。
+ページを開くときと、どの画面のどの操作でも、押した人が `/config` を操作できることを確認する。
 
 1. 「追加」を押すと、名前、URL、token（任意）の入力欄が開く。token の欄には、入力が Discord を通って Bot に届くことを書く。
 2. Bot は 3 秒以内に応答を保留してから、権限、登録の数、URL を確認し、MCP サーバにつないでツールの一覧を取得する。失敗したら保存せず、理由を本人にだけ示す。
@@ -195,6 +198,19 @@ CREATE TABLE IF NOT EXISTS mcp_server_tools (
 定義は、キーの順をそろえた JSON で比べる。
 ほかのツールは、確認待ちのカードも含めて、そのまま使える。
 登録した token は、どの画面にも表示しない。
+
+ツールを選ぶ画面の 2 つの選択メニューは、そのページのツールだけを変える。
+
+- 「使うツール」で新しく選んだツールは `write` にし、選び済みのツールの区分は変えず、外したツールは `unused` にする。「変更あり」のツールを選ばずに保存したときは、「変更あり」を残す。消すと、使われなくなったツールがあることに気付けなくなる。
+- 「確認なしで使う、読み取りだけのツール」には、使うツールのうち `readOnlyHint: false` でないものを並べ、選んだものを `read`、選ばなかったものを `write` にする。
+- ツール名と説明は、1 通の文字数とバイト数の上限をページのツールの数で割った長さで切る。切れた名前の全体は、選択メニューで読める。
+
+「定義の全文」のファイルは、ツールの項目ごとに 1 行とし、入れ子を字下げしない。字下げすると、深い入れ子の定義では大きさが深さの 2 乗で増え、保存するときの 32,000 文字の上限では抑えられない。
+
+登録した人以外が開いたツールの画面には、使うツールとその区分だけを出し、選択メニューと「定義の全文」を出さない。
+選択メニューが無くても名前の全体を読めるよう、この画面だけは 1 ページを 10 個にする。ただし、バッククォートは 6 文字に変換するので、変換した後で 100 文字を超える名前は切れる。
+使える人の画面では、Discord の利用者選択メニューが Bot も候補に出すので、Bot が含まれる選択は保存せずに断る。
+削除の画面には、MCP サーバの側では token が有効なまま残ることを書く。
 
 ### 接続の制限
 
@@ -405,7 +421,7 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
 - 新規: `src/utils/abortable.ts` — signal を見ない処理を、signal の中止で終わらせる
 - 新規: `src/services/mcpService.ts` — 登録の検査、token の暗号化、使えるかの判定
 - 新規: `src/services/mcpToolSession.ts` — 返答ごとのツールの組み立て、回数と量の上限、確認待ち
-- 新規: `src/utils/mcpPanel.ts`、`src/bot/events/mcpPanelHandler.ts` — 登録の画面、確認カード、ボタンの処理
+- 新規: `src/utils/mcpPanel.ts`、`src/bot/events/mcpPanelHandler.ts` — 登録の画面、確認カード、ボタンの処理。`scripts/e2e/interactions.ts` は、送信された token を伏せて記録する
 - 修正: `src/db/schema.ts`、`src/db/repositories/replyRecord.ts`、`src/db/repositories/replyResult.ts` — 表と、`reply_generations.mcp`、`reply_results.kind` の追加
 - 修正: `src/llm/tools/registry.ts` — 返答ごとのツールを足した registry を作る
 - 修正: `src/llm/tools/toolHandler.ts`、`src/llm/openrouter.ts`、`src/services/cronService.ts`、`src/services/cronToolContext.ts` — MCP のツールを渡した返答の内容をログに書かない
@@ -414,18 +430,18 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
 - 修正: `src/bot/replyDeletion.ts`、`src/bot/shellResultPublisher.ts` — 返答が終わった後の削除での確認待ちの取り消しと、`kind` ごとのメッセージの削除
 - 修正: `src/bot/events/streamingUpdater.ts`、`src/utils/chatContainerBuilder.ts` — 完了、停止、失敗のフッターに出すツール名の行
 - 修正: `src/bot/events/inspectInputCommand.ts` — MCP を実行した返答を断る
-- 修正: `src/bot/events/interactionCreate.ts`、`src/utils/configPanel.ts` — ボタンの振り分けと「MCP」のページ
+- 修正: `src/bot/events/interactionCreate.ts`、`src/utils/configPanel.ts`、`src/bot/events/configPanelHandler.ts`、`src/bot/commands/handlers.ts` — ボタンの振り分けと「MCP」のページ
 - 修正: `src/bot/events/replyRecordCleanup.ts`、`src/index.ts` — 登録の削除、依存の受け渡し、終了の処理での「実行中」のカードの書き換え
 - 修正: `src/config/envVars.ts`、`src/config/index.ts` — `MCP_ENABLED`、`MCP_PRIVATE_ORIGINS`
 - 修正: `src/utils/botSelfDescription.ts` — 使える機能の説明
 - 修正: `README.md` — 使い方、渡り先、`ENCRYPTION_KEY` の説明
-- 修正: `scripts/preview/fixtures.ts`、`scripts/e2e/scenarios.ts`、`docs/e2e.md`
+- 修正: `scripts/preview/fixtures.ts`、`scripts/preview/payloadToMarkup.ts`、`scripts/e2e/scenarios.ts`、`docs/e2e.md`
 
 ## Tasks
 
 - [x] `@modelcontextprotocol/client` を足し、`mcpClient.ts` と `publicFetch.ts` を実装する。非公開のアドレス、名前解決の変化、リダイレクト、大きすぎる応答を断ることをテストする
 - [x] 表と repository と `mcpService.ts` を実装する。登録した人以外が使える人とツールを変えられないこと、token を別の行へ移すと復号できないことをテストする
-- [ ] `/config` の「MCP」のページを実装し、プレビューを足す
+- [x] `/config` の「MCP」のページを実装し、プレビューを足す
 - [x] `McpToolSession` の読み取りと、返答ごとの registry を実装する。使えない人、自動応答、ほかの人による再生成でツールが渡らないこと、上限、定義の変化をテストする
 - [ ] 確認カードを実装する。二度押し、ほかの人、期限切れ、起動し直した後、登録の変更の後、カードの送信中の停止と削除と再生成の後に実行されないことと、送った後の例外が「分かりません」になることをテストする
 - [x] 「LLM 入力を見る」で、MCP を実行した返答を断る。MCP のツールを渡した返答で、どのツールの引数と結果も、検索語も、上流のエラーの文も、ログに出ないことをテストする
@@ -440,7 +456,7 @@ OpenRouter の文書は、定義が約 10,000 トークンか約 10 個を超え
   - 1 つの返答で 4 枚目のカードを出そうとしたときに返す値。
   - 「実行中」のカードがもう一度押されたときに、本人へ伝える文。応答しないと Discord が操作の失敗と表示し、利用者が頼み直して二重に書き込みうる。
   - 送信か記録の失敗で `reply_results` に載らなかったカードを、元の発言の削除と一緒に消す方法。ボタンが押されればカードの ID が分かるので、そのときに記録し直せる。
-  - `configPanelHandler.ts` と `cronService.ts` に要る変更。
+  - `cronService.ts` に要る変更。
 - **定義が呼び出しごとに変わる MCP サーバ**: 説明に日時などを入れる MCP サーバでは、確認した定義といつも違い、ツールを使えない。実際に使う MCP サーバで見つかったら、比べる範囲を決め直す。
 - **URL のクエリが要る MCP サーバ**: 接続先の指定などにクエリを使う MCP サーバは登録できない。使いたいものがあれば、URL を暗号化して保存することを検討する。
 - **SDK の依存**: `@modelcontextprotocol/client` 2.6.0 は、既にある zod のほかに、本体と間接の依存を合わせて 13 個のパッケージを足す。stdio 用のコードも含まれるが、使わない。

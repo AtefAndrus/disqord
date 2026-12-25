@@ -153,6 +153,15 @@ describe("config pages", () => {
       { id: "transcription:on", label: "有効にする", style: 2 },
     ]);
   });
+  test("the MCP page is offered only when the operator turned MCP on", () => {
+    const settings = createMockGuildSettings();
+    const off = JSON.stringify(buildConfigPanel("response", settings));
+    expect(off).not.toContain("MCP");
+    expect(off).toContain('"value":"prompts"');
+    const on = JSON.stringify(buildConfigPanel("response", settings, { mcpEnabled: true }));
+    expect(on).toContain('{"label":"MCP","value":"mcp","default":false}');
+    expect(on.replace(',{"label":"MCP","value":"mcp","default":false}', "")).toBe(off);
+  });
   test("hiddenSwitches leaves exactly those switches out", () => {
     const settings = createMockGuildSettings({
       codeExecutionEnabled: true,
@@ -277,7 +286,10 @@ describe("config pages", () => {
       allowedChannels: channels.map((id) => `${BigInt(id) + 1000n}`),
       updatedBy: "200000000000000000",
     });
-    const panel = buildConfigPanel(page, settings, { usedTranscriptionModel: "demo/stt" });
+    const panel = buildConfigPanel(page, settings, {
+      usedTranscriptionModel: "demo/stt",
+      mcpEnabled: true,
+    });
     const json = panel.components[0].toJSON();
     expect(countParts(json)).toBeLessThanOrEqual(40);
     expect(panel.flags).toBe(MessageFlags.IsComponentsV2);
