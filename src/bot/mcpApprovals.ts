@@ -9,6 +9,7 @@ import {
 import type { IReplyResultRepository } from "../db/repositories/replyResult";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
 import type { McpGrant, McpService } from "../services/mcpService";
+import { abortable } from "../utils/abortable";
 import { toComponentsV2EditPayload, toComponentsV2Payload } from "../utils/chatContainerBuilder";
 import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
@@ -144,20 +145,14 @@ export class McpApprovals implements IMcpApprovals {
       return "discord_failed";
     }
     approval.edit ??= (payload) => sent.edit(payload);
-    const removeCard = (): Promise<void> =>
-      deleteOwnMessages(
-        trigger.id,
-        () => [sent.id],
-        () => sent.channel.messages,
-      );
     if (this.isDeleted(trigger.id)) {
       this.drop(approval, "deleted");
-      await removeCard();
+      await this.removeCard(approval, sent);
       return "cancelled";
     }
     if (!this.record(approval, sent.id) && !this.wasRun(approval)) {
       this.drop(approval, "not_sent");
-      await removeCard();
+      await this.removeCard(approval, sent);
       return "discord_failed";
     }
     if (signal.aborted) void this.cancelOne(approval, "too_late");
@@ -210,7 +205,12 @@ export class McpApprovals implements IMcpApprovals {
     approval.edit ??= (payload) => interaction.message.edit(payload);
     // The timer can be late, for example when the host was suspended.
     if (Date.now() >= approval.expiresAt) await this.cancelOne(approval, "expired");
-    if (approval.state.kind !== "waiting") return tell(describeMcpState(approval.state));
+    if (approval.state.kind !== "waiting") {
+      await tell(describeMcpState(approval.state));
+      // Its deletion did not know of a card whose sending seemed to fail.
+      if (this.isDeleted(approval.triggerId)) await this.removeCard(approval, interaction.message);
+      return;
+    }
     if (parsed.action === "stop") {
       const { edit } = approval;
       approval.edit = (payload) => interaction.update(payload).catch(() => edit(payload));
@@ -263,7 +263,7 @@ export class McpApprovals implements IMcpApprovals {
     const { signal } = this.closing;
     try {
       if (signal.aborted) return notRun("closing");
-      const refusal = await this.service.check(grant);
+      const refusal = await abortable(this.service.check(grant), signal);
       if (refusal) return notRun(toNotRunReason(refusal));
       connection = await this.service.connect(grant, signal);
       const changed =
@@ -288,6 +288,14 @@ export class McpApprovals implements IMcpApprovals {
     } finally {
       void connection?.close();
     }
+  }
+
+  private removeCard({ triggerId }: Approval, { id, channel }: Message): Promise<void> {
+    return deleteOwnMessages(
+      triggerId,
+      () => [id],
+      () => channel.messages,
+    );
   }
 
   private wasRun({ state }: Approval): boolean {
