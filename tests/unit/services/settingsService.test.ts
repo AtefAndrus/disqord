@@ -321,6 +321,20 @@ describe("SettingsService", () => {
     });
   });
 
+  test("a channel's model has to be free under the limit, also when its writer has a key of their own", async () => {
+    await service.setGuildModel(G, FREE);
+    await service.setFreeModelsOnly(G, true, FREE);
+    await expect(
+      service.writeScopedSetting(
+        G,
+        THREAD,
+        { item: "model", value: PAID },
+        { ...MANAGER, keySource: "user" },
+      ),
+    ).rejects.toBeInstanceOf(SettingsRuleError);
+    expect((await service.getScopedSettings(G, THREAD)).model).toBeNull();
+  });
+
   test("reply gate defaults off and round-trips with actor attribution", async () => {
     expect((await service.getGuildSettings(G)).replyGateEnabled).toBe(false);
     await service.setSwitch(G, "replyGateEnabled", true, "actor");
@@ -481,6 +495,38 @@ describe("SettingsService", () => {
       expect((await repo.findByGuildId(G))?.autoReplyChannels).toEqual([]);
     });
   });
+
+  test("許可チャンネルの最後の 1 つの二重削除は、一方だけが削除したと返し、制限を解く", async () => {
+    await service.addAllowedChannel(G, "c1");
+
+    const results = await Promise.all([
+      service.removeAllowedChannel(G, "c1"),
+      service.removeAllowedChannel(G, "c1"),
+    ]);
+
+    expect(results.sort()).toEqual([false, true]);
+    expect((await repo.findByGuildId(G))?.allowedChannels).toBeNull();
+  });
+
+  test.each([
+    ["auto", "autoReplyChannels"],
+    ["allowed", "allowedChannels"],
+  ] as const)(
+    "%s の一覧を変えない編集は、他の人が開いているパネルを古くしない",
+    async (list, field) => {
+      const shown = await service.changeChannelList(G, list, { added: ["c1", "c2"], removed: [] });
+
+      await service.changeChannelList(G, list, { added: ["c1"], removed: ["c3"] });
+      expect((await repo.findByGuildId(G))?.[field]).toEqual(["c1", "c2"]);
+
+      await service.changeChannelList(G, list, {
+        added: ["c4"],
+        removed: [],
+        expectedVersion: shown.settingsVersion,
+      });
+      expect((await repo.findByGuildId(G))?.[field]).toEqual(["c1", "c2", "c4"]);
+    },
+  );
 
   describe("無料モデル限定とモデルの組み合わせは、保存された設定に対して確かめる", () => {
     test("有料モデルのまま限定を ON にするのは規則違反", async () => {
