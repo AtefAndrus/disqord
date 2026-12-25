@@ -706,8 +706,9 @@ export async function updateStoppedMessages<Page>(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason,
+  note?: string,
 ): Promise<number> {
-  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason);
+  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason, note);
   const chunks = splitMathAsCode(
     fullText,
     measureTextBudget(badgeText(modelName)),
@@ -724,6 +725,7 @@ export async function updateStoppedMessages<Page>(
       elapsedSeconds,
       receivedChars,
       reason,
+      note,
       regenerateMessageId: regenerateMessageIdOf(destination),
     });
     if (!(await writePage(destination, i, container))) return i;
@@ -741,9 +743,15 @@ export async function cleanupBotMessagesOnFatalError<Page>(
   fullText: string,
   modelName: string,
   color: number,
+  note?: string,
 ): Promise<number> {
+  const metadata: FinalMetadata = { showDetails: false, note };
   const chunks = fullText
-    ? splitMathAsCode(fullText, measureTextBudget(badgeText(modelName)), ZERO_TEXT_BUDGET)
+    ? splitMathAsCode(
+        fullText,
+        measureTextBudget(badgeText(modelName)),
+        note ? measureTextBudget(note) : ZERO_TEXT_BUDGET,
+      )
     : [];
 
   let written = 0;
@@ -754,7 +762,7 @@ export async function cleanupBotMessagesOnFatalError<Page>(
       color,
       isFirst: i === 0,
       isLast: i === chunks.length - 1,
-      metadata: { showDetails: false },
+      metadata,
       regenerateMessageId: regenerateMessageIdOf(destination),
     });
     try {

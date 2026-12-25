@@ -366,6 +366,23 @@ describe("ReplyRecordRepository", () => {
     expect(repository.listGenerations("missing")).toEqual([]);
   });
 
+  test("keeps which replies read from an MCP server, also in a database made without the column", () => {
+    const gen = { id: "gen-1", serverTools: false, keySource: "default" as const };
+    database.run("ALTER TABLE reply_generations DROP COLUMN mcp");
+    repository.createPending({ triggerMsgId: "trigger", channelId: "channel", guildId: "guild" });
+    database.run(
+      `INSERT INTO reply_generations (trigger_msg_id, seq, generation_id, server_tools, key_source)
+       VALUES ('trigger', 0, 'gen-1', 0, 'default')`,
+    );
+    applyMigrations(database);
+    applyMigrations(database);
+    repository.appendGenerations("trigger", [{ ...gen, id: "gen-2", mcp: true }]);
+    expect(repository.listGenerations("trigger")).toEqual([
+      gen,
+      { ...gen, id: "gen-2", mcp: true },
+    ]);
+  });
+
   test("resolves a registered bot page through real SQLite eligibility", async () => {
     const currentTimestampMs = 1_000_000;
     const trigger: RawDiscordMessage = {

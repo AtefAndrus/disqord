@@ -795,4 +795,37 @@ describe("ToolDispatcher result budget", () => {
       content: '{"error":"client_tools_stopped","reason":"result_too_large"}',
     });
   });
+
+  test("logs only sizes for a reply that can hold private data", async () => {
+    const info = spyOn(logger, "info").mockImplementation(() => {});
+    try {
+      const registry = new ToolRegistry();
+      registry.register(
+        makeTool({
+          handler: async (args) => {
+            if ((args as { fail?: boolean }).fail) throw new Error("SECRET-ERROR");
+            return { llmResult: "SECRET-RESULT" };
+          },
+        }),
+      );
+      const dispatcher = new ToolDispatcher(registry, false);
+      const options = { ctx, frozenToolNames: new Set(["echo"]), requestId: "req-1" };
+      const rawArguments = '{"q":"SECRET-ARGUMENT"}';
+      await dispatcher.dispatch(makeCall({ rawArguments }), options);
+      await dispatcher.dispatch(
+        makeCall({ rawArguments: '{"q":"SECRET-ARGUMENT","fail":true}' }),
+        options,
+      );
+      expect(info).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(info.mock.calls)).not.toContain("SECRET");
+      expect(info.mock.calls[0]?.[1]).toMatchObject({
+        name: "echo",
+        status: "ok",
+        args: { chars: rawArguments.length },
+        result: { chars: "SECRET-RESULT".length },
+      });
+    } finally {
+      info.mockRestore();
+    }
+  });
 });

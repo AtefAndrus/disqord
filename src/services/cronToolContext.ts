@@ -34,7 +34,11 @@ export class CronToolSession implements CronToolContext {
       : -1;
   }
 
-  async propose(args: CronProposalArgs, signal: AbortSignal): Promise<string> {
+  async propose(
+    args: CronProposalArgs,
+    signal: AbortSignal,
+    logDetails?: boolean,
+  ): Promise<string> {
     // `busy` stops a parallel call in the same turn from saving a second proposal
     // while the first is still being validated.
     if (this.used || this.busy) return result({ ok: false, reason: "limit_reached" });
@@ -73,6 +77,7 @@ export class CronToolSession implements CronToolContext {
           silent: args.postOnlyWhenNotable,
           webSearch: args.webSearch ?? false,
           signal,
+          logDetails,
         },
         actor,
       );

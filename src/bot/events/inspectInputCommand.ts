@@ -329,6 +329,12 @@ export function createInspectInputHandler(
         await notify(MISSING_RECORD);
         return;
       }
+      if (generations.some(({ mcp }) => mcp)) {
+        await notify(
+          "この返答は MCP のツールの結果を読んで書かれています。結果には、返答に書かれていない個人のデータが含まれることがあるため、LLM 入力は表示しません。",
+        );
+        return;
+      }
       const logs: GenerationLog[] = [];
       for (const { id, serverTools, keySource } of generations) {
         if (keySource === "user") {

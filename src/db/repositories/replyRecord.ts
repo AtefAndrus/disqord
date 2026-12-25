@@ -28,6 +28,8 @@ export interface ReplyGeneration {
   // OpenRouter keeps no input for a request that carried a server tool: its generation record
   // stays empty, and no other generation id reaches the client.
   serverTools: boolean;
+  /** The reply asked an MCP server to run a reading tool, whose result a later request holds. */
+  mcp?: boolean;
 }
 
 export interface CreateReplyRecordInput {
@@ -321,11 +323,18 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
             )
             .get(triggerId)?.seq ?? 0;
         const insert = this.db.query(
-          `INSERT INTO reply_generations (trigger_msg_id, seq, generation_id, server_tools, key_source)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO reply_generations (trigger_msg_id, seq, generation_id, server_tools, key_source, mcp)
+           VALUES (?, ?, ?, ?, ?, ?)`,
         );
         for (const [index, item] of items.entries())
-          insert.run(triggerId, next + index, item.id, item.serverTools ? 1 : 0, item.keySource);
+          insert.run(
+            triggerId,
+            next + index,
+            item.id,
+            item.serverTools ? 1 : 0,
+            item.keySource,
+            item.mcp ? 1 : 0,
+          );
         return items.length;
       })
       .immediate(triggerMsgId, generations);
@@ -333,12 +342,17 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
 
   listGenerations(triggerMsgId: string): ReplyGeneration[] {
     return this.db
-      .query<{ id: string; serverTools: number; keySource: ApiKeySource }, [string]>(
-        `SELECT generation_id as id, server_tools as serverTools, key_source as keySource FROM reply_generations
+      .query<{ id: string; serverTools: number; keySource: ApiKeySource; mcp: number }, [string]>(
+        `SELECT generation_id as id, server_tools as serverTools, key_source as keySource, mcp FROM reply_generations
          WHERE trigger_msg_id = ? ORDER BY seq ASC`,
       )
       .all(triggerMsgId)
-      .map((row) => ({ id: row.id, serverTools: row.serverTools === 1, keySource: row.keySource }));
+      .map((row) => ({
+        id: row.id,
+        serverTools: row.serverTools === 1,
+        keySource: row.keySource,
+        ...(row.mcp === 1 && { mcp: true }),
+      }));
   }
 
   markPendingFailed(): number {

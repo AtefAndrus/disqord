@@ -266,6 +266,7 @@ async function bootstrap(): Promise<void> {
       reactionGate: new ReactionGateService(),
       batcher,
       mediaModels,
+      mcpService,
     },
   );
   const tracker = createInFlightTracker();

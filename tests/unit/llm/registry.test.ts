@@ -103,6 +103,15 @@ describe("ToolRegistry", () => {
     });
   });
 
+  test("with() appends tools to a copy and leaves the registry as it is", () => {
+    const registry = new ToolRegistry();
+    registry.register(makeTool({ name: "common" }));
+    const extended = registry.with([makeTool({ name: "added" })]);
+    expect(extended.buildTools(ctx).map((t) => t.function.name)).toEqual(["common", "added"]);
+    expect(registry.buildTools(ctx).map((t) => t.function.name)).toEqual(["common"]);
+    expect(() => registry.with([makeTool({ name: "common" })])).toThrow("already registered");
+  });
+
   test("isEnabled is re-evaluated per call (not cached)", () => {
     const registry = new ToolRegistry();
     let enabled = false;

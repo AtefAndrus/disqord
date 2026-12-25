@@ -186,6 +186,10 @@ function clipToolResultParts(
   return encoded.length <= MAX_TOOL_RESULT_PART_BYTES ? parts : null;
 }
 
+function resultChars(content: ToolChatMessage["content"]): number {
+  return typeof content === "string" ? content.length : JSON.stringify(content).length;
+}
+
 const LOG_TEXT_CHARS = 200;
 
 function clipLogText(text: string): string {
@@ -236,7 +240,11 @@ function summarizeRecord(record: Record<string, unknown>, nest: boolean): Record
 }
 
 export class ToolDispatcher {
-  constructor(private readonly registry: ToolRegistry) {}
+  constructor(
+    private readonly registry: ToolRegistry,
+    /** False for a reply that can read MCP results: the model can copy them into any tool's arguments. */
+    private readonly logDetails = true,
+  ) {}
 
   /**
    * Never rejects. Every failure mode (isEnabled/validate/handler/clip/
@@ -270,10 +278,13 @@ export class ToolDispatcher {
         name: call.name,
         status: outcome.status,
         elapsed: elapsedMs,
-        args: this.registry.get(call.name)?.privateArguments
-          ? { chars: call.rawArguments.length }
-          : clipLogText(call.rawArguments),
-        result: summarizeToolResult(outcome),
+        args:
+          !this.logDetails || this.registry.get(call.name)?.privateArguments
+            ? { chars: call.rawArguments.length }
+            : clipLogText(call.rawArguments),
+        result: this.logDetails
+          ? summarizeToolResult(outcome)
+          : { chars: resultChars(outcome.toolMessage.content) },
       });
     } catch {
       // A log failure must not replace the outcome of a tool that already ran.

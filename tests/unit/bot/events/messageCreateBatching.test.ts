@@ -425,6 +425,7 @@ describe("consecutive messages of one person", () => {
       const page = { id: "page", edit: mock(async () => {}) } as unknown as Message;
       void bot.handler(last, undefined, {
         pages: [page],
+        byAuthor: true,
         begin: async () => true,
         notify: async () => {},
       });

@@ -2205,6 +2205,7 @@ describe("ChatService", () => {
       expect.any(AbortSignal),
       expect.any(Function),
       expect.any(Function),
+      true,
     );
   });
 

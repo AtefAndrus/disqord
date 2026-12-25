@@ -176,6 +176,7 @@ describe("a message the reaction gate answers with an emoji", () => {
     const fixture = setup();
     await fixture.handler(fixture.message, undefined, {
       pages: [fixture.page as unknown as Message],
+      byAuthor: true,
       begin: async () => true,
       notify: async () => {},
     });

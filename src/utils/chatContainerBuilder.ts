@@ -92,10 +92,10 @@ export interface FinalMetadata {
   /** Seconds of audio transcribed for the reply. */
   audioSeconds?: number;
   /**
-   * Short user-facing annotation for a non-`stop` completion (e.g.
-   * finishReason "length"/"content_filter"). Shown regardless of
-   * `showDetails`, since it describes how the response itself ended rather
-   * than optional LLM diagnostics.
+   * Short user-facing annotation, such as a non-`stop` completion
+   * (finishReason "length"/"content_filter") or the MCP tools that ran. Shown
+   * regardless of `showDetails`, since it describes the response itself
+   * rather than optional LLM diagnostics.
    */
   note?: string;
 }
@@ -549,14 +549,21 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
+  note?: string,
 ): string {
   const label = {
     user: "Stopped",
     shutdown: "Stopped by restart",
     deadline: "Stopped (time limit)",
   }[reason];
-  const base = `🛑 ${label} | ${elapsedSeconds.toFixed(1)}s`;
-  return receivedChars > 0 ? `${base} | ${receivedChars}字` : base;
+  return [
+    `🛑 ${label}`,
+    `${elapsedSeconds.toFixed(1)}s`,
+    receivedChars > 0 ? `${receivedChars}字` : undefined,
+    note,
+  ]
+    .filter((part) => part !== undefined)
+    .join(" | ");
 }
 
 /**
@@ -1003,6 +1010,8 @@ export interface StoppedContainerParams extends ChatContainerBaseParams {
   elapsedSeconds: number;
   /** 受信済み文字数（Abort 時点までに届いた実テキスト長）。0 なら footer に含めない */
   receivedChars: number;
+  /** As in `FinalMetadata`. */
+  note?: string;
   /** As in `FinalContainerParams`. */
   regenerateMessageId?: MessageId;
 }
@@ -1022,7 +1031,12 @@ export function buildStoppedContainer(params: StoppedContainerParams): Container
     );
     container.addTextDisplayComponents((td) =>
       td.setContent(
-        buildStoppedFooterText(params.elapsedSeconds, params.receivedChars, params.reason),
+        buildStoppedFooterText(
+          params.elapsedSeconds,
+          params.receivedChars,
+          params.reason,
+          params.note,
+        ),
       ),
     );
   }

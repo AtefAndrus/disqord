@@ -73,6 +73,8 @@ interface HarnessOptions {
   ids?: string[];
   /** Generations among `ids` recorded as made with a server tool. */
   serverTools?: string[];
+  /** Generations among `ids` of a reply that read from an MCP server. */
+  mcp?: string[];
   sizeLimit?: number;
   timeoutMs?: number;
   generation?: (id: string, signal?: AbortSignal) => Promise<GenerationLookup>;
@@ -130,6 +132,7 @@ function harness(options: HarnessOptions = {}): Harness {
         id,
         keySource: options.keySource ?? "default",
         serverTools: options.serverTools?.includes(id) ?? false,
+        ...(options.mcp?.includes(id) && { mcp: true }),
       })),
     ),
   } as unknown as IReplyRecordService;
@@ -382,6 +385,22 @@ describe("LLM 入力を見る", () => {
     expect(log.generation).toEqual({ ok: false, reason: "offline" });
     expect(log.content).toEqual(CONTENT);
   });
+
+  test.each([undefined, "inspect:retry:trigger-1"])(
+    "refuses a reply that read from an MCP server before anything is fetched (button: %p)",
+    async (retryCustomId) => {
+      const h = harness({
+        ids: ["gen-1", "gen-2"],
+        mcp: ["gen-2"],
+        ...(retryCustomId && { retryCustomId, record: null, fallback: RECORD }),
+      });
+      await h.run();
+      expect(h.generation).not.toHaveBeenCalled();
+      expect(h.content).not.toHaveBeenCalled();
+      const answers = [...h.editReply.mock.calls, ...h.followUp.mock.calls];
+      expect(JSON.stringify(answers)).toContain("MCP のツールの結果");
+    },
+  );
 
   test("fetches both endpoints concurrently but generations sequentially", async () => {
     let release: (value: GenerationLookup) => void = () => {};
