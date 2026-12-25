@@ -41,7 +41,9 @@ gh pr merge <N> --merge
 
 ## Checking a `renovate.json5` change locally
 
-Run a lookup against a copy of the working tree, never the tree itself:
+Run a lookup against a copy of the working tree, never the tree itself.
+Where `renovate-lookup` is on PATH, delete the `hostRules` entry as below and run `renovate-lookup <copy>`: it prints the resulting branches, and `renovate-lookup --help` explains the fields.
+Elsewhere:
 
 ```bash
 RENOVATE_X_IGNORE_RE2=true LOG_LEVEL=debug LOG_FORMAT=json GITHUB_COM_TOKEN=$(gh auth token) \
