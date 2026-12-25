@@ -168,6 +168,7 @@ async function bootstrap(): Promise<void> {
       ? { allowedDomains: config.codeExecutionAllowedDomains }
       : undefined,
     hiddenSwitches,
+    config.mcpEnabled,
   );
 
   const releaseNotes = await loadReleaseNotes();

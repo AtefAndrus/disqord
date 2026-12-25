@@ -411,6 +411,7 @@ export class ChatService implements IChatService {
     /** Undefined when the deployment has code execution off, whatever a guild has set. */
     private readonly codeExecution?: { allowedDomains: readonly string[] },
     private readonly hiddenSwitches?: HiddenSwitches,
+    private readonly mcpEnabled = false,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -890,6 +891,7 @@ export class ChatService implements IChatService {
               supportsTools,
               model: selectedModel,
               hiddenSwitches: this.hiddenSwitches,
+              mcpEnabled: this.mcpEnabled,
             },
             packageJson.version,
             COMMAND_DEFINITIONS,

@@ -206,10 +206,13 @@ export class McpApprovals implements IMcpApprovals {
     // The timer can be late, for example when the host was suspended.
     if (Date.now() >= approval.expiresAt) await this.cancelOne(approval, "expired");
     if (approval.state.kind !== "waiting") {
-      await tell(describeMcpState(approval.state));
-      // Its deletion did not know of a card whose sending seemed to fail.
-      if (this.isDeleted(approval.triggerId)) await this.removeCard(approval, interaction.message);
-      return;
+      try {
+        return await tell(describeMcpState(approval.state));
+      } finally {
+        // Its deletion did not know of a card whose sending seemed to fail.
+        if (this.isDeleted(approval.triggerId))
+          await this.removeCard(approval, interaction.message);
+      }
     }
     if (parsed.action === "stop") {
       const { edit } = approval;

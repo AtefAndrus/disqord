@@ -87,10 +87,11 @@ describe("requiredSettings", () => {
     ).toThrow("b needs 会話履歴 off");
   });
 
-  test("each scenario declares what it cannot run without, and all can run together", () => {
+  test("each scenario declares what it cannot run without, and all but the MCP ones can run together", () => {
     const history = { history: true };
     const reaction = { discord_tools: true, history: true, free_only: false };
     const poll = { history: true, discord_tools: true };
+    const mcp = { history: false };
     expect(
       Object.fromEntries(
         SCENARIOS.filter(({ settings }) => settings).map(({ name, settings }) => [name, settings]),
@@ -99,6 +100,8 @@ describe("requiredSettings", () => {
       tweet: { twitter_expand: true },
       "cron-search": { cron: true, web_search: true },
       cron: { cron: true },
+      mcp,
+      "mcp-card": mcp,
       "discord-info": history,
       "message-search": { history: true, message_search: true },
       "reaction-only-answer": reaction,
@@ -127,7 +130,9 @@ describe("requiredSettings", () => {
       audio: { transcription: true, free_only: false },
       "voice-history": { history: true, transcription: true, free_only: false },
     });
-    expect(() => requiredSettings(SCENARIOS)).not.toThrow();
+    const isMcp = ({ name }: { name: string }): boolean => name in { mcp, "mcp-card": mcp };
+    expect(() => requiredSettings(SCENARIOS.filter((one) => !isMcp(one)))).not.toThrow();
+    expect(() => requiredSettings(SCENARIOS.filter(isMcp))).not.toThrow();
   });
 });
 

@@ -122,6 +122,7 @@ const env: ScenarioEnv = {
   databasePath: config.databasePath,
   imageGenerationEnabled: config.imageGenerationEnabled,
   codeExecutionEnabled: config.codeExecutionEnabled,
+  mcpEnabled: config.mcpEnabled,
   botToken: config.discordToken,
   testerBotId: config.e2eTesterBotId ?? "",
   interrupted: interruption.signal,

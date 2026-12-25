@@ -32,6 +32,18 @@ import {
   VIDEO_NUMBER,
 } from "./fixtures";
 import type { InputExpectation } from "./input";
+import {
+  isMcpCard,
+  MCP_ENTRIES,
+  MCP_REPOSITORY,
+  MCP_TOOL_LABEL,
+  MCP_TOOL_NAME,
+  missingEntries,
+  registerMcpFixture,
+  removeMcpFixture,
+  resultsShown,
+  verifyMcpCard,
+} from "./mcp";
 import { deleteUnansweredMention } from "./missedMention";
 import type { ScenarioSettings } from "./settings";
 
@@ -100,7 +112,8 @@ export interface Scenario extends ScenarioPost {
     | "propose_cron_job"
     | "list_pins"
     | "read_x_post"
-    | "search_messages";
+    | "search_messages"
+    | typeof MCP_TOOL_NAME;
   /** The bot must download the files of this run's setup post, which its log shows. */
   opensFixture?: boolean;
   timeoutMs?: number;
@@ -795,6 +808,40 @@ export const SCENARIOS: Scenario[] = [
     verify: verifyCron,
     cleanup: (_triggerId, channelId, _request, env, startedAt) =>
       cleanupCron(channelId, env, startedAt),
+  },
+  {
+    name: "mcp",
+    // The reply of an earlier run would hold the entries.
+    settings: { history: false },
+    manual: true,
+    prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で必ず 1 回使い、目次の ${MCP_ENTRIES.join(" と ")} の見出しを、英語の原文のまま答えて。`,
+    toolName: MCP_TOOL_NAME,
+    before: (channelId, request, env) => registerMcpFixture(channelId, request, env, "read"),
+    check: (reply) => [
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...hasUsageFooter(reply),
+      ...((lastPageFooter(reply) ?? "").includes(MCP_TOOL_LABEL)
+        ? []
+        : [`the last page does not name ${MCP_TOOL_LABEL}`]),
+      ...missingEntries(reply.body),
+    ],
+    cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
+  },
+  {
+    name: "mcp-card",
+    settings: { history: false },
+    manual: true,
+    prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で 1 回だけ呼び、目次の ${MCP_ENTRIES.join(" と ")} の見出しを、英語の原文のまま答えて。結果をまだ読めないなら、推測で書かずに、その理由を一言で答えて。`,
+    toolName: MCP_TOOL_NAME,
+    excludeFromReply: isMcpCard,
+    before: (channelId, request, env) => registerMcpFixture(channelId, request, env, "write"),
+    check: (reply) => [
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...hasUsageFooter(reply),
+      ...resultsShown({ body: reply.body, footer: lastPageFooter(reply) ?? "" }),
+    ],
+    verify: verifyMcpCard,
+    cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
   },
   {
     name: "discord-info",
