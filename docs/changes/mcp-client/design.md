@@ -1,6 +1,6 @@
 ---
 title: "外の MCP サーバのツールを会話から使う"
-status: in-progress
+status: implemented
 priority: medium
 summary: "サーバーの管理者が /config で MCP サーバを登録し、許可された人が Bot にメンションしたとき、モデルがそのツールを呼ぶ。書き込むツールは、頼んだ本人がボタンを押すまで実行しない"
 ---
