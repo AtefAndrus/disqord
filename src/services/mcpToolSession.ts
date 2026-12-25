@@ -53,7 +53,8 @@ function fixed(error: string): IToolHandlerResult {
 function describeResult({ isError, text, omitted }: McpCallResult): string {
   return [
     isError ? "ツールはエラーを返した。" : "",
-    text || "（文字列の結果は無い）",
+    // Half of a surrogate pair, as of an emoji that the server cut, could fail the whole request.
+    text.toWellFormed() || "（文字列の結果は無い）",
     omitted > 0 ? `（画像など、文字列でない内容を ${omitted} 件省いた）` : "",
   ]
     .filter(Boolean)
@@ -155,11 +156,10 @@ export class McpToolSession implements IMcpToolSession {
     // Decided before the call, so that no data is read that the model could not be given.
     if (budgetTokens < FIXED_RESULT_TOKENS) return fixed("result_budget_exhausted");
     this.callsLeft -= 1;
-    const refusal = await this.service.check(grant);
-    if (refusal) return fixed(refusal);
-
     let result: McpCallResult;
     try {
+      const refusal = await this.service.check(grant);
+      if (refusal) return fixed(refusal);
       let connection = this.connections.get(grant.serverId);
       if (!connection) {
         connection = await this.service.connect(grant, signal);
@@ -198,5 +198,5 @@ export class McpToolSession implements IMcpToolSession {
 /** For a footer or a notice. In code spans, because the server chooses the names and could write a link. */
 export function formatUsedMcpTools(usedTools: readonly string[]): string | undefined {
   if (usedTools.length === 0) return undefined;
-  return `MCP: ${usedTools.map((name) => `\`${name.replaceAll("`", "'")}\``).join(", ")}`;
+  return `MCP: ${usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``).join(", ")}`;
 }

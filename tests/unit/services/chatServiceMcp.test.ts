@@ -1,4 +1,4 @@
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { BadRequestError } from "../../../src/errors";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import {
@@ -35,6 +35,8 @@ interface Options {
   turns: Turn[];
   /** Empty for a user without a usable tool. */
   tools?: IClientTool[];
+  /** False for a reply that has nothing to do with MCP, as with the feature off. */
+  mcp?: false;
   supportsTools?: boolean;
   shell?: boolean;
   load?: () => Promise<IClientTool[]>;
@@ -166,7 +168,7 @@ async function run(options: Options): Promise<{
     "guild",
     {
       text: "question",
-      mcp: session,
+      ...(options.mcp !== false && { mcp: session }),
       ...(options.propose && { cron: { channelType: 0, propose: options.propose } }),
     },
     "42",
@@ -193,6 +195,10 @@ const instructed = ({ messages }: ChatCompletionRequest): boolean =>
   JSON.stringify(messages).includes(JSON.stringify(MCP_SYSTEM_MESSAGE.content));
 
 describe("ChatService with MCP tools", () => {
+  afterEach(() => {
+    setSystemTime();
+  });
+
   test("offers them after the common ones, says what they are, and marks what read them", async () => {
     const { result, requests, offered, read, close, logDetails } = await run({
       turns: ["call", "answer"],
@@ -247,8 +253,9 @@ describe("ChatService with MCP tools", () => {
     ["the user has none", { tools: [] }],
     ["the model takes no tools", { supportsTools: false }],
   ])("changes nothing when %s", async (_, options) => {
-    // As for a user without a tool, whose request sets no limit on the answer.
-    const without = await run({ turns: ["answer"], ...options, tools: [] });
+    // The request holds the current minute.
+    setSystemTime(new Date("2026-12-01T00:00:00Z"));
+    const without = await run({ turns: ["answer"], ...options, mcp: false });
     const { result, requests, logDetails, offered, close } = await run({
       turns: ["answer"],
       ...options,
@@ -287,7 +294,7 @@ describe("ChatService with MCP tools", () => {
     expect(late.requests).toHaveLength(2);
     expect(late.read).toHaveBeenCalledTimes(1);
     expect(late.result.mcp).toEqual({ usedTools: ["docs/search"], dropped: false });
-    expect(late.result.generations.every(({ mcp }) => mcp)).toBe(true);
+    expect(late.result.generations).toEqual([expect.objectContaining({ id: "gen-1", mcp: true })]);
   });
 
   test("a stop ends the wait for the tools", async () => {

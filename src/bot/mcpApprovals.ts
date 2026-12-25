@@ -79,16 +79,29 @@ type McpWriteService = Pick<McpService, "check" | "checkStored" | "connect" | "c
 /** The writes that wait for the person who asked for them. In memory only: a restart forgets them. */
 export class McpApprovals implements IMcpApprovals {
   private readonly approvals = new Map<string, Approval>();
-  private closing = false;
+  private readonly closing = new AbortController();
 
   constructor(
     private readonly service: McpWriteService,
     private readonly results: IReplyResultRepository,
     private readonly isDeleted: (triggerId: string) => boolean,
+    /** What a shutdown waits for. A stopped reply does not wait for its card. */
+    private readonly track: (work: Promise<unknown>) => void,
     private readonly expiryMs = EXPIRY_MS,
   ) {}
 
-  async propose({ trigger, grant, args, signal }: McpProposal): Promise<McpProposalOutcome> {
+  propose(proposal: McpProposal): Promise<McpProposalOutcome> {
+    const proposing = this.sendCard(proposal);
+    this.track(proposing);
+    return proposing;
+  }
+
+  private async sendCard({
+    trigger,
+    grant,
+    args,
+    signal,
+  }: McpProposal): Promise<McpProposalOutcome> {
     const card: McpCard = {
       id: randomUUID(),
       grant,
@@ -96,7 +109,7 @@ export class McpApprovals implements IMcpApprovals {
       expiresAt: Date.now() + this.expiryMs,
     };
     if (!fitsInCard(card)) return "arguments_too_long";
-    if (signal.aborted || this.closing) return "cancelled";
+    if (signal.aborted || this.closing.signal.aborted) return "cancelled";
     const approval: Approval = {
       ...card,
       triggerId: trigger.id,
@@ -147,7 +160,7 @@ export class McpApprovals implements IMcpApprovals {
       await removeCard();
       return "discord_failed";
     }
-    if (signal.aborted) void this.cancelOne(approval, "stopped");
+    if (signal.aborted) void this.cancelOne(approval, "too_late");
     if (approval.state.kind !== "cancelled") return "awaiting_approval";
     // Whoever cancelled it could not edit a card that was not there yet.
     await this.draw(approval);
@@ -177,7 +190,7 @@ export class McpApprovals implements IMcpApprovals {
    * process may not live to see their result.
    */
   close(): void {
-    this.closing = true;
+    this.closing.abort();
     for (const approval of this.approvals.values())
       if (approval.state.kind === "running") void this.draw(approval);
   }
@@ -194,26 +207,34 @@ export class McpApprovals implements IMcpApprovals {
       return tell("このカードは、頼んだ本人だけが操作できます。");
     // A press shows which message the card is, also when sending it seemed to fail.
     this.record(approval, interaction.message.id);
+    approval.edit ??= (payload) => interaction.message.edit(payload);
+    // The timer can be late, for example when the host was suspended.
+    if (Date.now() >= approval.expiresAt) await this.cancelOne(approval, "expired");
     if (approval.state.kind !== "waiting") return tell(describeMcpState(approval.state));
     if (parsed.action === "stop") {
-      approval.edit = (payload) => interaction.update(payload);
+      const { edit } = approval;
+      approval.edit = (payload) => interaction.update(payload).catch(() => edit(payload));
       return this.cancelOne(approval, "declined");
     }
-    if (this.closing)
+    if (this.closing.signal.aborted)
       return tell("Bot が再起動するため、実行しませんでした。起動した後にもう一度頼んでください。");
 
     const { args, grant } = approval;
     if (!args) return tell(MCP_CARD_GONE_MESSAGE);
     // Without a wait before it, so that a second press finds it.
     this.setState(approval, { kind: "running" });
+    const accepting = approval.drawing.then(() => interaction.update(this.render(approval, args)));
+    approval.drawing = accepting.then(
+      () => {},
+      () => {},
+    );
     try {
-      await interaction.update(this.render(approval, args));
+      await accepting;
     } catch (error) {
       logger.warn("Failed to accept a press on an MCP confirmation card", {
         messageId: approval.triggerId,
         error: errorName(error),
       });
-      approval.edit ??= (payload) => interaction.message.edit(payload);
       this.setState(approval, { kind: "not_run", reason: "no_response" });
       return this.draw(approval);
     }
@@ -221,7 +242,12 @@ export class McpApprovals implements IMcpApprovals {
     const { state, result } = await this.run(grant, args, approval.triggerId);
     this.setState(approval, state);
     const outcome: InteractionReplyOptions = buildMcpOutcome(state, result);
-    await Promise.all([this.draw(approval), interaction.followUp(outcome)]);
+    const drawn = this.draw(approval);
+    try {
+      await interaction.followUp(outcome);
+    } finally {
+      await drawn;
+    }
   }
 
   private async run(
@@ -234,14 +260,16 @@ export class McpApprovals implements IMcpApprovals {
     });
     let connection: IMcpConnection | undefined;
     let sent = false;
+    const { signal } = this.closing;
     try {
+      if (signal.aborted) return notRun("closing");
       const refusal = await this.service.check(grant);
       if (refusal) return notRun(toNotRunReason(refusal));
-      connection = await this.service.connect(grant);
+      connection = await this.service.connect(grant, signal);
       const changed =
         this.service.compareWithCurrent(grant, connection.tools) ?? this.service.checkStored(grant);
       if (changed) return notRun(toNotRunReason(changed));
-      if (this.closing) return notRun("closing");
+      if (signal.aborted) return notRun("closing");
       sent = true;
       const result = await connection.callTool(grant.tool, args, { timeoutMs: CALL_TIMEOUT_MS });
       return { state: { kind: result.isError ? "failed" : "succeeded" }, result };
@@ -255,7 +283,8 @@ export class McpApprovals implements IMcpApprovals {
         status: error instanceof McpClientError ? error.status : undefined,
       });
       // Whatever went wrong after the request went out, the server can have run the tool.
-      return sent ? { state: { kind: "unknown" } } : notRun(toNotRunReason(failure));
+      if (sent) return { state: { kind: "unknown" } };
+      return notRun(signal.aborted ? "closing" : toNotRunReason(failure));
     } finally {
       void connection?.close();
     }
@@ -305,7 +334,7 @@ export class McpApprovals implements IMcpApprovals {
   ): ReturnType<typeof toComponentsV2EditPayload> {
     const { state } = approval;
     const shown: McpCardState =
-      state.kind === "running" && this.closing ? { kind: "unknown" } : state;
+      state.kind === "running" && this.closing.signal.aborted ? { kind: "unknown" } : state;
     return toComponentsV2EditPayload(buildMcpApprovalCard({ ...approval, args }, shown));
   }
 
