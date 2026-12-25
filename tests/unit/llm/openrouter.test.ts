@@ -2137,6 +2137,14 @@ describe("OpenRouterClient", () => {
       test.each<[string, () => Response, (log: boolean) => Promise<unknown>]>([
         ["chat, HTTP 400", refused, viaChat],
         ["chat, a failed response", () => new Response(JSON.stringify(failedResponse)), viaChat],
+        [
+          "chat, a failed response for its length",
+          () =>
+            new Response(
+              JSON.stringify({ ...failedResponse, error_type: "context_length_exceeded" }),
+            ),
+          viaChat,
+        ],
         ["chatStream, HTTP 400", refused, viaStream],
         [
           "chatStream, response.failed",

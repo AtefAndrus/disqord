@@ -942,13 +942,28 @@ describe("regenerate button", () => {
       for (const page of shown()) expect(page).toContain(NOTE);
     });
 
-    test("are named in the error when a failed reply has no page left", async () => {
-      generate = partly("", failed);
-      const trigger = ask();
-      await onMessage(trigger);
-      expect(shown()).toHaveLength(0);
-      expect(JSON.stringify((trigger.reply as ReturnType<typeof mock>).mock.calls)).toContain(NOTE);
-    });
+    // A late answer keeps quiet about its failure otherwise.
+    test.each([
+      [false, usedTools, 1],
+      [true, usedTools, 1],
+      [true, [], 0],
+    ])(
+      "are named in the error of a failed reply (late: %p, tools: %j)",
+      async (late, tools, sent) => {
+        generate = partly("", { ...failed, mcp: { usedTools: tools, dropped: false } });
+        const trigger = ask();
+        trigger.reply = mock(async (payload: Parameters<typeof addPage>[0]) =>
+          addPage(payload),
+        ) as never;
+        await onMessage(trigger, late ? (input) => repository.claimRecovered(input) : undefined);
+        // A late answer also sends its first page as a reply.
+        const errors = (trigger.reply as ReturnType<typeof mock>).mock.calls
+          .map((args) => JSON.stringify(args))
+          .filter((payload) => payload.includes("エラーID"));
+        expect(errors).toHaveLength(sent);
+        for (const error of errors) expect(error).toContain(NOTE);
+      },
+    );
 
     test("that could not be used are mentioned", async () => {
       generate = async (...args) => ({

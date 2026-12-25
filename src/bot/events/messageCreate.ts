@@ -1352,11 +1352,14 @@ export function createMessageCreateHandler(
           : "予期しないエラーが発生しました。問題が続く場合は管理者にお問い合わせください。";
 
       try {
-        const shownNote = renderedPageCount === 0 && mcpNote ? `\n\n${mcpNote}` : "";
+        // Also when a page shows it: the write of the last one, which holds the footer, can have failed.
+        const shownNote = mcpNote ? `\n\n${mcpNote}` : "";
         const errorContainer = buildErrorContainer(
           `${userMessage}${shownNote}\n\nエラーID: \`${errorId}\``,
         );
-        await refuse(errorContainer);
+        // The failure of a late answer is not told, but that a server was asked is.
+        if (recovered && mcpNote) await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        else await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {
           error: operationError(replyError),

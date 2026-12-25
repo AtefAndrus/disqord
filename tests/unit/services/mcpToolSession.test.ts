@@ -87,7 +87,9 @@ describe("McpToolSession", () => {
         throw new Error("private detail");
       });
       expect(await session.load()).toEqual([]);
-      expect(JSON.stringify(log.mock.calls)).not.toContain("private detail");
+      expect(log.mock.calls.map(([, detail]) => detail)).toEqual([
+        { messageId: "4", error: "Error" },
+      ]);
     } finally {
       log.mockRestore();
     }
