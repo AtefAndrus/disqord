@@ -26,6 +26,7 @@ import { assertEncryptionKeyConfigured } from "./db/schema";
 import { startHttpServer, trackGatewayConnection } from "./health";
 import { createOAuthCallbackHandler } from "./http/oauthCallback";
 import { OpenRouterGenerationLogClient } from "./llm/generationLog";
+import { McpClient } from "./llm/mcpClient";
 import { OpenRouterClient } from "./llm/openrouter";
 import { createAddReactionTool } from "./llm/tools/discord/addReaction";
 import { createCreateEventTool } from "./llm/tools/discord/createEvent";
@@ -52,6 +53,7 @@ import {
   type DiscordRestClient,
   toSearchParams,
 } from "./services/discordMessageReader";
+import { McpService } from "./services/mcpService";
 import { MediaModelService } from "./services/mediaModelService";
 import { MessageBatcher } from "./services/messageBatcher";
 import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
@@ -66,6 +68,7 @@ import { loadReleaseNotes } from "./services/releaseNotes";
 import { ReplyGateService } from "./services/replyGateService";
 import { ReplyRecordService } from "./services/replyRecordService";
 import { hasLeftGuildSince, ReplyReportService } from "./services/replyReportService";
+import { canManageGuildSettings, fetchSettingsActor } from "./services/settingsAuthorization";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
@@ -104,6 +107,7 @@ async function bootstrap(): Promise<void> {
   const replyRecordRepository = new ReplyRecordRepository(db);
   const replyResults = new ReplyResultRepository(db);
   const usageRepository = new UsageRepository(db);
+  const mcpServerRepository = new McpServerRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
 
@@ -174,9 +178,23 @@ async function bootstrap(): Promise<void> {
     new StatsService(usageRepository),
     hiddenSwitches,
     mediaModels,
+    config.mcpEnabled,
   );
 
   const client = await createBotClient();
+  const mcpService = config.mcpEnabled
+    ? new McpService(
+        mcpServerRepository,
+        new McpClient(),
+        config.encryptionKey ? new CryptoService(config.encryptionKey) : null,
+        config.mcpPrivateOrigins,
+        async (guildId, userId) =>
+          canManageGuildSettings(
+            await fetchSettingsActor(client, guildId, userId),
+            await settingsService.getGuildSettings(guildId),
+          ),
+      )
+    : undefined;
   const cronService = new CronService(cronRepository, settingsService, chatService, {
     resolve: async (guildId, channelId, userId) => {
       const guild = await client.guilds.fetch(guildId);
@@ -275,6 +293,7 @@ async function bootstrap(): Promise<void> {
       messageCreateHandler(message, undefined, regeneration),
     ),
     mediaModels,
+    mcpService,
   );
 
   const botState = new BotStateRepository(db);
@@ -292,7 +311,7 @@ async function bootstrap(): Promise<void> {
     (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
     batcher,
     // Also while MCP_ENABLED is false: the rows hold tokens of the guild that was left.
-    new McpServerRepository(db),
+    mcpServerRepository,
   );
   client.once(Events.ClientReady, () => {
     onReady(client);

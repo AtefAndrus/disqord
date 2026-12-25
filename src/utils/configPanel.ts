@@ -34,6 +34,7 @@ import type {
   ScopedSettingsTarget,
   SettingsSource,
 } from "../types/settings";
+import { mcpCustomId } from "./mcpPanel";
 
 const USER_PAYER_DESCRIPTION =
   "Bot への直接のメンションと、Bot の発言への通知付きの返信（ロールへのメンションを添えていても）には、自分の接続が使われます。";
@@ -109,6 +110,7 @@ export const CONFIG_PAGES = {
   channels: "チャンネル",
   admin: "管理",
   prompts: "プロンプトとパラメータ",
+  mcp: "MCP",
 } as const;
 export type ConfigPage = keyof typeof CONFIG_PAGES;
 export const CONFIG_SWITCHES = {
@@ -369,6 +371,8 @@ export interface IConfigPanelOptions {
   guildConnection?: ConnectionStatus;
   scopedSettings?: ScopedSettingsView;
   hiddenSwitches?: HiddenSwitches;
+  /** Whether the operator turned MCP on; its page is not offered otherwise. */
+  mcpEnabled?: boolean;
   /** What recordings are transcribed with now, null when no model may be used; not shown when absent. */
   usedTranscriptionModel?: string | null;
 }
@@ -543,11 +547,9 @@ export function buildConfigPanel(
         .setCustomId(configCustomId({ action: "page" }))
         .setPlaceholder("設定ページを選択")
         .addOptions(
-          Object.entries(CONFIG_PAGES).map(([value, label]) => ({
-            value,
-            label,
-            default: value === page,
-          })),
+          Object.entries(CONFIG_PAGES)
+            .filter(([value]) => value !== "mcp" || options.mcpEnabled)
+            .map(([value, label]) => ({ value, label, default: value === page })),
         ),
     ),
   );
@@ -765,6 +767,23 @@ export function buildConfigPanel(
     addConnectionSection(container, "guild", options.guildConnection);
   }
   if (page === "prompts") addScopedSettings(container, options.scopedSettings);
+  if (page === "mcp") {
+    // This message is public, and the registrations name users and destinations.
+    container
+      .addTextDisplayComponents((text) =>
+        text.setContent(
+          "外のサービスの MCP サーバを登録すると、Bot がそのサービスのツールを使って答えられるようになります。登録の一覧は、ボタンを押した人にだけ表示します。",
+        ),
+      )
+      .addActionRowComponents(
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(mcpCustomId({ action: "open" }))
+            .setLabel("登録の一覧を開く")
+            .setStyle(ButtonStyle.Primary),
+        ),
+      );
+  }
   container.addActionRowComponents(
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()

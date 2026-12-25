@@ -168,6 +168,52 @@ describe("config panel interactions", () => {
   afterEach(() => {
     db.close();
   });
+  describe("the MCP page", () => {
+    const withMcp = (): typeof handler =>
+      createConfigPanelHandler(
+        service,
+        model,
+        "perplexity",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      ) as typeof handler;
+    const choose = async (handle: typeof handler, page: string, manage = true) => {
+      const fixture = interaction("cfg:page", "string", [page], manage);
+      await handle(fixture as unknown as Interaction);
+      return fixture;
+    };
+
+    test("names no registration, because the panel is public, and needs the permission", async () => {
+      const shown = await choose(withMcp(), "mcp");
+      expect(JSON.stringify(shown.update.mock.calls[0][0])).toContain('"custom_id":"mcp:open"');
+      const refused = await choose(withMcp(), "mcp", false);
+      expect(refused.update).not.toHaveBeenCalled();
+      expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("サーバーの管理");
+    });
+
+    test("stays in the menu of the other pages", async () => {
+      const response = await choose(withMcp(), "response");
+      expect(JSON.stringify(response.update.mock.calls[0][0])).toContain('"value":"mcp"');
+      const prompts = await choose(withMcp(), "prompts");
+      expect(JSON.stringify(prompts.editReply.mock.calls[0][0])).toContain('"value":"mcp"');
+      const scope = interaction("cfg:prompts:scope", "string", ["channel"]);
+      await withMcp()(scope as unknown as Interaction);
+      expect(JSON.stringify(scope.editReply.mock.calls[0][0])).toContain('"value":"mcp"');
+    });
+
+    test("is neither offered nor opened while MCP is off", async () => {
+      const refused = await choose(handler, "mcp");
+      expect(refused.update).not.toHaveBeenCalled();
+      expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("無効です");
+      const response = await choose(handler, "response");
+      expect(JSON.stringify(response.update.mock.calls[0][0])).not.toContain("mcp");
+    });
+  });
+
   test("opens the public page and shows inherited channel values without exposing personal values", async () => {
     const actor = {
       permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),

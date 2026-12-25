@@ -338,7 +338,11 @@ function actionRowInnerToMarkup(
   return (row.components ?? [])
     .map((c) => {
       if (c.type === ComponentType.Button) return buttonToMarkup(c);
-      if (c.type === ComponentType.ChannelSelect || c.type === ComponentType.RoleSelect) {
+      if (
+        c.type === ComponentType.ChannelSelect ||
+        c.type === ComponentType.RoleSelect ||
+        c.type === ComponentType.UserSelect
+      ) {
         return `<discord-string-select-menu placeholder="${escapeAttr(c.placeholder ?? "選択")}"></discord-string-select-menu>`;
       }
       if (c.type === ComponentType.StringSelect) {
