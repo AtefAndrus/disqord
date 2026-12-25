@@ -198,6 +198,8 @@ describe("ChatService with MCP tools", () => {
       turns: ["call", "answer"],
     });
     expect(result.status).toBe("final");
+    // Leaves room in the context for what the tools return.
+    expect(requests[0]?.max_output_tokens).toBeGreaterThan(0);
     expect(offered[0]).toEqual(["common", "mcp_docs_search"]);
     expect(requests.map(instructed)).toEqual([true, true]);
     expect(read).toHaveBeenCalledTimes(1);
@@ -245,13 +247,16 @@ describe("ChatService with MCP tools", () => {
     ["the user has none", { tools: [] }],
     ["the model takes no tools", { supportsTools: false }],
   ])("changes nothing when %s", async (_, options) => {
+    // As for a user without a tool, whose request sets no limit on the answer.
+    const without = await run({ turns: ["answer"], ...options, tools: [] });
     const { result, requests, logDetails, offered, close } = await run({
       turns: ["answer"],
       ...options,
     });
     expect(result.status).toBe("final");
     expect(result.mcp).toBeUndefined();
-    expect(requests.map(instructed)).toEqual([false]);
+    expect(requests).toEqual(without.requests);
+    expect(requests[0]).not.toHaveProperty("max_output_tokens");
     expect(offered.flat()).not.toContain("mcp_docs_search");
     expect(logDetails).toEqual([true]);
     expect(close).toHaveBeenCalledTimes(1);

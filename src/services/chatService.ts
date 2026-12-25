@@ -807,14 +807,18 @@ export class ChatService implements IChatService {
         settings.discordToolsEnabled ||
         settings.cronEnabled ||
         imagesEnabled ||
-        loadedMcpTools.length > 0 ||
         settings.reasoningDisplayEnabled;
       // Not offered when the caller brings its own instructions (/解説), which
       // ask for an explanation of messages and nothing to compute.
       const shellWanted = Boolean(
         this.codeExecution && settings.codeExecutionEnabled && !input.systemPrompt,
       );
-      if (needsContextBudget || shellWanted || Object.keys(resolved.llmParams).length > 0) {
+      if (
+        needsContextBudget ||
+        loadedMcpTools.length > 0 ||
+        shellWanted ||
+        Object.keys(resolved.llmParams).length > 0
+      ) {
         try {
           const detailsResult = await raceWithAbort(
             this.modelService.getModelDetails(selectedModel),
@@ -828,7 +832,9 @@ export class ChatService implements IChatService {
       }
       const requestFields = configuredRequestFields(resolved.llmParams, details);
       const contextLength = details?.contextLength ?? null;
-      if (needsContextBudget && details)
+      // Without tools in the model, the grants of a user must not change the request.
+      const usesMcp = loadedMcpTools.length > 0 && details?.supportsTools;
+      if ((needsContextBudget || usesMcp) && details)
         requestFields.max_output_tokens ??= computeMaxOutputTokens(
           contextLength,
           details.maxCompletionTokens,
