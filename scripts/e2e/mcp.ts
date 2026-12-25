@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { MCP_APPROVAL_PREFIX } from "../../src/bot/mcpApprovalCard";
 import { McpServerRepository } from "../../src/db/repositories/mcpServer";
 import { McpClient } from "../../src/llm/mcpClient";
 import { McpService } from "../../src/services/mcpService";
@@ -38,6 +39,7 @@ export async function registerMcpFixture(
   channelId: string,
   request: Request,
   env: ScenarioEnv,
+  access: "read" | "write",
 ): Promise<string[]> {
   if (!env.mcpEnabled) return ["MCP is off for this deployment: set MCP_ENABLED=true in .env"];
   const blockers = await cronPreconditions(channelId, request, env);
@@ -80,12 +82,43 @@ export async function registerMcpFixture(
     const { id: serverId, version } = registered.server;
     const refused = service.setAccess(
       { guildId, serverId, userId, version },
-      new Map([[TOOL, "read"]]),
+      new Map([[TOOL, access]]),
     );
     return refused ? [`cannot choose the tool: ${refused}`] : [];
   } finally {
     db.close();
   }
+}
+
+/** The card that asks for the approval of a write; `excludeFromReply` hides it from the reply. */
+export function isMcpCard(message: { components?: unknown[] }): boolean {
+  return JSON.stringify(message.components ?? []).includes(`"${MCP_APPROVAL_PREFIX}run:`);
+}
+
+/** The approval is left out: a bot cannot press a button. */
+export async function verifyMcpCard(
+  triggerId: string,
+  channelId: string,
+  request: Request,
+  botId: string,
+): Promise<string[]> {
+  const recent = await request(`/channels/${channelId}/messages?after=${triggerId}&limit=50`);
+  if (!recent.ok) return [`cannot read messages: HTTP ${recent.status}`];
+  const messages = (await recent.json()) as {
+    author?: { id?: string };
+    message_reference?: { message_id?: string };
+    components?: unknown[];
+  }[];
+  const cards = messages.filter(
+    (message) =>
+      message.author?.id === botId &&
+      message.message_reference?.message_id === triggerId &&
+      isMcpCard(message),
+  );
+  if (cards.length === 0) return ["no card with a 実行 button replied to the request"];
+  return cards.some((card) => JSON.stringify(card).includes(MCP_REPOSITORY))
+    ? []
+    : [`no card shows the argument ${MCP_REPOSITORY}`];
 }
 
 export async function removeMcpFixture(

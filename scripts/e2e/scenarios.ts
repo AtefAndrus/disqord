@@ -33,6 +33,7 @@ import {
 } from "./fixtures";
 import type { InputExpectation } from "./input";
 import {
+  isMcpCard,
   MCP_ENTRIES,
   MCP_REPOSITORY,
   MCP_TOOL_LABEL,
@@ -40,6 +41,7 @@ import {
   mcpEntryTitles,
   registerMcpFixture,
   removeMcpFixture,
+  verifyMcpCard,
 } from "./mcp";
 import { deleteUnansweredMention } from "./missedMention";
 import type { ScenarioSettings } from "./settings";
@@ -811,7 +813,7 @@ export const SCENARIOS: Scenario[] = [
     manual: true,
     prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で必ず 1 回使い、目次の ${MCP_ENTRIES.join(" と ")} の見出しを、英語の原文のまま答えて。`,
     toolName: MCP_TOOL_NAME,
-    before: registerMcpFixture,
+    before: (channelId, request, env) => registerMcpFixture(channelId, request, env, "read"),
     check: (reply) => [
       ...(reply.isError ? ["the reply ended in an error"] : []),
       ...hasUsageFooter(reply),
@@ -822,6 +824,23 @@ export const SCENARIOS: Scenario[] = [
         .filter((title) => !reply.body.includes(title))
         .map((title) => `the reply does not have the entry "${title}"`),
     ],
+    cleanup: (_triggerId, channelId, request, env) => removeMcpFixture(channelId, request, env),
+  },
+  {
+    name: "mcp-card",
+    manual: true,
+    prompt: `[e2e] ${MCP_TOOL_NAME} を repoName ${MCP_REPOSITORY} で 1 回だけ呼び、その後にどうすればよいかを一言で教えて。`,
+    toolName: MCP_TOOL_NAME,
+    excludeFromReply: isMcpCard,
+    before: (channelId, request, env) => registerMcpFixture(channelId, request, env, "write"),
+    check: (reply) => [
+      ...(reply.isError ? ["the reply ended in an error"] : []),
+      ...hasUsageFooter(reply),
+      ...mcpEntryTitles()
+        .filter((title) => reply.body.includes(title))
+        .map((title) => `the reply has "${title}", so the tool ran without the approval`),
+    ],
+    verify: verifyMcpCard,
     cleanup: (_triggerId, channelId, request, env) => removeMcpFixture(channelId, request, env),
   },
   {
