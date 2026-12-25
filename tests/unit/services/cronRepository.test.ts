@@ -156,6 +156,15 @@ describe("cron repository", () => {
     });
     expect(repo.approveProposal(p.id, "guild", "user", actor, "parent", NOW).ok).toBe(true);
   });
+  test("a failure of an earlier version leaves the job as it is", () => {
+    const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
+    if (!result.ok) throw new Error(result.reason);
+    const { id, version } = result.value;
+    expect(repo.setStatus(id, version, "paused", null, NOW)).toBe(true);
+    const paused = repo.getJob(id);
+    expect(repo.saveFailure(id, version, NOW + 1, "failed")).toBeNull();
+    expect(repo.getJob(id)).toEqual(paused);
+  });
   test("time is consumed before execution and conditional updates reject a changed version", () => {
     const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
     if (!result.ok) throw new Error(result.reason);
@@ -165,6 +174,23 @@ describe("cron repository", () => {
     expect(repo.getJob(job.id)?.lastRunAt).toBe(NOW + 300_000);
     expect(repo.setStatus(job.id, job.version, "paused", null, NOW + 300_001)).toBe(true);
     expect(repo.saveSuccess(job.id, job.version, NOW + 300_002)).toBe(false);
+  });
+  test("a job without a next time is done once its time is consumed", () => {
+    const job = approve(proposal({ kind: "once", expr: new Date(NOW + 60_000).toISOString() }));
+    expect(repo.consume(job, null, NOW + 60_000)).toBe(true);
+    expect(repo.getJob(job.id)).toMatchObject({ status: "done", nextRunAt: null });
+  });
+  test("a status change says whether the version was still there", () => {
+    const job = approve(proposal());
+    expect(repo.setStatus(job.id, job.version + 1, "paused", null, NOW)).toBe(false);
+    expect(repo.getJob(job.id)).toEqual(job);
+  });
+  test("a deletion says whether the version was still there", () => {
+    const job = approve(proposal());
+    expect(repo.deleteJob(job.id, job.version + 1)).toBe(false);
+    expect(repo.getJob(job.id)).not.toBeNull();
+    expect(repo.deleteJob(job.id, job.version)).toBe(true);
+    expect(repo.getJob(job.id)).toBeNull();
   });
   test("a time is skipped only while the row still has it", () => {
     const result = repo.approveProposal(proposal().id, "guild", "user", actor, null, NOW);
@@ -184,6 +210,15 @@ describe("cron repository", () => {
     expect(failed?.status).toBe("paused");
     expect(failed?.failCount).toBe(3);
     expect(failed?.version).toBe(job.version + 1);
+  });
+  test("keeps the first 500 characters of an error, so that the job's panel stays within the limit", () => {
+    const start = "x".repeat(500);
+    const error = `${start}y`;
+    const failed = approve(proposal());
+    repo.saveFailure(failed.id, failed.version, NOW, error);
+    const invalid = approve(proposal());
+    expect(repo.pauseInvalid(invalid, NOW, error)).toBe(true);
+    for (const { id } of [failed, invalid]) expect(repo.getJob(id)?.lastError).toBe(start);
   });
   test("resuming and editing a job clear its failures", () => {
     const job = approve(proposal());
