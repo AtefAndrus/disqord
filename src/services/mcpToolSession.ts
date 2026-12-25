@@ -121,11 +121,10 @@ export class McpToolSession implements IMcpToolSession {
     // Decided before the call, so that no data is read that the model could not be given.
     if (budgetTokens < FIXED_RESULT_TOKENS) return fixed("result_budget_exhausted");
     this.callsLeft -= 1;
-    const refusal = await this.service.check(grant);
-    if (refusal) return fixed(refusal);
-
     let result: McpCallResult;
     try {
+      const refusal = await this.service.check(grant);
+      if (refusal) return fixed(refusal);
       let connection = this.connections.get(grant.serverId);
       if (!connection) {
         connection = await this.service.connect(grant, signal);

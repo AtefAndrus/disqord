@@ -206,7 +206,8 @@ describe("McpToolSession", () => {
   test.each([
     ["ASCII", "word ".repeat(40_000)],
     ["Japanese", "検索の結果".repeat(20_000)],
-    ["a dense part in the middle", `${"a".repeat(200_000)}${"😀".repeat(20_000)}`],
+    ["a dense end", `${"a".repeat(200_000)}${"😀".repeat(20_000)}`],
+    ["a dense middle", `${"a".repeat(100_000)}${"😀".repeat(20_000)}${"a".repeat(100_000)}`],
   ])("clips a long result of %s to the limits of the result and of the reply", async (_, long) => {
     const [tool] = await session.load();
     callTool.mockImplementation(async () => text(long));
@@ -224,6 +225,15 @@ describe("McpToolSession", () => {
     const total = small + sizes.reduce((sum, size) => sum + size, 0);
     expect(total).toBeLessThanOrEqual(24_000);
     expect(total).toBeGreaterThan(24_000 - FIXED_RESULT_TOKENS);
+  });
+
+  test("says only that it failed when the permission cannot be checked", async () => {
+    const [tool] = await session.load();
+    service.check.mockImplementationOnce(async () => {
+      throw new Error("SQLITE_BUSY: SECRET");
+    });
+    expect(await call(tool)).toEqual({ llmResult: '{"error":"failed"}', terminal: true });
+    expect(callTool).not.toHaveBeenCalled();
   });
 
   test("reads nothing that would not fit in the context", async () => {
