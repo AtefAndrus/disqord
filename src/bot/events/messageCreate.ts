@@ -520,6 +520,7 @@ export function createMessageCreateHandler(
         rawMessage.sticker_items?.length ||
         message.poll)
     ) {
+      if (isDeleted()) return;
       const taken = options.batcher ? options.batcher.takeFor(message) : [];
       if (!taken) return;
       fragments = taken;
@@ -560,6 +561,7 @@ export function createMessageCreateHandler(
     const plain =
       message.attachments.size === 0 && embeddedExpressions.length === 0 && !message.poll;
     if (options.batcher && !isMention && !recovered && !regeneration && !earlier) {
+      if (isDeleted()) return;
       const settled = await options.batcher.add(
         { message, text: inputText, plain },
         // Without the conversation window, a later reply would not see these attachments, so what

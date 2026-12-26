@@ -38,6 +38,41 @@ const context = (overrides: Partial<IToolContext> = {}): IToolContext => ({
 });
 
 describe("Discord client tools", () => {
+  test("rejects misspelled messageRef before execution", async () => {
+    for (const tool of [
+      createPinMessageTool(),
+      createCreateThreadTool(),
+      createAddReactionTool(),
+    ]) {
+      const args =
+        tool.name === "create_thread"
+          ? { name: "test" }
+          : tool.name === "add_reaction"
+            ? { emoji: "ok" }
+            : {};
+      const registry = new ToolRegistry();
+      registry.register(tool);
+      const operation = mock(async () => "{}");
+      const ctx = context({
+        discord: {
+          ...discord,
+          pinMessage: operation,
+          createThread: operation,
+          addReaction: operation,
+        },
+      });
+      const invalid = { ...args, messageRef: "m7" };
+      await new ToolDispatcher(registry).dispatch(
+        { index: 0, id: "call", name: tool.name, rawArguments: JSON.stringify(invalid) },
+        { ctx, frozenToolNames: new Set([tool.name]), requestId: "request" },
+      );
+      expect(operation).not.toHaveBeenCalled();
+      expect(tool.validate(invalid)).toEqual({
+        ok: false,
+        error: "unknown argument",
+      });
+    }
+  });
   test("only offers supported guild channels when enabled", () => {
     for (const tool of tools) {
       expect(tool.isEnabled(context())).toBe(true);
