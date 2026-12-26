@@ -435,6 +435,10 @@ export function createMessageCreateHandler(
       return;
     }
 
+    const guildId = message.guild.id;
+    const logDeleted = (): void => {
+      logger.info("Not answering a deleted message", { guildId, messageId: message.id });
+    };
     const botId = message.client.user?.id;
     if (!botId) {
       return;
@@ -520,6 +524,7 @@ export function createMessageCreateHandler(
         rawMessage.sticker_items?.length ||
         message.poll)
     ) {
+      if (isDeleted()) return logDeleted();
       const taken = options.batcher ? options.batcher.takeFor(message) : [];
       if (!taken) return;
       fragments = taken;
@@ -560,6 +565,7 @@ export function createMessageCreateHandler(
     const plain =
       message.attachments.size === 0 && embeddedExpressions.length === 0 && !message.poll;
     if (options.batcher && !isMention && !recovered && !regeneration && !earlier) {
+      if (isDeleted()) return logDeleted();
       const settled = await options.batcher.add(
         { message, text: inputText, plain },
         // Without the conversation window, a later reply would not see these attachments, so what
@@ -577,7 +583,6 @@ export function createMessageCreateHandler(
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
-    const guildId = message.guild.id;
     const audioUse = audioAvailability(settings);
     const transcription =
       audioUse === "on" && options.mediaModels
@@ -793,7 +798,7 @@ export function createMessageCreateHandler(
     }
 
     const endDeleted = async (): Promise<void> => {
-      logger.info("Not answering a deleted message", { guildId, messageId: message.id });
+      logDeleted();
       if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
       else if (replyRecordCreated) await endWithoutReply();
     };
