@@ -128,6 +128,7 @@ describe("consecutive messages of one person", () => {
       cost: 0.001,
     }));
     const batcher = new MessageBatcher(() => now);
+    const api = createMockApiKeyService(Object.assign(createMockLLMClient(), { transcribe }));
     const handler = createMessageCreateHandler(
       {
         isClosing: false,
@@ -139,7 +140,7 @@ describe("consecutive messages of one person", () => {
         getModelName: mock(async () => "model"),
         isMultimodalCapable: mock(async () => true),
       } as unknown as IModelService,
-      createMockApiKeyService(Object.assign(createMockLLMClient(), { transcribe })),
+      api,
       {
         replyRecordService: new ReplyRecordService(records),
         conversationWindow: { build } as unknown as ConversationWindowService,
@@ -227,6 +228,7 @@ describe("consecutive messages of one person", () => {
     const input = (): ChatUserInput => generate.mock.calls.at(-1)?.[1] as ChatUserInput;
     return {
       batcher,
+      api,
       build,
       flush,
       generate,
@@ -238,12 +240,58 @@ describe("consecutive messages of one person", () => {
       post,
       receive,
       reply,
+      send,
+      createPage,
       settings,
       state,
       transcribe,
       wait,
     };
   }
+
+  test.each(["10", "11"])("restarts when %s disappears during model preparation", async (id) => {
+    let deleted = false;
+    const bot = setup({
+      settings: { historyEnabled: false },
+      replyDeletion: { isDeleted: (candidate) => deleted && candidate === id },
+    });
+    const page = bot.createPage();
+    bot.send.mockImplementationOnce(async () => page);
+    const generate = bot.generate.getMockImplementation();
+    if (!generate) throw new Error("Missing mock implementation");
+    const sent: string[] = [];
+    bot.generate.mockImplementation(async (guild, input, request) => {
+      deleted = true;
+      if (id === "10" && !input.cancelBeforeFirstRequest?.()) sent.push(input.text);
+      return generate(guild, input, request);
+    });
+    await bot.post("10", "一");
+    await bot.post("11", "二");
+    await bot.wait();
+    expect(sent).toEqual(id === "10" ? ["二"] : []);
+    expect(bot.input().text).toBe(id === "10" ? "二" : "一");
+    expect(page.delete).toHaveBeenCalledTimes(1);
+  });
+
+  test("drops an earlier message deleted while posting the first page", async () => {
+    let deleted = false;
+    const bot = setup({
+      settings: { historyEnabled: false },
+      replyDeletion: { isDeleted: (id) => deleted && id === "10" },
+    });
+    const page = bot.createPage();
+    bot.send.mockImplementationOnce(async () => {
+      deleted = true;
+      return page;
+    });
+    await bot.post("10", "一");
+    await bot.post("11", "二");
+    await bot.wait();
+    expect(bot.input().text).toBe("二");
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.send).toHaveBeenCalledTimes(2);
+    expect(page.delete).toHaveBeenCalledTimes(1);
+  });
 
   test("a deleted mention leaves the waiting message to be answered", async () => {
     const bot = setup({ replyDeletion: { isDeleted: (id): boolean => id === "11" } });
@@ -327,6 +375,42 @@ describe("consecutive messages of one person", () => {
 
     afterEach(() => {
       globalThis.fetch = originalFetch;
+    });
+
+    test("transcribes with the guild key after the paying mention disappears", async () => {
+      let deleted = false;
+      const bot = setup({ settings, replyDeletion: { isDeleted: (id) => deleted && id === "11" } });
+      bot.api.resolveForMention = () => ({ key: "personal", source: "user" });
+      const guildClient = bot.api.clientFor({ key: "test-default", source: "default" });
+      const personalClient = Object.assign(createMockLLMClient(), {
+        transcribe: mock(async () => ({ text: "personal", seconds: 1, cost: 0.001 })),
+      });
+      bot.api.clientFor = (payer) =>
+        payer.source === "user" ? (personalClient as unknown as typeof guildClient) : guildClient;
+      bot.send.mockImplementationOnce(async () => {
+        deleted = true;
+        return bot.createPage();
+      });
+      await bot.post("10", "聞いて", { attachments: ["a.ogg"] });
+      await bot.post("11", "消す", { mentioned: true });
+      await bot.wait();
+      expect(bot.transcribe).toHaveBeenCalledTimes(1);
+      expect(bot.input().text).toBe(`聞いて\n${heard("a", 1)}`);
+    });
+
+    test("keeps the cost and transcript when the last message disappears", async () => {
+      let deleted = false;
+      const bot = setup({ settings, replyDeletion: { isDeleted: (id) => deleted && id === "11" } });
+      bot.judge.mockImplementationOnce(async () => {
+        deleted = true;
+        return "reply";
+      });
+      await bot.post("10", "聞いて", { attachments: ["a.ogg"] });
+      await bot.post("11", "消す", { attachments: ["b.ogg"] });
+      await bot.wait();
+      expect(bot.input().text).toBe(`聞いて\n${heard("a", 1)}`);
+      expect(bot.transcribe).toHaveBeenCalledTimes(2);
+      expect(bot.input().transcription?.usage).toEqual({ seconds: 2, cost: 0.002 });
     });
 
     test("the gate reads each transcript with its message, and the model each of them once", async () => {
@@ -677,6 +761,20 @@ describe("consecutive messages of one person", () => {
 
   describe("and the reaction gate", () => {
     const settings = { discordToolsEnabled: true };
+
+    test("a deletion during judgment moves the reaction judgment to the survivor", async () => {
+      let deleted = false;
+      const bot = setup({ settings, replyDeletion: { isDeleted: (id) => deleted && id === "11" } });
+      bot.judge.mockImplementationOnce(async () => {
+        deleted = true;
+        return "reply";
+      });
+      await bot.post("10", "なるほど");
+      await bot.post("11", "ありがとう");
+      await bot.wait();
+      expect(bot.judgeReaction.mock.calls[0]?.[0].state.new_message).toBe("user (@user): なるほど");
+      expect(bot.generate.mock.calls[0]?.[2]).toBe("10");
+    });
 
     test("judges the joined text", async () => {
       const bot = setup({ settings });

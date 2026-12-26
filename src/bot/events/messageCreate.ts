@@ -400,9 +400,11 @@ export function createMessageCreateHandler(
     claimRecovered?: (input: CreateReplyRecordInput) => boolean,
     regeneration?: ReplyRegeneration,
     earlier?: readonly MessageFragment[],
+    batch: { session?: TranscriptionSession; payerKey?: string; cancelled?: () => boolean } = {},
   ): Promise<void> {
     const recovered = claimRecovered !== undefined;
-    const isDeleted = (): boolean => options.replyDeletion?.isDeleted(message.id) ?? false;
+    const deleted = (id: string): boolean => options.replyDeletion?.isDeleted(id) ?? false;
+    const isDeleted = (): boolean => deleted(message.id);
     // Another process can refuse the same message in its normal path, where no record is there to
     // stop the second refusal, and a refusal that arrives late helps nobody.
     const refuse = async (container: ContainerBuilder): Promise<void> => {
@@ -504,9 +506,11 @@ export function createMessageCreateHandler(
             options.replyRecordService?.findByTrigger(message.id))))
     )
       return;
-    const answerBatch = async (batch: readonly MessageFragment[]): Promise<void> => {
-      const last = batch.at(-1);
-      if (last) await onMessageCreate(last.message, undefined, undefined, batch.slice(0, -1));
+    const answerBatch = async (items: readonly MessageFragment[]): Promise<void> => {
+      const remaining = items.filter((item) => !deleted(item.message.id));
+      const last = remaining.at(-1);
+      if (last)
+        await onMessageCreate(last.message, undefined, undefined, remaining.slice(0, -1), batch);
     };
 
     const rawMessage = toRawDiscordMessage(message);
@@ -583,16 +587,25 @@ export function createMessageCreateHandler(
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
+    const needsRestart = (): boolean =>
+      isDeleted() || fragments.some((item) => deleted(item.message.id));
+    batch.cancelled = needsRestart;
     const audioUse = audioAvailability(settings);
-    const transcription =
-      audioUse === "on" && options.mediaModels
-        ? new TranscriptionSession(
-            apiKeyService.clientFor(payer),
-            message.id,
-            settings.transcriptionModel,
-            options.mediaModels,
-          )
-        : undefined;
+    let transcription: TranscriptionSession | undefined;
+    if (audioUse === "on" && options.mediaModels) {
+      if (batch.payerKey !== payer.key) {
+        batch.payerKey = payer.key;
+        batch.session = undefined;
+      }
+      batch.session ??= new TranscriptionSession(
+        apiKeyService.clientFor(payer),
+        message.id,
+        settings.transcriptionModel,
+        options.mediaModels,
+        (id) => deleted(id) || batch.cancelled?.() === true,
+      );
+      transcription = batch.session;
+    }
     const replyRejected = async (rejected: readonly RejectedAttachment[]): Promise<void> => {
       const errorContainer = buildErrorContainer(
         describeRejectedAttachments(rejected, audioUse),
@@ -797,13 +810,19 @@ export function createMessageCreateHandler(
       }
     }
 
+    // The gate appends transcripts to the text, so retry from the original fragments.
+    const originalFragments = fragments;
     const endDeleted = async (): Promise<void> => {
+      if (originalFragments.length) {
+        if (replyRecordCreated) await endWithoutReply();
+        return answerBatch([...originalFragments, { message, text: inputText, plain }]);
+      }
       logDeleted();
       if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
       else if (replyRecordCreated) await endWithoutReply();
     };
     // Before the first step that is paid for.
-    if (isDeleted()) return endDeleted();
+    if (needsRestart()) return endDeleted();
 
     // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
@@ -823,7 +842,17 @@ export function createMessageCreateHandler(
     }
     // Nothing is posted about a recording the shutdown cut off, as for the replies below.
     if (transcription && chatService.isClosing) return;
-    if (isDeleted()) return endDeleted();
+    if (needsRestart()) return endDeleted();
+    if (conversation && options.replyDeletion) {
+      const target =
+        conversation.replyTarget ??
+        conversation.messages.find((entry) => entry.ref === conversation?.replyTargetRef);
+      conversation.messages = conversation.messages.filter((entry) => !deleted(entry.id));
+      if (target && deleted(target.id)) {
+        delete conversation.replyTarget;
+        delete conversation.replyTargetRef;
+      }
+    }
     const withTranscript = (id: string, text: string): string =>
       [text, transcripts.get(id)].filter(Boolean).join("\n");
     const lastText = withTranscript(message.id, inputText);
@@ -881,6 +910,7 @@ export function createMessageCreateHandler(
         apiKeyService.clientFor(payer),
         payer.source,
       );
+      if (needsRestart()) return endDeleted();
       if (decision === "silent") {
         if (replyRecordCreated) await endWithoutReply();
         return;
@@ -928,6 +958,7 @@ export function createMessageCreateHandler(
     // The mention stays in the text: it is how the judgment sees the message is for the bot. The state
     // cuts the text after naming the mention, so that is the length that has to fit.
     const judgedText = isMention ? expressions.text : inputText;
+    if (needsRestart()) return endDeleted();
     if (
       !regeneration &&
       options.reactionGate &&
@@ -961,6 +992,7 @@ export function createMessageCreateHandler(
             payer.source,
           )
         : null;
+      if (needsRestart()) return endDeleted();
       if (emoji !== null && !chatService.isClosing) {
         // The service does not abort a request in flight, so the wait is what the timeout ends. The
         // reaction can still land after the text reply; a message left unanswered would be worse.
@@ -1065,7 +1097,7 @@ export function createMessageCreateHandler(
       replyRecordCreated &&
       !hasUnrecordedPage &&
       options.replyRecordService?.findLatestReply(message.channelId)?.triggerMsgId === message.id;
-    if (isDeleted()) return endDeleted();
+    if (needsRestart()) return endDeleted();
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
     if (regeneration) {
@@ -1128,7 +1160,11 @@ export function createMessageCreateHandler(
           void clearRegenerateButton(message.channel, options.replyRecordService, previous);
       }
 
-      // From here on the deletion cancels the request itself.
+      if (fragments.length && needsRestart()) {
+        updater.markFinalized();
+        await deleteMessage(initialPages[0]);
+        return endDeleted();
+      }
       if (isDeleted()) {
         updater.markFinalized();
         await options.replyRecordService?.finalize(
@@ -1141,10 +1177,18 @@ export function createMessageCreateHandler(
       }
 
       const startTime = Date.now();
+      batch.cancelled = undefined;
+      let requested = false;
+      const cancelBeforeFirstRequest = (): boolean => {
+        if (needsRestart()) return true;
+        requested = true;
+        return false;
+      };
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
           text: requestText,
+          ...(fragments.length && { cancelBeforeFirstRequest }),
           parts,
           ...(transcription && { transcription }),
           ...(customEmojis.length > 0 && {
@@ -1213,6 +1257,11 @@ export function createMessageCreateHandler(
           settings: { guild: settings, resolved },
         },
       );
+      if (fragments.length && !requested && needsRestart()) {
+        updater.markFinalized();
+        await deleteMessage(initialPages[0]);
+        return endDeleted();
+      }
       generations = result.generations;
       mcpNote = formatUsedMcpTools(result.mcp?.usedTools ?? []);
       if (result.shellRuns && result.status !== "cancelled")

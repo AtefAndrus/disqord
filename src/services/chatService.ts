@@ -103,6 +103,7 @@ function configuredRequestFields(
 }
 
 export interface ChatUserInput {
+  cancelBeforeFirstRequest?: () => boolean;
   text: string;
   systemPrompt?: string;
   parts?: ChatMessageContent[];
@@ -640,22 +641,29 @@ export class ChatService implements IChatService {
           serverTools: request.tools?.some((tool) => tool.type !== "function") ?? false,
         });
       };
+    const controller = new AbortController();
+    let cancelBeforeRequest = input.cancelBeforeFirstRequest;
     const llmClient: Pick<ILLMClient, "chatStream"> = {
-      chatStream: (request, signal) =>
-        payerClient.chatStream(
+      async *chatStream(request, signal) {
+        if (cancelBeforeRequest?.()) {
+          controller.abort();
+          return;
+        }
+        cancelBeforeRequest = undefined;
+        yield* payerClient.chatStream(
           request,
           signal,
           onGenerationId(request),
           onResponse(request),
           !mcpOffered,
-        ),
+        );
+      },
     };
     let mcpOffered = false;
     let dropMcp = false;
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
     if (this.isClosing) return { ...cancelled, generations };
-    const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
     let usage: ToolLoopResult["usage"];

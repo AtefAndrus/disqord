@@ -276,6 +276,19 @@ function generate(fixture: ChatFixture): ReturnType<ChatService["generateChatRes
   );
 }
 
+test("cancels before sending the first model request", async () => {
+  const { chatService, llmClient } = createFixture();
+  const result = await chatService.generateChatResponse(
+    "guild",
+    { text: "Hello", cancelBeforeFirstRequest: () => true },
+    "request",
+    createUpdater(),
+    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+  );
+  expect(llmClient.chatStream).not.toHaveBeenCalled();
+  expect(result.status).toBe("cancelled");
+});
+
 const toolTypes = (request: ChatCompletionRequest | undefined): string[] =>
   request?.tools?.map(({ type }) => type) ?? [];
 
