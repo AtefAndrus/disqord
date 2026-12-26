@@ -46,6 +46,21 @@ const STARTUP_GRACE_MS = 10 * 60_000;
 const MAX_SCHEDULE_LENGTH = 200;
 const SILENT_MARKER = "[SILENT]";
 
+export function classifyCronResponse(
+  allowSilent: boolean,
+  raw: string,
+  reason: Awaited<ReturnType<ICronChat["generateScheduledResponse"]>>["finishReason"],
+): { text: string; silent: boolean; failed: boolean } {
+  const withoutMarker = raw.replaceAll(SILENT_MARKER, "");
+  const text = withoutMarker.trim();
+  const marked = allowSilent && raw.trimEnd().endsWith(SILENT_MARKER);
+  return {
+    text,
+    silent: marked || (!text && (allowSilent || withoutMarker !== raw)),
+    failed: !marked && !!reason && (!text || reason === "incomplete"),
+  };
+}
+
 export interface CronDestination {
   parentId: string | null;
   send(payload: MessageCreateOptions): Promise<void>;
@@ -69,6 +84,8 @@ export interface ICronChat {
   }>;
   interpretCronSchedule(
     guildId: string,
+    userId: string,
+    channelId: string,
     input: string,
     signal?: AbortSignal,
     logDetails?: boolean,
@@ -341,7 +358,14 @@ export class CronService implements ICronService {
         parsed = parseSchedule(
           await withTimeout(
             (signal) =>
-              this.chat.interpretCronSchedule(input.guildId, schedule, signal, input.logDetails),
+              this.chat.interpretCronSchedule(
+                input.guildId,
+                input.userId,
+                input.channelId,
+                schedule,
+                signal,
+                input.logDetails,
+              ),
             INTERPRET_TIMEOUT_MS,
             input.signal ?? new AbortController().signal,
           ),
@@ -738,11 +762,13 @@ export class CronService implements ICronService {
       );
       model = response.model;
       if (this.closing || signal.aborted || !this.current(job)) return interrupt();
-      const withoutMarker = response.text.replaceAll(SILENT_MARKER, "");
-      const text = withoutMarker.trim();
-      const silent = job.silent && response.text.trimEnd().endsWith(SILENT_MARKER);
+      const { text, silent, failed } = classifyCronResponse(
+        job.silent,
+        response.text,
+        response.finishReason,
+      );
       const reason = response.finishReason;
-      if (!silent && reason && (!text || reason === "incomplete")) {
+      if (failed) {
         const message =
           reason === "length"
             ? "応答が最大出力長に達し、本文がありませんでした。"
@@ -751,7 +777,7 @@ export class CronService implements ICronService {
               : "応答の生成を完了できませんでした。";
         throw new CronRunError(`response:${reason}`, message);
       }
-      if (silent || (!text && (job.silent || withoutMarker !== response.text))) {
+      if (silent) {
         if (scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
         logRun({ outcome: "silent" });
         return { ok: true, value: undefined };
