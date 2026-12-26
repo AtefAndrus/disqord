@@ -486,6 +486,25 @@ describe("createMessageCreateHandler", () => {
     };
   }
 
+  describe("deleted before ready", () => {
+    test.each([true, false])("skips batch for mention=%p", async (mention) => {
+      if (!mention) await enableGate();
+      const takeFor = mock(() => []);
+      const add = mock(async () => null);
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+        {
+          batcher: { has: () => false, takeFor, add } as never,
+          replyDeletion: { isDeleted: () => true } as never,
+        },
+      )(mockMessage as never);
+      expect(takeFor).not.toHaveBeenCalled();
+      expect(add).not.toHaveBeenCalled();
+    });
+  });
   async function enableGate(): Promise<void> {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     settings.replyGateEnabled = true;
