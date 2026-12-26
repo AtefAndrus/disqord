@@ -41,7 +41,10 @@ export class GenerateImageTool implements IClientTool<GenerateImageArgs> {
   validate(value: unknown): { ok: true; value: GenerateImageArgs } | { ok: false; error: string } {
     if (!value || typeof value !== "object" || Array.isArray(value))
       return { ok: false, error: "arguments must be an object" };
-    const { prompt, aspect_ratio: ratio } = value as Record<string, unknown>;
+    const args = value as Record<string, unknown>;
+    if (Object.keys(args).some((key) => key !== "prompt" && key !== "aspect_ratio"))
+      return { ok: false, error: "unknown argument" };
+    const { prompt, aspect_ratio: ratio } = args;
     if (
       typeof prompt !== "string" ||
       prompt.trim().length === 0 ||

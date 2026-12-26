@@ -49,6 +49,16 @@ export class CreatePollTool implements IClientTool<Arguments> {
     if (!value || typeof value !== "object" || Array.isArray(value))
       return { ok: false, error: "arguments must be an object" };
     const args = value as Record<string, unknown>;
+    if (
+      Object.keys(args).some(
+        (key) =>
+          key !== "question" &&
+          key !== "answers" &&
+          key !== "duration_hours" &&
+          key !== "allow_multiselect",
+      )
+    )
+      return { ok: false, error: "unknown argument" };
     if (typeof args.question !== "string" || args.question.length < 1 || args.question.length > 300)
       return { ok: false, error: "question must be 1-300 characters" };
     if (
