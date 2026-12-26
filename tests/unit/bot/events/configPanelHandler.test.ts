@@ -256,6 +256,36 @@ describe("config panel interactions", () => {
     );
   });
 
+  test("removing an override from a stale channel panel preserves another administrator's prompt", async () => {
+    const target = { scope: "channel", channelId: "101" } as const;
+    const actor = {
+      permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+      roleIds: [],
+    };
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "original prompt" },
+      { userId: "actor", actor },
+    );
+    const select = interaction("cfg:prompts:channel", "channel", [target.channelId]);
+    await handler(select as unknown as Interaction);
+    const { components } = select.editReply.mock.calls[0][0] as { components: unknown[] };
+    const panel = JSON.stringify(components);
+    const customId = /cfg:prompts:remove:systemPrompt:[^"]+/.exec(panel)?.[0];
+    if (!customId) throw new Error("Missing remove button for the system prompt");
+
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "new prompt" },
+      { userId: "other-admin", actor },
+    );
+    const remove = interaction(customId, "button");
+    await handler(remove as unknown as Interaction);
+    expect((await service.getScopedSettings("guild", target)).systemPrompt).toBe("new prompt");
+  });
+
   test("pins a modal to its channel and rechecks guild authorization on submit and removal", async () => {
     const target = { scope: "channel", channelId: "101" } as const;
     await service.setAdminRoleId("guild", "admin");
