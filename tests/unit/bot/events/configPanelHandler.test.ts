@@ -285,14 +285,28 @@ describe("config panel interactions", () => {
     expect(
       await service.getScopedSettings("guild", { scope: "channel", channelId: "100" }),
     ).toMatchObject({ version: 0, systemPrompt: null });
-    const remove = interaction("cfg:prompts:remove:systemPrompt:channel:101", "button", [], false);
+    const stale = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101:0",
+      "button",
+      [],
+      false,
+      ["admin"],
+    );
+    await handler(stale as unknown as Interaction);
+    expect(JSON.stringify(stale.followUp.mock.calls)).toContain("設定が変わった");
+    const remove = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101:1",
+      "button",
+      [],
+      false,
+    );
     await handler(remove as unknown as Interaction);
     expect(await service.getScopedSettings("guild", target)).toMatchObject({
       version: 1,
       systemPrompt: "new prompt",
     });
     const authorized = interaction(
-      "cfg:prompts:remove:systemPrompt:channel:101",
+      "cfg:prompts:remove:systemPrompt:channel:101:1",
       "button",
       [],
       false,
@@ -687,7 +701,13 @@ describe("config panel interactions", () => {
       expect(await savedParams()).toBeNull();
 
       await writeParams('{"temperature":0.7}');
-      const remove = interaction("cfg:prompts:remove:llmParams:guild", "button");
+      const stale = interaction("cfg:prompts:remove:llmParams:guild:0", "button");
+      await handler(stale as unknown as Interaction);
+      expect(await savedParams()).toEqual({ temperature: 0.7 });
+      expect(JSON.stringify(stale.editReply.mock.calls)).toContain(
+        "cfg:prompts:remove:llmParams:guild:1",
+      );
+      const remove = interaction("cfg:prompts:remove:llmParams:guild:1", "button");
       await handler(remove as unknown as Interaction);
       expect(await savedParams()).toBeNull();
     });

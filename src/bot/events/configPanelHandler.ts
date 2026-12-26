@@ -390,6 +390,7 @@ export function createConfigPanelHandler(
             target,
             { item: action.item, value: null },
             { userId, actor },
+            action.version,
           );
         } else if (action.form === "systemPrompt") {
           await settingsService.writeScopedSetting(
@@ -419,6 +420,11 @@ export function createConfigPanelHandler(
           );
         }
       } catch (error) {
+        if (action.action === "remove" && error instanceof SettingsConflictError) {
+          await interaction.editReply(await render(target));
+          await refuse(STALE_PANEL_MESSAGE);
+          return;
+        }
         if (action.action !== "submit" || submittedForm === null || !isSettingsRejection(error))
           throw error;
         const conflict = error instanceof SettingsConflictError;

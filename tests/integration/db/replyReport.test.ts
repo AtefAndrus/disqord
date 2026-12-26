@@ -274,6 +274,46 @@ describe("reply reports", () => {
     expect(service.list()).toEqual([]);
   });
 
+  test.each(["fetch", "whilePresent"])(
+    "page deletion during %s after regeneration keeps the reply unconfirmed",
+    async (phase) => {
+      addReply("t", "channel", "guild", 2);
+      service.report("t", "alice", "slow");
+      function regenerate(): void {
+        records.reopenLatest("t", 2);
+        records.removePage("t-2");
+        service.deleteByPages(["t-2"]);
+        records.finalize("t", "completed", 1, 3, "model");
+      }
+      if (phase === "fetch") {
+        fetch.mockImplementationOnce(async () => {
+          regenerate();
+          return { status: "found", message: message("t-1") };
+        });
+      }
+      const state = await confirm(
+        "t",
+        phase === "whilePresent" ? async () => regenerate() : undefined,
+      );
+      expect(service.list()).toHaveLength(1);
+      expect(state).toBe("unconfirmed");
+    },
+  );
+
+  test.each(["read", "confirm"])("regeneration during %s keeps reports", async (mode) => {
+    addReply("t", "channel", "guild", 2);
+    service.report("t", "alice", "slow");
+    const id = reportIdOf("t");
+    fetch.mockImplementationOnce(async () => {
+      expect(records.reopenLatest("t", 2)).toBe(true);
+      records.removePage("t-2");
+      records.finalize("t", "completed", 1, 3, "model");
+      return { status: "not-found" };
+    });
+    const result = mode === "read" ? await service.readConversation(id) : await confirm("t");
+    expect(service.list()).toHaveLength(1);
+    expect(result).toEqual(mode === "read" ? { status: "unreadable" } : "unconfirmed");
+  });
   test("drops a report from before the bot left the guild, and only when that is known", async () => {
     addReply("t");
     service.report("t", "alice", "slow");
