@@ -428,6 +428,7 @@ function readZdrEndpoint(value: unknown): ZdrEndpoint | undefined {
 
 export interface ChatResponse extends ChatCompletionResponse {
   finalText?: string;
+  finishReason?: ReturnType<typeof readIncompleteFinishReason>;
 }
 
 /** What a stream yields, one chunk at a time. */
@@ -897,7 +898,7 @@ function trackShellItem(state: SseStreamState, index: number, finished: boolean)
  * untyped wire text, and a value such as `"tool_calls"` or `"stop"` would
  * otherwise select the loop's dispatch or normal-completion branch.
  */
-function readIncompleteFinishReason(details: unknown): string {
+function readIncompleteFinishReason(details: unknown): "length" | "content_filter" | "incomplete" {
   const reason = isPlainObject(details) ? details.reason : undefined;
   if (reason === "max_output_tokens") return "length";
   if (reason === "content_filter") return "content_filter";
@@ -1051,6 +1052,9 @@ export class OpenRouterClient
         ...(model !== undefined && { model }),
         ...(provider !== undefined && { provider }),
         choices: [{ message: { role: "assistant", content: text } }],
+        ...(data.status === "incomplete" && {
+          finishReason: readIncompleteFinishReason(data.incomplete_details),
+        }),
         finalText:
           lastServerToolIndex === -1 ? text : readOutputText(output.slice(lastServerToolIndex + 1)),
         ...(usage !== undefined && { usage }),

@@ -325,6 +325,20 @@ test("a scheduled run without search starts no model lookup", async () => {
   expect(llmClient.listModelsWithPricing).not.toHaveBeenCalled();
 });
 
+test("scheduled generation forwards truncation", async () => {
+  const { llmClient, chatService } = createFixture({});
+  llmClient.chat.mockImplementationOnce(
+    respondWith({
+      choices: [{ message: { role: "assistant", content: "partial" } }],
+      finishReason: "length",
+    }),
+  );
+  const result = await chatService.generateScheduledResponse(
+    scheduledJob(false),
+    new AbortController().signal,
+  );
+  expect(result.finishReason).toBe("length");
+});
 test("a scheduled fetch is returned and logged by host only", async () => {
   const fixture = createFixture({ webSearchEnabled: true });
   const { chatService, llmClient } = fixture;
