@@ -284,6 +284,9 @@ describe("config panel interactions", () => {
     const remove = interaction(customId, "button");
     await handler(remove as unknown as Interaction);
     expect((await service.getScopedSettings("guild", target)).systemPrompt).toBe("new prompt");
+    expect(JSON.stringify(remove.followUp.mock.calls)).toContain(
+      "パネルを表示した後に設定が変わったため、削除しませんでした。",
+    );
   });
 
   test("pins a modal to its channel and rechecks guild authorization on submit and removal", async () => {
