@@ -66,6 +66,15 @@ describe("logFile", () => {
     w.close();
   });
 
+  it("until precedes the line limit", () => {
+    const w = createLogFileWriter({ dir, env: "production" });
+    w.write("[2026-01-01T00:00:00.000Z] [INFO] target");
+    w.write("[2026-01-01T00:00:10.000Z] [INFO] later");
+    expect(w.getRecent({ until: new Date("2026-01-01T00:00:00Z"), lines: 1 })[0]).toContain(
+      "target",
+    );
+    w.close();
+  });
   it("getRecent filters by since (drops entries strictly older)", () => {
     const w = createLogFileWriter({ dir, env: "production" });
     w.write("[2026-01-01T00:00:00.000Z] [INFO] old");
