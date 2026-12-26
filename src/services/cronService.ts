@@ -24,6 +24,7 @@ import {
   toComponentsV2Payload,
 } from "../utils/chatContainerBuilder";
 import { errorName } from "../utils/errorName";
+import { buildFinishReasonNote } from "../utils/finishReasonNote";
 import { logger } from "../utils/logger";
 import {
   describeSchedule,
@@ -59,6 +60,7 @@ export interface ICronChat {
     signal: AbortSignal,
   ): Promise<{
     text: string;
+    finishReason?: "length" | "content_filter" | "incomplete";
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
@@ -738,10 +740,18 @@ export class CronService implements ICronService {
       if (this.closing || signal.aborted || !this.current(job)) return interrupt();
       const withoutMarker = response.text.replaceAll(SILENT_MARKER, "");
       const text = withoutMarker.trim();
-      if (
-        (job.silent && response.text.trimEnd().endsWith(SILENT_MARKER)) ||
-        (!text && (job.silent || withoutMarker !== response.text))
-      ) {
+      const silent = job.silent && response.text.trimEnd().endsWith(SILENT_MARKER);
+      const reason = response.finishReason;
+      if (!silent && reason && (!text || reason === "incomplete")) {
+        const message =
+          reason === "length"
+            ? "応答が最大出力長に達し、本文がありませんでした。"
+            : reason === "content_filter"
+              ? "プロバイダのコンテンツフィルタにより本文がありませんでした。"
+              : "応答の生成を完了できませんでした。";
+        throw new CronRunError(`response:${reason}`, message);
+      }
+      if (silent || (!text && (job.silent || withoutMarker !== response.text))) {
         if (scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
         logRun({ outcome: "silent" });
         return { ok: true, value: undefined };
@@ -749,6 +759,7 @@ export class CronService implements ICronService {
       const metadata: FinalMetadata = {
         showDetails: settings.showLlmDetails,
         model,
+        note: reason && reason !== "incomplete" ? buildFinishReasonNote(reason) : undefined,
         usage: response.usage,
         fetchCount: countFetchedPages(response.webFetches),
       };

@@ -481,6 +481,17 @@ describe("OpenRouterClient", () => {
   });
 
   describe("chat", () => {
+    test("non-stream truncation", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          status: "incomplete",
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [],
+        }),
+      });
+      expect(await client.chat(REQUEST)).toMatchObject({ finishReason: "length" });
+    });
     test("non-stream response preserves all text and citations but isolates text after the last search", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,

@@ -497,6 +497,7 @@ export class ChatService implements IChatService {
     signal: AbortSignal,
   ): Promise<{
     text: string;
+    finishReason?: ChatResponse["finishReason"];
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
@@ -603,6 +604,7 @@ export class ChatService implements IChatService {
       });
     }
     return {
+      ...(response.finishReason && { finishReason: response.finishReason }),
       text: response.finalText ?? response.choices[0]?.message.content ?? "",
       usage: response.usage,
       model: response.model ?? model,

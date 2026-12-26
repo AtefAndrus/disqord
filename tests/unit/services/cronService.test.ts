@@ -364,6 +364,32 @@ describe("cron service", () => {
       expect(payload).not.toContain("[SILENT]");
     },
   );
+  test.each(["length", "content_filter", "incomplete"])(
+    "truncated job fails for %s",
+    async (finishReason) => {
+      const job = await add("5m", true);
+      now += 300000;
+      generate.mockResolvedValueOnce({
+        text: finishReason === "incomplete" ? "partial" : " ",
+        model: "free/model",
+        finishReason,
+      });
+      await service.tick();
+      expect(repo.getJob(job.id)?.failCount).toBe(1);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+  test("truncated job posts a note", async () => {
+    await add();
+    now += 300000;
+    generate.mockResolvedValueOnce({
+      text: "partial",
+      model: "free/model",
+      finishReason: "length",
+    });
+    await service.tick();
+    expect(JSON.stringify(send.mock.calls)).toContain("最大出力長");
+  });
   test("a non-silent job skips a response made only of markers", async () => {
     await add();
     now += 5 * 60_000;
