@@ -314,6 +314,21 @@ describe("reply reports", () => {
     expect(service.list()).toHaveLength(1);
     expect(result).toEqual(mode === "read" ? { status: "unreadable" } : "unconfirmed");
   });
+
+  test("regeneration while listing surrounding messages keeps the report unreadable", async () => {
+    addReply("t", "channel", "guild", 2);
+    service.report("t", "alice", "slow");
+    const id = reportIdOf("t");
+    list.mockImplementationOnce(async () => {
+      expect(records.reopenLatest("t", 2)).toBe(true);
+      records.removePage("t-2");
+      records.finalize("t", "completed", 1, 3, "model");
+      return { status: "ok", messages: [message("earlier")] };
+    });
+    expect(await service.readConversation(id)).toEqual({ status: "unreadable" });
+    expect(service.list().map((report) => report.id)).toEqual([id]);
+  });
+
   test("drops a report from before the bot left the guild, and only when that is known", async () => {
     addReply("t");
     service.report("t", "alice", "slow");

@@ -422,7 +422,9 @@ export function createConfigPanelHandler(
       } catch (error) {
         if (action.action === "remove" && error instanceof SettingsConflictError) {
           await interaction.editReply(await render(target));
-          await refuse(STALE_PANEL_MESSAGE);
+          await refuse(
+            "パネルを表示した後に設定が変わったため、削除しませんでした。最新の内容を確かめて、必要ならもう一度押してください。",
+          );
           return;
         }
         if (action.action !== "submit" || submittedForm === null || !isSettingsRejection(error))

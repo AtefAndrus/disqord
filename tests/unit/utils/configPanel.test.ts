@@ -465,6 +465,13 @@ describe("LLM parameter forms", () => {
     expect(parseScopedConfigId("cfg:modal:llmParams:guild:0", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:modal:sampling:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:edit:sampling:user", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:systemPrompt:user:200:4", "200")).toEqual({
+      version: 4,
+      action: "remove",
+      item: "systemPrompt",
+      target: { scope: "user", userId: "200" },
+    });
+    expect(parseScopedConfigId("cfg:prompts:remove:systemPrompt:user:200", "200")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:remove:sampling:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:remove:model:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:remove:llmParams:guild", "actor")).toBeUndefined();
@@ -606,6 +613,7 @@ describe("LLM parameter forms", () => {
         resolved,
       }),
     );
+    expect(personal).toContain('"custom_id":"cfg:prompts:remove:systemPrompt:user:200:4"');
     expect(personal).toContain('"custom_id":"cfg:prompts:edit:sampling:user:200"');
     expect(personal).toContain('"label":"応答の傾向を編集"');
   });

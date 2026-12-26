@@ -293,7 +293,9 @@ describe("config panel interactions", () => {
       ["admin"],
     );
     await handler(stale as unknown as Interaction);
-    expect(JSON.stringify(stale.followUp.mock.calls)).toContain("設定が変わった");
+    expect(JSON.stringify(stale.followUp.mock.calls)).toContain(
+      "パネルを表示した後に設定が変わったため、削除しませんでした。最新の内容を確かめて、必要ならもう一度押してください。",
+    );
     const remove = interaction(
       "cfg:prompts:remove:systemPrompt:channel:101:1",
       "button",
