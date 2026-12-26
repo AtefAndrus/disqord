@@ -91,6 +91,17 @@ describe("Discord client tools", () => {
     }
   });
 
+  test("rejects a misspelled poll duration", () => {
+    const tool = createCreatePollTool();
+    const poll = { question: "Q", answers: ["a", "b"], allow_multiselect: true };
+    const valid = { ...poll, duration_hours: 12 };
+    expect(tool.validate(valid)).toEqual({ ok: true, value: valid });
+    expect(tool.validate({ ...poll, duration_hour: 12 })).toEqual({
+      ok: false,
+      error: "unknown argument",
+    });
+  });
+
   test("validates limits before calling Discord", () => {
     expect(createAddReactionTool().validate({ emoji: "👍", message_ref: "m7" }).ok).toBe(true);
     expect(createAddReactionTool().validate({ emoji: "👍", message_ref: "123" }).ok).toBe(false);

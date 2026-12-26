@@ -70,6 +70,7 @@ import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
+import { classifyCronResponse } from "./cronService";
 import { ImageGenerationSession } from "./imageGenerationSession";
 import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "./mcpToolSession";
 import type { IModelService, ModelDetails } from "./modelService";
@@ -463,6 +464,8 @@ export class ChatService implements IChatService {
 
   async interpretCronSchedule(
     guildId: string,
+    userId: string,
+    channelId: string,
     input: string,
     signal?: AbortSignal,
     logDetails?: boolean,
@@ -470,23 +473,53 @@ export class ChatService implements IChatService {
     const model = await this.assertScheduledModel(guildId);
     const payer = this.apiKeyService.resolveForGuild(guildId);
     if (!payer) throw new ApiKeyRequiredError();
-    const response = await this.apiKeyService.clientFor(payer).chat(
-      {
-        model,
-        messages: [
-          {
-            role: "system",
-            content:
-              '現在日時を基準に、入力を 5 フィールドの cron 式、5 分以上の固定間隔（例 30m）、またはオフセット付き ISO 8601 日時へ変換する。cron 式は Asia/Tokyo（日本時間）の時刻で書く。JSON の {"schedule":"..."} だけを返す。',
-          },
-          buildDateTimeSystemMessage(new Date(), false),
-          { role: "user", content: input },
-        ],
-      },
-      signal,
-      undefined,
-      logDetails,
-    );
+    const startedAt = performance.now();
+    let responseReceived = false;
+    let response: ChatResponse | undefined;
+    let outcome: UsageLog["outcome"] = "failed";
+    try {
+      response = await this.apiKeyService.clientFor(payer).chat(
+        {
+          model,
+          messages: [
+            {
+              role: "system",
+              content:
+                '現在日時を基準に、入力を 5 フィールドの cron 式、5 分以上の固定間隔（例 30m）、またはオフセット付き ISO 8601 日時へ変換する。cron 式は Asia/Tokyo（日本時間）の時刻で書く。JSON の {"schedule":"..."} だけを返す。',
+            },
+            buildDateTimeSystemMessage(new Date(), false),
+            { role: "user", content: input },
+          ],
+        },
+        signal,
+        () => {
+          responseReceived = true;
+        },
+        logDetails,
+      );
+
+      const schedule = this.parseCronSchedule(response);
+      outcome = "completed";
+      return schedule;
+    } finally {
+      if (responseReceived) {
+        this.recordUsage({
+          guildId,
+          userId,
+          channelId,
+          source: "cron",
+          model: response?.model ?? model,
+          outcome,
+          usageComplete: Number.isFinite(response?.usage?.cost),
+          usage: response?.usage,
+          keySource: payer.source,
+          latencyMs: Math.round(performance.now() - startedAt),
+        });
+      }
+    }
+  }
+
+  private parseCronSchedule(response: ChatResponse): string {
     const text = response.choices[0]?.message.content ?? "";
     const first = text.indexOf("{");
     const last = text.lastIndexOf("}");
@@ -569,6 +602,7 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: this.buildWebTools(withFetch) } : {}),
     });
+    let text = "";
     let response: ChatResponse | undefined;
     let webSearchSkipped: true | undefined;
     let retried = false;
@@ -593,6 +627,7 @@ export class ChatService implements IChatService {
         }
       }
       if (retried) response.usage = withoutCacheWrites(response.usage);
+      text = response.finalText ?? response.choices[0]?.message.content ?? "";
     } finally {
       if (responseReceived) {
         this.recordUsage({
@@ -601,7 +636,10 @@ export class ChatService implements IChatService {
           channelId: job.channelId,
           source: "cron",
           model: response?.model ?? model,
-          outcome: response ? "completed" : "failed",
+          outcome:
+            response && !classifyCronResponse(job.silent, text, response.finishReason).failed
+              ? "completed"
+              : "failed",
           usageComplete: !retried && Number.isFinite(response?.usage?.cost),
           usage: response?.usage,
           keySource: payer.source,
@@ -626,7 +664,7 @@ export class ChatService implements IChatService {
     }
     return {
       ...(response.finishReason && { finishReason: response.finishReason }),
-      text: response.finalText ?? response.choices[0]?.message.content ?? "",
+      text,
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),

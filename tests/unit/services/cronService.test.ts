@@ -856,7 +856,13 @@ describe("cron service", () => {
   });
   test("schedule interpretation uses the caller signal and stops at sixty seconds without saving", async () => {
     const interpret = mock(
-      (_guildId: string, _input: string, _signal?: AbortSignal) => new Promise<string>(() => {}),
+      (
+        _guildId: string,
+        _userId: string,
+        _channelId: string,
+        _input: string,
+        _signal?: AbortSignal,
+      ) => new Promise<string>(() => {}),
     );
     service = new CronService(
       repo,
@@ -886,7 +892,13 @@ describe("cron service", () => {
         actor,
       );
       expect(result.ok).toBe(false);
-      const passedSignal = interpret.mock.calls[0]?.[2];
+      expect(interpret.mock.calls[0]?.slice(0, 4)).toEqual([
+        "guild",
+        "user",
+        "channel",
+        "every weekday morning",
+      ]);
+      const passedSignal = interpret.mock.calls[0]?.[4];
       expect(passedSignal).toBeInstanceOf(AbortSignal);
       expect(passedSignal?.aborted).toBe(true);
       expect(

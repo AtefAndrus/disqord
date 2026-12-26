@@ -111,7 +111,9 @@ describe("BYOK payment", () => {
       new ModelService(defaultClient),
       keys,
     );
-    expect(await chat.interpretCronSchedule("g", "every half hour", undefined, false)).toBe("30m");
+    expect(
+      await chat.interpretCronSchedule("g", "user", "channel", "every half hour", undefined, false),
+    ).toBe("30m");
     // Whether to log what upstream says.
     expect((guildClient.chat as ReturnType<typeof mock>).mock.calls[0]?.[3]).toBe(false);
     const job = {
@@ -125,9 +127,9 @@ describe("BYOK payment", () => {
     expect(defaultClient.chat).not.toHaveBeenCalled();
     expect(guildClient.chat).toHaveBeenCalledTimes(2);
     keys.resolveForGuild = mock(() => null);
-    await expect(chat.interpretCronSchedule("g", "fixture")).rejects.toBeInstanceOf(
-      ApiKeyRequiredError,
-    );
+    await expect(
+      chat.interpretCronSchedule("g", "user", "channel", "fixture"),
+    ).rejects.toBeInstanceOf(ApiKeyRequiredError);
     await expect(
       chat.generateScheduledResponse(job, new AbortController().signal),
     ).rejects.toBeInstanceOf(ApiKeyRequiredError);
