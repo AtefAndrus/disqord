@@ -487,7 +487,7 @@ describe("createMessageCreateHandler", () => {
   }
 
   describe("deleted before ready", () => {
-    test.each([true, false])("skips batch for mention=%s", async (mention) => {
+    test.each([true, false])("skips batch for mention=%p", async (mention) => {
       if (!mention) await enableGate();
       const takeFor = mock(() => []);
       const add = mock(async () => null);

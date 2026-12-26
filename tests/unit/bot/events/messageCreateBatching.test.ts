@@ -62,6 +62,7 @@ describe("consecutive messages of one person", () => {
   function setup(
     options: {
       settings?: Partial<GuildSettings>;
+      replyDeletion?: { isDeleted: (id: string) => boolean };
       decision?: "reply" | "silent";
       /** The window cannot be built. */
       noWindow?: boolean;
@@ -145,6 +146,10 @@ describe("consecutive messages of one person", () => {
         replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
         reactionGate: { judge: judgeReaction },
         batcher,
+        replyDeletion: options.replyDeletion && {
+          ...options.replyDeletion,
+          deleteReply: mock(async (): Promise<void> => {}),
+        },
         mediaModels: createMockMediaModels(),
       },
     );
@@ -239,6 +244,29 @@ describe("consecutive messages of one person", () => {
       wait,
     };
   }
+
+  test("a deleted mention leaves the waiting message to be answered", async () => {
+    const bot = setup({ replyDeletion: { isDeleted: (id): boolean => id === "11" } });
+    await bot.post("10", "前半");
+    await bot.post("11", "後半", { mentioned: true });
+    expect(bot.generate).not.toHaveBeenCalled();
+    await bot.wait();
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.input().text).toBe("前半");
+    expect(records.findByTrigger("10")?.status).toBe("completed");
+  });
+
+  test("a deleted first message stays out of the next batch", async () => {
+    const bot = setup({
+      noWindow: true,
+      replyDeletion: { isDeleted: (id): boolean => id === "10" },
+    });
+    await bot.post("10", "前半");
+    await bot.post("11", "後半");
+    await bot.wait();
+    expect(bot.generate).toHaveBeenCalledTimes(1);
+    expect(bot.input().text).toBe("後半");
+  });
 
   test("are judged and answered once, from the last one", async () => {
     const bot = setup();
