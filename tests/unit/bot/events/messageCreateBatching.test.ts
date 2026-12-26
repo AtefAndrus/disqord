@@ -535,6 +535,36 @@ describe("consecutive messages of one person", () => {
       expect(last.generate).not.toHaveBeenCalled();
     });
 
+    test.each([true, false])(
+      "checks deletion before reporting failed transcription (deleted %s)",
+      async (remove) => {
+        let deleted = false;
+        const bot = setup({
+          settings,
+          replyDeletion: { isDeleted: (id) => deleted && id === "10" },
+        });
+        bot.transcribe.mockImplementationOnce(async () => {
+          throw new Error("lost");
+        });
+        bot.capable.mockImplementationOnce(async () => {
+          deleted = remove;
+          return true;
+        });
+        await bot.post("10", "録音", { attachments: ["a.ogg"] });
+        await bot.post("11", "質問", { attachments: ["cat.png"] });
+        await bot.wait();
+        expect(bot.transcribe).toHaveBeenCalledTimes(1);
+        expect(bot.capable).toHaveBeenCalled();
+        if (remove) {
+          expect(bot.reply).not.toHaveBeenCalled();
+          expect(bot.input().text).toBe("質問");
+        } else {
+          expect(JSON.stringify(bot.reply.mock.calls)).toContain("文字起こしに失敗");
+          expect(bot.generate).not.toHaveBeenCalled();
+        }
+      },
+    );
+
     test("one that fails is reported instead of answered around", async () => {
       const bot = setup({ settings });
       bot.transcribe.mockImplementationOnce(async () => {
@@ -848,18 +878,25 @@ describe("consecutive messages of one person", () => {
   describe("and the reaction gate", () => {
     const settings = { discordToolsEnabled: true };
 
-    test("drops a deleted reply target before reaction judgment", async () => {
-      let deleted = false;
-      const bot = setup({ settings, replyDeletion: { isDeleted: (id) => deleted && id === "1" } });
-      bot.judge.mockImplementationOnce(async () => {
-        deleted = true;
-        return "reply";
-      });
-      await bot.post("10", "了解", { repliesTo: { id: "1", authorId: BOT_ID } });
-      await bot.wait();
-      expect(bot.judgeReaction).not.toHaveBeenCalled();
-      expect(bot.input().conversation?.replyTargetRef).toBeUndefined();
-    });
+    test.each([true, false])(
+      "drops a deleted reply target before reaction judgment (deleted %s)",
+      async (remove) => {
+        let deleted = false;
+        const bot = setup({
+          settings,
+          replyDeletion: { isDeleted: (id) => deleted && id === "1" },
+        });
+        bot.judge.mockImplementationOnce(async () => {
+          deleted = remove;
+          return "reply";
+        });
+        await bot.post("10", "了解", { repliesTo: { id: "1", authorId: BOT_ID } });
+        await bot.wait();
+        expect(bot.judgeReaction).toHaveBeenCalledTimes(remove ? 0 : 1);
+        expect(bot.input().conversation?.replyTargetRef).toBe(remove ? undefined : "m1");
+        if (remove) expect(bot.input().conversation?.messages).toEqual([]);
+      },
+    );
 
     test("a deletion during judgment moves the reaction judgment to the survivor", async () => {
       let deleted = false;

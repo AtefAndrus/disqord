@@ -513,45 +513,51 @@ describe("createMessageCreateHandler", () => {
     mockMessage.content = "hello";
   }
 
-  test("deletion during the reply judgment stops the reaction judgment", async () => {
-    await enableGate();
-    (await mockSettingsService.getGuildSettings("guild-123")).discordToolsEnabled = true;
-    let deleted = false;
-    const judge = mock(async () => {
-      deleted = true;
-      return "reply" as const;
-    });
-    const reaction = mock(async () => null);
-    const window = messageRefWindow();
-    const context = await window.build({} as BuildConversationWindowInput);
-    if (!context) throw new Error("missing window");
-    context.messages.push({
-      id: "old-page",
-      channelId: "channel-123",
-      kind: "assistant",
-      author: "assistant",
-      text: "previous answer",
-      time: "now",
-      timestampMs: 1,
-      exchangeId: "old",
-      attachments: [],
-      ref: "m1",
-    });
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: window,
-        replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
-        reactionGate: { judge: reaction },
-        replyDeletion: { isDeleted: () => deleted, deleteReply: async () => {} },
-      },
-    )(mockMessage as never);
-    expect(judge).toHaveBeenCalledTimes(1);
-    expect(reaction).not.toHaveBeenCalled();
-  });
+  test.each([true, false])(
+    "deletion during the reply judgment stops the reaction judgment (deleted %s)",
+    async (remove) => {
+      await enableGate();
+      (await mockSettingsService.getGuildSettings("guild-123")).discordToolsEnabled = true;
+      let deleted = false;
+      const judge = mock(async () => {
+        deleted = remove;
+        return "reply" as const;
+      });
+      const reaction = mock(async () => null);
+      const window = messageRefWindow();
+      const context = await window.build({} as BuildConversationWindowInput);
+      if (!context) throw new Error("missing window");
+      context.messages.push({
+        id: "old-page",
+        channelId: "channel-123",
+        kind: "assistant",
+        author: "assistant",
+        text: "previous answer",
+        time: "now",
+        timestampMs: 1,
+        exchangeId: "old",
+        attachments: [],
+        ref: "m1",
+      });
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+        {
+          conversationWindow: window,
+          replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+          reactionGate: { judge: reaction },
+          replyDeletion: {
+            isDeleted: (id) => deleted && id === mockMessage.id,
+            deleteReply: async () => {},
+          },
+        },
+      )(mockMessage as never);
+      expect(judge).toHaveBeenCalledTimes(1);
+      expect(reaction).toHaveBeenCalledTimes(remove ? 0 : 1);
+    },
+  );
 
   test.each([
     ["<@123456789> <@1> の言ってたこと要約して", "@アリス の言ってたこと要約して"],

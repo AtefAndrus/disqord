@@ -111,8 +111,10 @@ export function pruneDeleted(
   const target =
     conversation.replyTarget ??
     conversation.messages.find((entry) => entry.ref === conversation.replyTargetRef);
-  conversation.messages = conversation.messages.filter((entry) => !deleted(entry.id));
-  if (target && deleted(target.id)) {
+  const removed = (entry: ConversationWindowContext["messages"][number]): boolean =>
+    deleted(entry.id) || entry.pageIds?.some(deleted) === true || deleted(entry.exchangeId);
+  conversation.messages = conversation.messages.filter((entry) => !removed(entry));
+  if (target && removed(target)) {
     delete conversation.replyTarget;
     delete conversation.replyTargetRef;
   }
@@ -863,7 +865,9 @@ export class ChatService implements IChatService {
         }
       }
       pruneDeleted(conversation, input.isDeleted);
-      if (replyTarget && input.isDeleted?.(replyTarget.id)) expansion = undefined;
+      if (replyTarget && !conversation?.replyTargetRef && !conversation?.replyTarget) {
+        expansion = expansion?.selectPosts?.(this.tweetService.extractTweetIds(input.text));
+      }
       const requestFields = configuredRequestFields(resolved.llmParams, details);
       const contextLength = details?.contextLength ?? null;
       // Without tools in the model, the grants of a user must not change the request.

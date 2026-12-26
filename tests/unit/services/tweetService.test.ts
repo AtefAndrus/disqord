@@ -623,6 +623,11 @@ describe("tweetService", () => {
     );
     expect(result.imageParts).toHaveLength(4);
     expect(result.loadedPostIds).toEqual(["20", "22"]);
+    const current = result.selectPosts?.(["20", "21"]);
+    expect(current?.loadedPostIds).toEqual(["20"]);
+    expect(current?.imageParts).toEqual(result.imageParts);
+    expect(current?.textParts).toEqual(result.textParts.slice(0, 2));
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 
   test("画像対応判定の例外は画像なしとして扱う", async () => {
