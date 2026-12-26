@@ -325,6 +325,92 @@ test("a scheduled run without search starts no model lookup", async () => {
   expect(llmClient.listModelsWithPricing).not.toHaveBeenCalled();
 });
 
+test("cron conversion counts failed costs and only records requests that received a response", async () => {
+  const { chatService, llmClient, recordUsage } = createFixture({ defaultModel: "model-1" });
+  using db = new Database(":memory:");
+  applyMigrations(db);
+  const repository = new UsageRepository(db);
+  recordUsage.mockImplementation((log) => repository.insert(log));
+  const convert = (): Promise<string> =>
+    chatService.interpretCronSchedule("guild", "user", "channel", "daily");
+  llmClient.chat.mockRejectedValueOnce(new Error("offline"));
+  await expect(convert()).rejects.toThrow("offline");
+  expect(recordUsage).not.toHaveBeenCalled();
+  for (const content of ["invalid", "{}", '{"schedule":"30m"}']) {
+    llmClient.chat.mockImplementationOnce(
+      respondWith({
+        id: "id",
+        model: "fallback",
+        choices: [{ message: { role: "assistant", content } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.25 },
+      }),
+    );
+    if (content === "invalid" || content === "{}")
+      await expect(convert()).rejects.toBeInstanceOf(AppError);
+    else expect(await convert()).toBe("30m");
+    expect(recordUsage.mock.calls.at(-1)?.[0]).toMatchObject({
+      guildId: "guild",
+      userId: "user",
+      channelId: "channel",
+      source: "cron",
+      keySource: "default",
+      model: "fallback",
+      usageComplete: true,
+      latencyMs: expect.any(Number),
+      outcome: content.includes("schedule") ? "completed" : "failed",
+    });
+  }
+  expect(repository.totals({ guildId: "guild" })).toMatchObject({
+    requests: 3,
+    failed: 2,
+    cost: 0.75,
+  });
+});
+
+test("cron conversion records an interrupted response with unknown cost", async () => {
+  const { chatService, llmClient, recordUsage } = createFixture({ defaultModel: "model-1" });
+  const interrupted: ILLMClient["chat"] = async (_request, _signal, onResponse) => {
+    onResponse?.();
+    throw new Error("interrupted");
+  };
+  llmClient.chat.mockImplementationOnce(interrupted);
+  await expect(
+    chatService.interpretCronSchedule("guild", "user", "channel", "daily"),
+  ).rejects.toThrow("interrupted");
+  expect(recordUsage.mock.calls[0]?.[0]).toMatchObject({
+    model: "model-1",
+    outcome: "failed",
+    usageComplete: false,
+  });
+});
+
+test.each([
+  ["length", "", false, "failed"],
+  ["content_filter", " [SILENT]", false, "failed"],
+  ["incomplete", "partial", false, "failed"],
+  ["length", "partial", false, "completed"],
+  ["content_filter", "partial", false, "completed"],
+  ["incomplete", "partial [SILENT]  ", true, "completed"],
+] as const)(
+  "cron usage for %s with %j and silent=%s is %s",
+  async (finishReason, finalText, silent, outcome) => {
+    const { chatService, llmClient, recordUsage } = createFixture();
+    llmClient.chat.mockImplementationOnce(
+      respondWith({
+        id: "id",
+        choices: [{ message: { role: "assistant", content: "draft" } }],
+        finalText,
+        finishReason,
+      }),
+    );
+    await chatService.generateScheduledResponse(
+      { ...scheduledJob(false), silent },
+      new AbortController().signal,
+    );
+    expect(recordUsage.mock.calls[0]?.[0]?.outcome).toBe(outcome);
+  },
+);
+
 test("scheduled generation forwards truncation", async () => {
   const { llmClient, chatService } = createFixture({});
   llmClient.chat.mockImplementationOnce(
@@ -505,9 +591,9 @@ test("scheduled search generation and schedule conversion never call a paid defa
   await expect(
     chatService.generateScheduledResponse(job, new AbortController().signal),
   ).rejects.toThrow("有料の既定モデル `model-2`");
-  await expect(chatService.interpretCronSchedule("guild", "明日朝九時")).rejects.toThrow(
-    "有料の既定モデル",
-  );
+  await expect(
+    chatService.interpretCronSchedule("guild", "user", "channel", "明日朝九時"),
+  ).rejects.toThrow("有料の既定モデル");
   expect(llmClient.chat).not.toHaveBeenCalled();
 });
 
@@ -518,9 +604,9 @@ test("a free-only guild whose model cannot be checked is told apart from a paid 
   });
   // The client reports a failed Models API request as an empty list.
   llmClient.listModelsWithPricing.mockImplementation(async () => []);
-  await expect(chatService.interpretCronSchedule("guild", "明日朝九時")).rejects.toThrow(
-    "無料状態を確認できません",
-  );
+  await expect(
+    chatService.interpretCronSchedule("guild", "user", "channel", "明日朝九時"),
+  ).rejects.toThrow("無料状態を確認できません");
   expect(llmClient.chat).not.toHaveBeenCalled();
 });
 
@@ -530,7 +616,7 @@ test("schedule conversion tells the model that cron expressions are in Asia/Toky
     id: "id",
     choices: [{ message: { role: "assistant" as const, content: '{"schedule":"0 9 * * *"}' } }],
   }));
-  await chatService.interpretCronSchedule("guild", "毎朝九時");
+  await chatService.interpretCronSchedule("guild", "user", "channel", "毎朝九時");
   const [request] = llmClient.chat.mock.calls[0] as [ChatCompletionRequest];
   expect(String(request.messages[0]?.content)).toContain("cron 式は Asia/Tokyo");
 });
@@ -677,13 +763,15 @@ test("schedule interpretation accepts a fenced JSON object and hides parse error
       },
     ],
   }));
-  expect(await chatService.interpretCronSchedule("guild", "every half hour")).toBe("30m");
+  expect(
+    await chatService.interpretCronSchedule("guild", "user", "channel", "every half hour"),
+  ).toBe("30m");
   llmClient.chat.mockImplementation(async () => ({
     id: "id",
     choices: [{ message: { role: "assistant" as const, content: "{broken JSON}" } }],
   }));
   const error = await chatService
-    .interpretCronSchedule("guild", "invalid")
+    .interpretCronSchedule("guild", "user", "channel", "invalid")
     .catch((value: unknown) => value);
   expect(error).toBeInstanceOf(AppError);
   expect((error as AppError).userMessage).toBe("スケジュールを解釈できませんでした。");

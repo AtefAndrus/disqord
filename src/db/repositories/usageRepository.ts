@@ -29,6 +29,7 @@ export interface UsageTotals {
   stopped: number;
   failed: number;
   incompleteCompleted: number;
+  incompleteInterrupted: number;
   promptTokens: number | null;
   completionTokens: number | null;
   totalTokens: number | null;
@@ -47,6 +48,7 @@ const TOTALS = `
   COUNT(*) FILTER (WHERE outcome = 'stopped') AS stopped,
   COUNT(*) FILTER (WHERE outcome = 'failed') AS failed,
   COUNT(*) FILTER (WHERE outcome = 'completed' AND usage_complete = 0) AS incompleteCompleted,
+  COUNT(*) FILTER (WHERE outcome <> 'completed' AND usage_complete = 0) AS incompleteInterrupted,
   SUM(prompt_tokens) FILTER (WHERE usage_complete = 1) AS promptTokens,
   SUM(completion_tokens) FILTER (WHERE usage_complete = 1) AS completionTokens,
   SUM(total_tokens) FILTER (WHERE usage_complete = 1) AS totalTokens,

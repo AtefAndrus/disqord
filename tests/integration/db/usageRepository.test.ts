@@ -126,6 +126,7 @@ test("excludes partial usage from sums and computes latency from completed respo
     stopped: 1,
     failed: 1,
     incompleteCompleted: 1,
+    incompleteInterrupted: 2,
     promptTokens: 100,
     completionTokens: 20,
     totalTokens: 120,

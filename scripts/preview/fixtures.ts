@@ -761,6 +761,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
             stopped: 1,
             failed: 1,
             incompleteCompleted: 1,
+            incompleteInterrupted: 2,
             promptTokens: 45_791,
             completionTokens: 6_452,
             totalTokens: 52_243,
