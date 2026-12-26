@@ -82,6 +82,7 @@ import {
 } from "./tweetService";
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
+const MESSAGE_DELETED = new DOMException("Deleted", "AbortError");
 const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 function configuredRequestFields(
@@ -102,7 +103,23 @@ function configuredRequestFields(
   return fields;
 }
 
+export function pruneDeleted(
+  conversation: ConversationWindowContext | null | undefined,
+  deleted?: (id: string) => boolean,
+): void {
+  if (!conversation || !deleted) return;
+  const target =
+    conversation.replyTarget ??
+    conversation.messages.find((entry) => entry.ref === conversation.replyTargetRef);
+  conversation.messages = conversation.messages.filter((entry) => !deleted(entry.id));
+  if (target && deleted(target.id)) {
+    delete conversation.replyTarget;
+    delete conversation.replyTargetRef;
+  }
+}
+
 export interface ChatUserInput {
+  isDeleted?: (id: string) => boolean;
   cancelBeforeFirstRequest?: () => boolean;
   text: string;
   systemPrompt?: string;
@@ -142,6 +159,7 @@ export interface ChatRequestContext {
 }
 
 export type GeneratedReply = ToolLoopOutcome & {
+  stoppedByUser?: boolean;
   generations: ReplyGeneration[];
   /** Set only on a finished answer: a stopped or failed reply shows neither. */
   artifacts?: ResponseArtifact[];
@@ -165,7 +183,7 @@ export interface IChatService {
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
   ): Promise<GeneratedReply>;
-  cancelRequest(requestId: MessageId): boolean;
+  cancelRequest(requestId: MessageId, reason?: "deleted"): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
   /** Aborted once `isClosing` is true, for work that runs outside a request made here. */
@@ -692,7 +710,8 @@ export class ChatService implements IChatService {
         const outcome =
           result.status === "final"
             ? "completed"
-            : result.status === "cancelled" && controller.signal.reason === USER_STOP
+            : result.status === "cancelled" &&
+                [USER_STOP, MESSAGE_DELETED].includes(controller.signal.reason)
               ? "stopped"
               : "failed";
         this.recordUsage({
@@ -725,6 +744,7 @@ export class ChatService implements IChatService {
       const usedMcpTools = input.mcp?.usedTools ?? [];
       return {
         ...result,
+        ...(controller.signal.reason === USER_STOP && { stoppedByUser: true }),
         ...(shownUsage && { usage: shownUsage }),
         ...(webFetches.length > 0 && { webFetches }),
         ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
@@ -771,6 +791,7 @@ export class ChatService implements IChatService {
       const mcpLoading = input.mcp?.load();
       const shownInput = settings.historyEnabled ? input : { ...input, background: undefined };
       const conversation = settings.historyEnabled ? input.conversation : undefined;
+      pruneDeleted(conversation, input.isDeleted);
       const replyTarget =
         conversation?.replyTarget ??
         (conversation?.replyTargetRef
@@ -841,6 +862,8 @@ export class ChatService implements IChatService {
           if (controller.signal.aborted) return finish(cancelled);
         }
       }
+      pruneDeleted(conversation, input.isDeleted);
+      if (replyTarget && input.isDeleted?.(replyTarget.id)) expansion = undefined;
       const requestFields = configuredRequestFields(resolved.llmParams, details);
       const contextLength = details?.contextLength ?? null;
       // Without tools in the model, the grants of a user must not change the request.
@@ -1353,10 +1376,10 @@ export class ChatService implements IChatService {
     });
   }
 
-  cancelRequest(requestId: MessageId): boolean {
+  cancelRequest(requestId: MessageId, reason?: "deleted"): boolean {
     const controller = this.activeRequests.get(requestId);
     if (!controller) return false;
-    controller.abort(USER_STOP);
+    controller.abort(reason === "deleted" ? MESSAGE_DELETED : USER_STOP);
     this.activeRequests.delete(requestId);
     return true;
   }

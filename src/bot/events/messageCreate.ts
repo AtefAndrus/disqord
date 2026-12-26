@@ -20,7 +20,7 @@ import {
   type RejectedAttachment,
   transcribableAudio,
 } from "../../services/attachmentParser";
-import type { IChatService } from "../../services/chatService";
+import { type IChatService, pruneDeleted } from "../../services/chatService";
 import {
   type ConversationWindowContext,
   type ConversationWindowService,
@@ -613,15 +613,13 @@ export function createMessageCreateHandler(
       );
       await refuse(errorContainer);
     };
-    const prepareInput = async (): Promise<
-      | {
-          parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
-          modelName: string;
-          color: number;
-          resolved: Awaited<ReturnType<ISettingsService["resolveSettings"]>>;
-        }
-      | undefined
-    > => {
+    type PreparedInput = {
+      parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
+      modelName: string;
+      color: number;
+      resolved: Awaited<ReturnType<ISettingsService["resolveSettings"]>>;
+    };
+    const prepareInput = async (): Promise<PreparedInput | (() => Promise<void>) | undefined> => {
       // 添付ファイルをパース（画像はそのまま、PDF と動画は data URL 化）
       const attachmentResult = await parseAttachments(
         // History can be turned off during the wait, and then no tool opens the earlier ones'.
@@ -634,8 +632,7 @@ export function createMessageCreateHandler(
       );
 
       if (attachmentResult.rejected.length > 0) {
-        await replyRejected(attachmentResult.rejected);
-        return;
+        return () => replyRejected(attachmentResult.rejected);
       }
 
       if (
@@ -645,8 +642,7 @@ export function createMessageCreateHandler(
         fragments.every((fragment) => fragment.message.attachments.size === 0)
       ) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
-        await refuse(errorContainer);
-        return;
+        return () => refuse(errorContainer);
       }
 
       if (!("send" in message.channel)) {
@@ -663,9 +659,9 @@ export function createMessageCreateHandler(
         },
         modelService,
       );
-      if (resolved.modelError) {
-        await refuse(buildErrorContainer(resolved.modelError));
-        return;
+      const { modelError } = resolved;
+      if (modelError) {
+        return () => refuse(buildErrorContainer(modelError));
       }
       const model = resolved.model.value;
       const modelName = (await modelService.getModelName(model)) ?? model;
@@ -677,8 +673,8 @@ export function createMessageCreateHandler(
         attachmentResult.hasVideo &&
         (await modelService.isMultimodalCapable(model, "video")) === false
       ) {
-        await refuse(buildErrorContainer(describeUnsupportedInput(model, "動画"), "モデル非対応"));
-        return;
+        return () =>
+          refuse(buildErrorContainer(describeUnsupportedInput(model, "動画"), "モデル非対応"));
       }
       const hasExpressionImages =
         isMention && expressions.attachments.some(({ kind }) => kind === "image");
@@ -686,10 +682,8 @@ export function createMessageCreateHandler(
       if (attachmentResult.hasImage || hasExpressionImages) {
         const capable = await modelService.isMultimodalCapable(model, "image");
         if (attachmentResult.hasImage && capable === false) {
-          await refuse(
-            buildErrorContainer(describeUnsupportedInput(model, "画像"), "モデル非対応"),
-          );
-          return;
+          return () =>
+            refuse(buildErrorContainer(describeUnsupportedInput(model, "画像"), "モデル非対応"));
         }
         if (capable === true && hasExpressionImages) {
           parts.push(...(await parseExpressionImages(expressions.attachments)));
@@ -717,13 +711,43 @@ export function createMessageCreateHandler(
       if (!replyRecordCreated) return;
     }
 
-    let prepared: Awaited<ReturnType<typeof prepareInput>>;
-    if (!gated) {
-      try {
-        prepared = await prepareInput();
-      } finally {
-        if (!prepared && replyRecordCreated) await endWithoutReply();
+    // The gate appends transcripts to the text, so retry from the original fragments.
+    const originalFragments = fragments;
+    const endDeleted = async (): Promise<void> => {
+      if (originalFragments.length) {
+        if (replyRecordCreated) await endWithoutReply();
+        return answerBatch([...originalFragments, { message, text: inputText, plain }]);
       }
+      logDeleted();
+      if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
+      else if (replyRecordCreated) await endWithoutReply();
+    };
+    const prepare = async (): Promise<PreparedInput | undefined> => {
+      let result: Awaited<ReturnType<typeof prepareInput>>;
+      try {
+        result = await prepareInput();
+      } catch (error) {
+        if (needsRestart()) {
+          await endDeleted();
+          return;
+        }
+        if (replyRecordCreated) await endWithoutReply();
+        throw error;
+      }
+      if (result && typeof result !== "function") return result;
+      if (needsRestart()) {
+        await endDeleted();
+        return;
+      }
+      try {
+        await result?.();
+      } finally {
+        if (replyRecordCreated) await endWithoutReply();
+      }
+    };
+    let prepared: PreparedInput | undefined;
+    if (!gated) {
+      prepared = await prepare();
       if (!prepared) return;
     }
     if (regeneration) replyRecordCreated = true;
@@ -810,17 +834,6 @@ export function createMessageCreateHandler(
       }
     }
 
-    // The gate appends transcripts to the text, so retry from the original fragments.
-    const originalFragments = fragments;
-    const endDeleted = async (): Promise<void> => {
-      if (originalFragments.length) {
-        if (replyRecordCreated) await endWithoutReply();
-        return answerBatch([...originalFragments, { message, text: inputText, plain }]);
-      }
-      logDeleted();
-      if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
-      else if (replyRecordCreated) await endWithoutReply();
-    };
     // Before the first step that is paid for.
     if (needsRestart()) return endDeleted();
 
@@ -843,16 +856,6 @@ export function createMessageCreateHandler(
     // Nothing is posted about a recording the shutdown cut off, as for the replies below.
     if (transcription && chatService.isClosing) return;
     if (needsRestart()) return endDeleted();
-    if (conversation && options.replyDeletion) {
-      const target =
-        conversation.replyTarget ??
-        conversation.messages.find((entry) => entry.ref === conversation?.replyTargetRef);
-      conversation.messages = conversation.messages.filter((entry) => !deleted(entry.id));
-      if (target && deleted(target.id)) {
-        delete conversation.replyTarget;
-        delete conversation.replyTargetRef;
-      }
-    }
     const withTranscript = (id: string, text: string): string =>
       [text, transcripts.get(id)].filter(Boolean).join("\n");
     const lastText = withTranscript(message.id, inputText);
@@ -862,16 +865,22 @@ export function createMessageCreateHandler(
     }));
 
     const botName = message.guild.members.me?.displayName ?? message.client.user.username;
-    const judgedConversation = conversation
-      ? {
-          messages: conversation.messages,
-          replyTarget:
-            conversation.replyTarget ??
-            (conversation.replyTargetRef === undefined
-              ? undefined
-              : conversation.messages.find((item) => item.ref === conversation.replyTargetRef)),
-        }
-      : undefined;
+    const currentConversation = ():
+      | Pick<ConversationWindowContext, "messages" | "replyTarget">
+      | undefined => {
+      pruneDeleted(conversation, options.replyDeletion && deleted);
+      return conversation
+        ? {
+            messages: conversation.messages,
+            replyTarget:
+              conversation.replyTarget ??
+              (conversation.replyTargetRef === undefined
+                ? undefined
+                : conversation.messages.find((item) => item.ref === conversation.replyTargetRef)),
+          }
+        : undefined;
+    };
+    let judgedConversation = currentConversation();
     const judgmentState = (text: string): Record<string, unknown> =>
       buildReplyGateState({
         botName,
@@ -906,6 +915,7 @@ export function createMessageCreateHandler(
           messageId: message.id,
           botName,
           state: judgmentState(lastText),
+          cancelled: needsRestart,
         },
         apiKeyService.clientFor(payer),
         payer.source,
@@ -915,15 +925,10 @@ export function createMessageCreateHandler(
         if (replyRecordCreated) await endWithoutReply();
         return;
       }
-      // The record exists from here on, unlike on the ungated path where these checks run
-      // before createPending, so a failed or throwing check must not leave it pending.
-      try {
-        prepared = await prepareInput();
-      } finally {
-        if (!prepared && replyRecordCreated) await endWithoutReply();
-      }
+      prepared = await prepare();
       if (!prepared) return;
     }
+    if (needsRestart()) return endDeleted();
     if (rejectedAudio.length > 0) {
       try {
         await replyRejected(rejectedAudio);
@@ -957,6 +962,7 @@ export function createMessageCreateHandler(
     // ends the exchange there.
     // The mention stays in the text: it is how the judgment sees the message is for the bot. The state
     // cuts the text after naming the mention, so that is the length that has to fit.
+    judgedConversation = currentConversation();
     const judgedText = isMention ? expressions.text : inputText;
     if (needsRestart()) return endDeleted();
     if (
@@ -1184,11 +1190,13 @@ export function createMessageCreateHandler(
         requested = true;
         return false;
       };
+      pruneDeleted(conversation, options.replyDeletion && deleted);
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
           text: requestText,
-          ...(fragments.length && { cancelBeforeFirstRequest }),
+          ...(options.replyDeletion && { isDeleted: deleted }),
+          ...((fragments.length || options.replyDeletion) && { cancelBeforeFirstRequest }),
           parts,
           ...(transcription && { transcription }),
           ...(customEmojis.length > 0 && {
@@ -1257,7 +1265,13 @@ export function createMessageCreateHandler(
           settings: { guild: settings, resolved },
         },
       );
-      if (fragments.length && !requested && needsRestart()) {
+      if (
+        fragments.length &&
+        !requested &&
+        !result.stoppedByUser &&
+        !chatService.isClosing &&
+        needsRestart()
+      ) {
         updater.markFinalized();
         await deleteMessage(initialPages[0]);
         return endDeleted();

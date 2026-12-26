@@ -18,7 +18,10 @@ import {
 } from "../../../../src/services/messageBatcher";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { IReactionGateService } from "../../../../src/services/reactionGateService";
-import type { IReplyGateService } from "../../../../src/services/replyGateService";
+import {
+  type IReplyGateService,
+  ReplyGateService,
+} from "../../../../src/services/replyGateService";
 import { ReplyRecordService } from "../../../../src/services/replyRecordService";
 import type { GuildSettings } from "../../../../src/types";
 import {
@@ -63,6 +66,7 @@ describe("consecutive messages of one person", () => {
     options: {
       settings?: Partial<GuildSettings>;
       replyDeletion?: { isDeleted: (id: string) => boolean };
+      gate?: IReplyGateService;
       decision?: "reply" | "silent";
       /** The window cannot be built. */
       noWindow?: boolean;
@@ -129,6 +133,7 @@ describe("consecutive messages of one person", () => {
     }));
     const batcher = new MessageBatcher(() => now);
     const api = createMockApiKeyService(Object.assign(createMockLLMClient(), { transcribe }));
+    const capable = mock(async () => true);
     const handler = createMessageCreateHandler(
       {
         isClosing: false,
@@ -138,13 +143,13 @@ describe("consecutive messages of one person", () => {
       { ...createMockSettingsService(), getGuildSettings: mock(async () => ({ ...settings })) },
       {
         getModelName: mock(async () => "model"),
-        isMultimodalCapable: mock(async () => true),
+        isMultimodalCapable: capable,
       } as unknown as IModelService,
       api,
       {
         replyRecordService: new ReplyRecordService(records),
         conversationWindow: { build } as unknown as ConversationWindowService,
-        replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+        replyGate: options.gate ?? { judge, wasSilenced: () => false, wasAnswered: () => false },
         reactionGate: { judge: judgeReaction },
         batcher,
         replyDeletion: options.replyDeletion && {
@@ -228,6 +233,7 @@ describe("consecutive messages of one person", () => {
     const input = (): ChatUserInput => generate.mock.calls.at(-1)?.[1] as ChatUserInput;
     return {
       batcher,
+      capable,
       api,
       build,
       flush,
@@ -262,15 +268,95 @@ describe("consecutive messages of one person", () => {
     const sent: string[] = [];
     bot.generate.mockImplementation(async (guild, input, request) => {
       deleted = true;
-      if (id === "10" && !input.cancelBeforeFirstRequest?.()) sent.push(input.text);
+      if (!input.cancelBeforeFirstRequest?.()) sent.push(input.text);
       return generate(guild, input, request);
     });
     await bot.post("10", "一");
     await bot.post("11", "二");
     await bot.wait();
-    expect(sent).toEqual(id === "10" ? ["二"] : []);
+    expect(sent).toEqual(id === "10" ? ["二"] : ["一"]);
     expect(bot.input().text).toBe(id === "10" ? "二" : "一");
     expect(page.delete).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    [true, false],
+    [false, false],
+    [true, true],
+    [false, true],
+  ] as const)("rechecks after a file disappears (gated %p, throws %p)", async (gated, throws) => {
+    let deleted = false;
+    const bot = setup({
+      settings: { historyEnabled: false },
+      replyDeletion: { isDeleted: (id) => deleted && id === "11" },
+    });
+    await bot.post("10", "質問");
+    bot.capable.mockImplementationOnce(async () => {
+      deleted = true;
+      if (throws) throw new Error("lookup failed");
+      return false;
+    });
+    const item = bot.message("11", "画像", { attachments: ["bad.png"], mentioned: !gated });
+    await bot.receive(item);
+    await bot.wait();
+    expect(bot.reply).not.toHaveBeenCalled();
+    expect(bot.judge.mock.calls.some(([input]) => input.messageId === "11")).toBe(gated);
+    expect(bot.generate.mock.calls[0]?.[2]).toBe("10");
+  });
+
+  test("discards a silent verdict when the first message disappears", async () => {
+    let deleted = false;
+    const decideNoul = mock(async () => {
+      deleted = true;
+      return { noul: 0, cost: 0, model: "test" };
+    });
+    const gate = new ReplyGateService({ decideNoul }, 0.3);
+    const bot = setup({ gate, replyDeletion: { isDeleted: (id) => deleted && id === "10" } });
+    const client = bot.api.clientFor({ key: "test-default", source: "default" });
+    Object.assign(client, { decideNoul });
+    bot.api.clientFor = () => client;
+    await bot.post("10", "一");
+    await bot.post("11", "二");
+    await bot.wait();
+    expect(decideNoul).toHaveBeenCalledTimes(2);
+    expect(gate.wasSilenced("11")).toBe(true);
+  });
+
+  test.each([true, false])(
+    "only a deletion restarts preparation (user stop %p)",
+    async (stoppedByUser) => {
+      let deleted = false;
+      const bot = setup({ replyDeletion: { isDeleted: (id) => deleted && id === "10" } });
+      bot.generate.mockImplementationOnce(async () => {
+        deleted = true;
+        return {
+          status: "cancelled",
+          stoppedByUser,
+          text: "",
+          finishReason: "stop",
+          history: [],
+          generations: [],
+        };
+      });
+      await bot.post("10", "一");
+      await bot.post("11", "二");
+      await bot.wait();
+      expect(bot.generate).toHaveBeenCalledTimes(stoppedByUser ? 1 : 2);
+      if (!stoppedByUser) expect(bot.input().text).toBe("二");
+    },
+  );
+
+  test("drops history deleted while posting the first page for a single message", async () => {
+    let deleted = false;
+    const bot = setup({ replyDeletion: { isDeleted: (id) => deleted && id === "1" } });
+    bot.send.mockImplementationOnce(async () => {
+      deleted = true;
+      return bot.createPage();
+    });
+    await bot.post("10", "質問", { repliesTo: { id: "1", authorId: BOT_ID } });
+    await bot.wait();
+    expect(bot.input().conversation?.messages).toEqual([]);
+    expect(bot.input().conversation?.replyTargetRef).toBeUndefined();
   });
 
   test("drops an earlier message deleted while posting the first page", async () => {
@@ -761,6 +847,19 @@ describe("consecutive messages of one person", () => {
 
   describe("and the reaction gate", () => {
     const settings = { discordToolsEnabled: true };
+
+    test("drops a deleted reply target before reaction judgment", async () => {
+      let deleted = false;
+      const bot = setup({ settings, replyDeletion: { isDeleted: (id) => deleted && id === "1" } });
+      bot.judge.mockImplementationOnce(async () => {
+        deleted = true;
+        return "reply";
+      });
+      await bot.post("10", "了解", { repliesTo: { id: "1", authorId: BOT_ID } });
+      await bot.wait();
+      expect(bot.judgeReaction).not.toHaveBeenCalled();
+      expect(bot.input().conversation?.replyTargetRef).toBeUndefined();
+    });
 
     test("a deletion during judgment moves the reaction judgment to the survivor", async () => {
       let deleted = false;

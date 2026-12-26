@@ -1378,6 +1378,27 @@ describe("ChatService", () => {
     },
   );
 
+  test("removes history deleted during model lookup", async () => {
+    const fixture = createFixture({ historyEnabled: true });
+    const conversation = conversationContext();
+    conversation.replyTargetRef = "m1";
+    let deleted = false;
+    fixture.llmClient.listModelsWithPricing = mock(async () => {
+      deleted = true;
+      return [];
+    });
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      { text: "now", conversation, isDeleted: (id: string) => deleted && id === "1" },
+      "history-delete",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.at(-1)?.content).toBe("[current] user: now");
+    expect(JSON.stringify(request.messages)).not.toContain("Prior: before");
+  });
+
   test("text-only current message identifies a reply target without repeating it", async () => {
     const fixture = createFixture({ historyEnabled: true });
     const conversation = conversationContext();
@@ -1907,14 +1928,16 @@ describe("ChatService", () => {
         attempt += 1;
         throw new BadRequestError(attempt === 1 ? "image rejected" : "stop here");
       });
+      const cancelBeforeFirstRequest = mock(() => false);
       await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "now", conversation: conversationContext() },
+        { text: "now", conversation: conversationContext(), cancelBeforeFirstRequest },
         "request",
         createUpdater(),
         ctx,
       );
       const sent = requests(fixture);
+      expect(cancelBeforeFirstRequest).toHaveBeenCalledTimes(1);
       expect(sent.map((request) => JSON.stringify(request).includes("test.jpg"))).toEqual([
         true,
         false,
@@ -2181,6 +2204,7 @@ describe("ChatService", () => {
     expect(fixture.llmClient.listModelsWithPricing).toHaveBeenCalled();
     expect(fixture.chatService.cancelRequest("req-model-details-cancel")).toBe(true);
     const result = await resultPromise;
+    expect(result.stoppedByUser).toBe(true);
 
     expect(result.status).toBe("cancelled");
     expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
@@ -2922,7 +2946,7 @@ describe("ChatService", () => {
     });
   });
 
-  test("cancelRequest 呼び出し後は status: cancelled になる（停止ボタン経路）", async () => {
+  test.each([undefined, "deleted"] as const)("stopped usage (%p)", async (reason) => {
     const fixture = createFixture();
     const updater = createUpdater();
     let resolvePartial: (() => void) | undefined;
@@ -2968,9 +2992,9 @@ describe("ChatService", () => {
     await partialStaged;
     expect(fixture.llmClient.chatStream).toHaveBeenCalled();
     expect(updater.stageContent).toHaveBeenCalledWith("partial");
-    expect(fixture.chatService.cancelRequest("req-cancel")).toBe(true);
+    expect(fixture.chatService.cancelRequest("req-cancel", reason)).toBe(true);
     const result = await resultPromise;
-
+    expect(Boolean(result.stoppedByUser)).toBe(reason === undefined);
     expect(result.status).toBe("cancelled");
     expect(streamSignal?.aborted).toBe(true);
     expect(fixture.recordUsage).toHaveBeenCalledTimes(1);
