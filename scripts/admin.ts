@@ -28,7 +28,6 @@ const DISCORD_EPOCH_MS = 1_420_070_400_000n;
 const LOG_LEAD_MS = 5 * 60_000;
 /** A reply streams for minutes at most; later lines belong to other requests. */
 const LOG_TRAIL_MS = 10 * 60_000;
-const LOG_LINES = 2000;
 /** The admin API's ceiling; a start line older than this many lines is out of reach. */
 const MAX_LOG_LINES = 10_000;
 /** Discord's page size for channel history. */
@@ -309,8 +308,14 @@ async function main(args: string[]): Promise<void> {
     await printLastStart(postedAt);
     const log = await fetchAdmin(
       "/admin/logs",
-      new URLSearchParams({ lines: String(LOG_LINES), since: from.toISOString() }),
+      new URLSearchParams({
+        lines: String(MAX_LOG_LINES),
+        since: from.toISOString(),
+        until: to.toISOString(),
+      }),
     );
+    if (log.split("\n").filter(Boolean).length >= MAX_LOG_LINES)
+      console.log("logs: earlier lines in this time window may be missing");
     const lines = linesBetween(log, from, to);
     console.log(`logs ${from.toISOString()} .. ${to.toISOString()}: ${lines.length} lines`);
     for (const line of lines) console.log(line);
