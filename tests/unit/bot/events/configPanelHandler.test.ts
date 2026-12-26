@@ -256,6 +256,39 @@ describe("config panel interactions", () => {
     );
   });
 
+  test("removing an override from a stale channel panel preserves another administrator's prompt", async () => {
+    const target = { scope: "channel", channelId: "101" } as const;
+    const actor = {
+      permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+      roleIds: [],
+    };
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "original prompt" },
+      { userId: "actor", actor },
+    );
+    const select = interaction("cfg:prompts:channel", "channel", [target.channelId]);
+    await handler(select as unknown as Interaction);
+    const { components } = select.editReply.mock.calls[0][0] as { components: unknown[] };
+    const panel = JSON.stringify(components);
+    const customId = /cfg:prompts:remove:systemPrompt:[^"]+/.exec(panel)?.[0];
+    if (!customId) throw new Error("Missing remove button for the system prompt");
+
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "new prompt" },
+      { userId: "other-admin", actor },
+    );
+    const remove = interaction(customId, "button");
+    await handler(remove as unknown as Interaction);
+    expect((await service.getScopedSettings("guild", target)).systemPrompt).toBe("new prompt");
+    expect(JSON.stringify(remove.followUp.mock.calls)).toContain(
+      "パネルを表示した後に設定が変わったため、削除しませんでした。",
+    );
+  });
+
   test("pins a modal to its channel and rechecks guild authorization on submit and removal", async () => {
     const target = { scope: "channel", channelId: "101" } as const;
     await service.setAdminRoleId("guild", "admin");
@@ -285,14 +318,30 @@ describe("config panel interactions", () => {
     expect(
       await service.getScopedSettings("guild", { scope: "channel", channelId: "100" }),
     ).toMatchObject({ version: 0, systemPrompt: null });
-    const remove = interaction("cfg:prompts:remove:systemPrompt:channel:101", "button", [], false);
+    const stale = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101:0",
+      "button",
+      [],
+      false,
+      ["admin"],
+    );
+    await handler(stale as unknown as Interaction);
+    expect(JSON.stringify(stale.followUp.mock.calls)).toContain(
+      "パネルを表示した後に設定が変わったため、削除しませんでした。最新の内容を確かめて、必要ならもう一度押してください。",
+    );
+    const remove = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101:1",
+      "button",
+      [],
+      false,
+    );
     await handler(remove as unknown as Interaction);
     expect(await service.getScopedSettings("guild", target)).toMatchObject({
       version: 1,
       systemPrompt: "new prompt",
     });
     const authorized = interaction(
-      "cfg:prompts:remove:systemPrompt:channel:101",
+      "cfg:prompts:remove:systemPrompt:channel:101:1",
       "button",
       [],
       false,
@@ -687,7 +736,13 @@ describe("config panel interactions", () => {
       expect(await savedParams()).toBeNull();
 
       await writeParams('{"temperature":0.7}');
-      const remove = interaction("cfg:prompts:remove:llmParams:guild", "button");
+      const stale = interaction("cfg:prompts:remove:llmParams:guild:0", "button");
+      await handler(stale as unknown as Interaction);
+      expect(await savedParams()).toEqual({ temperature: 0.7 });
+      expect(JSON.stringify(stale.editReply.mock.calls)).toContain(
+        "cfg:prompts:remove:llmParams:guild:1",
+      );
+      const remove = interaction("cfg:prompts:remove:llmParams:guild:1", "button");
       await handler(remove as unknown as Interaction);
       expect(await savedParams()).toBeNull();
     });
