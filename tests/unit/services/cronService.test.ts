@@ -364,6 +364,55 @@ describe("cron service", () => {
       expect(payload).not.toContain("[SILENT]");
     },
   );
+  test.each(["length", "content_filter", "incomplete"] as const)(
+    "a silent marker suppresses truncation for %s",
+    async (finishReason) => {
+      const job = await add("5m", true);
+      now += 300000;
+      generate.mockResolvedValueOnce({ text: "[SILENT]", model: "free/model", finishReason });
+      await service.tick();
+      expect(repo.getJob(job.id)?.failCount).toBe(0);
+      expect(send).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"silent"'));
+    },
+  );
+
+  test.each([
+    ["length", "応答が最大出力長に達し、本文がありませんでした。"],
+    ["content_filter", "プロバイダのコンテンツフィルタにより本文がありませんでした。"],
+    ["incomplete", "応答の生成を完了できませんでした。"],
+  ] as const)("truncated job fails for %s", async (finishReason, lastError) => {
+    const job = await add("5m", true);
+    now += 300000;
+    generate.mockResolvedValueOnce({
+      text: finishReason === "incomplete" ? "partial" : " ",
+      model: "free/model",
+      finishReason,
+    });
+    await service.tick();
+    expect(repo.getJob(job.id)).toMatchObject({ failCount: 1, lastError });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(`"error":"response:${finishReason}"`),
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+  test.each([
+    ["length", "応答が最大出力長に達したため途中で打ち切られました"],
+    ["content_filter", "プロバイダのコンテンツフィルタにより応答が制限されました"],
+  ] as const)("truncated job posts a note for %s", async (finishReason, note) => {
+    const job = await add();
+    now += 300000;
+    generate.mockResolvedValueOnce({
+      text: "partial",
+      model: "free/model",
+      finishReason,
+    });
+    await service.tick();
+    const posted = JSON.stringify(send.mock.calls);
+    expect(posted).toContain("partial");
+    expect(posted).toContain(note);
+    expect(repo.getJob(job.id)?.failCount).toBe(0);
+  });
   test("a non-silent job skips a response made only of markers", async () => {
     await add();
     now += 5 * 60_000;
