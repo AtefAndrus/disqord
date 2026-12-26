@@ -22,7 +22,7 @@
     "formal": "scripts/formal/check.sh",
     "mutation": "bun scripts/mutation.ts",
     "e2e": "bun scripts/e2e/index.ts",
-    "prepare": "lefthook install"
+    "prepare": "\"$(dirname \"$(git rev-parse --path-format=absolute --git-common-dir)\")/node_modules/.bin/lefthook\" install || lefthook install"
   },
   "dependencies": {
     "@mathjax/src": "4.1.3",
