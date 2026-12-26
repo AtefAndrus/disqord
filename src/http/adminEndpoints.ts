@@ -93,7 +93,10 @@ export function createAdminHandlers(options: AdminHandlersOptions): AdminHandler
         since = new Date(ms);
       }
 
-      const recent = logFileWriter ? logFileWriter.getRecent({ level, lines, since }) : [];
+      const untilRaw = url.searchParams.get("until");
+      const until = untilRaw === null ? undefined : new Date(untilRaw);
+      if (until && Number.isNaN(until.getTime())) return jsonError(400, "Invalid until");
+      const recent = logFileWriter ? logFileWriter.getRecent({ level, lines, since, until }) : [];
       const body = recent.length > 0 ? `${recent.join("\n")}\n` : "";
       return new Response(body, {
         status: 200,

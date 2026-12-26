@@ -8,7 +8,7 @@ Claude Code や運用者がログ・メトリクスを直接取得するため�
 | メソッド | パス | 説明 |
 | -------- | ---- | ---- |
 | `GET` | `/admin/metrics` | プロセス・Discord・OpenRouter・コマンド・SQLite・ログ容量の JSON スナップショット |
-| `GET` | `/admin/logs` | 直近のログ行（`?level=` `?lines=` `?since=` でフィルタ）|
+| `GET` | `/admin/logs` | 直近のログ行（`?level=` `?lines=` `?since=` `?until=` でフィルタ）|
 | `GET` | `/admin/reports` | 利用者が報告した返答の一覧（`?since=` でフィルタ）|
 | `GET` | `/admin/reports/conversation` | 報告 1 件の返答と、その前後の発言（`?id=` が必須）|
 
@@ -82,6 +82,7 @@ query パラメータ:
 | `level` | (なし、全レベル) | `debug` / `info` / `warn` / `error`。指定すると当該以上のレベルだけ返す |
 | `lines` | `200` | `[1, 10000]` の整数。最後尾から N 件 |
 | `since` | (なし) | `Date.parse` で解釈可能な文字列（ISO 8601 推奨）。タイムスタンプがそれ以降の行のみ返す |
+| `until` | (なし) | `Date.parse` で解釈可能な文字列（ISO 8601 推奨）。指定時刻を含め、それ以前の行を返す |
 
 不正値（範囲外、形式不正など）は `400 Bad Request`。
 
@@ -199,7 +200,9 @@ HTTP サーバー（ポート 3000）はインターネットに公開せず、V
 
 `bun scripts/admin.ts metrics`、`bun scripts/admin.ts logs [--level L] [--lines N] [--since ISO]` で呼ぶ。
 署名はスクリプトが計算し、接続先と秘密鍵は `.env` の `ADMIN_API_BASE_URL` と `ADMIN_API_SECRET` から読む。
-`bun scripts/admin.ts message <Discord のメッセージリンク>` は、リンク先の前後の会話と、その時刻の前後のログをまとめて表示する。
+`bun scripts/admin.ts message <Discord のメッセージリンク>` は、リンク先の前後の会話と、投稿の 5 分前から 10 分後までのログを最新 10,000 行まで表示する。
+取得したログが 10,000 行以上なら、期間の初めのログが欠けている可能性を知らせる。
+`until` に未対応の bot では、投稿から 10 分を過ぎたログも取得件数に含まれる。
 あわせて、`/health` が返す稼働中のバージョンとその起動時刻、リンク先より前の最後の起動行を表示する。
 `bun scripts/admin.ts channel <チャンネル ID> --since <ISO 8601>` は、その時刻以降のチャンネルの発言をすべてと、同じ時刻以降のログを表示する。
 `bun scripts/admin.ts reports [--since <ISO 8601>]` は報告の一覧を、`bun scripts/admin.ts report <報告の ID>` は報告された返答とその前後の発言を表示する。

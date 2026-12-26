@@ -35,6 +35,7 @@ export interface GetRecentOptions {
   level?: LogLevel;
   lines?: number;
   since?: Date;
+  until?: Date;
 }
 
 export interface LogFileWriter {
@@ -175,7 +176,8 @@ export function createLogFileWriter(options: LogFileWriterOptions = {}): LogFile
 
   function getRecent(opts: GetRecentOptions = {}): string[] {
     const { level, lines = 200, since } = opts;
-    const sinceMs = since ? since.getTime() : null;
+    const sinceMs = since?.getTime() ?? -Infinity;
+    const untilMs = opts.until?.getTime() ?? Infinity;
     const minRank = level ? LEVEL_RANK[level] : -1;
 
     const collected: string[] = [];
@@ -188,7 +190,7 @@ export function createLogFileWriter(options: LogFileWriterOptions = {}): LogFile
       }
       for (const ln of content.split("\n")) {
         if (ln.length === 0) continue;
-        if (minRank >= 0 || sinceMs !== null) {
+        if (minRank >= 0 || since || opts.until) {
           const m = ln.match(LINE_REGEX);
           if (!m) continue;
           if (minRank >= 0) {
@@ -196,9 +198,9 @@ export function createLogFileWriter(options: LogFileWriterOptions = {}): LogFile
             const rank = LEVEL_RANK[lvl];
             if (rank === undefined || rank < minRank) continue;
           }
-          if (sinceMs !== null) {
+          if (since || opts.until) {
             const ts = Date.parse(m[1]);
-            if (Number.isNaN(ts) || ts < sinceMs) continue;
+            if (Number.isNaN(ts) || ts < sinceMs || ts > untilMs) continue;
           }
         }
         collected.push(ln);
