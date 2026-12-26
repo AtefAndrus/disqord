@@ -276,6 +276,19 @@ function generate(fixture: ChatFixture): ReturnType<ChatService["generateChatRes
   );
 }
 
+test("cancels before sending the first model request", async () => {
+  const { chatService, llmClient } = createFixture();
+  const result = await chatService.generateChatResponse(
+    "guild",
+    { text: "Hello", cancelBeforeFirstRequest: () => true },
+    "request",
+    createUpdater(),
+    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+  );
+  expect(llmClient.chatStream).not.toHaveBeenCalled();
+  expect(result.status).toBe("cancelled");
+});
+
 const toolTypes = (request: ChatCompletionRequest | undefined): string[] =>
   request?.tools?.map(({ type }) => type) ?? [];
 
@@ -1453,6 +1466,55 @@ describe("ChatService", () => {
     },
   );
 
+  test.each(["second", "trigger"])("removes a merged reply after deleting %s", async (id) => {
+    const fixture = createFixture({ historyEnabled: true });
+    const conversation = conversationContext();
+    const reply = conversation.messages[1];
+    if (!reply) throw new Error("missing reply");
+    reply.pageIds = ["2", "second"];
+    reply.exchangeId = "trigger";
+    reply.triggerMsgId = "trigger";
+    conversation.messages = [reply];
+    conversation.replyTargetRef = "m2";
+    let deleted = false;
+    fixture.llmClient.listModelsWithPricing = mock(async () => {
+      deleted = true;
+      return [];
+    });
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      { text: "now", conversation, isDeleted: (candidate) => deleted && candidate === id },
+      "merged",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(conversation.messages).toEqual([]);
+    expect(request.messages.some((message) => message.content === "answer")).toBe(false);
+    expect(request.messages.at(-1)?.content).toBe("[current] user: now");
+  });
+
+  test("removes history deleted during model lookup", async () => {
+    const fixture = createFixture({ historyEnabled: true });
+    const conversation = conversationContext();
+    conversation.replyTargetRef = "m1";
+    let deleted = false;
+    fixture.llmClient.listModelsWithPricing = mock(async () => {
+      deleted = true;
+      return [];
+    });
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      { text: "now", conversation, isDeleted: (id: string) => deleted && id === "1" },
+      "history-delete",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.at(-1)?.content).toBe("[current] user: now");
+    expect(JSON.stringify(request.messages)).not.toContain("Prior: before");
+  });
+
   test("text-only current message identifies a reply target without repeating it", async () => {
     const fixture = createFixture({ historyEnabled: true });
     const conversation = conversationContext();
@@ -1502,83 +1564,99 @@ describe("ChatService", () => {
     expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
-  test("combined current and reply URLs share the real TweetService post and image limits", async () => {
-    const fixture = createFixture({ historyEnabled: true });
-    const conversation = conversationContext();
-    const prior = conversation.messages[0];
-    if (!prior) throw new Error("prior fixture missing");
-    conversation.replyTarget = {
-      ...prior,
-      id: "target",
-      ref: "m3",
-      text: "https://fixupx.com/a/status/20 https://twitter.com/a/status/22 https://fxtwitter.com/a/status/23",
-    };
-    conversation.replyTargetRef = "m3";
-    const originalFetch = globalThis.fetch;
-    const fetchedIds: string[] = [];
-    globalThis.fetch = mock(async (url: string | URL | Request) => {
-      const id = String(url).split("/").at(-1) ?? "";
-      fetchedIds.push(id);
-      return new Response(
-        JSON.stringify({
-          code: 200,
-          status: {
-            type: "status",
-            text: `post-${id}`,
-            created_timestamp: 0,
-            likes: 0,
-            reposts: 0,
-            replies: 0,
-            author: { name: "Author", screen_name: "a" },
-            media: {
-              photos: [1, 2, 3].map((number) => ({
-                url: `https://pbs.twimg.com/${id}-${number}.jpg`,
-              })),
-              videos: [],
+  test.each([false, true])(
+    "combined current and reply URLs share the real TweetService post and image limits (deleted %s)",
+    async (remove) => {
+      let deleted = false;
+      const fixture = createFixture({ historyEnabled: true });
+      const conversation = conversationContext();
+      const prior = conversation.messages[0];
+      if (!prior) throw new Error("prior fixture missing");
+      conversation.replyTarget = {
+        ...prior,
+        id: "target",
+        ref: "m3",
+        text: "https://fixupx.com/a/status/20 https://twitter.com/a/status/22 https://fxtwitter.com/a/status/23",
+      };
+      conversation.replyTargetRef = "m3";
+      const originalFetch = globalThis.fetch;
+      const fetchedIds: string[] = [];
+      globalThis.fetch = mock(async (url: string | URL | Request) => {
+        const id = String(url).split("/").at(-1) ?? "";
+        fetchedIds.push(id);
+        deleted = remove;
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            status: {
+              type: "status",
+              text: `post-${id}`,
+              created_timestamp: 0,
+              likes: 0,
+              reposts: 0,
+              replies: 0,
+              author: { name: "Author", screen_name: "a" },
+              media: {
+                photos: [1, 2, 3].map((number) => ({
+                  url: `https://pbs.twimg.com/${id}-${number}.jpg`,
+                })),
+                videos: [],
+              },
             },
+          }),
+        );
+      }) as unknown as typeof fetch;
+      fixture.llmClient.listModelsWithPricing = mock(async () => [
+        {
+          id: "test-model:fixture",
+          name: "Fixture",
+          created: 0,
+          contextLength: 4096,
+          pricing: { prompt: "0", completion: "0" },
+          inputModalities: ["text", "image"],
+          outputModalities: ["text"],
+        },
+      ]);
+      const service = new ChatService(
+        fixture.settingsService,
+        new ToolRegistry(),
+        "perplexity",
+        new TweetService("https://api.fxtwitter.test", "1.11.0"),
+        new ModelService(fixture.llmClient),
+        createMockApiKeyService(fixture.llmClient),
+      );
+      try {
+        await service.generateChatResponse(
+          "guild",
+          {
+            text: "https://x.com/a/status/20 https://x.com/a/status/21",
+            conversation,
+            isDeleted: (id) => deleted && id === "target",
           },
-        }),
-      );
-    }) as unknown as typeof fetch;
-    fixture.llmClient.listModelsWithPricing = mock(async () => [
-      {
-        id: "test-model:fixture",
-        name: "Fixture",
-        created: 0,
-        contextLength: 4096,
-        pricing: { prompt: "0", completion: "0" },
-        inputModalities: ["text", "image"],
-        outputModalities: ["text"],
-      },
-    ]);
-    const service = new ChatService(
-      fixture.settingsService,
-      new ToolRegistry(),
-      "perplexity",
-      new TweetService("https://api.fxtwitter.test", "1.11.0"),
-      new ModelService(fixture.llmClient),
-      createMockApiKeyService(fixture.llmClient),
-    );
-    try {
-      await service.generateChatResponse(
-        "guild",
-        { text: "https://x.com/a/status/20 https://x.com/a/status/21", conversation },
-        "reply-limits",
-        createUpdater(),
-        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
-      );
-      expect(fetchedIds).toEqual(["20", "21", "22"]);
-      const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-      const parts = request.messages.at(-1)?.content;
-      expect(
-        Array.isArray(parts) && parts.filter((part) => part.type === "image_url"),
-      ).toHaveLength(4);
-      expect(JSON.stringify(parts)).toContain("post-22");
-      expect(JSON.stringify(parts)).not.toContain("post-23");
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
+          "reply-limits",
+          createUpdater(),
+          {
+            channelId: "channel",
+            userId: "user",
+            payer: { key: "test-default", source: "default" },
+          },
+        );
+        expect(fetchedIds).toEqual(["20", "21", "22"]);
+        const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+        const parts = request.messages.at(-1)?.content;
+        expect(
+          Array.isArray(parts) && parts.filter((part) => part.type === "image_url"),
+        ).toHaveLength(4);
+        expect(JSON.stringify(parts)).toContain("post-20");
+        expect(JSON.stringify(parts)).toContain("post-21");
+        if (remove) expect(JSON.stringify(parts)).not.toContain("post-22");
+        else expect(JSON.stringify(parts)).toContain("post-22");
+        expect(JSON.stringify(parts)).not.toContain("post-23");
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    },
+  );
 
   test.each([true, false])(
     "offers and describes Discord tools and cron proposals according to model support (%p)",
@@ -1982,14 +2060,16 @@ describe("ChatService", () => {
         attempt += 1;
         throw new BadRequestError(attempt === 1 ? "image rejected" : "stop here");
       });
+      const cancelBeforeFirstRequest = mock(() => false);
       await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "now", conversation: conversationContext() },
+        { text: "now", conversation: conversationContext(), cancelBeforeFirstRequest },
         "request",
         createUpdater(),
         ctx,
       );
       const sent = requests(fixture);
+      expect(cancelBeforeFirstRequest).toHaveBeenCalledTimes(1);
       expect(sent.map((request) => JSON.stringify(request).includes("test.jpg"))).toEqual([
         true,
         false,
@@ -2059,9 +2139,10 @@ describe("ChatService", () => {
         yield { content: "done", done: false } satisfies StreamChunk;
         yield { done: true, fullText: "done", finishReason: "stop" } satisfies StreamFinalResult;
       });
+      const cancelBeforeFirstRequest = mock(() => false);
       const result = await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "now", conversation: conversationContext() },
+        { text: "now", conversation: conversationContext(), cancelBeforeFirstRequest },
         "request",
         createUpdater(),
         ctx,
@@ -2069,6 +2150,8 @@ describe("ChatService", () => {
       expect(result.status).toBe("final");
       const sent = requests(fixture);
       expect(sent).toHaveLength(3);
+      expect(sent[1]?.messages.some((message) => message.role === "tool")).toBe(true);
+      expect(cancelBeforeFirstRequest).toHaveBeenCalledTimes(1);
       for (const request of sent) expect(marked(request)).toEqual(["user: [m1] Prior: before"]);
     });
   });
@@ -2256,6 +2339,7 @@ describe("ChatService", () => {
     expect(fixture.llmClient.listModelsWithPricing).toHaveBeenCalled();
     expect(fixture.chatService.cancelRequest("req-model-details-cancel")).toBe(true);
     const result = await resultPromise;
+    expect(result.stoppedByUser).toBe(true);
 
     expect(result.status).toBe("cancelled");
     expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
@@ -2997,7 +3081,7 @@ describe("ChatService", () => {
     });
   });
 
-  test("cancelRequest 呼び出し後は status: cancelled になる（停止ボタン経路）", async () => {
+  test.each([undefined, "deleted"] as const)("stopped usage (%p)", async (reason) => {
     const fixture = createFixture();
     const updater = createUpdater();
     let resolvePartial: (() => void) | undefined;
@@ -3043,9 +3127,9 @@ describe("ChatService", () => {
     await partialStaged;
     expect(fixture.llmClient.chatStream).toHaveBeenCalled();
     expect(updater.stageContent).toHaveBeenCalledWith("partial");
-    expect(fixture.chatService.cancelRequest("req-cancel")).toBe(true);
+    expect(fixture.chatService.cancelRequest("req-cancel", reason)).toBe(true);
     const result = await resultPromise;
-
+    expect(Boolean(result.stoppedByUser)).toBe(reason === undefined);
     expect(result.status).toBe("cancelled");
     expect(streamSignal?.aborted).toBe(true);
     expect(fixture.recordUsage).toHaveBeenCalledTimes(1);

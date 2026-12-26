@@ -47,6 +47,7 @@ export interface TweetExpansionResult {
   textParts: TextContentPart[];
   imageParts: ImageContentPart[];
   loadedPostIds: string[];
+  selectPosts?: (ids: string[]) => TweetExpansionResult;
 }
 
 export interface ITweetService {
@@ -761,35 +762,41 @@ export class TweetService implements ITweetService {
       const capable = hasImages ? await capabilityPromise : false;
       if (signal.aborted) return { status: "cancelled", ...empty };
       const includeImages = capable === true;
-      const textParts = successful.map(({ text }) => ({ type: "text", text }) as const);
-      const imageParts: ImageContentPart[] = [];
-      const parts: ChatMessageContent[] = [];
-      const loadedPostIds: string[] = [];
-      let remainingImages = MAX_TWEET_IMAGES;
-      for (const result of successful) {
-        parts.push({ type: "text", text: result.text });
-        const imageUrls = includeImages ? result.imageUrls.slice(0, remainingImages) : [];
-        // A model known to take no images gets none from read_x_post either, so the text alone
-        // is the whole post for it. An unknown capability (null, e.g. the lookup timed out) can
-        // still resolve to true when read_x_post asks again, so its images stay readable.
-        if (capable === false || imageUrls.length === result.imageUrls.length) {
-          loadedPostIds.push(result.id);
-        }
-        if (includeImages) {
-          for (const url of imageUrls) {
-            const part: ImageContentPart = { type: "image_url", image_url: { url } };
-            imageParts.push(part);
-            parts.push(part);
-            remainingImages--;
+      const assemble = (posts: typeof successful): TweetExpansionResult => {
+        const textParts = posts.map(({ text }) => ({ type: "text", text }) as const);
+        const imageParts: ImageContentPart[] = [];
+        const parts: ChatMessageContent[] = [];
+        const loadedPostIds: string[] = [];
+        let remainingImages = MAX_TWEET_IMAGES;
+        for (const result of posts) {
+          parts.push({ type: "text", text: result.text });
+          const imageUrls = includeImages ? result.imageUrls.slice(0, remainingImages) : [];
+          // A model known to take no images gets none from read_x_post either, so the text alone
+          // is the whole post for it. An unknown capability (null, e.g. the lookup timed out) can
+          // still resolve to true when read_x_post asks again, so its images stay readable.
+          if (capable === false || imageUrls.length === result.imageUrls.length) {
+            loadedPostIds.push(result.id);
+          }
+          if (includeImages) {
+            for (const url of imageUrls) {
+              const part: ImageContentPart = { type: "image_url", image_url: { url } };
+              imageParts.push(part);
+              parts.push(part);
+              remainingImages--;
+            }
           }
         }
-      }
+        return {
+          status: posts.length ? "expanded" : "none",
+          parts,
+          textParts,
+          imageParts,
+          loadedPostIds,
+        };
+      };
       return {
-        status: "expanded",
-        parts,
-        textParts,
-        imageParts,
-        loadedPostIds,
+        ...assemble(successful),
+        selectPosts: (ids) => assemble(successful.filter((post) => ids.includes(post.id))),
       };
     } finally {
       deadline.dispose();

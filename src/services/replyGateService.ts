@@ -167,6 +167,7 @@ export function buildReplyGateState(input: {
 }
 
 interface ReplyGateInput {
+  cancelled?: () => boolean;
   guildId: string;
   channelId: string;
   messageId: string;
@@ -222,10 +223,11 @@ export class ReplyGateService implements IReplyGateService {
         AbortSignal.timeout(REPLY_GATE_TIMEOUT_MS),
       );
       const decision = result.noul >= this.threshold ? "reply" : "silent";
-      (decision === "silent" ? this.silenced : this.answered).set(
-        input.messageId,
-        this.now() + REMEMBER_MS,
-      );
+      if (!input.cancelled?.())
+        (decision === "silent" ? this.silenced : this.answered).set(
+          input.messageId,
+          this.now() + REMEMBER_MS,
+        );
       logger.info("Reply gate", {
         ...meta,
         decision,
@@ -252,7 +254,8 @@ export class ReplyGateService implements IReplyGateService {
         model: REPLY_GATE_MODEL,
         error: typeof status === "number" ? status : errorName(error),
       });
-      (silent ? this.silenced : this.answered).set(input.messageId, this.now() + REMEMBER_MS);
+      if (!input.cancelled?.())
+        (silent ? this.silenced : this.answered).set(input.messageId, this.now() + REMEMBER_MS);
       return silent ? "silent" : "reply";
     }
   }

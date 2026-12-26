@@ -257,7 +257,7 @@ async function bootstrap(): Promise<void> {
     replyRecordService,
     replyResults,
     (id) => {
-      chatService.cancelRequest(id);
+      chatService.cancelRequest(id, "deleted");
       void mcpApprovals?.cancel(id, "deleted");
     },
     (id) => client.channels.fetch(id),

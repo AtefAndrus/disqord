@@ -83,6 +83,7 @@ import {
 } from "./tweetService";
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
+const MESSAGE_DELETED = new DOMException("Deleted", "AbortError");
 const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 function configuredRequestFields(
@@ -103,7 +104,26 @@ function configuredRequestFields(
   return fields;
 }
 
+export function pruneDeleted(
+  conversation: ConversationWindowContext | null | undefined,
+  deleted?: (id: string) => boolean,
+): void {
+  if (!conversation || !deleted) return;
+  const target =
+    conversation.replyTarget ??
+    conversation.messages.find((entry) => entry.ref === conversation.replyTargetRef);
+  const removed = (entry: ConversationWindowContext["messages"][number]): boolean =>
+    deleted(entry.id) || entry.pageIds?.some(deleted) === true || deleted(entry.exchangeId);
+  conversation.messages = conversation.messages.filter((entry) => !removed(entry));
+  if (target && removed(target)) {
+    delete conversation.replyTarget;
+    delete conversation.replyTargetRef;
+  }
+}
+
 export interface ChatUserInput {
+  isDeleted?: (id: string) => boolean;
+  cancelBeforeFirstRequest?: () => boolean;
   text: string;
   systemPrompt?: string;
   parts?: ChatMessageContent[];
@@ -142,6 +162,7 @@ export interface ChatRequestContext {
 }
 
 export type GeneratedReply = ToolLoopOutcome & {
+  stoppedByUser?: boolean;
   generations: ReplyGeneration[];
   /** Set only on a finished answer: a stopped or failed reply shows neither. */
   artifacts?: ResponseArtifact[];
@@ -165,7 +186,7 @@ export interface IChatService {
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
   ): Promise<GeneratedReply>;
-  cancelRequest(requestId: MessageId): boolean;
+  cancelRequest(requestId: MessageId, reason?: "deleted"): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
   /** Aborted once `isClosing` is true, for work that runs outside a request made here. */
@@ -678,22 +699,29 @@ export class ChatService implements IChatService {
           serverTools: request.tools?.some((tool) => tool.type !== "function") ?? false,
         });
       };
+    const controller = new AbortController();
+    let cancelBeforeRequest = input.cancelBeforeFirstRequest;
     const llmClient: Pick<ILLMClient, "chatStream"> = {
-      chatStream: (request, signal) =>
-        payerClient.chatStream(
+      async *chatStream(request, signal) {
+        if (cancelBeforeRequest?.()) {
+          controller.abort();
+          return;
+        }
+        cancelBeforeRequest = undefined;
+        yield* payerClient.chatStream(
           request,
           signal,
           onGenerationId(request),
           onResponse(request),
           !mcpOffered,
-        ),
+        );
+      },
     };
     let mcpOffered = false;
     let dropMcp = false;
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
     if (this.isClosing) return { ...cancelled, generations };
-    const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
     let usage: ToolLoopResult["usage"];
@@ -722,7 +750,8 @@ export class ChatService implements IChatService {
         const outcome =
           result.status === "final"
             ? "completed"
-            : result.status === "cancelled" && controller.signal.reason === USER_STOP
+            : result.status === "cancelled" &&
+                [USER_STOP, MESSAGE_DELETED].includes(controller.signal.reason)
               ? "stopped"
               : "failed";
         this.recordUsage({
@@ -755,6 +784,7 @@ export class ChatService implements IChatService {
       const usedMcpTools = input.mcp?.usedTools ?? [];
       return {
         ...result,
+        ...(controller.signal.reason === USER_STOP && { stoppedByUser: true }),
         ...(shownUsage && { usage: shownUsage }),
         ...(webFetches.length > 0 && { webFetches }),
         ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
@@ -801,6 +831,7 @@ export class ChatService implements IChatService {
       const mcpLoading = input.mcp?.load();
       const shownInput = settings.historyEnabled ? input : { ...input, background: undefined };
       const conversation = settings.historyEnabled ? input.conversation : undefined;
+      pruneDeleted(conversation, input.isDeleted);
       const replyTarget =
         conversation?.replyTarget ??
         (conversation?.replyTargetRef
@@ -870,6 +901,10 @@ export class ChatService implements IChatService {
         } catch {
           if (controller.signal.aborted) return finish(cancelled);
         }
+      }
+      pruneDeleted(conversation, input.isDeleted);
+      if (replyTarget && !conversation?.replyTargetRef && !conversation?.replyTarget) {
+        expansion = expansion?.selectPosts?.(this.tweetService.extractTweetIds(input.text));
       }
       const requestFields = configuredRequestFields(resolved.llmParams, details);
       const contextLength = details?.contextLength ?? null;
@@ -1383,10 +1418,10 @@ export class ChatService implements IChatService {
     });
   }
 
-  cancelRequest(requestId: MessageId): boolean {
+  cancelRequest(requestId: MessageId, reason?: "deleted"): boolean {
     const controller = this.activeRequests.get(requestId);
     if (!controller) return false;
-    controller.abort(USER_STOP);
+    controller.abort(reason === "deleted" ? MESSAGE_DELETED : USER_STOP);
     this.activeRequests.delete(requestId);
     return true;
   }

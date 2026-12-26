@@ -39,16 +39,23 @@ function sessionOf(
   transcribe: Transcribe,
   selected: string | null = null,
   models: Partial<ITranscriptionModels> = {},
+  deleted?: (id: string) => boolean,
 ): {
   session: TranscriptionSession;
   transcribe: ReturnType<typeof mock<Transcribe>>;
 } {
   const spy = mock<Transcribe>(transcribe);
-  const session = new TranscriptionSession({ transcribe: spy }, "42", selected, {
-    transcriptionZdr: true,
-    resolveTranscriptionModel: async (choice) => choice ?? DEFAULT,
-    ...models,
-  });
+  const session = new TranscriptionSession(
+    { transcribe: spy },
+    "42",
+    selected,
+    {
+      transcriptionZdr: true,
+      resolveTranscriptionModel: async (choice) => choice ?? DEFAULT,
+      ...models,
+    },
+    deleted,
+  );
   return { session, transcribe: spy };
 }
 
@@ -70,6 +77,37 @@ afterEach(() => {
 });
 
 describe("TranscriptionSession", () => {
+  test("drops a recording deleted during download", async () => {
+    let deleted = false;
+    globalThis.fetch = mock(async () => {
+      deleted = true;
+      return new Response(new Uint8Array([1]), { headers: { "content-type": "audio/ogg" } });
+    }) as unknown as typeof fetch;
+    const { session, transcribe } = sessionOf(
+      async () => ({ text: "x" }),
+      null,
+      {},
+      (id) => deleted && id === "m",
+    );
+    await session.transcribe("m", audio("a"));
+    expect(deleted).toBe(true);
+    expect(transcribe).not.toHaveBeenCalled();
+  });
+
+  test("checks deletion again before sending to the fallback", async () => {
+    let deleted = false;
+    const { session, transcribe } = sessionOf(
+      async () => {
+        deleted = true;
+        throw new BadRequestError("x");
+      },
+      "chosen",
+      {},
+      (id) => deleted && id === "m",
+    );
+    await session.transcribe("m", audio("a"));
+    expect(transcribe).toHaveBeenCalledTimes(1);
+  });
   test("sends the recording once however often it is asked for, and reports what it cost", async () => {
     const { session, transcribe } = sessionOf(async () => ({
       text: "こんにちは",
