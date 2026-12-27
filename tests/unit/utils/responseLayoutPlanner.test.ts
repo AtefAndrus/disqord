@@ -366,11 +366,42 @@ describe("planFinalMessages — search links", () => {
   });
 
   test("their components are counted when formulas fill the page", () => {
-    const text = Array.from({ length: 10 }, (_, i) => `t${i}\n$$x_${i}$$`).join("\n\n---\n\n");
-    planDrawn(text, {
+    const text = Array.from({ length: 9 }, (_, i) => `t${i}\n$$x_${i}$$\nu${i}`).join(
+      "\n\n---\n\n",
+    );
+    // Everything that can follow the answer is on the page, so its components are at the limit.
+    const messages = planDrawn(text, {
       searchLinks: links,
       reasoning: { text: "考えた。".repeat(3000), model: "demo" },
-    }).forEach(expectAccepted);
+      warnings: ["注意"],
+      metadata: { showDetails: false, note: "note" },
+      regenerateMessageId: "1",
+    });
+    messages.forEach(expectAccepted);
+    expect(messages).toHaveLength(1);
+    expect(shownOn(messages)).toHaveLength(1);
+    // As many formulas are drawn as fit; the rest stay as text.
+    const drawn = namesOf(messages[0]).filter((name) => name?.startsWith("math_")).length;
+    expect(drawn).toBeGreaterThan(0);
+    expect(drawn).toBeLessThan(9);
+    expect(shapeOf(messages[0]).join("\n")).toContain("x_8");
+  });
+
+  test("the last links are left out when even an empty page cannot hold them all beside the footer", () => {
+    const long = Array.from(
+      { length: 5 },
+      (_, i) =>
+        `- [${"題".repeat(80)} (example.com)](<https://example.com/${"p".repeat(530)}${i}>)`,
+    );
+    const messages = plan("answer", {
+      searchLinks: long,
+      metadata: { showDetails: false, note: "n".repeat(850) },
+    });
+    messages.forEach(expectAccepted);
+    expect(shownOn(messages)).toEqual([[1, 0]]);
+    expect(componentsOf(messages[1])[0]).toMatchObject({
+      items: [{ label: "検索結果 4 件", components: [{ content: long.slice(0, 4).join("\n") }] }],
+    });
   });
 });
 

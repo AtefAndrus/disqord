@@ -594,6 +594,8 @@ describe("e2e scenarios: check", () => {
       expect(problems("公開日: 2026-08-20")).toHaveLength(1);
       expect(check("search-recall", [page("2", [`<${urls[1]}>`], USAGE)])).toEqual([]);
       expect(check("search-recall", [page("2", [`<${urls[0]}>`], USAGE)])).not.toEqual([]);
+      // 新しく検索して同じリンクが付いただけでは、回答に書いたことにならない
+      expect(check("search-recall", reply("分かりません。"))).toHaveLength(1);
     });
   });
 

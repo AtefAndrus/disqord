@@ -95,6 +95,14 @@ export function splitFinalPages(
   return fitsLastPage ? pages : [...pages, []];
 }
 
+/** The leading links that fit `room`. Only near-maximal links beside a long footer exceed an empty page. */
+function fitSearchLinks(links: readonly string[], room: TextBudget): readonly string[] {
+  return links.filter((_, index) => {
+    const { chars, bytes } = searchLinksBudget(links.slice(0, index + 1));
+    return chars <= room.chars && bytes <= room.bytes;
+  });
+}
+
 interface Room {
   components: number;
   files: number;
@@ -161,13 +169,11 @@ function chooseMathImages(
 
 export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] {
   const { pages, modelName, color, metadata, artifacts = [], warnings = [] } = input;
-  const { searchLinks = [] } = input;
   const lastPage = pages.length - 1;
-  const firstPageRoom = remainingPageBudget(
-    pageTextOf(pages[0] ?? []),
-    modelName,
-    finalPageReserve(input),
-  );
+  const roomOf = (page: readonly MathPagePart[] = []): TextBudget =>
+    remainingPageBudget(pageTextOf(page), modelName, finalPageReserve(input));
+  const searchLinks = fitSearchLinks(input.searchLinks ?? [], roomOf(pages[lastPage]));
+  const firstPageRoom = roomOf(pages[0]);
   const linksBesideReasoning = lastPage === 0 ? searchLinksBudget(searchLinks) : ZERO_TEXT_BUDGET;
   const reasoningRoom: TextBudget = {
     chars: firstPageRoom.chars - linksBesideReasoning.chars,

@@ -9,6 +9,7 @@ import { EmbedColors } from "../../src/types/embed";
 import { REGENERATE_BUTTON_PREFIX } from "../../src/utils/buttonBuilder";
 import {
   REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
   SHELL_RUN_COMPONENT_ID,
   WARNING_COMPONENT_ID,
 } from "../../src/utils/chatContainerBuilder";
@@ -216,8 +217,8 @@ function collectText(node: unknown, out: string[]): void {
     return;
   }
   if (!isComponent(node)) return;
-  // The reasoning above an answer is not part of the answer the checks read.
-  if (node.id === REASONING_COMPONENT_ID) return;
+  // The reasoning and the search links around an answer are not part of the answer the checks read.
+  if (node.id === REASONING_COMPONENT_ID || node.id === SEARCH_LINKS_COMPONENT_ID) return;
   // A divider Separator is a thematic break in the answer.
   if (node.type === SEPARATOR && node.divider !== false) out.push("---");
   if (typeof node.content === "string") out.push(node.content);
