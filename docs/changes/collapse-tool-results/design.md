@@ -78,7 +78,7 @@ Discord は、Collapsible の中の文章を外の文章と合わせて 1 メッ
 - [x] コード実行の結果を Collapsible にする
 - [x] 会話の履歴と「解説する」でリンクを読み、「解説する」でコード実行の結果も読む
 - [x] 単体テスト、e2e の検査、プレビューを更新する
-- [ ] `bun run e2e` で `search search-recall`、`code-execution`、`cron-search` を実行する
+- [x] `bun run e2e` で `search search-recall`、`code-execution`、`cron-search` を実行する
 - [ ] 手動確認: PC とスマートフォンの Discord で、検索結果のリンクと成功したコード実行が閉じた状態で表示され、押すと開く。失敗したコード実行は最初から開いている
 - [ ] `docs/changes/collapse-tool-results/` 削除（リリース完了時、git 履歴がアーカイブ）
 
