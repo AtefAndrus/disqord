@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "files": {
+    "tests/unit/llm/mcpClose.test.ts": 3046,
+    "tests/unit/llm/mcpClient.test.ts": 1828,
+    "tests/unit/scripts/e2eMissedMention.test.ts": 1780,
+    "tests/unit/bot/events/replyLifecycle.property.test.ts": 1034,
+    "tests/unit/utils/responseLayoutPlanner.test.ts": 822,
+    "tests/unit/llm/toolLoop.property.test.ts": 665,
+    "tests/unit/llm/toolLoop.test.ts": 655,
+    "tests/unit/bot/events/configPanelHandler.test.ts": 544,
+    "tests/unit/services/cronService.test.ts": 415,
+    "tests/unit/utils/mathRenderer.test.ts": 404,
+    "tests/unit/scripts/e2eMcp.test.ts": 365,
+    "tests/unit/utils/mathPaging.test.ts": 357,
+    "tests/unit/bot/events/regenerateButton.test.ts": 344,
+    "tests/unit/scripts/e2eInput.test.ts": 328,
+    "tests/unit/bot/events/messageCreateBatching.test.ts": 317,
+    "tests/unit/bot/events/messageCreate.test.ts": 316
+  }
+}
