@@ -13,11 +13,13 @@ When it cannot be read, follow this file alone, including the preparation at the
 
 ## Pre-flight Checks
 
+In a linked worktree, run `mise run setup` before anything else: it installs the dependencies the checks need and links `.ops`, which otherwise exists only in the main worktree.
+
 1. Confirm the working tree is clean (`git status`) and that `HEAD` is the fetched `origin/main`: after `git fetch origin`, `git rev-parse HEAD origin/main` prints the same commit twice. If not, stop and bring the checkout to `origin/main` first.
 2. Confirm lint passes: `bun run lint`
 3. Confirm typecheck and the test suite pass: `bun run test`
-4. Run the default end-to-end scenarios once against the real bot: `bun run e2e` (in a linked worktree, after `mise run setup`). Skip them when the bot's behaviour has not changed since the previous release, that is, when `git diff "$(git describe --tags --abbrev=0)" HEAD -- src package.json bun.lock mise.toml` prints nothing or only changes to comments, types, development dependencies, or tools other than bun; when that is not clear from the diff, run them. `Dockerfile` is not in the list because the run starts the bot with the local bun, so it cannot show the effect of an image change. When they are skipped, say so and why in the final report. A failure caused by the model or the network (a 429 from a free model, for example) is not a release blocker by itself; rerun, and report what failed.
-5. List the open manual checks of implemented-but-unreleased work, which lives in `status: in-progress` designs: `grep -l '^status: in-progress' docs/changes/*/design.md | xargs -r grep -n -- '- \[ \] 手動確認'`. A `planned` or `investigating` design's manual checks belong to work that is not in this release. If any exist, stop and ask the user to do them (each task says how; `bun run e2e stop` covers the stop button). Tick the task and move the design to `status: implemented` once its other tasks are done. Do not release past an open manual check unless the user says to.
+4. Run the default end-to-end scenarios once against the real bot: `bun run e2e`. Skip them when the bot's behaviour has not changed since the previous release, that is, when `git diff "$(git describe --tags --abbrev=0)" HEAD -- src package.json bun.lock mise.toml` prints nothing or only changes to comments, types, development dependencies, or tools other than bun; when that is not clear from the diff, run them. `Dockerfile` is not in the list because the run starts the bot with the local bun, so it cannot show the effect of an image change. When they are skipped, say so and why in the final report. A failure caused by the model or the network (a 429 from a free model, for example) is not a release blocker by itself; rerun, and report what failed.
+5. List the open manual checks of implemented-but-unreleased work, which lives in `status: in-progress` designs: `grep -l '^status: in-progress' docs/changes/*/design.md | xargs -r grep -n -- '- \[ \] 手動確認'`. A `planned` or `investigating` design's manual checks belong to work that is not in this release. If any exist, stop and ask the user to do them (each task says how; `bun run e2e stop` covers the stop button). Tick the task and move the design to `status: implemented` once its other tasks are done. A check the user waives stays unticked: write in the design that it was skipped and why. Merge the tick or that note, with the status change, through a `[docs]` PR before Step 1, because Step 3 deletes an implemented folder and an uncommitted edit never reaches history. Do not release past an open manual check unless the user says to.
 
 ## Step 1: Update package.json
 
@@ -49,7 +51,7 @@ Delete every `docs/changes/<name>/` folder whose `design.md` has `status: implem
 bun scripts/prune-released-changes.ts
 ```
 
-The permalinks point at HEAD, so the script refuses to run when a folder to delete holds a file HEAD does not have (untracked, ignored, or only staged). Uncommitted edits to files already in HEAD, such as a manual check ticked in pre-flight, are fine: the link then shows the committed version.
+The permalinks point at HEAD, so the script refuses to run when a folder to delete holds a file HEAD does not have (untracked, ignored, or only staged). Uncommitted edits to files already in HEAD are accepted: the link then shows the committed version.
 It rewrites Markdown anywhere in the repository except `CHANGELOG.md`, which git-cliff regenerates.
 If a line still names a folder to delete in a form it does not rewrite, it lists those lines and stops without changing anything; replace them with a permalink by hand and rerun.
 If a design to delete still marks an open decision with 要判断, it lists those lines and stops without changing anything; move each decision into a design that stays (a new `investigating` design when none fits) or settle it with the user, then rerun.
