@@ -20,6 +20,7 @@ import type { GenerationLookup } from "../../../../src/llm/generationLog";
 import type { IApiKeyService } from "../../../../src/services/apiKeyService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
 import { logger } from "../../../../src/utils/logger";
+import { onFakeClock } from "../../../helpers/fakeClock";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -72,6 +73,8 @@ interface HarnessOptions {
   ids?: string[];
   /** Generations among `ids` recorded as made with a server tool. */
   serverTools?: string[];
+  /** Generations among `ids` of a reply that read from an MCP server. */
+  mcp?: string[];
   sizeLimit?: number;
   timeoutMs?: number;
   generation?: (id: string, signal?: AbortSignal) => Promise<GenerationLookup>;
@@ -129,6 +132,7 @@ function harness(options: HarnessOptions = {}): Harness {
         id,
         keySource: options.keySource ?? "default",
         serverTools: options.serverTools?.includes(id) ?? false,
+        ...(options.mcp?.includes(id) && { mcp: true }),
       })),
     ),
   } as unknown as IReplyRecordService;
@@ -382,6 +386,22 @@ describe("LLM 入力を見る", () => {
     expect(log.content).toEqual(CONTENT);
   });
 
+  test.each([undefined, "inspect:retry:trigger-1"])(
+    "refuses a reply that read from an MCP server before anything is fetched (button: %p)",
+    async (retryCustomId) => {
+      const h = harness({
+        ids: ["gen-1", "gen-2"],
+        mcp: ["gen-2"],
+        ...(retryCustomId && { retryCustomId, record: null, fallback: RECORD }),
+      });
+      await h.run();
+      expect(h.generation).not.toHaveBeenCalled();
+      expect(h.content).not.toHaveBeenCalled();
+      const answers = [...h.editReply.mock.calls, ...h.followUp.mock.calls];
+      expect(JSON.stringify(answers)).toContain("MCP のツールの結果");
+    },
+  );
+
   test("fetches both endpoints concurrently but generations sequentially", async () => {
     let release: (value: GenerationLookup) => void = () => {};
     const pending = new Promise<GenerationLookup>((resolve) => {
@@ -400,7 +420,9 @@ describe("LLM 入力を見る", () => {
       },
     });
     const run = h.run();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    while (seen.length === 0) await Bun.sleep(0);
+    // Everything that does not wait for the pending answer has been asked for after this.
+    await new Promise((resolve) => setImmediate(resolve));
     expect(seen).toEqual(["metadata:gen-1", "content:gen-1"]);
     release(METADATA);
     await run;
@@ -413,7 +435,7 @@ describe("LLM 入力を見る", () => {
       timeoutMs: 200,
       content: () => new Promise((resolve) => setTimeout(() => resolve(CONTENT), 5)),
     });
-    await h.run();
+    await onFakeClock(h.run);
     expect(fileJson(payload(h.editReply).files[0]).generations[0].content).toEqual(CONTENT);
   });
 
@@ -721,7 +743,7 @@ describe("LLM 入力を見る: 再取得", () => {
       generation: async () => (++calls === 1 ? stalled : METADATA),
     });
     const first = h.run();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    while (calls === 0) await Bun.sleep(0);
     await h.run();
     expect(h.deferUpdate).toHaveBeenCalledTimes(2);
     expect(h.generation).toHaveBeenCalledTimes(1);

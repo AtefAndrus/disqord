@@ -1864,13 +1864,6 @@ async function runTurns(
       return await commitFinalOrCancelled(content, finishReason);
     }
 
-    if (finishReason === "error") {
-      return await abortToErrorOrCancelled(
-        'model reported finish_reason "error"',
-        new ToolProtocolError('Stream finished with finish_reason "error".'),
-      );
-    }
-
     // Unknown non-null finish_reason: never treated as an implicit completion.
     return await abortToErrorOrCancelled(
       `unknown finish_reason: "${finishReason}"`,

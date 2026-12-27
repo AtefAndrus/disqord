@@ -60,7 +60,18 @@ describe("generate_image tool", () => {
     expect(tool.isEnabled(context({ toolsAllowed: false }))).toBe(false);
   });
 
+  test("rejects an unknown aspect ratio key", () => {
+    expect(tool.validate({ prompt: "a cat", aspectRatio: "16:9" })).toEqual({
+      ok: false,
+      error: "unknown argument",
+    });
+  });
+
   test("validates arguments", () => {
+    expect(tool.validate({ prompt: "a cat", aspect_ratio: null })).toEqual({
+      ok: true,
+      value: { prompt: "a cat" },
+    });
     expect(tool.validate({ prompt: "a cat" })).toEqual({ ok: true, value: { prompt: "a cat" } });
     expect(tool.validate({ prompt: "a cat", aspect_ratio: "16:9" })).toEqual({
       ok: true,

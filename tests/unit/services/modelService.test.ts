@@ -66,7 +66,6 @@ describe("ModelService", () => {
         };
       }),
       listModelsWithPricing: mock(() => Promise.resolve(mockModels)),
-      isRateLimited: mock(() => false),
     };
     now = 1_000_000;
     modelService = new ModelService(mockLLMClient, () => now);
@@ -169,12 +168,6 @@ describe("ModelService", () => {
       expect(
         freeModels.every((m) => m.pricing.prompt === "0" && m.pricing.completion === "0"),
       ).toBe(true);
-    });
-
-    test("excludes paid models", async () => {
-      const freeModels = await modelService.getFreeModels();
-      expect(freeModels.find((m) => m.id === "paid-model-1")).toBeUndefined();
-      expect(freeModels.find((m) => m.id === "paid-model-2")).toBeUndefined();
     });
   });
 

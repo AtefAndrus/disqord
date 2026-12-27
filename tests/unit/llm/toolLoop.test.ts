@@ -20,7 +20,6 @@ import type {
   ToolLoopResult,
 } from "../../../src/llm/toolLoop";
 import {
-  ITERATOR_CLEANUP_TIMEOUT_MS,
   MAX_DISTINCT_TOOL_CALLS_HARD_CAP,
   MAX_SHELL_ITEMS,
   MAX_SHELL_ITEMS_BYTES,
@@ -47,6 +46,7 @@ import type {
 } from "../../../src/types";
 import { createLogFileWriter } from "../../../src/utils/logFile";
 import { logger, setLogFileWriter } from "../../../src/utils/logger";
+import { onFakeClock } from "../../helpers/fakeClock";
 import {
   capturedShellItem,
   failedShellItem,
@@ -142,7 +142,6 @@ function makeClient(scripts: TurnScript[]): {
       return script(request, signal ?? new AbortController().signal);
     },
     listModelsWithPricing: async () => [],
-    isRateLimited: () => false,
   };
   return { client, requests, callCount: () => i };
 }
@@ -471,15 +470,6 @@ describe("runToolLoop: no tools", () => {
     expect(updater.beginCount).toBe(1);
     expect(updater.commitCount).toBe(1);
     expect(updater.abortCount).toBe(0);
-  });
-
-  test("empty registry + no serverTools behaves as a single-turn transport (no extra latency/turn)", async () => {
-    const { client, callCount } = makeClient([
-      scripted(content("ok"), final({ fullText: "ok", finishReason: "stop" })),
-    ]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectFinal(result);
-    expect(callCount()).toBe(1);
   });
 
   test('finish_reason:"tool_calls" with no tools offered fails the turn instead of dispatching a hallucinated call (no second request)', async () => {
@@ -2350,21 +2340,27 @@ describe("runToolLoop: conflicting id/name fragments at the same index", () => {
 // ---------------------------------------------------------------------------
 
 describe("runToolLoop: stream termination matrix", () => {
-  test('finish_reason "stop" with tool_call fragments -> ToolProtocolError, nothing pushed to history', async () => {
-    const { client } = makeClient([
-      scripted(
-        toolCall({ index: 0, id: "x", name: "n", argumentsDelta: "{}" }),
-        final({ fullText: "preamble", finishReason: "stop" }),
-      ),
-    ]);
-    const updater = new RecordedUpdater();
-    const result = await runToolLoop(baseParams({ llmClient: client, updater }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
-    expect(result.history).toEqual([{ role: "user", content: "hi" }]);
-    expect(updater.abortCount).toBe(1);
-    expect(updater.commitCount).toBe(0);
-  });
+  test.each(["stop", "length", "content_filter"])(
+    'finish_reason "%s" with tool_call fragments of an offered tool -> ToolProtocolError, nothing pushed to history',
+    async (finishReason) => {
+      const registry = new ToolRegistry();
+      registry.register(makeEchoTool());
+      const { client } = makeClient([
+        scripted(
+          content("preamble"),
+          toolCall({ index: 0, id: "x", name: "echo_tool", argumentsDelta: "{}" }),
+          final({ fullText: "preamble", finishReason }),
+        ),
+      ]);
+      const updater = new RecordedUpdater();
+      const result = await runToolLoop(baseParams({ llmClient: client, registry, updater }));
+      expectError(result);
+      expect(result.error).toBeInstanceOf(ToolProtocolError);
+      expect(result.history).toEqual([{ role: "user", content: "hi" }]);
+      expect(updater.abortCount).toBe(1);
+      expect(updater.commitCount).toBe(0);
+    },
+  );
 
   test('finish_reason "length" with no fragments -> final result with finishReason "length"', async () => {
     const { client } = makeClient([
@@ -2386,25 +2382,6 @@ describe("runToolLoop: stream termination matrix", () => {
     const result = await runToolLoop(baseParams({ llmClient: client }));
     expectFinal(result);
     expect(result.finishReason).toBe("content_filter");
-  });
-
-  test('finish_reason "length"/"content_filter" with tool_call fragments -> ToolProtocolError', async () => {
-    const { client } = makeClient([
-      scripted(
-        toolCall({ index: 0, id: "x", name: "n", argumentsDelta: "{}" }),
-        final({ fullText: "preamble", finishReason: "length" }),
-      ),
-    ]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
-  });
-
-  test('finish_reason "error" -> status error', async () => {
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
-    const result = await runToolLoop(baseParams({ llmClient: client }));
-    expectError(result);
-    expect(result.error).toBeInstanceOf(ToolProtocolError);
   });
 
   test("stream ends without ever observing a terminal finish_reason (disconnect) -> error", async () => {
@@ -2877,7 +2854,7 @@ describe("runToolLoop: updater robustness", () => {
   });
 
   test("a throwing abortTurn still lets the loop return the error result", async () => {
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
+    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "incomplete" }))]);
     const updater = new RecordedUpdater(new Set(["abortTurn"]));
     const result = await runToolLoop(baseParams({ llmClient: client, updater }));
     expectError(result);
@@ -3043,8 +3020,10 @@ describe("runToolLoop: heartbeat", () => {
     };
     const { client } = makeClient([heartbeatOnly]);
     const updater = new RecordedUpdater();
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, updater, timeouts: { idleMs: 50, wallMs: 5_000 } }),
+    const result = await onFakeClock(() =>
+      runToolLoop(
+        baseParams({ llmClient: client, updater, timeouts: { idleMs: 50, wallMs: 5_000 } }),
+      ),
     );
     expectFinal(result);
     expect(result.text).toBe("hi");
@@ -3189,39 +3168,34 @@ describe("runToolLoop: generator finalization", () => {
     expect(flag.finalized).toBe(true);
   });
 
-  test(
-    "iterator.return() が settle しなくても ITERATOR_CLEANUP_TIMEOUT_MS で打ち切られ、ターン全体は settle する",
-    async () => {
-      const controller = new AbortController();
-      // chatStream() の finally が壊れている/極端に遅いケース（reader.cancel() の
-      // fire-and-forget 化が退行した場合など）を模す: 生成器自身の finally が
-      // 永久に解決しない promise を await する。
-      const hangingCleanupTurn: TurnScript = async function* (_request, signal) {
-        try {
-          yield content("partial");
-          await hangUntilAborted(signal);
-        } finally {
-          await new Promise<never>(() => {});
-        }
-      };
-      const { client } = makeClient([hangingCleanupTurn]);
-      setTimeout(() => controller.abort(), 15);
+  test("iterator.return() が settle しなくても ITERATOR_CLEANUP_TIMEOUT_MS で打ち切られ、ターン全体は settle する", async () => {
+    const controller = new AbortController();
+    // chatStream() の finally が壊れている/極端に遅いケース（reader.cancel() の
+    // fire-and-forget 化が退行した場合など）を模す: 生成器自身の finally が
+    // 永久に解決しない promise を await する。
+    const hangingCleanupTurn: TurnScript = async function* (_request, signal) {
+      try {
+        yield content("partial");
+        await hangUntilAborted(signal);
+      } finally {
+        await new Promise<never>(() => {});
+      }
+    };
+    const { client } = makeClient([hangingCleanupTurn]);
 
+    const { result, elapsedMs } = await onFakeClock(async () => {
       const start = Date.now();
+      setTimeout(() => controller.abort(), 15);
       const result = await runToolLoop(
         baseParams({ llmClient: client, signal: controller.signal, timeouts: FAST_TIMEOUTS }),
       );
-      const elapsedMs = Date.now() - start;
+      return { result, elapsedMs: Date.now() - start };
+    });
 
-      expectCancelled(result);
-      // ITERATOR_CLEANUP_TIMEOUT_MS で打ち切られる（iterator.return() の解決を無期限に待たない）。
-      // 下限は「待たずに即座に返っていない」こと（打ち切りタイマーを実際に使っている）を確認し、
-      // 上限は素の壁時計比較なので CI/ローカルの負荷変動を吸収できる余裕を大きめに取る。
-      expect(elapsedMs).toBeGreaterThanOrEqual(ITERATOR_CLEANUP_TIMEOUT_MS - 1_000);
-      expect(elapsedMs).toBeLessThan(ITERATOR_CLEANUP_TIMEOUT_MS + 10_000);
-    },
-    ITERATOR_CLEANUP_TIMEOUT_MS + 15_000,
-  );
+    expectCancelled(result);
+    // iterator.return() の解決を無期限に待たず、待たずに即座に返りもしない。
+    expect(elapsedMs).toBe(15 + 5_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3423,21 +3397,20 @@ describe("runToolLoop: cancel while an error-branch's abortTurn() is pending", (
     };
     const { client } = makeClient([neverSends]);
 
-    const resultPromise = runToolLoop(
-      baseParams({
-        llmClient: client,
-        updater,
-        signal: controller.signal,
-        timeouts: { idleMs: 20, wallMs: 5_000 },
-      }),
-    );
-
-    // Comfortably after the idle timeout (20ms) so `turnResult.kind` is
-    // already decided as "timeout" (not "cancelled") by the time abort()
-    // fires — this test targets the timeout branch's own decideAbort() recheck.
-    setTimeout(() => controller.abort(), 150);
-
-    const result = await resultPromise;
+    const result = await onFakeClock(() => {
+      // After the idle timeout (20ms), so `turnResult.kind` is already decided as
+      // "timeout" (not "cancelled") by the time abort() fires — this test targets
+      // the timeout branch's own decideAbort() recheck.
+      setTimeout(() => controller.abort(), 150);
+      return runToolLoop(
+        baseParams({
+          llmClient: client,
+          updater,
+          signal: controller.signal,
+          timeouts: { idleMs: 20, wallMs: 5_000 },
+        }),
+      );
+    });
 
     expectCancelled(result);
     expect(updater.abortCount).toBe(1);
@@ -3500,31 +3473,6 @@ describe("runToolLoop: cancel while an error-branch's abortTurn() is pending", (
     expect(updater.abortCount).toBe(1);
     expect(updater.commitCount).toBe(0);
   });
-
-  test('finish_reason "error" 分岐: abortTurn 待機中に abort されると cancelled になる', async () => {
-    const controller = new AbortController();
-    const gate = deferred<void>();
-    const updater = new DeferredAbortUpdater(gate);
-
-    const { client } = makeClient([scripted(final({ fullText: "", finishReason: "error" }))]);
-
-    const resultPromise = runToolLoop(
-      baseParams({
-        llmClient: client,
-        updater,
-        signal: controller.signal,
-        timeouts: FAST_TIMEOUTS,
-      }),
-    );
-
-    setTimeout(() => controller.abort(), 10);
-
-    const result = await resultPromise;
-
-    expectCancelled(result);
-    expect(updater.abortCount).toBe(1);
-    expect(updater.commitCount).toBe(0);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3545,7 +3493,6 @@ describe("runToolLoop: chatStream() synchronous throw", () => {
         throw new Error("boom: synchronous chatStream() failure");
       },
       listModelsWithPricing: async () => [],
-      isRateLimited: () => false,
     };
 
     const result = await runToolLoop(baseParams({ llmClient: throwingClient, updater }));
@@ -3604,6 +3551,33 @@ describe("runToolLoop: model/provider aggregation across turns", () => {
 });
 
 describe("runToolLoop: usage aggregation", () => {
+  test.each<[string, string, TurnScript]>([
+    [
+      "times out",
+      "timed out",
+      async function* (_request, signal) {
+        yield { heartbeat: true, done: false, usage: usage1(5) };
+        await hangUntilAborted(signal);
+      },
+    ],
+    [
+      "breaks a guard",
+      "invalid tool_call index",
+      scripted({ heartbeat: true, done: false, usage: usage1(5) }, toolCall({ index: -1 })),
+    ],
+    [
+      "ends without a final result",
+      "without a final result",
+      scripted({ heartbeat: true, done: false, usage: usage1(5) }),
+    ],
+  ])("a turn that %s keeps the usage already reported", async (_name, reason, script) => {
+    const { client } = makeClient([script]);
+    const result = await onFakeClock(() => runToolLoop(baseParams({ llmClient: client })));
+    expectError(result);
+    expect(String(result.error)).toContain(reason);
+    expect(result.usage).toEqual(usage1(5));
+  });
+
   test("sums numeric fields and optional sub-fields across turns", async () => {
     const registry = new ToolRegistry();
     registry.register(makeEchoTool({ name: "t" }));
@@ -3889,9 +3863,10 @@ function completedLine(n?: number): string {
 /**
  * Mocks `globalThis.fetch` to resolve with a single streaming response built
  * from `steps`, each chunk enqueued only after its paired `delayMs` (default
- * 0) elapses. Real wall-clock gaps between chunks are the only way to
- * exercise the tool loop's idle-timeout race against a genuine `chatStream()`
- * generator (as opposed to a hand-scripted one that yields synchronously).
+ * 0) elapses. Gaps between chunks are the only way to exercise the tool loop's
+ * idle-timeout race against a genuine `chatStream()` generator (as opposed to a
+ * hand-scripted one that yields synchronously). The first gap starts here, so a
+ * test on the fake clock calls this inside `onFakeClock`.
  */
 function mockDelayedSseFetch(steps: { data: string; delayMs?: number }[]): void {
   const encoder = new TextEncoder();
@@ -3924,24 +3899,26 @@ describe("runToolLoop + real OpenRouterClient: heartbeat-less frames must not id
     // 各フレームの間隔 (12ms) は idleMs (30ms) より短いが、5 回分の合計時間
     // (60ms) は idleMs を超える。reasoning の delta が heartbeat として
     // yield されていなければ、この合計時間だけで idle timeout が発火する。
-    mockDelayedSseFetch([
-      ...Array.from({ length: 5 }, () => ({
-        data: sseLine({
-          type: "response.reasoning_summary_text.delta",
-          output_index: 0,
-          delta: "thinking...",
-        }),
-        delayMs: 12,
-      })),
-      { data: textDeltaLine("hi") },
-      { data: completedLine() },
-      { data: "data: [DONE]\n\n" },
-    ]);
+    const result = await onFakeClock(() => {
+      mockDelayedSseFetch([
+        ...Array.from({ length: 5 }, () => ({
+          data: sseLine({
+            type: "response.reasoning_summary_text.delta",
+            output_index: 0,
+            delta: "thinking...",
+          }),
+          delayMs: 12,
+        })),
+        { data: textDeltaLine("hi") },
+        { data: completedLine() },
+        { data: "data: [DONE]\n\n" },
+      ]);
 
-    const client = new OpenRouterClient("test-api-key");
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, timeouts: { idleMs: 30, wallMs: 5_000 } }),
-    );
+      const client = new OpenRouterClient("test-api-key");
+      return runToolLoop(
+        baseParams({ llmClient: client, timeouts: { idleMs: 30, wallMs: 5_000 } }),
+      );
+    });
     expectFinal(result);
     expect(result.text).toBe("hi");
   }, 2_000);
@@ -3951,16 +3928,18 @@ describe("runToolLoop + real OpenRouterClient: heartbeat-less frames must not id
     // response.completed 自体が何も yield しなければ、「text delta → [DONE]」の
     // 合計ギャップだけで idle timeout が発火する（response.completed 到着時点で
     // タイマーがリセットされないため）。
-    mockDelayedSseFetch([
-      { data: textDeltaLine("hi") },
-      { data: completedLine(1), delayMs: 15 },
-      { data: "data: [DONE]\n\n", delayMs: 15 },
-    ]);
+    const result = await onFakeClock(() => {
+      mockDelayedSseFetch([
+        { data: textDeltaLine("hi") },
+        { data: completedLine(1), delayMs: 15 },
+        { data: "data: [DONE]\n\n", delayMs: 15 },
+      ]);
 
-    const client = new OpenRouterClient("test-api-key");
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
-    );
+      const client = new OpenRouterClient("test-api-key");
+      return runToolLoop(
+        baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
+      );
+    });
     expectFinal(result);
     expect(result.text).toBe("hi");
     expect(result.usage).toEqual({ prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 });
@@ -3969,17 +3948,19 @@ describe("runToolLoop + real OpenRouterClient: heartbeat-less frames must not id
   test("text delta 後の lifecycle イベント（output_text.done 等）も idle timer をリセットする", async () => {
     // lifecycle イベントが自身では何も yield しなければ、その前後の遅延を
     // 合算した時間だけで idle timeout が発火してしまう。
-    mockDelayedSseFetch([
-      { data: textDeltaLine("hi") },
-      { data: sseLine({ type: "response.output_text.done", output_index: 0 }), delayMs: 15 },
-      { data: completedLine(), delayMs: 15 },
-      { data: "data: [DONE]\n\n" },
-    ]);
+    const result = await onFakeClock(() => {
+      mockDelayedSseFetch([
+        { data: textDeltaLine("hi") },
+        { data: sseLine({ type: "response.output_text.done", output_index: 0 }), delayMs: 15 },
+        { data: completedLine(), delayMs: 15 },
+        { data: "data: [DONE]\n\n" },
+      ]);
 
-    const client = new OpenRouterClient("test-api-key");
-    const result = await runToolLoop(
-      baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
-    );
+      const client = new OpenRouterClient("test-api-key");
+      return runToolLoop(
+        baseParams({ llmClient: client, timeouts: { idleMs: 20, wallMs: 5_000 } }),
+      );
+    });
     expectFinal(result);
     expect(result.text).toBe("hi");
   }, 2_000);

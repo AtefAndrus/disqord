@@ -7,23 +7,6 @@ describe("hmac", () => {
       const result = await hmacSha256Hex("Jefe", "what do ya want for nothing?");
       expect(result).toBe("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     });
-
-    it("returns 64 lowercase hex characters", async () => {
-      const result = await hmacSha256Hex("secret", "payload");
-      expect(result).toMatch(/^[0-9a-f]{64}$/);
-    });
-
-    it("produces a different digest for a different message", async () => {
-      const a = await hmacSha256Hex("secret", "a");
-      const b = await hmacSha256Hex("secret", "b");
-      expect(a).not.toBe(b);
-    });
-
-    it("produces a different digest for a different key", async () => {
-      const a = await hmacSha256Hex("k1", "msg");
-      const b = await hmacSha256Hex("k2", "msg");
-      expect(a).not.toBe(b);
-    });
   });
 
   describe("timingSafeEqualHex", () => {

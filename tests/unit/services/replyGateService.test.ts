@@ -4,13 +4,13 @@ import {
   buildReplyGateQuestion,
   buildReplyGateState,
   REPLY_GATE_MODEL,
-  REPLY_GATE_TIMEOUT_MS,
   ReplyGateService,
 } from "../../../src/services/replyGateService";
 import type { NormalizedMessage } from "../../../src/utils/discordMessageNormalizer";
 import { normalizeHumanMessage } from "../../../src/utils/discordMessageNormalizer";
 import { logger } from "../../../src/utils/logger";
 import { estimateTextTokens } from "../../../src/utils/tokenEstimate";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 function message(id: number, text = `text ${id}`): NormalizedMessage {
   return {
@@ -414,9 +414,11 @@ describe("ReplyGateService", () => {
       ),
     };
     const gate = new ReplyGateService(client, 0.3);
-    const start = Date.now();
-    expect(await gate.judge(input)).toBe("reply");
-    expect(Date.now() - start).toBeGreaterThanOrEqual(REPLY_GATE_TIMEOUT_MS - 20);
+    await onFakeClock(async () => {
+      const start = Date.now();
+      expect(await gate.judge(input)).toBe("reply");
+      expect(Date.now() - start).toBe(3_000);
+    });
     expect(log.mock.calls[0]).toEqual([
       "Reply gate",
       expect.objectContaining({ decision: "error", error: "TimeoutError" }),

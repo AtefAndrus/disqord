@@ -35,6 +35,8 @@ export class PinMessageTool implements IClientTool<Arguments> {
     if (!value || typeof value !== "object" || Array.isArray(value))
       return { ok: false, error: "arguments must be an object" };
     const args = value as Record<string, unknown>;
+    if (Object.keys(args).some((key) => key !== "message_ref"))
+      return { ok: false, error: "unknown argument" };
     if (
       args.message_ref !== undefined &&
       (typeof args.message_ref !== "string" || !/^m[0-9]+$/u.test(args.message_ref))

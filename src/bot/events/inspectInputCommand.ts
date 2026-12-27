@@ -28,6 +28,7 @@ import {
   settingsActorFromInteraction,
 } from "../../services/settingsAuthorization";
 import type { ISettingsService } from "../../services/settingsService";
+import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 
 // A generation made with a server tool is not looked up: OpenRouter has no input for it to return.
@@ -162,7 +163,7 @@ function errorDetails(error: unknown): Record<string, unknown> {
     status?: unknown;
   };
   return {
-    errorType: error instanceof Error ? error.name : typeof error,
+    errorType: errorName(error),
     ...(typeof code === "number" || typeof code === "string" ? { code } : {}),
     ...(typeof status === "number" ? { status } : {}),
   };
@@ -326,6 +327,12 @@ export function createInspectInputHandler(
       const generations = replyRecordService.listGenerations(record.triggerMsgId);
       if (generations.length === 0) {
         await notify(MISSING_RECORD);
+        return;
+      }
+      if (generations.some(({ mcp }) => mcp)) {
+        await notify(
+          "この返答は MCP のツールの結果を読んで書かれています。結果には、返答に書かれていない個人のデータが含まれることがあるため、LLM 入力は表示しません。",
+        );
         return;
       }
       const logs: GenerationLog[] = [];

@@ -9,7 +9,7 @@ const DELETED_REMEMBER_MS = 60 * 60 * 1000;
 export interface IReplyDeletion {
   /** The message was deleted while this process was running. */
   isDeleted(triggerId: string): boolean;
-  /** Deletes the pages in the record, `pages` as well, and the shell results. It never rejects. */
+  /** Deletes the pages in the record, `pages` as well, the shell results, and the MCP cards. It never rejects. */
   deleteReply(
     triggerId: string,
     findMessages: () => OwnMessages | Promise<OwnMessages>,
@@ -50,6 +50,7 @@ export class ReplyDeletion implements IReplyDeletion {
           ...new Set([
             ...this.records.listPages(triggerId).map(({ pageMsgId }) => pageMsgId),
             ...pages.map(({ id }) => id),
+            ...this.results.list(triggerId, "mcp_card"),
           ]),
         ],
         findMessages,

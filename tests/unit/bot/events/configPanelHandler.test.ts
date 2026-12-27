@@ -168,6 +168,52 @@ describe("config panel interactions", () => {
   afterEach(() => {
     db.close();
   });
+  describe("the MCP page", () => {
+    const withMcp = (): typeof handler =>
+      createConfigPanelHandler(
+        service,
+        model,
+        "perplexity",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      ) as typeof handler;
+    const choose = async (handle: typeof handler, page: string, manage = true) => {
+      const fixture = interaction("cfg:page", "string", [page], manage);
+      await handle(fixture as unknown as Interaction);
+      return fixture;
+    };
+
+    test("names no registration, because the panel is public, and needs the permission", async () => {
+      const shown = await choose(withMcp(), "mcp");
+      expect(JSON.stringify(shown.update.mock.calls[0][0])).toContain('"custom_id":"mcp:open"');
+      const refused = await choose(withMcp(), "mcp", false);
+      expect(refused.update).not.toHaveBeenCalled();
+      expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("サーバーの管理");
+    });
+
+    test("stays in the menu of the other pages", async () => {
+      const response = await choose(withMcp(), "response");
+      expect(JSON.stringify(response.update.mock.calls[0][0])).toContain('"value":"mcp"');
+      const prompts = await choose(withMcp(), "prompts");
+      expect(JSON.stringify(prompts.editReply.mock.calls[0][0])).toContain('"value":"mcp"');
+      const scope = interaction("cfg:prompts:scope", "string", ["channel"]);
+      await withMcp()(scope as unknown as Interaction);
+      expect(JSON.stringify(scope.editReply.mock.calls[0][0])).toContain('"value":"mcp"');
+    });
+
+    test("is neither offered nor opened while MCP is off", async () => {
+      const refused = await choose(handler, "mcp");
+      expect(refused.update).not.toHaveBeenCalled();
+      expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("無効です");
+      const response = await choose(handler, "response");
+      expect(JSON.stringify(response.update.mock.calls[0][0])).not.toContain("mcp");
+    });
+  });
+
   test("opens the public page and shows inherited channel values without exposing personal values", async () => {
     const actor = {
       permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
@@ -210,6 +256,39 @@ describe("config panel interactions", () => {
     );
   });
 
+  test("removing an override from a stale channel panel preserves another administrator's prompt", async () => {
+    const target = { scope: "channel", channelId: "101" } as const;
+    const actor = {
+      permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+      roleIds: [],
+    };
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "original prompt" },
+      { userId: "actor", actor },
+    );
+    const select = interaction("cfg:prompts:channel", "channel", [target.channelId]);
+    await handler(select as unknown as Interaction);
+    const { components } = select.editReply.mock.calls[0][0] as { components: unknown[] };
+    const panel = JSON.stringify(components);
+    const customId = /cfg:prompts:remove:systemPrompt:[^"]+/.exec(panel)?.[0];
+    if (!customId) throw new Error("Missing remove button for the system prompt");
+
+    await service.writeScopedSetting(
+      "guild",
+      target,
+      { item: "systemPrompt", value: "new prompt" },
+      { userId: "other-admin", actor },
+    );
+    const remove = interaction(customId, "button");
+    await handler(remove as unknown as Interaction);
+    expect((await service.getScopedSettings("guild", target)).systemPrompt).toBe("new prompt");
+    expect(JSON.stringify(remove.followUp.mock.calls)).toContain(
+      "パネルを表示した後に設定が変わったため、削除しませんでした。",
+    );
+  });
+
   test("pins a modal to its channel and rechecks guild authorization on submit and removal", async () => {
     const target = { scope: "channel", channelId: "101" } as const;
     await service.setAdminRoleId("guild", "admin");
@@ -239,14 +318,30 @@ describe("config panel interactions", () => {
     expect(
       await service.getScopedSettings("guild", { scope: "channel", channelId: "100" }),
     ).toMatchObject({ version: 0, systemPrompt: null });
-    const remove = interaction("cfg:prompts:remove:systemPrompt:channel:101", "button", [], false);
+    const stale = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101:0",
+      "button",
+      [],
+      false,
+      ["admin"],
+    );
+    await handler(stale as unknown as Interaction);
+    expect(JSON.stringify(stale.followUp.mock.calls)).toContain(
+      "パネルを表示した後に設定が変わったため、削除しませんでした。最新の内容を確かめて、必要ならもう一度押してください。",
+    );
+    const remove = interaction(
+      "cfg:prompts:remove:systemPrompt:channel:101:1",
+      "button",
+      [],
+      false,
+    );
     await handler(remove as unknown as Interaction);
     expect(await service.getScopedSettings("guild", target)).toMatchObject({
       version: 1,
       systemPrompt: "new prompt",
     });
     const authorized = interaction(
-      "cfg:prompts:remove:systemPrompt:channel:101",
+      "cfg:prompts:remove:systemPrompt:channel:101:1",
       "button",
       [],
       false,
@@ -641,7 +736,13 @@ describe("config panel interactions", () => {
       expect(await savedParams()).toBeNull();
 
       await writeParams('{"temperature":0.7}');
-      const remove = interaction("cfg:prompts:remove:llmParams:guild", "button");
+      const stale = interaction("cfg:prompts:remove:llmParams:guild:0", "button");
+      await handler(stale as unknown as Interaction);
+      expect(await savedParams()).toEqual({ temperature: 0.7 });
+      expect(JSON.stringify(stale.editReply.mock.calls)).toContain(
+        "cfg:prompts:remove:llmParams:guild:1",
+      );
+      const remove = interaction("cfg:prompts:remove:llmParams:guild:1", "button");
       await handler(remove as unknown as Interaction);
       expect(await savedParams()).toBeNull();
     });

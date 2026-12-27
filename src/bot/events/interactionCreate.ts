@@ -10,6 +10,7 @@ import type { WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { IChatService } from "../../services/chatService";
 import type { ICronService } from "../../services/cronService";
+import type { McpService } from "../../services/mcpService";
 import type { IMediaModelService } from "../../services/mediaModelService";
 import type { IModelService } from "../../services/modelService";
 import type { ISettingsService } from "../../services/settingsService";
@@ -28,11 +29,14 @@ import { EXPLAIN_COMMAND_NAME, EXPLAIN_RESTARTING_MESSAGE } from "../commands/ex
 import { handleAutocomplete } from "../commands/handlers";
 import { INSPECT_INPUT_COMMAND_NAME } from "../commands/inspectInput";
 import { REPORT_REPLY_COMMAND_NAME } from "../commands/reportReply";
+import { buildMcpNotice, MCP_APPROVAL_PREFIX, MCP_CARD_GONE_MESSAGE } from "../mcpApprovalCard";
+import type { IMcpApprovals } from "../mcpApprovals";
 import { createConfigPanelHandler } from "./configPanelHandler";
 import { createConnectHandler, openAccountPanel } from "./connectHandler";
 import { handleCronPanelInteraction, openCronPanel } from "./cronPanelHandler";
 import { handleExplainCommand, type IExplainConversation } from "./explainCommand";
 import { INSPECT_RETRY_PREFIX, type InspectInputInteraction } from "./inspectInputCommand";
+import { createMcpPanelHandler } from "./mcpPanelHandler";
 import { REPORT_REPLY_PREFIX, type ReportReplyInteraction } from "./reportReplyCommand";
 
 /**
@@ -73,6 +77,9 @@ export function createInteractionCreateHandler(
   codeExecutionAllowedDomains?: readonly string[],
   regenerate?: (interaction: ButtonInteraction) => Promise<void>,
   mediaModels?: IMediaModelService,
+  /** Absent while the operator has MCP turned off. */
+  mcpService?: McpService,
+  mcpApprovals?: Pick<IMcpApprovals, "press">,
 ): (interaction: Interaction) => Promise<void> {
   const handleConnect = createConnectHandler(apiKeyService, settingsService);
   const handleConfig = createConfigPanelHandler(
@@ -84,7 +91,9 @@ export function createInteractionCreateHandler(
     hiddenSwitches,
     codeExecutionAllowedDomains,
     mediaModels,
+    mcpService !== undefined,
   );
+  const handleMcp = mcpService && createMcpPanelHandler(mcpService, settingsService);
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {
     if (
       (interaction.isButton() || interaction.isModalSubmit()) &&
@@ -121,10 +130,34 @@ export function createInteractionCreateHandler(
     }
 
     if (
+      handleMcp &&
+      (interaction.isButton() ||
+        interaction.isStringSelectMenu() ||
+        interaction.isUserSelectMenu() ||
+        interaction.isModalSubmit()) &&
+      interaction.customId.startsWith("mcp:")
+    ) {
+      await handleMcp(interaction);
+      return;
+    }
+
+    if (
       (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) &&
       interaction.customId.startsWith("cron:")
     ) {
       await handleCronPanelInteraction(interaction, cronService, settingsService, webSearchEngine);
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith(MCP_APPROVAL_PREFIX)) {
+      // Without the feature, a card from before it was turned off can still be pressed.
+      const pressing =
+        mcpApprovals?.press(interaction) ??
+        interaction.reply(buildMcpNotice(MCP_CARD_GONE_MESSAGE)).catch((error: unknown) => {
+          logger.warn("Failed to answer a press on an MCP confirmation card", { error });
+        });
+      tracker?.track(pressing);
+      await pressing;
       return;
     }
 

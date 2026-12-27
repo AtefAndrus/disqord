@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, mock, test } from "bun:test";
 import {
   type ChatInputCommandInteraction,
@@ -9,7 +10,10 @@ import {
 } from "discord.js";
 import { commandDefinitions } from "../../../../src/bot/commands";
 import { createStatsHandler } from "../../../../src/bot/commands/stats";
+import { UsageRepository } from "../../../../src/db/repositories/usageRepository";
+import { applyMigrations } from "../../../../src/db/schema";
 import type { UsageStats } from "../../../../src/services/statsService";
+import { StatsService } from "../../../../src/services/statsService";
 import { createMockGuildSettings, createMockSettingsService } from "../../../helpers/mockFactories";
 
 const EMPTY_STATS: UsageStats = {
@@ -18,6 +22,7 @@ const EMPTY_STATS: UsageStats = {
     stopped: 0,
     failed: 0,
     incompleteCompleted: 0,
+    incompleteInterrupted: 0,
     promptTokens: null,
     completionTokens: null,
     totalTokens: null,
@@ -134,6 +139,7 @@ test("keeps all model rows when the private comparison spans messages", async ()
     ...EMPTY_STATS.totals,
     requests: 2,
     stopped: 1,
+    incompleteInterrupted: 1,
     incompleteCompleted: 1,
     unknownCost: 2,
   };
@@ -166,6 +172,7 @@ test.each([
         requests: stopped + failed + incompleteCompleted + 1,
         stopped,
         failed,
+        incompleteInterrupted: stopped + failed,
         incompleteCompleted,
       },
     });
@@ -175,3 +182,46 @@ test.each([
     );
   },
 );
+
+test.each([1, 0])("counts only failures excluded from totals (%d excluded)", async (excluded) => {
+  const db = new Database(":memory:");
+  try {
+    applyMigrations(db);
+    const repository = new UsageRepository(db);
+    const failure = {
+      guildId: "guild",
+      userId: "self",
+      channelId: "channel",
+      source: "cron",
+      model: "model-a",
+      outcome: "failed",
+      keySource: "guild",
+      latencyMs: 100,
+    } as const;
+    repository.insert({
+      ...failure,
+      usageComplete: true,
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.125 },
+    });
+    if (excluded) {
+      repository.insert({ ...failure, usageComplete: false, usage: undefined });
+    }
+    const { interaction, settings, reply } = fixture();
+    await createStatsHandler(settings, new StatsService(repository))(interaction);
+    const output = text(reply.mock.calls[0]?.[0]);
+    expect(output).toContain(
+      `リクエスト数 **${1 + excluded} 件**（停止 0 件、失敗 ${1 + excluded} 件）`,
+    );
+    expect(output).toContain("トークン数 入力 100 / 出力 20 / 合計 120");
+    expect(output).toContain("推定コスト **0.125 USD**");
+    if (excluded) {
+      expect(output).toContain(
+        "停止・失敗 1 件と報告が不完全な完了分 0 件は、トークンとコストの合計に含みません。",
+      );
+    } else {
+      expect(output).not.toContain("停止・失敗");
+    }
+  } finally {
+    db.close();
+  }
+});

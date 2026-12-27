@@ -1,6 +1,5 @@
 export type GuildId = string;
 export type ChannelId = string;
-export type UserId = string;
 export type MessageId = string;
 
 export type ApiKeyScope = "user" | "guild";
@@ -325,34 +324,6 @@ export interface ResponsesFunctionTool extends FunctionToolDefinition {
 }
 
 export type ResponsesToolChoice = "auto" | "none" | "required" | { type: "function"; name: string };
-
-export interface ResponsesOutputItem {
-  type: string;
-  [key: string]: unknown;
-}
-
-export interface ResponsesResult {
-  id?: string;
-  model?: string;
-  status?: string;
-  error?: { code?: number | string; message: string } | null;
-  incomplete_details?: { reason?: string } | null;
-  output?: ResponsesOutputItem[];
-  usage?: unknown;
-  openrouter_metadata?: unknown;
-}
-
-export interface OpenRouterError {
-  code: number;
-  message: string;
-  metadata?: {
-    headers?: {
-      "X-RateLimit-Limit"?: string;
-      "X-RateLimit-Remaining"?: string;
-      "X-RateLimit-Reset"?: string;
-    };
-  };
-}
 
 export interface StreamChunk {
   content: string;

@@ -28,12 +28,14 @@ import type {
   CronToolContext,
   DiscordInfoContext,
   DiscordToolContext,
+  IClientTool,
   ImageToolContext,
   IToolContext,
   MessageSearchContext,
   ToolRegistry,
   TweetToolContext,
 } from "../llm/tools/registry";
+import { ToolDispatcher } from "../llm/tools/toolHandler";
 import {
   buildWebFetchServerTool,
   countFetchedPages,
@@ -68,7 +70,9 @@ import { logger } from "../utils/logger";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
+import { classifyCronResponse } from "./cronService";
 import { ImageGenerationSession } from "./imageGenerationSession";
+import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "./mcpToolSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
 import type { TranscriptionSession } from "./transcriptionSession";
@@ -79,6 +83,7 @@ import {
 } from "./tweetService";
 
 const COMMAND_DEFINITIONS = commandDefinitions.map((command) => command.toJSON());
+const MESSAGE_DELETED = new DOMException("Deleted", "AbortError");
 const USER_STOP = new DOMException("Stopped by user", "AbortError");
 
 function configuredRequestFields(
@@ -99,7 +104,26 @@ function configuredRequestFields(
   return fields;
 }
 
+export function pruneDeleted(
+  conversation: ConversationWindowContext | null | undefined,
+  deleted?: (id: string) => boolean,
+): void {
+  if (!conversation || !deleted) return;
+  const target =
+    conversation.replyTarget ??
+    conversation.messages.find((entry) => entry.ref === conversation.replyTargetRef);
+  const removed = (entry: ConversationWindowContext["messages"][number]): boolean =>
+    deleted(entry.id) || entry.pageIds?.some(deleted) === true || deleted(entry.exchangeId);
+  conversation.messages = conversation.messages.filter((entry) => !removed(entry));
+  if (target && removed(target)) {
+    delete conversation.replyTarget;
+    delete conversation.replyTargetRef;
+  }
+}
+
 export interface ChatUserInput {
+  isDeleted?: (id: string) => boolean;
+  cancelBeforeFirstRequest?: () => boolean;
   text: string;
   systemPrompt?: string;
   parts?: ChatMessageContent[];
@@ -120,6 +144,8 @@ export interface ChatUserInput {
   rendersArtifacts?: boolean;
   /** The message did not mention the bot and was answered because the reply gate chose it. */
   autoReply?: boolean;
+  /** Present only when the user of `ctx` asked for this reply. Closed here once the reply ends. */
+  mcp?: IMcpToolSession;
   /** Read once the answer ends, for what the transcripts in `text` and those of `view_attachment` cost. */
   transcription?: Pick<TranscriptionSession, "usage">;
   /** When the message was posted, if it arrived while the bot was down and is answered late. */
@@ -136,6 +162,7 @@ export interface ChatRequestContext {
 }
 
 export type GeneratedReply = ToolLoopOutcome & {
+  stoppedByUser?: boolean;
   generations: ReplyGeneration[];
   /** Set only on a finished answer: a stopped or failed reply shows neither. */
   artifacts?: ResponseArtifact[];
@@ -143,6 +170,12 @@ export type GeneratedReply = ToolLoopOutcome & {
   warnings?: string[];
   /** Seconds of audio transcribed for this reply; its cost is part of `usage.cost`. */
   audioSeconds?: number;
+  /** Set when MCP tools were offered: what the reply read must then stay out of the log. */
+  mcp?: {
+    usedTools: readonly string[];
+    /** The request was refused with them, so the answer was made without. */
+    dropped: boolean;
+  };
 };
 
 export interface IChatService {
@@ -153,7 +186,7 @@ export interface IChatService {
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
   ): Promise<GeneratedReply>;
-  cancelRequest(requestId: MessageId): boolean;
+  cancelRequest(requestId: MessageId, reason?: "deleted"): boolean;
   cancelAll(): void;
   readonly isClosing: boolean;
   /** Aborted once `isClosing` is true, for work that runs outside a request made here. */
@@ -363,6 +396,9 @@ interface ChatLoopParams {
   shellNetwork: { enabled: boolean; allowedDomains: readonly string[] } | undefined;
   serverToolCallBudget: number | undefined;
   llmClient: Pick<ILLMClient, "chatStream">;
+  mcpTools: readonly IClientTool[];
+  /** False for a reply that was offered MCP tools, also once they are dropped. */
+  logDetails: boolean;
 }
 
 export class ChatService implements IChatService {
@@ -397,6 +433,7 @@ export class ChatService implements IChatService {
     /** Undefined when the deployment has code execution off, whatever a guild has set. */
     private readonly codeExecution?: { allowedDomains: readonly string[] },
     private readonly hiddenSwitches?: HiddenSwitches,
+    private readonly mcpEnabled = false,
   ) {}
 
   async assertScheduledModel(guildId: string): Promise<string> {
@@ -427,27 +464,62 @@ export class ChatService implements IChatService {
 
   async interpretCronSchedule(
     guildId: string,
+    userId: string,
+    channelId: string,
     input: string,
     signal?: AbortSignal,
+    logDetails?: boolean,
   ): Promise<string> {
     const model = await this.assertScheduledModel(guildId);
     const payer = this.apiKeyService.resolveForGuild(guildId);
     if (!payer) throw new ApiKeyRequiredError();
-    const response = await this.apiKeyService.clientFor(payer).chat(
-      {
-        model,
-        messages: [
-          {
-            role: "system",
-            content:
-              '現在日時を基準に、入力を 5 フィールドの cron 式、5 分以上の固定間隔（例 30m）、またはオフセット付き ISO 8601 日時へ変換する。cron 式は Asia/Tokyo（日本時間）の時刻で書く。JSON の {"schedule":"..."} だけを返す。',
-          },
-          buildDateTimeSystemMessage(new Date(), false),
-          { role: "user", content: input },
-        ],
-      },
-      signal,
-    );
+    const startedAt = performance.now();
+    let responseReceived = false;
+    let response: ChatResponse | undefined;
+    let outcome: UsageLog["outcome"] = "failed";
+    try {
+      response = await this.apiKeyService.clientFor(payer).chat(
+        {
+          model,
+          messages: [
+            {
+              role: "system",
+              content:
+                '現在日時を基準に、入力を 5 フィールドの cron 式、5 分以上の固定間隔（例 30m）、またはオフセット付き ISO 8601 日時へ変換する。cron 式は Asia/Tokyo（日本時間）の時刻で書く。JSON の {"schedule":"..."} だけを返す。',
+            },
+            buildDateTimeSystemMessage(new Date(), false),
+            { role: "user", content: input },
+          ],
+        },
+        signal,
+        () => {
+          responseReceived = true;
+        },
+        logDetails,
+      );
+
+      const schedule = this.parseCronSchedule(response);
+      outcome = "completed";
+      return schedule;
+    } finally {
+      if (responseReceived) {
+        this.recordUsage({
+          guildId,
+          userId,
+          channelId,
+          source: "cron",
+          model: response?.model ?? model,
+          outcome,
+          usageComplete: Number.isFinite(response?.usage?.cost),
+          usage: response?.usage,
+          keySource: payer.source,
+          latencyMs: Math.round(performance.now() - startedAt),
+        });
+      }
+    }
+  }
+
+  private parseCronSchedule(response: ChatResponse): string {
     const text = response.choices[0]?.message.content ?? "";
     const first = text.indexOf("{");
     const last = text.lastIndexOf("}");
@@ -479,6 +551,7 @@ export class ChatService implements IChatService {
     signal: AbortSignal,
   ): Promise<{
     text: string;
+    finishReason?: ChatResponse["finishReason"];
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
@@ -529,6 +602,7 @@ export class ChatService implements IChatService {
       ],
       ...(withSearch ? { tools: this.buildWebTools(withFetch) } : {}),
     });
+    let text = "";
     let response: ChatResponse | undefined;
     let webSearchSkipped: true | undefined;
     let retried = false;
@@ -539,12 +613,7 @@ export class ChatService implements IChatService {
     try {
       while (!response) {
         try {
-          response = await client.chat(
-            request(search && !webSearchSkipped),
-            signal,
-            undefined,
-            onResponse,
-          );
+          response = await client.chat(request(search && !webSearchSkipped), signal, onResponse);
         } catch (error) {
           if (withFetch && error instanceof ModerationError) {
             logger.warn("[chatService] retrying without page fetches after a 403");
@@ -558,6 +627,7 @@ export class ChatService implements IChatService {
         }
       }
       if (retried) response.usage = withoutCacheWrites(response.usage);
+      text = response.finalText ?? response.choices[0]?.message.content ?? "";
     } finally {
       if (responseReceived) {
         this.recordUsage({
@@ -566,7 +636,10 @@ export class ChatService implements IChatService {
           channelId: job.channelId,
           source: "cron",
           model: response?.model ?? model,
-          outcome: response ? "completed" : "failed",
+          outcome:
+            response && !classifyCronResponse(job.silent, text, response.finishReason).failed
+              ? "completed"
+              : "failed",
           usageComplete: !retried && Number.isFinite(response?.usage?.cost),
           usage: response?.usage,
           keySource: payer.source,
@@ -590,7 +663,8 @@ export class ChatService implements IChatService {
       });
     }
     return {
-      text: response.finalText ?? response.choices[0]?.message.content ?? "",
+      ...(response.finishReason && { finishReason: response.finishReason }),
+      text,
       usage: response.usage,
       model: response.model ?? model,
       ...(response.webSearch && { webSearch: response.webSearch }),
@@ -605,7 +679,7 @@ export class ChatService implements IChatService {
     requestId: MessageId,
     updater: IToolLoopUpdater,
     ctx: ChatRequestContext,
-  ): Promise<ToolLoopOutcome & { generations: ReplyGeneration[] }> {
+  ): Promise<GeneratedReply> {
     const startedAt = performance.now();
     const payerClient = this.apiKeyService.clientFor(ctx.payer);
     const generations: ReplyGeneration[] = [];
@@ -625,14 +699,29 @@ export class ChatService implements IChatService {
           serverTools: request.tools?.some((tool) => tool.type !== "function") ?? false,
         });
       };
+    const controller = new AbortController();
+    let cancelBeforeRequest = input.cancelBeforeFirstRequest;
     const llmClient: Pick<ILLMClient, "chatStream"> = {
-      chatStream: (request, signal) =>
-        payerClient.chatStream(request, signal, onGenerationId(request), onResponse(request)),
+      async *chatStream(request, signal) {
+        if (cancelBeforeRequest?.()) {
+          controller.abort();
+          return;
+        }
+        cancelBeforeRequest = undefined;
+        yield* payerClient.chatStream(
+          request,
+          signal,
+          onGenerationId(request),
+          onResponse(request),
+          !mcpOffered,
+        );
+      },
     };
+    let mcpOffered = false;
+    let dropMcp = false;
     const initialMessages = buildChatMessages(input);
     const cancelled = { status: "cancelled" as const, history: initialMessages };
     if (this.isClosing) return { ...cancelled, generations };
-    const controller = new AbortController();
     this.activeRequests.set(requestId, controller);
     let model: string | undefined;
     let usage: ToolLoopResult["usage"];
@@ -661,7 +750,8 @@ export class ChatService implements IChatService {
         const outcome =
           result.status === "final"
             ? "completed"
-            : result.status === "cancelled" && controller.signal.reason === USER_STOP
+            : result.status === "cancelled" &&
+                [USER_STOP, MESSAGE_DELETED].includes(controller.signal.reason)
               ? "stopped"
               : "failed";
         this.recordUsage({
@@ -681,7 +771,9 @@ export class ChatService implements IChatService {
       // Logged here rather than with the finished reply, so that the pages of
       // a failed or stopped one are recorded too.
       if (webFetches.length > 0) {
-        logger.info("Web fetch", { guildId, messageId: requestId, fetches: webFetches });
+        // A host name can hold what the model read from an MCP server.
+        const fetches = mcpOffered ? webFetches.length : webFetches;
+        logger.info("Web fetch", { guildId, messageId: requestId, fetches });
       }
       // On a copy: the log keeps the two costs in separate columns, and the known part of a cost that
       // is not shown.
@@ -689,12 +781,18 @@ export class ChatService implements IChatService {
         ...usage,
         cost: costKnown ? (usage.cost ?? 0) + (transcription?.cost ?? 0) : undefined,
       };
+      const usedMcpTools = input.mcp?.usedTools ?? [];
       return {
         ...result,
+        ...(controller.signal.reason === USER_STOP && { stoppedByUser: true }),
         ...(shownUsage && { usage: shownUsage }),
         ...(webFetches.length > 0 && { webFetches }),
         ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
-        generations,
+        generations:
+          usedMcpTools.length > 0
+            ? generations.map((generation) => ({ ...generation, mcp: true }))
+            : generations,
+        ...(mcpOffered && { mcp: { usedTools: usedMcpTools, dropped: dropMcp } }),
         ...(result.status === "final" &&
           images && { artifacts: images.artifacts, warnings: images.warnings }),
       };
@@ -729,8 +827,11 @@ export class ChatService implements IChatService {
       if (resolved.modelError)
         throw new AppError("No eligible model for chat", resolved.modelError);
       const selectedModel = resolved.model.value;
+      // Asks Discord about the registrants, so it runs beside the expansion of the posts.
+      const mcpLoading = input.mcp?.load();
       const shownInput = settings.historyEnabled ? input : { ...input, background: undefined };
       const conversation = settings.historyEnabled ? input.conversation : undefined;
+      pruneDeleted(conversation, input.isDeleted);
       const replyTarget =
         conversation?.replyTarget ??
         (conversation?.replyTargetRef
@@ -768,6 +869,9 @@ export class ChatService implements IChatService {
       const imagesEnabled = Boolean(
         input.rendersArtifacts && this.imageModel && settings.imageGenerationEnabled,
       );
+      const mcpLoaded = mcpLoading && (await raceWithAbort(mcpLoading, controller.signal));
+      if (mcpLoaded && !mcpLoaded.ok) return finish(cancelled);
+      const loadedMcpTools = mcpLoaded?.value ?? [];
       let details: ModelDetails | null = null;
       // Look up the model when the request needs a budget or must filter configured fields.
       const needsContextBudget =
@@ -781,7 +885,12 @@ export class ChatService implements IChatService {
       const shellWanted = Boolean(
         this.codeExecution && settings.codeExecutionEnabled && !input.systemPrompt,
       );
-      if (needsContextBudget || shellWanted || Object.keys(resolved.llmParams).length > 0) {
+      if (
+        needsContextBudget ||
+        loadedMcpTools.length > 0 ||
+        shellWanted ||
+        Object.keys(resolved.llmParams).length > 0
+      ) {
         try {
           const detailsResult = await raceWithAbort(
             this.modelService.getModelDetails(selectedModel),
@@ -793,9 +902,15 @@ export class ChatService implements IChatService {
           if (controller.signal.aborted) return finish(cancelled);
         }
       }
+      pruneDeleted(conversation, input.isDeleted);
+      if (replyTarget && !conversation?.replyTargetRef && !conversation?.replyTarget) {
+        expansion = expansion?.selectPosts?.(this.tweetService.extractTweetIds(input.text));
+      }
       const requestFields = configuredRequestFields(resolved.llmParams, details);
       const contextLength = details?.contextLength ?? null;
-      if (needsContextBudget && details)
+      // Without tools in the model, the grants of a user must not change the request.
+      const usesMcp = loadedMcpTools.length > 0 && details?.supportsTools;
+      if ((needsContextBudget || usesMcp) && details)
         requestFields.max_output_tokens ??= computeMaxOutputTokens(
           contextLength,
           details.maxCompletionTokens,
@@ -805,9 +920,12 @@ export class ChatService implements IChatService {
           settings.discordToolsEnabled ||
           settings.cronEnabled ||
           imagesEnabled ||
+          loadedMcpTools.length > 0 ||
           shellWanted) &&
           details?.supportsTools,
       );
+      const mcpTools = supportsTools ? loadedMcpTools : [];
+      mcpOffered = mcpTools.length > 0;
       if (imagesEnabled && this.imageModel && supportsTools)
         images = new ImageGenerationSession(
           payerClient,
@@ -848,6 +966,7 @@ export class ChatService implements IChatService {
               supportsTools,
               model: selectedModel,
               hiddenSwitches: this.hiddenSwitches,
+              mcpEnabled: this.mcpEnabled,
             },
             packageJson.version,
             COMMAND_DEFINITIONS,
@@ -867,6 +986,7 @@ export class ChatService implements IChatService {
         ? buildShellSystemMessage(shellNetwork.enabled, shellNetwork.allowedDomains)
         : undefined;
       if (shellInstruction) commonSystemMessages.push(shellInstruction);
+      if (mcpOffered) commonSystemMessages.push(MCP_SYSTEM_MESSAGE);
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
@@ -920,18 +1040,20 @@ export class ChatService implements IChatService {
       // lookup that failed, and is not repeated.
       let dropWebFetch = settings.webSearchEnabled && !this.modelHasRoomForWebFetch(selectedModel);
 
-      // A request the provider rejects because of one input (a tweet image,
-      // the page fetch tool, or the web search tool on the query the model
+      // A request the provider rejects because of one input (a tweet image, the
+      // schema of an MCP tool, the page fetch tool, or the web search tool on the query the model
       // chose) is answered again without that input, each at most once, and
       // only while nothing has been shown and no client tool has run: a retry
       // would repeat both. A retry also leaves the shell out, because the
       // failed request may have run its commands already.
       const requestWithoutDropped = (): ChatCompletionRequest => {
+        // Whenever the MCP tools are dropped, so is the shell.
         if (!dropTweetImages && !dropWebSearch && !dropWebFetch && !dropShell) return request;
         const messages = request.messages
           .filter(
             (message) =>
               (!dropShell || message !== shellInstruction) &&
+              (!dropMcp || message !== MCP_SYSTEM_MESSAGE) &&
               (!dropWebSearch || message !== webSearchInstruction),
           )
           .map((message) =>
@@ -1015,7 +1137,7 @@ export class ChatService implements IChatService {
         const cronContext: CronToolContext | undefined = cron
           ? {
               channelType: cron.channelType,
-              propose: noteCall((...args) => cron.propose(...args)),
+              propose: noteCall((args, signal) => cron.propose(args, signal, !mcpOffered)),
             }
           : undefined;
         const imageContext: ImageToolContext | undefined = imageSession
@@ -1062,6 +1184,10 @@ export class ChatService implements IChatService {
           shellNetwork: dropShell ? undefined : shellNetwork,
           serverToolCallBudget: serverToolCallsLeft,
           llmClient,
+          mcpTools: dropMcp
+            ? []
+            : mcpTools.map((tool) => ({ ...tool, handler: noteCall(tool.handler) })),
+          logDetails: !mcpOffered,
         });
         serverToolCallsLeft = attemptCallsLeft;
         usage = addUsage(usage, result.usage);
@@ -1072,13 +1198,16 @@ export class ChatService implements IChatService {
         webFetches.push(...attemptWebFetches);
         const untouched = !tracked.shown && !clientToolInvoked;
         if (result.status === "error" && untouched) {
-          if (
-            result.error instanceof BadRequestError &&
-            !dropTweetImages &&
-            (expansion?.imageParts.length ?? 0) > 0
-          ) {
-            logger.warn("[chatService] retrying after removing tweet images");
-            dropTweetImages = true;
+          const removable =
+            !dropTweetImages && (expansion?.imageParts.length ?? 0) > 0
+              ? "tweet images"
+              : mcpOffered && !dropMcp
+                ? "the MCP tools"
+                : undefined;
+          if (result.error instanceof BadRequestError && removable) {
+            logger.warn(`[chatService] retrying after removing ${removable}`);
+            if (removable === "tweet images") dropTweetImages = true;
+            else dropMcp = true;
             dropShell = true;
             if (countFetchedPages(webFetches) > 0) dropWebFetch = true;
             // Without a call left the retry has no search, so it must not be
@@ -1126,6 +1255,7 @@ export class ChatService implements IChatService {
       return finish({ status: "error", error, history: initialMessages });
     } finally {
       this.activeRequests.delete(requestId);
+      input.mcp?.close();
     }
   }
 
@@ -1233,6 +1363,8 @@ export class ChatService implements IChatService {
     shellNetwork,
     serverToolCallBudget,
     llmClient,
+    mcpTools,
+    logDetails,
   }: ChatLoopParams): Promise<ToolLoopResult> {
     const serverTools = [...webTools];
     // With a budget also next to the web tools, which leave the requests once it
@@ -1253,6 +1385,7 @@ export class ChatService implements IChatService {
         buildShellTool(shellContainerId, shellNetwork.enabled, shellNetwork.allowedDomains),
       );
     }
+    const registry = mcpTools.length > 0 ? this.toolRegistry.with(mcpTools) : this.toolRegistry;
     return runToolLoop({
       llmClient,
       model: request.model,
@@ -1266,7 +1399,8 @@ export class ChatService implements IChatService {
         ...(sessionId && { session_id: sessionId }),
       },
       contextLength,
-      registry: this.toolRegistry,
+      registry,
+      dispatcher: new ToolDispatcher(registry, logDetails),
       ...(serverTools.length > 0 && { serverTools }),
       ...(shellContainerId && { shellContainerId }),
       serverToolCallBudget,
@@ -1284,10 +1418,10 @@ export class ChatService implements IChatService {
     });
   }
 
-  cancelRequest(requestId: MessageId): boolean {
+  cancelRequest(requestId: MessageId, reason?: "deleted"): boolean {
     const controller = this.activeRequests.get(requestId);
     if (!controller) return false;
-    controller.abort(USER_STOP);
+    controller.abort(reason === "deleted" ? MESSAGE_DELETED : USER_STOP);
     this.activeRequests.delete(requestId);
     return true;
   }

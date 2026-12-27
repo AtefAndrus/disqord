@@ -10,6 +10,7 @@ import { onReady } from "./bot/events/ready";
 import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
+import { McpApprovals } from "./bot/mcpApprovals";
 import { ReplyDeletion } from "./bot/replyDeletion";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
@@ -17,6 +18,7 @@ import { ApiKeyRepository } from "./db/repositories/apiKey";
 import { BotStateRepository } from "./db/repositories/botState";
 import { CronRepository } from "./db/repositories/cronRepository";
 import { GuildSettingsRepository } from "./db/repositories/guildSettings";
+import { McpServerRepository } from "./db/repositories/mcpServer";
 import { ReplyRecordRepository } from "./db/repositories/replyRecord";
 import { ReplyReportRepository } from "./db/repositories/replyReport";
 import { ReplyResultRepository } from "./db/repositories/replyResult";
@@ -25,6 +27,7 @@ import { assertEncryptionKeyConfigured } from "./db/schema";
 import { startHttpServer, trackGatewayConnection } from "./health";
 import { createOAuthCallbackHandler } from "./http/oauthCallback";
 import { OpenRouterGenerationLogClient } from "./llm/generationLog";
+import { McpClient } from "./llm/mcpClient";
 import { OpenRouterClient } from "./llm/openrouter";
 import { createAddReactionTool } from "./llm/tools/discord/addReaction";
 import { createCreateEventTool } from "./llm/tools/discord/createEvent";
@@ -51,6 +54,7 @@ import {
   type DiscordRestClient,
   toSearchParams,
 } from "./services/discordMessageReader";
+import { McpService } from "./services/mcpService";
 import { MediaModelService } from "./services/mediaModelService";
 import { MessageBatcher } from "./services/messageBatcher";
 import { MissedMessageRecovery, RECEIPT_INTERVAL_MS } from "./services/missedMessageRecovery";
@@ -65,6 +69,7 @@ import { loadReleaseNotes } from "./services/releaseNotes";
 import { ReplyGateService } from "./services/replyGateService";
 import { ReplyRecordService } from "./services/replyRecordService";
 import { hasLeftGuildSince, ReplyReportService } from "./services/replyReportService";
+import { canManageGuildSettings, fetchSettingsActor } from "./services/settingsAuthorization";
 import { SettingsService } from "./services/settingsService";
 import { StatsService } from "./services/statsService";
 import { TweetService } from "./services/tweetService";
@@ -103,6 +108,7 @@ async function bootstrap(): Promise<void> {
   const replyRecordRepository = new ReplyRecordRepository(db);
   const replyResults = new ReplyResultRepository(db);
   const usageRepository = new UsageRepository(db);
+  const mcpServerRepository = new McpServerRepository(db);
   const replyRecordService = new ReplyRecordService(replyRecordRepository);
   await replyRecordService.markPendingFailed();
 
@@ -162,6 +168,7 @@ async function bootstrap(): Promise<void> {
       ? { allowedDomains: config.codeExecutionAllowedDomains }
       : undefined,
     hiddenSwitches,
+    config.mcpEnabled,
   );
 
   const releaseNotes = await loadReleaseNotes();
@@ -173,9 +180,23 @@ async function bootstrap(): Promise<void> {
     new StatsService(usageRepository),
     hiddenSwitches,
     mediaModels,
+    config.mcpEnabled,
   );
 
   const client = await createBotClient();
+  const mcpService = config.mcpEnabled
+    ? new McpService(
+        mcpServerRepository,
+        new McpClient(),
+        config.encryptionKey ? new CryptoService(config.encryptionKey) : null,
+        config.mcpPrivateOrigins,
+        async (guildId, userId) =>
+          canManageGuildSettings(
+            await fetchSettingsActor(client, guildId, userId),
+            await settingsService.getGuildSettings(guildId),
+          ),
+      )
+    : undefined;
   const cronService = new CronService(cronRepository, settingsService, chatService, {
     resolve: async (guildId, channelId, userId) => {
       const guild = await client.guilds.fetch(guildId);
@@ -223,10 +244,22 @@ async function bootstrap(): Promise<void> {
   replyReportService.deleteExpired();
 
   const batcher = new MessageBatcher();
-  const replyDeletion = new ReplyDeletion(
+  const tracker = createInFlightTracker();
+  const mcpApprovals =
+    mcpService &&
+    new McpApprovals(
+      mcpService,
+      replyResults,
+      (triggerId) => replyDeletion.isDeleted(triggerId),
+      tracker.track,
+    );
+  const replyDeletion: ReplyDeletion = new ReplyDeletion(
     replyRecordService,
     replyResults,
-    (id) => chatService.cancelRequest(id),
+    (id) => {
+      chatService.cancelRequest(id, "deleted");
+      void mcpApprovals?.cancel(id, "deleted");
+    },
     (id) => client.channels.fetch(id),
   );
   const messageCreateHandler = createMessageCreateHandler(
@@ -247,9 +280,9 @@ async function bootstrap(): Promise<void> {
       reactionGate: new ReactionGateService(),
       batcher,
       mediaModels,
+      ...(mcpService && mcpApprovals && { mcp: { service: mcpService, approvals: mcpApprovals } }),
     },
   );
-  const tracker = createInFlightTracker();
   const interactionCreateHandler = createInteractionCreateHandler(
     commandHandlers,
     settingsService,
@@ -274,6 +307,8 @@ async function bootstrap(): Promise<void> {
       messageCreateHandler(message, undefined, regeneration),
     ),
     mediaModels,
+    mcpService,
+    mcpApprovals,
   );
 
   const botState = new BotStateRepository(db);
@@ -290,6 +325,8 @@ async function bootstrap(): Promise<void> {
     replyReportService,
     (shardId) => client.guilds.cache.filter((guild) => guild.shardId === shardId).keys(),
     batcher,
+    // Also while MCP_ENABLED is false: the rows hold tokens of the guild that was left.
+    mcpServerRepository,
   );
   client.once(Events.ClientReady, () => {
     onReady(client);
@@ -370,6 +407,7 @@ async function bootstrap(): Promise<void> {
     clearInterval(reportExpiryTimer);
     httpServer.stop();
     chatService.cancelAll();
+    mcpApprovals?.close();
     batcher.close();
     const [unsettled] = await Promise.all([
       tracker.drain(CHAT_SHUTDOWN_TIMEOUT_MS),

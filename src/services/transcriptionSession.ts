@@ -1,6 +1,7 @@
 import { AppError } from "../errors";
 import type { ITranscriptionClient, TranscriptionRequest } from "../llm/openrouter";
 import { formatTranscript } from "../utils/discordMessageNormalizer";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import {
   type AttachmentRejectReason,
@@ -56,6 +57,7 @@ export class TranscriptionSession {
     /** The guild's choice; null for the default. */
     private readonly selected: string | null,
     private readonly models: ITranscriptionModels,
+    private readonly shouldSkip: (messageId: string) => boolean = () => false,
   ) {}
 
   /** Undefined when nothing was, or may have been, billed. */
@@ -76,7 +78,13 @@ export class TranscriptionSession {
     const key = `${messageId}:${audio.id}`;
     const existing = this.results.get(key);
     if (existing) return existing;
-    const result = this.queue.then(() => this.run(audio, signal));
+    const result = this.queue.then(async (): Promise<TranscriptionResult> => {
+      const sent = await this.run(messageId, audio, signal);
+      if (sent) return sent;
+      // A surviving recording may still be needed when the batch is rebuilt.
+      this.results.delete(key);
+      return { error: "TRANSCRIPTION_FAILED" };
+    });
     this.queue = result;
     this.results.set(key, result);
     return result;
@@ -107,7 +115,12 @@ export class TranscriptionSession {
     return { texts, rejected: [] };
   }
 
-  private async run(audio: IAttachmentInput, signal?: AbortSignal): Promise<TranscriptionResult> {
+  private async run(
+    messageId: string,
+    audio: IAttachmentInput,
+    signal?: AbortSignal,
+  ): Promise<TranscriptionResult | undefined> {
+    if (this.shouldSkip(messageId)) return;
     const within = (ms: number): AbortSignal =>
       AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])]);
     const format = audioFormat(audio.contentType);
@@ -122,6 +135,7 @@ export class TranscriptionSession {
       });
       return { error: "TRANSCRIPTION_FAILED" };
     }
+    if (this.shouldSkip(messageId)) return;
     const downloaded = await downloadDiscordAttachment(
       { url: audio.url, mimeType: audio.contentType },
       "audio",
@@ -134,12 +148,14 @@ export class TranscriptionSession {
       format,
       zdr: this.models.transcriptionZdr,
     };
+    if (this.shouldSkip(messageId)) return;
     const result = await this.send({ ...request, model }, audio, within(REQUEST_TIMEOUT_MS));
     if (result !== "model-refused") return result;
     this.chosenRefused = true;
     const fallback = await this.models.resolveTranscriptionModel(null);
     if (fallback === null || fallback === model || signal?.aborted)
       return { error: "TRANSCRIPTION_FAILED" };
+    if (this.shouldSkip(messageId)) return;
     const retried = await this.send(
       { ...request, model: fallback },
       audio,
@@ -166,7 +182,7 @@ export class TranscriptionSession {
         attachmentId: audio.id,
         model: request.model,
         // Never the message: a parse error or a provider's refusal can quote what was said.
-        error: error instanceof Error ? error.name : typeof error,
+        error: errorName(error),
         ...(error instanceof AppError && { status: error.statusCode }),
       });
       if (!(error instanceof AppError)) return { error: "TRANSCRIPTION_FAILED" };

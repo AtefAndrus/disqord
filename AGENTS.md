@@ -16,6 +16,8 @@ bun run lint       # biome check
 bun run format     # biome format --write
 bun run lint:md    # markdownlint-cli2
 bun run preview    # render the bot's UI to PNG under .preview/
+bun run mutation <src file[:from-to]>... <test file>...  # break lines of src in small ways and print the changes that the tests did not notice (needs Node.js 22+)
+bun run formal     # model-check formal/ with TLC and make the same transitions with the real code (needs Java 11+)
 bun run e2e        # drive the real bot through Discord with a tester bot (not in CI)
 bun scripts/admin.ts message <link>  # a deployed bot's conversation and logs around a message
 bun scripts/admin.ts channel <id> --since <ISO>  # a channel's messages and the logs since a time
@@ -65,6 +67,19 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 - A service that reads the current time takes it as a `now: () => number` constructor argument defaulting to `Date.now`, as `ConversationWindowService` and `DiscordInfoService` do, and a test that dates its fixtures from a fixed time passes that time in. A service that reads `Date.now()` directly makes such a test start failing once the fixed date has passed.
 - `src/config/index.ts` loads `.env` when it is imported, so locally every test runs with your `.env` while CI has none, and `bun test` sets `NODE_ENV=test`, which the config schema rejects. A test that calls `loadConfig()` sets every variable it depends on, `NODE_ENV` included. Move `.env` aside and run `bun run test` to reproduce CI.
 
+### Model checks (`bun run formal`)
+
+- `formal/CronRuns.tla` models when a scheduled time is consumed and what stops a run, with one or two processes on the database. Its header lists what a step stands for and what is left out.
+- `scripts/formal/check.sh` holds the list of checks. A configuration named `Mut` removes one guard and must violate the property that the guard keeps, which shows that the property can fail.
+- For the configurations small enough, `scripts/formal/cronRuns.ts` then makes every transition that TLC found with the real `CronService` and `CronRepository` and compares the state after each. It prints the steps and both states where they part. That means either a fault in the code or a deliberate change that the model has to follow, so decide which before editing the model.
+- CI runs it as the `formal` job. It is not part of `bun run test` or the pre-commit hook, which would then need Java.
+
+### Mutation testing (`bun run mutation`)
+
+- Use it to look for conditions that no test checks, on the lines you changed or on a part whose tests you doubt. Give the lines of whole functions, because only what lies wholly within the lines is broken. A string is only emptied as a whole, so check a condition inside SQL by removing it yourself. Name every test file that covers the lines: a change that only an unnamed file would notice is printed as not noticed.
+- Read each printed change and ask whether a user, stored data, or cost would be affected by it. Add a test for those. On a busy machine a test that only ran too slowly makes a change count as noticed or timed out; run again with a smaller `JOBS` when a count looks wrong. Leave the rest: the text of a log, a default that the caller always overrides, and code that behaves the same either way.
+- It is run by hand and has no target score, because many of the printed changes are of the kind to leave, and a run takes from seconds to minutes. It is not in CI.
+
 ### End-to-end (`bun run e2e`)
 
 - A second bot account posts into a dedicated channel over REST and the replies are read back over REST. Nothing else may use that channel during a run: reply pages carry no reference to their trigger, so replies are attributed by author and position. It starts the bot itself, so stop any running dev bot first or pass `--no-spawn`, with which the default `tweet` and some named scenarios cannot run. It needs `E2E_TESTER_BOT_TOKEN`, `E2E_TESTER_BOT_ID`, and `E2E_CHANNEL_ID` in `.env`, and the tester bot needs the Message Content intent.
@@ -100,7 +115,7 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 - What only a human can do (clicking a button in a real client, judging how something looks) never blocks a merge. Record it in the design's Tasks as `- [ ] 手動確認: ...`, keep the design's `status` at `in-progress`, and carry on.
 - A change with no design folder that still leaves a manual check gets a new `docs/changes/<kebab-name>/design.md` whose Tasks hold that check (`status: in-progress`). `/release` finds manual checks only under `docs/changes/`, so a check written only in a PR body is never listed.
 - Manual checks gate the release instead: `/release` lists every open `手動確認` task in an `in-progress` design and stops until the user has done them. Production runs the image that `publish-image.yml` pushes for a published Release (README's 本番へのデプロイ section), so a merge alone never reaches production. Publishing a Release by hand, outside `/release`, can deploy it too; whoever does so owns checking the open `手動確認` tasks first.
-- When an agent prepares a manual check, it starts the development bot with `bun --preload ./scripts/e2e/preload.ts ./src/index.ts` instead of `bun dev`: the preload prints each model request's messages as an `[e2e-input]` line, and each command, button, selection, and submitted form with the text or error of the bot's responses to it as `[e2e-interaction]` lines (the authorization code of the OpenRouter connection hidden; a page the bot edits or deletes as a message, such as a regenerated answer, is not logged), so the agent can report what reached the model, what the user pressed or entered, and any error while the user judges the result.
+- When an agent prepares a manual check, it starts the development bot with `bun --preload ./scripts/e2e/preload.ts ./src/index.ts` instead of `bun dev`: the preload prints each model request's messages as an `[e2e-input]` line, and each command, button, selection, and submitted form with the text or error of the bot's responses to it as `[e2e-interaction]` lines (the authorization code of the OpenRouter connection and the token of an MCP server hidden; a page the bot edits or deletes as a message, such as a regenerated answer, is not logged), so the agent can report what reached the model, what the user pressed or entered, and any error while the user judges the result.
 - Make the check one action for the user. `bun run e2e stop` posts a long request and waits up to ten minutes for someone to press 停止, then verifies the stopped state itself.
 
 ## Git

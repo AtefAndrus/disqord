@@ -1,4 +1,5 @@
 import { type Client, ComponentType, type Interaction } from "discord.js";
+import { MCP_MODAL_FIELDS } from "../../src/utils/mcpPanel";
 
 export const INTERACTION_PREFIX = "[e2e-interaction] ";
 
@@ -56,7 +57,7 @@ function received(interaction: Interaction): Record<string, unknown> | undefined
   if (interaction.isModalSubmit()) {
     const input = interaction.fields.fields.map((field) => [
       field.customId,
-      secret
+      secret || (id.startsWith("mcp:") && field.customId === MCP_MODAL_FIELDS.token)
         ? "(hidden)"
         : "value" in field
           ? field.value

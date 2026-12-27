@@ -93,7 +93,6 @@ function makeClient(scripts: TurnScript[]): {
       return script();
     },
     listModelsWithPricing: async () => [],
-    isRateLimited: () => false,
   };
   return { client, requests };
 }

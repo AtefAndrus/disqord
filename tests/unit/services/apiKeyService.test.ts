@@ -1,15 +1,18 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { ApiKeyRepository } from "../../../src/db/repositories/apiKey";
 import { applyMigrations } from "../../../src/db/schema";
 import { ApiKeyUnreadableError } from "../../../src/errors";
 import { OpenRouterClient } from "../../../src/llm/openrouter";
+import { OAuthError } from "../../../src/llm/openrouterAuth";
 import {
   ApiKeyService,
+  type ConnectionHooks,
   type ConnectionOutcome,
   ConnectionSaveError,
   type ConnectionTarget,
+  StaleConnectionError,
 } from "../../../src/services/apiKeyService";
 import { CryptoService } from "../../../src/services/cryptoService";
 import { logger } from "../../../src/utils/logger";
@@ -98,6 +101,19 @@ describe("ApiKeyService", () => {
         ?.source,
     ).toBe("default");
   });
+  test("the disabled feature starts no connection, whose key could not be stored", () => {
+    const disabled = new ApiKeyService(repo, null, shared, "default-fixture", true);
+    expect(() => disabled.startConnection("u", user, hooks(), null)).toThrow(OAuthError);
+    expect(disabled.hasPendingConnection("u", user)).toBe(false);
+  });
+  test("disconnect names the removed key by its SHA-256, as the link to OpenRouter's key page needs", () => {
+    save("u", "user", "user-fixture");
+    expect(service.disconnect(user)).toEqual({
+      removed: true,
+      keyHash: "bac55fa0e58238ee32995c530a1a8db817230b80a9015358e160f2df06992930",
+    });
+    expect(service.disconnect(user)).toEqual({ removed: false, keyHash: null });
+  });
   test("unreadable user and guild rows never fall back; disconnect still removes the row", () => {
     save("g", "guild", "guild-fixture");
     const revision = save("u", "user", "user-fixture");
@@ -139,6 +155,15 @@ describe("ApiKeyService", () => {
     await expect(
       service.completeConnection("u", user, "code-fixture", requestId),
     ).rejects.toThrow();
+  });
+  test("a code pasted fourteen minutes after the start still connects", async () => {
+    mockExchange();
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    now += 14 * 60_000;
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(true);
+    await expect(service.completeConnection("u", user, "code-fixture", requestId)).resolves.toBe(
+      "connected",
+    );
   });
   test("concurrent paste submissions exchange once and report processing for the second", async () => {
     const exchange = Promise.withResolvers<Response>();
@@ -199,6 +224,11 @@ describe("ApiKeyService", () => {
     expect(service.hasPendingConnection("u", user, requestId)).toBe(false);
     expect(service.getConnection(user).revision).toBe(revision);
     expect(service.resolveForMention("u", "g")?.key).toBe("old-key");
+    // Refused, not "processing", which would leave the user waiting for a result that never comes.
+    await expect(service.completeConnection("u", user, "code", requestId)).rejects.toBeInstanceOf(
+      OAuthError,
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
   test("a new paste flow for the same actor cannot be completed through an earlier modal", async () => {
     const fetch = mockExchange();
@@ -206,7 +236,100 @@ describe("ApiKeyService", () => {
     const next = service.startConnection("u", user, hooks(), null);
     await expect(service.completeConnection("u", user, "code", old.requestId)).rejects.toThrow();
     expect(fetch).not.toHaveBeenCalled();
+    expect(service.hasPendingConnection("u", user, old.requestId)).toBe(false);
     expect(service.hasPendingConnection("u", user, next.requestId)).toBe(true);
+  });
+  test("a connection saved after the page was shown refuses a new and a started connection", () => {
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(true);
+    const revision = save("u", "user", "other-connection");
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(false);
+    expect(() => service.startConnection("u", user, hooks(), null)).toThrow(StaleConnectionError);
+    expect(() => service.startConnection("u", user, hooks(), revision)).not.toThrow();
+  });
+  test("reconciling the guilds deletes the keys and requests of the guilds left only", () => {
+    // Without a key, so that only the removal of the request can end it.
+    const left: ConnectionTarget = { scope: "guild", guildId: "left-without-key" };
+    const [revision] = ["g", "left"].map((id) => save(id, "guild", "key"));
+    save("left", "user", "user-key");
+    service.startConnection("admin", guild, hooks(), revision ?? null);
+    service.startConnection("admin", left, hooks(), null);
+    service.removeGuildsNotIn(["g"]);
+    expect(repo.find("left", "guild")).toBeNull();
+    expect(repo.find("g", "guild")).not.toBeNull();
+    expect(repo.find("left", "user")).not.toBeNull();
+    expect(service.hasPendingConnection("admin", guild)).toBe(true);
+    expect(service.hasPendingConnection("admin", left)).toBe(false);
+  });
+  test("reconciling the guilds keeps the connection that a user is making", () => {
+    const { requestId } = service.startConnection("u", user, hooks(), null);
+    service.removeGuildsNotIn(["g"]);
+    expect(service.hasPendingConnection("u", user, requestId)).toBe(true);
+  });
+  test("a callback that fails after its request was replaced leaves the new request usable", async () => {
+    mockExchange();
+    const callback = new ApiKeyService(
+      repo,
+      crypto,
+      shared,
+      "default-fixture",
+      true,
+      "https://example.com/auth/callback",
+      () => now,
+    );
+    const begin = (actorId: string, connectionHooks: ConnectionHooks): string | null =>
+      new URL(callback.startConnection(actorId, guild, connectionHooks, null).url).searchParams.get(
+        "state",
+      );
+    const authorization = Promise.withResolvers<boolean>();
+    const first = callback.completeCallback(
+      begin("actor-a", { ...hooks(), authorize: () => authorization.promise }),
+      "code",
+    );
+    const next = begin("actor-b", hooks());
+    authorization.resolve(true);
+    expect(await first).toBe("failed");
+    expect(callback.getConnection(guild).status).toBe("disconnected");
+    expect(await callback.completeCallback(next, "code")).toBe("connected");
+  });
+  test("callback mode refuses a pasted code and gives up on authorization after five seconds", async () => {
+    const fetch = mockExchange();
+    const callback = new ApiKeyService(
+      repo,
+      crypto,
+      shared,
+      "default-fixture",
+      true,
+      "https://example.com/auth/callback",
+      () => now,
+    );
+    const waiting = { ...hooks(), authorize: mock(() => new Promise<boolean>(() => {})) };
+    const { requestId } = callback.startConnection("u", user, hooks(), null);
+    await expect(callback.completeConnection("u", user, "code", requestId)).rejects.toThrow();
+    const { url } = callback.startConnection("admin", guild, waiting, null);
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    jest.useFakeTimers();
+    try {
+      let outcome: string | undefined;
+      void callback
+        .completeCallback(new URL(url).searchParams.get("state"), "code")
+        .then((result) => {
+          outcome = result;
+        });
+      const settle = async (): Promise<void> => {
+        for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+      };
+      jest.advanceTimersByTime(4_999);
+      await settle();
+      expect(outcome).toBeUndefined();
+      jest.advanceTimersByTime(1);
+      await settle();
+      expect(outcome).toBe("failed");
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+      warn.mockRestore();
+    }
   });
   test("a new connection saved elsewhere during exchange is preserved", async () => {
     const verification = Promise.withResolvers<Response>();

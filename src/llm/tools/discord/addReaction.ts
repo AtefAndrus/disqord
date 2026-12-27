@@ -40,6 +40,8 @@ export class AddReactionTool implements IClientTool<Arguments> {
     if (!value || typeof value !== "object" || Array.isArray(value))
       return { ok: false, error: "arguments must be an object" };
     const args = value as Record<string, unknown>;
+    if (Object.keys(args).some((key) => key !== "message_ref" && key !== "emoji"))
+      return { ok: false, error: "unknown argument" };
     if (typeof args.emoji !== "string" || args.emoji.length === 0 || args.emoji.length > 100)
       return { ok: false, error: "emoji is required" };
     if (/[<>:%]/u.test(args.emoji))

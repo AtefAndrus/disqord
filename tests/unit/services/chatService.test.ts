@@ -31,6 +31,7 @@ import { SettingsService } from "../../../src/services/settingsService";
 import { TWEET_FETCH_DEADLINE_MS, TweetService } from "../../../src/services/tweetService";
 import type {
   ChatCompletionRequest,
+  FunctionTool,
   GuildSettings,
   OpenRouterModel,
   StreamChunk,
@@ -141,7 +142,7 @@ function scheduledJob(webSearch: boolean): CronJob {
 }
 
 function respondWith(response: ChatResponse): ILLMClient["chat"] {
-  return async (_request, _signal, _onGenerationId, onResponse) => {
+  return async (_request, _signal, onResponse) => {
     onResponse?.();
     return response;
   };
@@ -275,6 +276,19 @@ function generate(fixture: ChatFixture): ReturnType<ChatService["generateChatRes
   );
 }
 
+test("cancels before sending the first model request", async () => {
+  const { chatService, llmClient } = createFixture();
+  const result = await chatService.generateChatResponse(
+    "guild",
+    { text: "Hello", cancelBeforeFirstRequest: () => true },
+    "request",
+    createUpdater(),
+    { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+  );
+  expect(llmClient.chatStream).not.toHaveBeenCalled();
+  expect(result.status).toBe("cancelled");
+});
+
 const toolTypes = (request: ChatCompletionRequest | undefined): string[] =>
   request?.tools?.map(({ type }) => type) ?? [];
 
@@ -324,6 +338,106 @@ test("a scheduled run without search starts no model lookup", async () => {
   expect(llmClient.listModelsWithPricing).not.toHaveBeenCalled();
 });
 
+test("cron conversion counts failed costs and only records requests that received a response", async () => {
+  const { chatService, llmClient, recordUsage } = createFixture({ defaultModel: "model-1" });
+  using db = new Database(":memory:");
+  applyMigrations(db);
+  const repository = new UsageRepository(db);
+  recordUsage.mockImplementation((log) => repository.insert(log));
+  const convert = (): Promise<string> =>
+    chatService.interpretCronSchedule("guild", "user", "channel", "daily");
+  llmClient.chat.mockRejectedValueOnce(new Error("offline"));
+  await expect(convert()).rejects.toThrow("offline");
+  expect(recordUsage).not.toHaveBeenCalled();
+  for (const content of ["invalid", "{}", '{"schedule":"30m"}']) {
+    llmClient.chat.mockImplementationOnce(
+      respondWith({
+        id: "id",
+        model: "fallback",
+        choices: [{ message: { role: "assistant", content } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 0.25 },
+      }),
+    );
+    if (content === "invalid" || content === "{}")
+      await expect(convert()).rejects.toBeInstanceOf(AppError);
+    else expect(await convert()).toBe("30m");
+    expect(recordUsage.mock.calls.at(-1)?.[0]).toMatchObject({
+      guildId: "guild",
+      userId: "user",
+      channelId: "channel",
+      source: "cron",
+      keySource: "default",
+      model: "fallback",
+      usageComplete: true,
+      latencyMs: expect.any(Number),
+      outcome: content.includes("schedule") ? "completed" : "failed",
+    });
+  }
+  expect(repository.totals({ guildId: "guild" })).toMatchObject({
+    requests: 3,
+    failed: 2,
+    cost: 0.75,
+  });
+});
+
+test("cron conversion records an interrupted response with unknown cost", async () => {
+  const { chatService, llmClient, recordUsage } = createFixture({ defaultModel: "model-1" });
+  const interrupted: ILLMClient["chat"] = async (_request, _signal, onResponse) => {
+    onResponse?.();
+    throw new Error("interrupted");
+  };
+  llmClient.chat.mockImplementationOnce(interrupted);
+  await expect(
+    chatService.interpretCronSchedule("guild", "user", "channel", "daily"),
+  ).rejects.toThrow("interrupted");
+  expect(recordUsage.mock.calls[0]?.[0]).toMatchObject({
+    model: "model-1",
+    outcome: "failed",
+    usageComplete: false,
+  });
+});
+
+test.each([
+  ["length", "", false, "failed"],
+  ["content_filter", " [SILENT]", false, "failed"],
+  ["incomplete", "partial", false, "failed"],
+  ["length", "partial", false, "completed"],
+  ["content_filter", "partial", false, "completed"],
+  ["incomplete", "partial [SILENT]  ", true, "completed"],
+] as const)(
+  "cron usage for %s with %j and silent=%s is %s",
+  async (finishReason, finalText, silent, outcome) => {
+    const { chatService, llmClient, recordUsage } = createFixture();
+    llmClient.chat.mockImplementationOnce(
+      respondWith({
+        id: "id",
+        choices: [{ message: { role: "assistant", content: "draft" } }],
+        finalText,
+        finishReason,
+      }),
+    );
+    await chatService.generateScheduledResponse(
+      { ...scheduledJob(false), silent },
+      new AbortController().signal,
+    );
+    expect(recordUsage.mock.calls[0]?.[0]?.outcome).toBe(outcome);
+  },
+);
+
+test("scheduled generation forwards truncation", async () => {
+  const { llmClient, chatService } = createFixture({});
+  llmClient.chat.mockImplementationOnce(
+    respondWith({
+      choices: [{ message: { role: "assistant", content: "partial" } }],
+      finishReason: "length",
+    }),
+  );
+  const result = await chatService.generateScheduledResponse(
+    scheduledJob(false),
+    new AbortController().signal,
+  );
+  expect(result.finishReason).toBe("length");
+});
 test("a scheduled fetch is returned and logged by host only", async () => {
   const fixture = createFixture({ webSearchEnabled: true });
   const { chatService, llmClient } = fixture;
@@ -490,9 +604,9 @@ test("scheduled search generation and schedule conversion never call a paid defa
   await expect(
     chatService.generateScheduledResponse(job, new AbortController().signal),
   ).rejects.toThrow("有料の既定モデル `model-2`");
-  await expect(chatService.interpretCronSchedule("guild", "明日朝九時")).rejects.toThrow(
-    "有料の既定モデル",
-  );
+  await expect(
+    chatService.interpretCronSchedule("guild", "user", "channel", "明日朝九時"),
+  ).rejects.toThrow("有料の既定モデル");
   expect(llmClient.chat).not.toHaveBeenCalled();
 });
 
@@ -503,9 +617,9 @@ test("a free-only guild whose model cannot be checked is told apart from a paid 
   });
   // The client reports a failed Models API request as an empty list.
   llmClient.listModelsWithPricing.mockImplementation(async () => []);
-  await expect(chatService.interpretCronSchedule("guild", "明日朝九時")).rejects.toThrow(
-    "無料状態を確認できません",
-  );
+  await expect(
+    chatService.interpretCronSchedule("guild", "user", "channel", "明日朝九時"),
+  ).rejects.toThrow("無料状態を確認できません");
   expect(llmClient.chat).not.toHaveBeenCalled();
 });
 
@@ -515,7 +629,7 @@ test("schedule conversion tells the model that cron expressions are in Asia/Toky
     id: "id",
     choices: [{ message: { role: "assistant" as const, content: '{"schedule":"0 9 * * *"}' } }],
   }));
-  await chatService.interpretCronSchedule("guild", "毎朝九時");
+  await chatService.interpretCronSchedule("guild", "user", "channel", "毎朝九時");
   const [request] = llmClient.chat.mock.calls[0] as [ChatCompletionRequest];
   expect(String(request.messages[0]?.content)).toContain("cron 式は Asia/Tokyo");
 });
@@ -662,13 +776,15 @@ test("schedule interpretation accepts a fenced JSON object and hides parse error
       },
     ],
   }));
-  expect(await chatService.interpretCronSchedule("guild", "every half hour")).toBe("30m");
+  expect(
+    await chatService.interpretCronSchedule("guild", "user", "channel", "every half hour"),
+  ).toBe("30m");
   llmClient.chat.mockImplementation(async () => ({
     id: "id",
     choices: [{ message: { role: "assistant" as const, content: "{broken JSON}" } }],
   }));
   const error = await chatService
-    .interpretCronSchedule("guild", "invalid")
+    .interpretCronSchedule("guild", "user", "channel", "invalid")
     .catch((value: unknown) => value);
   expect(error).toBeInstanceOf(AppError);
   expect((error as AppError).userMessage).toBe("スケジュールを解釈できませんでした。");
@@ -1350,6 +1466,55 @@ describe("ChatService", () => {
     },
   );
 
+  test.each(["second", "trigger"])("removes a merged reply after deleting %s", async (id) => {
+    const fixture = createFixture({ historyEnabled: true });
+    const conversation = conversationContext();
+    const reply = conversation.messages[1];
+    if (!reply) throw new Error("missing reply");
+    reply.pageIds = ["2", "second"];
+    reply.exchangeId = "trigger";
+    reply.triggerMsgId = "trigger";
+    conversation.messages = [reply];
+    conversation.replyTargetRef = "m2";
+    let deleted = false;
+    fixture.llmClient.listModelsWithPricing = mock(async () => {
+      deleted = true;
+      return [];
+    });
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      { text: "now", conversation, isDeleted: (candidate) => deleted && candidate === id },
+      "merged",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(conversation.messages).toEqual([]);
+    expect(request.messages.some((message) => message.content === "answer")).toBe(false);
+    expect(request.messages.at(-1)?.content).toBe("[current] user: now");
+  });
+
+  test("removes history deleted during model lookup", async () => {
+    const fixture = createFixture({ historyEnabled: true });
+    const conversation = conversationContext();
+    conversation.replyTargetRef = "m1";
+    let deleted = false;
+    fixture.llmClient.listModelsWithPricing = mock(async () => {
+      deleted = true;
+      return [];
+    });
+    await fixture.chatService.generateChatResponse(
+      "guild",
+      { text: "now", conversation, isDeleted: (id: string) => deleted && id === "1" },
+      "history-delete",
+      createUpdater(),
+      { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+    );
+    const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+    expect(request.messages.at(-1)?.content).toBe("[current] user: now");
+    expect(JSON.stringify(request.messages)).not.toContain("Prior: before");
+  });
+
   test("text-only current message identifies a reply target without repeating it", async () => {
     const fixture = createFixture({ historyEnabled: true });
     const conversation = conversationContext();
@@ -1399,83 +1564,99 @@ describe("ChatService", () => {
     expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
-  test("combined current and reply URLs share the real TweetService post and image limits", async () => {
-    const fixture = createFixture({ historyEnabled: true });
-    const conversation = conversationContext();
-    const prior = conversation.messages[0];
-    if (!prior) throw new Error("prior fixture missing");
-    conversation.replyTarget = {
-      ...prior,
-      id: "target",
-      ref: "m3",
-      text: "https://fixupx.com/a/status/20 https://twitter.com/a/status/22 https://fxtwitter.com/a/status/23",
-    };
-    conversation.replyTargetRef = "m3";
-    const originalFetch = globalThis.fetch;
-    const fetchedIds: string[] = [];
-    globalThis.fetch = mock(async (url: string | URL | Request) => {
-      const id = String(url).split("/").at(-1) ?? "";
-      fetchedIds.push(id);
-      return new Response(
-        JSON.stringify({
-          code: 200,
-          status: {
-            type: "status",
-            text: `post-${id}`,
-            created_timestamp: 0,
-            likes: 0,
-            reposts: 0,
-            replies: 0,
-            author: { name: "Author", screen_name: "a" },
-            media: {
-              photos: [1, 2, 3].map((number) => ({
-                url: `https://pbs.twimg.com/${id}-${number}.jpg`,
-              })),
-              videos: [],
+  test.each([false, true])(
+    "combined current and reply URLs share the real TweetService post and image limits (deleted %s)",
+    async (remove) => {
+      let deleted = false;
+      const fixture = createFixture({ historyEnabled: true });
+      const conversation = conversationContext();
+      const prior = conversation.messages[0];
+      if (!prior) throw new Error("prior fixture missing");
+      conversation.replyTarget = {
+        ...prior,
+        id: "target",
+        ref: "m3",
+        text: "https://fixupx.com/a/status/20 https://twitter.com/a/status/22 https://fxtwitter.com/a/status/23",
+      };
+      conversation.replyTargetRef = "m3";
+      const originalFetch = globalThis.fetch;
+      const fetchedIds: string[] = [];
+      globalThis.fetch = mock(async (url: string | URL | Request) => {
+        const id = String(url).split("/").at(-1) ?? "";
+        fetchedIds.push(id);
+        deleted = remove;
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            status: {
+              type: "status",
+              text: `post-${id}`,
+              created_timestamp: 0,
+              likes: 0,
+              reposts: 0,
+              replies: 0,
+              author: { name: "Author", screen_name: "a" },
+              media: {
+                photos: [1, 2, 3].map((number) => ({
+                  url: `https://pbs.twimg.com/${id}-${number}.jpg`,
+                })),
+                videos: [],
+              },
             },
+          }),
+        );
+      }) as unknown as typeof fetch;
+      fixture.llmClient.listModelsWithPricing = mock(async () => [
+        {
+          id: "test-model:fixture",
+          name: "Fixture",
+          created: 0,
+          contextLength: 4096,
+          pricing: { prompt: "0", completion: "0" },
+          inputModalities: ["text", "image"],
+          outputModalities: ["text"],
+        },
+      ]);
+      const service = new ChatService(
+        fixture.settingsService,
+        new ToolRegistry(),
+        "perplexity",
+        new TweetService("https://api.fxtwitter.test", "1.11.0"),
+        new ModelService(fixture.llmClient),
+        createMockApiKeyService(fixture.llmClient),
+      );
+      try {
+        await service.generateChatResponse(
+          "guild",
+          {
+            text: "https://x.com/a/status/20 https://x.com/a/status/21",
+            conversation,
+            isDeleted: (id) => deleted && id === "target",
           },
-        }),
-      );
-    }) as unknown as typeof fetch;
-    fixture.llmClient.listModelsWithPricing = mock(async () => [
-      {
-        id: "test-model:fixture",
-        name: "Fixture",
-        created: 0,
-        contextLength: 4096,
-        pricing: { prompt: "0", completion: "0" },
-        inputModalities: ["text", "image"],
-        outputModalities: ["text"],
-      },
-    ]);
-    const service = new ChatService(
-      fixture.settingsService,
-      new ToolRegistry(),
-      "perplexity",
-      new TweetService("https://api.fxtwitter.test", "1.11.0"),
-      new ModelService(fixture.llmClient),
-      createMockApiKeyService(fixture.llmClient),
-    );
-    try {
-      await service.generateChatResponse(
-        "guild",
-        { text: "https://x.com/a/status/20 https://x.com/a/status/21", conversation },
-        "reply-limits",
-        createUpdater(),
-        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
-      );
-      expect(fetchedIds).toEqual(["20", "21", "22"]);
-      const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-      const parts = request.messages.at(-1)?.content;
-      expect(
-        Array.isArray(parts) && parts.filter((part) => part.type === "image_url"),
-      ).toHaveLength(4);
-      expect(JSON.stringify(parts)).toContain("post-22");
-      expect(JSON.stringify(parts)).not.toContain("post-23");
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
+          "reply-limits",
+          createUpdater(),
+          {
+            channelId: "channel",
+            userId: "user",
+            payer: { key: "test-default", source: "default" },
+          },
+        );
+        expect(fetchedIds).toEqual(["20", "21", "22"]);
+        const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
+        const parts = request.messages.at(-1)?.content;
+        expect(
+          Array.isArray(parts) && parts.filter((part) => part.type === "image_url"),
+        ).toHaveLength(4);
+        expect(JSON.stringify(parts)).toContain("post-20");
+        expect(JSON.stringify(parts)).toContain("post-21");
+        if (remove) expect(JSON.stringify(parts)).not.toContain("post-22");
+        else expect(JSON.stringify(parts)).toContain("post-22");
+        expect(JSON.stringify(parts)).not.toContain("post-23");
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    },
+  );
 
   test.each([true, false])(
     "offers and describes Discord tools and cron proposals according to model support (%p)",
@@ -1551,26 +1732,37 @@ describe("ChatService", () => {
       channelType: 0,
       propose: async () => '{"ok":true}',
     };
-    const toolsFor = async (cronEnabled: boolean): Promise<string> => {
+    const discord: DiscordToolContext = {
+      channelType: 0,
+      addReaction: async () => '{"ok":true}',
+      createPoll: async () => "{}",
+      createThread: async () => "{}",
+      pinMessage: async () => "{}",
+      createEvent: async () => "{}",
+    };
+    const toolsFor = async (cronEnabled: boolean): Promise<string[]> => {
       const fixture = createFixture({
         historyEnabled: false,
-        discordToolsEnabled: false,
+        discordToolsEnabled: true,
         cronEnabled,
       });
+      fixture.toolRegistry.register(createAddReactionTool());
       fixture.toolRegistry.register(createProposeCronJobTool());
       fixture.llmClient.listModelsWithPricing = models;
       await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "毎朝挨拶して", cron },
+        { text: "毎朝挨拶して", cron, discord },
         "request",
         createUpdater(),
         { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
       );
       const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
-      return JSON.stringify(request.tools ?? []);
+      return (request.tools ?? []).flatMap((tool) =>
+        "function" in tool ? [(tool as FunctionTool).function.name] : [],
+      );
     };
-    expect(await toolsFor(true)).toContain('"name":"propose_cron_job"');
-    expect(await toolsFor(false)).not.toContain("propose_cron_job");
+    expect(await toolsFor(true)).toEqual(["add_reaction", "propose_cron_job"]);
+    expect(await toolsFor(false)).toEqual(["add_reaction"]);
   });
 
   test.each(["missing", "unreadable", "available"] as const)(
@@ -1868,14 +2060,16 @@ describe("ChatService", () => {
         attempt += 1;
         throw new BadRequestError(attempt === 1 ? "image rejected" : "stop here");
       });
+      const cancelBeforeFirstRequest = mock(() => false);
       await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "now", conversation: conversationContext() },
+        { text: "now", conversation: conversationContext(), cancelBeforeFirstRequest },
         "request",
         createUpdater(),
         ctx,
       );
       const sent = requests(fixture);
+      expect(cancelBeforeFirstRequest).toHaveBeenCalledTimes(1);
       expect(sent.map((request) => JSON.stringify(request).includes("test.jpg"))).toEqual([
         true,
         false,
@@ -1945,9 +2139,10 @@ describe("ChatService", () => {
         yield { content: "done", done: false } satisfies StreamChunk;
         yield { done: true, fullText: "done", finishReason: "stop" } satisfies StreamFinalResult;
       });
+      const cancelBeforeFirstRequest = mock(() => false);
       const result = await fixture.chatService.generateChatResponse(
         "guild",
-        { text: "now", conversation: conversationContext() },
+        { text: "now", conversation: conversationContext(), cancelBeforeFirstRequest },
         "request",
         createUpdater(),
         ctx,
@@ -1955,6 +2150,8 @@ describe("ChatService", () => {
       expect(result.status).toBe("final");
       const sent = requests(fixture);
       expect(sent).toHaveLength(3);
+      expect(sent[1]?.messages.some((message) => message.role === "tool")).toBe(true);
+      expect(cancelBeforeFirstRequest).toHaveBeenCalledTimes(1);
       for (const request of sent) expect(marked(request)).toEqual(["user: [m1] Prior: before"]);
     });
   });
@@ -2142,6 +2339,7 @@ describe("ChatService", () => {
     expect(fixture.llmClient.listModelsWithPricing).toHaveBeenCalled();
     expect(fixture.chatService.cancelRequest("req-model-details-cancel")).toBe(true);
     const result = await resultPromise;
+    expect(result.stoppedByUser).toBe(true);
 
     expect(result.status).toBe("cancelled");
     expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
@@ -2193,6 +2391,7 @@ describe("ChatService", () => {
       expect.any(AbortSignal),
       expect.any(Function),
       expect.any(Function),
+      true,
     );
   });
 
@@ -2859,7 +3058,7 @@ describe("ChatService", () => {
       yield {
         done: true,
         fullText: "",
-        finishReason: "error",
+        finishReason: "incomplete",
         model: "actual-model",
         usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.125 },
       } satisfies StreamFinalResult;
@@ -2882,7 +3081,7 @@ describe("ChatService", () => {
     });
   });
 
-  test("cancelRequest 呼び出し後は status: cancelled になる（停止ボタン経路）", async () => {
+  test.each([undefined, "deleted"] as const)("stopped usage (%p)", async (reason) => {
     const fixture = createFixture();
     const updater = createUpdater();
     let resolvePartial: (() => void) | undefined;
@@ -2928,9 +3127,9 @@ describe("ChatService", () => {
     await partialStaged;
     expect(fixture.llmClient.chatStream).toHaveBeenCalled();
     expect(updater.stageContent).toHaveBeenCalledWith("partial");
-    expect(fixture.chatService.cancelRequest("req-cancel")).toBe(true);
+    expect(fixture.chatService.cancelRequest("req-cancel", reason)).toBe(true);
     const result = await resultPromise;
-
+    expect(Boolean(result.stoppedByUser)).toBe(reason === undefined);
     expect(result.status).toBe("cancelled");
     expect(streamSignal?.aborted).toBe(true);
     expect(fixture.recordUsage).toHaveBeenCalledTimes(1);
@@ -3074,26 +3273,30 @@ describe("ChatService", () => {
     expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
-  test("getGuildSettings が pending のままでも cancelRequest 後は settings を待たず解決する", async () => {
+  test("answers without the tweets when their expansion throws", async () => {
     const fixture = createFixture();
-    fixture.settingsService.getGuildSettings = mock(() => new Promise<GuildSettings>(() => {}));
-    const resultPromise = fixture.chatService.generateChatResponse(
-      "guild-123",
-      { text: "Hi" },
-      "req-settings-never",
-      createUpdater(),
-      {
-        channelId: "channel-1",
-        userId: "user-1",
-        payer: { key: "test-default", source: "default" },
-      },
-    );
+    fixture.tweetService.extractTweetIds = mock(() => ["20"]);
+    fixture.tweetService.expandTweets = mock(async () => {
+      throw new Error("expansion failed");
+    });
+    expect(await generate(fixture)).toMatchObject({ status: "final" });
+    expect(fixture.llmClient.chatStream).toHaveBeenCalledTimes(1);
+  });
 
-    await Promise.resolve();
-    expect(fixture.chatService.cancelRequest("req-settings-never")).toBe(true);
-    const result = await resultPromise;
-
-    expect(result.status).toBe("cancelled");
+  test("a model the server may not use is refused with its reason, before any request", async () => {
+    const fixture = createFixture();
+    fixture.settingsService.resolveSettings = mock(async (guild: GuildSettings) => ({
+      model: { value: guild.defaultModel, source: "guild" as const },
+      modelError: "choose a free model",
+      imageModel: null,
+      llmParams: {},
+      systemPrompt: null,
+    }));
+    expect(await generate(fixture)).toMatchObject({
+      status: "error",
+      error: { userMessage: "choose a free model" },
+    });
+    expect(fixture.llmClient.chatStream).not.toHaveBeenCalled();
   });
 
   test("設定取得中に cancel された場合でも history には user message が含まれる", async () => {

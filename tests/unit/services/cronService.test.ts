@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import {
   ChannelType,
   DiscordAPIError,
@@ -142,6 +142,83 @@ describe("cron service", () => {
     expect((await service.setJobWebSearch(once.id, "guild", actor, once.version, true)).ok).toBe(
       false,
     );
+  });
+  test("search setting needs the permission to manage and the feature enabled", async () => {
+    const job = await add();
+    const member = { permissions: new PermissionsBitField(), roleIds: [] };
+    expect((await service.setJobWebSearch(job.id, "guild", member, job.version, true)).ok).toBe(
+      false,
+    );
+    await settings.setSwitch("guild", "cronEnabled", false);
+    expect((await service.setJobWebSearch(job.id, "guild", actor, job.version, true)).ok).toBe(
+      false,
+    );
+    expect(repo.getJob(job.id)).toEqual(job);
+  });
+  test("a job is neither shown, run, nor deleted from another guild", async () => {
+    const job = await add();
+    await settings.setSwitch("other", "cronEnabled", true);
+    const member = { permissions: new PermissionsBitField(), roleIds: [] };
+    for (const viewer of [actor, member]) {
+      expect(await service.listJobs("guild", "user", viewer)).toEqual([job]);
+      expect(await service.listJobs("other", "user", viewer)).toEqual([]);
+    }
+    expect(await service.getJob(job.id, "guild", "user", actor)).toEqual(job);
+    expect(await service.getJob(job.id, "other", "user", actor)).toBeNull();
+    expect((await service.runNow(job.id, "other", actor, job.version)).ok).toBe(false);
+    expect(generate).not.toHaveBeenCalled();
+    expect(await service.deleteJob(job.id, "other", "user", actor, job.version)).toBe(false);
+    expect(repo.getJob(job.id)).toEqual(job);
+  });
+  test("proposal and approval resolve the destination for the proposing user", async () => {
+    await add();
+    expect(resolve.mock.calls).toEqual([
+      ["guild", "channel", "user"],
+      ["guild", "channel", "user"],
+    ]);
+  });
+  test("a proposal expires after a day: it cannot be approved, and the next tick removes it", async () => {
+    const created = await service.createProposal(
+      {
+        guildId: "guild",
+        channelId: "channel",
+        userId: "user",
+        name: "name",
+        prompt: "prompt",
+        schedule: "5m",
+        silent: false,
+      },
+      actor,
+    );
+    if (!created.ok) throw new Error(created.reason);
+    const { id } = created.value.proposal;
+    now += 24 * 60 * 60_000 - 1;
+    await service.tick();
+    expect(repo.getProposal(id)).not.toBeNull();
+    now += 1;
+    expect((await service.approveProposal(id, "guild", "user", actor)).ok).toBe(false);
+    await service.tick();
+    expect(repo.getProposal(id)).toBeNull();
+  });
+  test("the ticker ticks once a minute however often it is started, and never after a stop", async () => {
+    const tick = spyOn(service, "tick").mockResolvedValue();
+    jest.useFakeTimers();
+    try {
+      service.start();
+      service.start();
+      jest.advanceTimersByTime(59_999);
+      expect(tick).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(tick).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(60_000);
+      expect(tick).toHaveBeenCalledTimes(2);
+      await service.stop();
+      service.start();
+      jest.advanceTimersByTime(120_000);
+      expect(tick).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
   test("search failure notice is on page one and links survive the five-page cut", () => {
     const pages = buildScheduledPages(
@@ -287,6 +364,55 @@ describe("cron service", () => {
       expect(payload).not.toContain("[SILENT]");
     },
   );
+  test.each(["length", "content_filter", "incomplete"] as const)(
+    "a silent marker suppresses truncation for %s",
+    async (finishReason) => {
+      const job = await add("5m", true);
+      now += 300000;
+      generate.mockResolvedValueOnce({ text: "[SILENT]", model: "free/model", finishReason });
+      await service.tick();
+      expect(repo.getJob(job.id)?.failCount).toBe(0);
+      expect(send).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith(expect.stringContaining('"outcome":"silent"'));
+    },
+  );
+
+  test.each([
+    ["length", "応答が最大出力長に達し、本文がありませんでした。"],
+    ["content_filter", "プロバイダのコンテンツフィルタにより本文がありませんでした。"],
+    ["incomplete", "応答の生成を完了できませんでした。"],
+  ] as const)("truncated job fails for %s", async (finishReason, lastError) => {
+    const job = await add("5m", true);
+    now += 300000;
+    generate.mockResolvedValueOnce({
+      text: finishReason === "incomplete" ? "partial" : " ",
+      model: "free/model",
+      finishReason,
+    });
+    await service.tick();
+    expect(repo.getJob(job.id)).toMatchObject({ failCount: 1, lastError });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(`"error":"response:${finishReason}"`),
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+  test.each([
+    ["length", "応答が最大出力長に達したため途中で打ち切られました"],
+    ["content_filter", "プロバイダのコンテンツフィルタにより応答が制限されました"],
+  ] as const)("truncated job posts a note for %s", async (finishReason, note) => {
+    const job = await add();
+    now += 300000;
+    generate.mockResolvedValueOnce({
+      text: "partial",
+      model: "free/model",
+      finishReason,
+    });
+    await service.tick();
+    const posted = JSON.stringify(send.mock.calls);
+    expect(posted).toContain("partial");
+    expect(posted).toContain(note);
+    expect(repo.getJob(job.id)?.failCount).toBe(0);
+  });
   test("a non-silent job skips a response made only of markers", async () => {
     await add();
     now += 5 * 60_000;
@@ -730,7 +856,13 @@ describe("cron service", () => {
   });
   test("schedule interpretation uses the caller signal and stops at sixty seconds without saving", async () => {
     const interpret = mock(
-      (_guildId: string, _input: string, _signal?: AbortSignal) => new Promise<string>(() => {}),
+      (
+        _guildId: string,
+        _userId: string,
+        _channelId: string,
+        _input: string,
+        _signal?: AbortSignal,
+      ) => new Promise<string>(() => {}),
     );
     service = new CronService(
       repo,
@@ -760,7 +892,13 @@ describe("cron service", () => {
         actor,
       );
       expect(result.ok).toBe(false);
-      const passedSignal = interpret.mock.calls[0]?.[2];
+      expect(interpret.mock.calls[0]?.slice(0, 4)).toEqual([
+        "guild",
+        "user",
+        "channel",
+        "every weekday morning",
+      ]);
+      const passedSignal = interpret.mock.calls[0]?.[4];
       expect(passedSignal).toBeInstanceOf(AbortSignal);
       expect(passedSignal?.aborted).toBe(true);
       expect(

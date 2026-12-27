@@ -142,6 +142,15 @@ test("the authorization code of the OpenRouter connection is not logged", async 
   ]);
 });
 
+test("the token of an MCP server is not logged, and the other fields are", async () => {
+  const form = (field: string, value: string): Promise<unknown[]> =>
+    deliver(modal("mcp:register", field, value), async () => undefined);
+  expect(await form("token", "secret-token")).toEqual([
+    { got: "mcp:register", input: [["token", "(hidden)"]] },
+  ]);
+  expect(await form("name", "docs")).toEqual([{ got: "mcp:register", input: [["name", "docs"]] }]);
+});
+
 test("response texts cover nested components, button labels, and prefilled fields, not files", () => {
   const button = new ButtonBuilder()
     .setCustomId("retry")

@@ -116,6 +116,24 @@ describe("ReplyRecordRepository", () => {
     });
   });
 
+  test("a second start of a regeneration keeps what the first one has recorded", () => {
+    finishedReply("1", "1001");
+    const running = { id: "new", keySource: "default" as const, serverTools: false };
+    expect(repository.reopenLatest("1", 100)).toBe(true);
+    repository.appendGenerations("1", [running]);
+    expect(repository.reopenLatest("1", 100)).toBe(false);
+    expect(repository.listGenerations("1")).toEqual([running]);
+  });
+
+  test("a reply is settled once, with the model that answered", () => {
+    repository.createPending({ triggerMsgId: "1", channelId: "channel", guildId: "guild" });
+    expect(repository.finalize("1", "completed", 1, 100, "first/model")).toBe(true);
+    expect(repository.finalize("1", "failed", 0, 200, "second/model")).toBe(false);
+    expect(
+      database.query("SELECT status, page_count, settled_at, model FROM reply_records").get(),
+    ).toEqual({ status: "completed", page_count: 1, settled_at: 100, model: "first/model" });
+  });
+
   test("gives every finished answer its own settled time, whatever the clock says", () => {
     finishedReply("1", "1001");
     for (const expected of [101, 102]) {
@@ -346,6 +364,23 @@ describe("ReplyRecordRepository", () => {
 
     expect(repository.appendGenerations("missing", [gen("gen-4")])).toBe(0);
     expect(repository.listGenerations("missing")).toEqual([]);
+  });
+
+  test("keeps which replies read from an MCP server, also in a database made without the column", () => {
+    const gen = { id: "gen-1", serverTools: false, keySource: "default" as const };
+    database.run("ALTER TABLE reply_generations DROP COLUMN mcp");
+    repository.createPending({ triggerMsgId: "trigger", channelId: "channel", guildId: "guild" });
+    database.run(
+      `INSERT INTO reply_generations (trigger_msg_id, seq, generation_id, server_tools, key_source)
+       VALUES ('trigger', 0, 'gen-1', 0, 'default')`,
+    );
+    applyMigrations(database);
+    applyMigrations(database);
+    repository.appendGenerations("trigger", [{ ...gen, id: "gen-2", mcp: true }]);
+    expect(repository.listGenerations("trigger")).toEqual([
+      gen,
+      { ...gen, id: "gen-2", mcp: true },
+    ]);
   });
 
   test("resolves a registered bot page through real SQLite eligibility", async () => {

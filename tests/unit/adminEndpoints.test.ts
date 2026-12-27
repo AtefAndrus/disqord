@@ -132,17 +132,39 @@ describe("adminEndpoints", () => {
         adminApiSecret: SECRET,
         logFileWriter: fakeWriter([]),
       });
-      const req = await signedRequest("GET", "https://example.com/admin/logs?lines=0");
-      const res = await handlers.handleAdminLogs(req);
-      expect(res.status).toBe(400);
+      for (const lines of [0, 10_001]) {
+        const req = await signedRequest("GET", `https://example.com/admin/logs?lines=${lines}`);
+        expect((await handlers.handleAdminLogs(req)).status).toBe(400);
+      }
     });
 
-    it("returns 400 for invalid since", async () => {
+    it("passes level, lines up to 10,000, since and until to the log reader", async () => {
+      const getRecent = mock((_options?: unknown): string[] => []);
+      const handlers = createAdminHandlers({
+        adminApiSecret: SECRET,
+        logFileWriter: { ...fakeWriter([]), getRecent },
+      });
+      const query = "level=warn&lines=10000&since=2026-01-01T00:00:00Z&until=2026-01-02T00:00:00Z";
+      const req = await signedRequest("GET", `https://example.com/admin/logs?${query}`);
+      expect((await handlers.handleAdminLogs(req)).status).toBe(200);
+      expect(getRecent.mock.calls).toEqual([
+        [
+          {
+            level: "warn",
+            lines: 10_000,
+            since: new Date("2026-01-01T00:00:00Z"),
+            until: new Date("2026-01-02T00:00:00Z"),
+          },
+        ],
+      ]);
+    });
+
+    it.each(["since", "until"])("returns 400 for invalid %s", async (key) => {
       const handlers = createAdminHandlers({
         adminApiSecret: SECRET,
         logFileWriter: fakeWriter([]),
       });
-      const req = await signedRequest("GET", "https://example.com/admin/logs?since=not-a-date");
+      const req = await signedRequest("GET", `https://example.com/admin/logs?${key}=not-a-date`);
       const res = await handlers.handleAdminLogs(req);
       expect(res.status).toBe(400);
     });

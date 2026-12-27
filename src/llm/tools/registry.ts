@@ -105,7 +105,8 @@ export interface CronProposalArgs {
 /** Built per response, only in guilds with scheduled jobs enabled. */
 export interface CronToolContext {
   channelType: number;
-  propose(args: CronProposalArgs, signal: AbortSignal): Promise<string>;
+  /** `logDetails` as in `ILLMClient.chat()`, for the request that converts the schedule. */
+  propose(args: CronProposalArgs, signal: AbortSignal, logDetails?: boolean): Promise<string>;
 }
 
 export const IMAGE_ASPECT_RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"] as const;
@@ -218,6 +219,13 @@ export class ToolRegistry {
       throw new Error(`Tool "${tool.name}" is already registered`);
     }
     this.tools.set(tool.name, tool);
+  }
+
+  /** A registry that also holds `tools`, after the ones of this one, which stays as it is. */
+  with(tools: readonly IClientTool[]): ToolRegistry {
+    const extended = new ToolRegistry();
+    for (const tool of [...this.tools.values(), ...tools]) extended.register(tool);
+    return extended;
   }
 
   get(name: string): IClientTool | undefined {

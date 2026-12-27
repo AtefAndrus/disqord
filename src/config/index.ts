@@ -33,6 +33,19 @@ export function normalizeFxtwitterApiBase(value: string): string {
   return `${url.origin}${pathname}`;
 }
 
+/** The origins of `MCP_PRIVATE_ORIGINS` by guild ID. Throws on an entry it cannot read. */
+function parsePrivateOrigins(value: string): Map<string, Set<string>> {
+  const origins = new Map<string, Set<string>>();
+  for (const entry of value.split(",").map((part) => part.trim())) {
+    if (!entry) continue;
+    const [, guildId, origin] = /^(\d+)=(https?:\/\/[^/?#@]+)\/?$/.exec(entry) ?? [];
+    if (!guildId || !origin) throw new Error("Invalid entry");
+    const guild = origins.get(guildId) ?? new Set();
+    origins.set(guildId, guild.add(new URL(origin).origin));
+  }
+  return origins;
+}
+
 /**
  * A full host name and nothing else. OpenRouter's allowlist takes globs, and
  * `*.*` opens almost every public host just as `*` does, so no `*` is accepted.
@@ -141,6 +154,19 @@ const configSchema = z.object({
         hosts.length <= MAX_ALLOWED_HOSTS && hosts.join(",").length <= MAX_ALLOWED_HOSTS_CHARS,
       `CODE_EXECUTION_ALLOWED_DOMAINS must hold at most ${MAX_ALLOWED_HOSTS} hosts and ${MAX_ALLOWED_HOSTS_CHARS} characters`,
     ),
+  mcpEnabled: z.enum(["true", "false"]).transform((value) => value === "true"),
+  mcpPrivateOrigins: z.string().transform((value, ctx) => {
+    try {
+      return parsePrivateOrigins(value);
+    } catch {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "MCP_PRIVATE_ORIGINS must be a comma-separated list of <guild ID>=<http(s) origin without a path>",
+      });
+      return z.NEVER;
+    }
+  }),
   fxtwitterApiBase: z.string().transform((value, ctx) => {
     try {
       return normalizeFxtwitterApiBase(value);
@@ -184,6 +210,8 @@ export function loadConfig(): AppConfig {
       process.env.IMAGE_GENERATION_MODEL || envDefault("IMAGE_GENERATION_MODEL"),
     transcriptionZdrRequired:
       process.env.TRANSCRIPTION_ZDR_REQUIRED || envDefault("TRANSCRIPTION_ZDR_REQUIRED"),
+    mcpEnabled: process.env.MCP_ENABLED || envDefault("MCP_ENABLED"),
+    mcpPrivateOrigins: process.env.MCP_PRIVATE_ORIGINS ?? "",
     fxtwitterApiBase: process.env.FXTWITTER_API_BASE || envDefault("FXTWITTER_API_BASE"),
     // Dropped before validation rather than checked by each reader: a
     // production bot must never answer another bot, and a malformed value of

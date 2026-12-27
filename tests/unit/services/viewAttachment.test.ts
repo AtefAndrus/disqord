@@ -518,6 +518,19 @@ describe("view_attachment", () => {
       expect(capability.mock.calls).toEqual([["model", "video"]]);
     });
 
+    test("a third attachment of one response is refused", async () => {
+      const { result, view } = await open({
+        others: [
+          { filename: "b.mp4", content_type: "video/mp4" },
+          { filename: "c.mp4", content_type: "video/mp4" },
+        ],
+      });
+      expect([result, await view(2)]).toEqual(
+        Array(2).fill([{ type: "input_video", video_url: "data:video/mp4;base64,AQ==" }]),
+      );
+      expect(await view(3)).toBe('{"error":"attachment_limit"}');
+    });
+
     test("leaves the attachment slots to what the model can take", async () => {
       const { result, view } = await open({
         capable: false,
@@ -683,6 +696,67 @@ describe("view_attachment", () => {
     expect(chunksEnqueued).toBe(2);
     expect(cancelled).toBe(true);
   });
+
+  test.each(["before", "during"])(
+    "an attachment is not given out when its message is found deleted %s the download",
+    async (found) => {
+      const original = humanWithAttachments();
+      const reader = {
+        list: async (): Promise<DiscordMessageListResult> => ({
+          status: "ok",
+          messages: [original],
+        }),
+        fetch: mock(async (): Promise<DiscordMessageFetchResult> => ({ status: "not-found" })),
+      };
+      const service = new ConversationWindowService(
+        reader,
+        records(),
+        () => now,
+        async () => true,
+      );
+      const context = await service.build({
+        current: {
+          ...original,
+          id: "101",
+          attachments: [],
+          timestamp: new Date(now + 1_000).toISOString(),
+        },
+        guildId: "guild",
+        userId: "user",
+        botUserId: "bot",
+        botUser: {},
+        channel: {},
+        historyEnabled: true,
+        authorize: async () => true,
+      });
+      if (!context) throw new Error("missing context");
+      const view = (index: number): ReturnType<typeof context.toolContext.viewAttachment> =>
+        context.toolContext.viewAttachment("m1", index, "model", new AbortController().signal);
+      const unavailable = '{"error":"attachment_unavailable"}';
+
+      if (found === "before") {
+        expect(await view(2)).toBe(unavailable);
+        expect(await view(1)).toBe(unavailable);
+        // Discord is not asked again about a message known to be gone.
+        expect(reader.fetch).toHaveBeenCalledTimes(1);
+        return;
+      }
+      const downloading = Promise.withResolvers<void>();
+      const download = Promise.withResolvers<Response>();
+      globalThis.fetch = mock(() => {
+        downloading.resolve();
+        return download.promise;
+      }) as unknown as typeof fetch;
+      reader.fetch.mockResolvedValueOnce({ status: "found", message: original });
+      const first = view(1);
+      await downloading.promise;
+      expect(await view(2)).toBe(unavailable);
+      download.resolve(
+        new Response(new Uint8Array([1]), { headers: { "content-type": "image/png" } }),
+      );
+      expect(await first).toBe(unavailable);
+    },
+  );
 
   test("returns a cached attachment error unchanged on repeat calls", async () => {
     const original = humanWithAttachments();

@@ -20,7 +20,7 @@ import {
   type RejectedAttachment,
   transcribableAudio,
 } from "../../services/attachmentParser";
-import type { IChatService } from "../../services/chatService";
+import { type IChatService, pruneDeleted } from "../../services/chatService";
 import {
   type ConversationWindowContext,
   type ConversationWindowService,
@@ -31,6 +31,8 @@ import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
 import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
+import type { McpService } from "../../services/mcpService";
+import { formatUsedMcpTools, McpToolSession } from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
 import {
   type AuthorizationChannelLike,
@@ -86,6 +88,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
+import type { IMcpApprovals } from "../mcpApprovals";
 import type { IReplyDeletion } from "../replyDeletion";
 import {
   deleteShellResults,
@@ -274,6 +277,8 @@ export function toRawDiscordMessage(message: Message): RawDiscordMessage {
 export interface ReplyRegeneration {
   /** The reply's messages, in page order. */
   pages: readonly Message[];
+  /** The person who pressed the button wrote the message, and did not only have the permission to. */
+  byAuthor: boolean;
   /** Takes the reply record back to pending. False, after telling the presser, when it no longer can be. */
   begin(): Promise<boolean>;
   /** Shows a problem to the person who pressed the button only. */
@@ -376,11 +381,14 @@ export function createMessageCreateHandler(
     batcher?: MessageBatcher;
     /** Audio is transcribed only with it. */
     mediaModels?: ITranscriptionModels;
+    /** Undefined when the deployment has MCP off. */
+    mcp?: { service: McpService; approvals: Pick<IMcpApprovals, "propose" | "cancel"> };
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
   // a repeated event; these take its place.
   const answeredWithReaction = new Set<string>();
+  const { mcp } = options;
   const getGuildEmojis = createGuildEmojiCache();
 
   /**
@@ -392,9 +400,11 @@ export function createMessageCreateHandler(
     claimRecovered?: (input: CreateReplyRecordInput) => boolean,
     regeneration?: ReplyRegeneration,
     earlier?: readonly MessageFragment[],
+    batch: { session?: TranscriptionSession; payerKey?: string; cancelled?: () => boolean } = {},
   ): Promise<void> {
     const recovered = claimRecovered !== undefined;
-    const isDeleted = (): boolean => options.replyDeletion?.isDeleted(message.id) ?? false;
+    const deleted = (id: string): boolean => options.replyDeletion?.isDeleted(id) ?? false;
+    const isDeleted = (): boolean => deleted(message.id);
     // Another process can refuse the same message in its normal path, where no record is there to
     // stop the second refusal, and a refusal that arrives late helps nobody.
     const refuse = async (container: ContainerBuilder): Promise<void> => {
@@ -427,6 +437,10 @@ export function createMessageCreateHandler(
       return;
     }
 
+    const guildId = message.guild.id;
+    const logDeleted = (): void => {
+      logger.info("Not answering a deleted message", { guildId, messageId: message.id });
+    };
     const botId = message.client.user?.id;
     if (!botId) {
       return;
@@ -492,9 +506,11 @@ export function createMessageCreateHandler(
             options.replyRecordService?.findByTrigger(message.id))))
     )
       return;
-    const answerBatch = async (batch: readonly MessageFragment[]): Promise<void> => {
-      const last = batch.at(-1);
-      if (last) await onMessageCreate(last.message, undefined, undefined, batch.slice(0, -1));
+    const answerBatch = async (items: readonly MessageFragment[]): Promise<void> => {
+      const remaining = items.filter((item) => !deleted(item.message.id));
+      const last = remaining.at(-1);
+      if (last)
+        await onMessageCreate(last.message, undefined, undefined, remaining.slice(0, -1), batch);
     };
 
     const rawMessage = toRawDiscordMessage(message);
@@ -512,6 +528,7 @@ export function createMessageCreateHandler(
         rawMessage.sticker_items?.length ||
         message.poll)
     ) {
+      if (isDeleted()) return logDeleted();
       const taken = options.batcher ? options.batcher.takeFor(message) : [];
       if (!taken) return;
       fragments = taken;
@@ -552,6 +569,7 @@ export function createMessageCreateHandler(
     const plain =
       message.attachments.size === 0 && embeddedExpressions.length === 0 && !message.poll;
     if (options.batcher && !isMention && !recovered && !regeneration && !earlier) {
+      if (isDeleted()) return logDeleted();
       const settled = await options.batcher.add(
         { message, text: inputText, plain },
         // Without the conversation window, a later reply would not see these attachments, so what
@@ -569,17 +587,25 @@ export function createMessageCreateHandler(
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
-    const guildId = message.guild.id;
+    const needsRestart = (): boolean =>
+      isDeleted() || fragments.some((item) => deleted(item.message.id));
+    batch.cancelled = needsRestart;
     const audioUse = audioAvailability(settings);
-    const transcription =
-      audioUse === "on" && options.mediaModels
-        ? new TranscriptionSession(
-            apiKeyService.clientFor(payer),
-            message.id,
-            settings.transcriptionModel,
-            options.mediaModels,
-          )
-        : undefined;
+    let transcription: TranscriptionSession | undefined;
+    if (audioUse === "on" && options.mediaModels) {
+      if (batch.payerKey !== payer.key) {
+        batch.payerKey = payer.key;
+        batch.session = undefined;
+      }
+      batch.session ??= new TranscriptionSession(
+        apiKeyService.clientFor(payer),
+        message.id,
+        settings.transcriptionModel,
+        options.mediaModels,
+        (id) => deleted(id) || batch.cancelled?.() === true,
+      );
+      transcription = batch.session;
+    }
     const replyRejected = async (rejected: readonly RejectedAttachment[]): Promise<void> => {
       const errorContainer = buildErrorContainer(
         describeRejectedAttachments(rejected, audioUse),
@@ -587,15 +613,13 @@ export function createMessageCreateHandler(
       );
       await refuse(errorContainer);
     };
-    const prepareInput = async (): Promise<
-      | {
-          parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
-          modelName: string;
-          color: number;
-          resolved: Awaited<ReturnType<ISettingsService["resolveSettings"]>>;
-        }
-      | undefined
-    > => {
+    type PreparedInput = {
+      parts: Awaited<ReturnType<typeof parseAttachments>>["parts"];
+      modelName: string;
+      color: number;
+      resolved: Awaited<ReturnType<ISettingsService["resolveSettings"]>>;
+    };
+    const prepareInput = async (): Promise<PreparedInput | (() => Promise<void>) | undefined> => {
       // 添付ファイルをパース（画像はそのまま、PDF と動画は data URL 化）
       const attachmentResult = await parseAttachments(
         // History can be turned off during the wait, and then no tool opens the earlier ones'.
@@ -608,8 +632,7 @@ export function createMessageCreateHandler(
       );
 
       if (attachmentResult.rejected.length > 0) {
-        await replyRejected(attachmentResult.rejected);
-        return;
+        return () => replyRejected(attachmentResult.rejected);
       }
 
       if (
@@ -619,8 +642,7 @@ export function createMessageCreateHandler(
         fragments.every((fragment) => fragment.message.attachments.size === 0)
       ) {
         const errorContainer = buildErrorContainer("メッセージを入力してください。", "入力エラー");
-        await refuse(errorContainer);
-        return;
+        return () => refuse(errorContainer);
       }
 
       if (!("send" in message.channel)) {
@@ -637,9 +659,9 @@ export function createMessageCreateHandler(
         },
         modelService,
       );
-      if (resolved.modelError) {
-        await refuse(buildErrorContainer(resolved.modelError));
-        return;
+      const { modelError } = resolved;
+      if (modelError) {
+        return () => refuse(buildErrorContainer(modelError));
       }
       const model = resolved.model.value;
       const modelName = (await modelService.getModelName(model)) ?? model;
@@ -651,8 +673,8 @@ export function createMessageCreateHandler(
         attachmentResult.hasVideo &&
         (await modelService.isMultimodalCapable(model, "video")) === false
       ) {
-        await refuse(buildErrorContainer(describeUnsupportedInput(model, "動画"), "モデル非対応"));
-        return;
+        return () =>
+          refuse(buildErrorContainer(describeUnsupportedInput(model, "動画"), "モデル非対応"));
       }
       const hasExpressionImages =
         isMention && expressions.attachments.some(({ kind }) => kind === "image");
@@ -660,10 +682,8 @@ export function createMessageCreateHandler(
       if (attachmentResult.hasImage || hasExpressionImages) {
         const capable = await modelService.isMultimodalCapable(model, "image");
         if (attachmentResult.hasImage && capable === false) {
-          await refuse(
-            buildErrorContainer(describeUnsupportedInput(model, "画像"), "モデル非対応"),
-          );
-          return;
+          return () =>
+            refuse(buildErrorContainer(describeUnsupportedInput(model, "画像"), "モデル非対応"));
         }
         if (capable === true && hasExpressionImages) {
           parts.push(...(await parseExpressionImages(expressions.attachments)));
@@ -691,13 +711,43 @@ export function createMessageCreateHandler(
       if (!replyRecordCreated) return;
     }
 
-    let prepared: Awaited<ReturnType<typeof prepareInput>>;
-    if (!gated) {
-      try {
-        prepared = await prepareInput();
-      } finally {
-        if (!prepared && replyRecordCreated) await endWithoutReply();
+    // The gate appends transcripts to the text, so retry from the original fragments.
+    const originalFragments = fragments;
+    const endDeleted = async (): Promise<void> => {
+      if (originalFragments.length) {
+        if (replyRecordCreated) await endWithoutReply();
+        return answerBatch([...originalFragments, { message, text: inputText, plain }]);
       }
+      logDeleted();
+      if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
+      else if (replyRecordCreated) await endWithoutReply();
+    };
+    const prepare = async (): Promise<PreparedInput | undefined> => {
+      let result: Awaited<ReturnType<typeof prepareInput>>;
+      try {
+        result = await prepareInput();
+      } catch (error) {
+        if (needsRestart()) {
+          await endDeleted();
+          return;
+        }
+        if (replyRecordCreated) await endWithoutReply();
+        throw error;
+      }
+      if (result && typeof result !== "function") return result;
+      if (needsRestart()) {
+        await endDeleted();
+        return;
+      }
+      try {
+        await result?.();
+      } finally {
+        if (replyRecordCreated) await endWithoutReply();
+      }
+    };
+    let prepared: PreparedInput | undefined;
+    if (!gated) {
+      prepared = await prepare();
       if (!prepared) return;
     }
     if (regeneration) replyRecordCreated = true;
@@ -726,6 +776,7 @@ export function createMessageCreateHandler(
         channelId: message.channel.id,
         messageId: message.id,
       });
+      if (replyRecordCreated) await endWithoutReply();
       return;
     }
 
@@ -783,13 +834,8 @@ export function createMessageCreateHandler(
       }
     }
 
-    const endDeleted = async (): Promise<void> => {
-      logger.info("Not answering a deleted message", { guildId, messageId: message.id });
-      if (regeneration) await refuseRegeneration("元の発言が削除されたため、作り直せません。");
-      else if (replyRecordCreated) await endWithoutReply();
-    };
     // Before the first step that is paid for.
-    if (isDeleted()) return endDeleted();
+    if (needsRestart()) return endDeleted();
 
     // Billed, so it waits for createPending, which stops a repeated event, and for the checks above.
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
@@ -809,7 +855,7 @@ export function createMessageCreateHandler(
     }
     // Nothing is posted about a recording the shutdown cut off, as for the replies below.
     if (transcription && chatService.isClosing) return;
-    if (isDeleted()) return endDeleted();
+    if (needsRestart()) return endDeleted();
     const withTranscript = (id: string, text: string): string =>
       [text, transcripts.get(id)].filter(Boolean).join("\n");
     const lastText = withTranscript(message.id, inputText);
@@ -819,16 +865,22 @@ export function createMessageCreateHandler(
     }));
 
     const botName = message.guild.members.me?.displayName ?? message.client.user.username;
-    const judgedConversation = conversation
-      ? {
-          messages: conversation.messages,
-          replyTarget:
-            conversation.replyTarget ??
-            (conversation.replyTargetRef === undefined
-              ? undefined
-              : conversation.messages.find((item) => item.ref === conversation.replyTargetRef)),
-        }
-      : undefined;
+    const currentConversation = ():
+      | Pick<ConversationWindowContext, "messages" | "replyTarget">
+      | undefined => {
+      pruneDeleted(conversation, options.replyDeletion && deleted);
+      return conversation
+        ? {
+            messages: conversation.messages,
+            replyTarget:
+              conversation.replyTarget ??
+              (conversation.replyTargetRef === undefined
+                ? undefined
+                : conversation.messages.find((item) => item.ref === conversation.replyTargetRef)),
+          }
+        : undefined;
+    };
+    let judgedConversation = currentConversation();
     const judgmentState = (text: string): Record<string, unknown> =>
       buildReplyGateState({
         botName,
@@ -863,23 +915,20 @@ export function createMessageCreateHandler(
           messageId: message.id,
           botName,
           state: judgmentState(lastText),
+          cancelled: needsRestart,
         },
         apiKeyService.clientFor(payer),
         payer.source,
       );
+      if (needsRestart()) return endDeleted();
       if (decision === "silent") {
         if (replyRecordCreated) await endWithoutReply();
         return;
       }
-      // The record exists from here on, unlike on the ungated path where these checks run
-      // before createPending, so a failed or throwing check must not leave it pending.
-      try {
-        prepared = await prepareInput();
-      } finally {
-        if (!prepared && replyRecordCreated) await endWithoutReply();
-      }
+      prepared = await prepare();
       if (!prepared) return;
     }
+    if (needsRestart()) return endDeleted();
     if (rejectedAudio.length > 0) {
       try {
         await replyRejected(rejectedAudio);
@@ -913,7 +962,9 @@ export function createMessageCreateHandler(
     // ends the exchange there.
     // The mention stays in the text: it is how the judgment sees the message is for the bot. The state
     // cuts the text after naming the mention, so that is the length that has to fit.
+    judgedConversation = currentConversation();
     const judgedText = isMention ? expressions.text : inputText;
+    if (needsRestart()) return endDeleted();
     if (
       !regeneration &&
       options.reactionGate &&
@@ -947,6 +998,7 @@ export function createMessageCreateHandler(
             payer.source,
           )
         : null;
+      if (needsRestart()) return endDeleted();
       if (emoji !== null && !chatService.isClosing) {
         // The service does not abort a request in flight, so the wait is what the timeout ends. The
         // reaction can still land after the text reply; a message left unanswered would be worse.
@@ -1050,8 +1102,8 @@ export function createMessageCreateHandler(
     const isLatestReply = (): boolean =>
       replyRecordCreated &&
       !hasUnrecordedPage &&
-      options.replyRecordService?.findLatestReply(message.channel.id)?.triggerMsgId === message.id;
-    if (isDeleted()) return endDeleted();
+      options.replyRecordService?.findLatestReply(message.channelId)?.triggerMsgId === message.id;
+    if (needsRestart()) return endDeleted();
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.
     if (regeneration) {
@@ -1059,8 +1111,11 @@ export function createMessageCreateHandler(
       // They show what the old answer ran. Not awaited, because it never rejects and the pages come first.
       if (options.replyResults)
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
+      // The cards stay: without them, a user could ask for a write again that was already done.
+      void mcp?.approvals.cancel(message.id, "regenerated");
     }
     let generations: ReplyGeneration[] | undefined;
+    let mcpNote: string | undefined;
     const settleRecord = async (
       status: Exclude<ReplyRecordStatus, "pending">,
       pageCount: number,
@@ -1070,6 +1125,11 @@ export function createMessageCreateHandler(
       await options.replyRecordService?.finalize(message.id, status, pageCount, model);
       if (generations?.length)
         await options.replyRecordService?.saveGenerations(message.id, generations);
+      // A reply that started while this one was drawing its last page found it pending and left the button.
+      const settled = options.replyRecordService?.findByTrigger(message.id);
+      const latest = options.replyRecordService?.findLatestReply(message.channelId);
+      if (options.replyRecordService && settled && latest && latest.triggerMsgId !== message.id)
+        void clearRegenerateButton(message.channel, options.replyRecordService, settled);
     };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
     try {
@@ -1099,14 +1159,18 @@ export function createMessageCreateHandler(
         await showRegenerating(destination, initialContainer, modelName, color);
       } else {
         const previous = replyRecordCreated
-          ? options.replyRecordService?.findLatestReply(message.channel.id)
+          ? options.replyRecordService?.findLatestReply(message.channelId)
           : undefined;
         await botMessageCreated(initialPages[0]);
         if (previous && options.replyRecordService)
           void clearRegenerateButton(message.channel, options.replyRecordService, previous);
       }
 
-      // From here on the deletion cancels the request itself.
+      if (fragments.length && needsRestart()) {
+        updater.markFinalized();
+        await deleteMessage(initialPages[0]);
+        return endDeleted();
+      }
       if (isDeleted()) {
         updater.markFinalized();
         await options.replyRecordService?.finalize(
@@ -1119,10 +1183,20 @@ export function createMessageCreateHandler(
       }
 
       const startTime = Date.now();
+      batch.cancelled = undefined;
+      let requested = false;
+      const cancelBeforeFirstRequest = (): boolean => {
+        if (needsRestart()) return true;
+        requested = true;
+        return false;
+      };
+      pruneDeleted(conversation, options.replyDeletion && deleted);
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
           text: requestText,
+          ...(options.replyDeletion && { isDeleted: deleted }),
+          ...((fragments.length || options.replyDeletion) && { cancelBeforeFirstRequest }),
           parts,
           ...(transcription && { transcription }),
           ...(customEmojis.length > 0 && {
@@ -1166,6 +1240,19 @@ export function createMessageCreateHandler(
                 options.webSearchEngine ?? "perplexity",
               ),
             }),
+          // Only for a reply its user asked for: it reads with that user's grants.
+          ...(mcp &&
+            directMention &&
+            regeneration?.byAuthor !== false && {
+              mcp: new McpToolSession(
+                mcp.service,
+                guildId,
+                message.author.id,
+                message.id,
+                (grant, args, signal) =>
+                  mcp.approvals.propose({ trigger: message, grant, args, signal }),
+              ),
+            }),
           rendersArtifacts: true,
         },
         message.id,
@@ -1178,7 +1265,19 @@ export function createMessageCreateHandler(
           settings: { guild: settings, resolved },
         },
       );
+      if (
+        fragments.length &&
+        !requested &&
+        !result.stoppedByUser &&
+        !chatService.isClosing &&
+        needsRestart()
+      ) {
+        updater.markFinalized();
+        await deleteMessage(initialPages[0]);
+        return endDeleted();
+      }
       generations = result.generations;
+      mcpNote = formatUsedMcpTools(result.mcp?.usedTools ?? []);
       if (result.shellRuns && result.status !== "cancelled")
         shell = {
           runs: result.shellRuns,
@@ -1186,6 +1285,7 @@ export function createMessageCreateHandler(
         };
 
       if (result.status === "cancelled") {
+        const cancelling = mcp?.approvals.cancel(message.id, "stopped");
         const reason = chatService.isClosing ? "shutdown" : "user";
         // 最終描画の直前に必ず finalize する: 放棄された（timeout/cancel で await が打ち切られた）
         // updater 呼び出しがこの後に遅れて解決しても、停止表示を stale な内容で上書きさせない。
@@ -1205,8 +1305,10 @@ export function createMessageCreateHandler(
               elapsedSeconds,
               receivedChars,
               reason,
+              mcpNote,
             );
         await settleRecord("stopped", renderedPageCount, selectedModel);
+        await cancelling;
         return;
       }
 
@@ -1241,7 +1343,11 @@ export function createMessageCreateHandler(
         note:
           [
             result.webSearchSkipped ? "Web 検索に失敗したため、検索なしで回答しました" : undefined,
+            result.mcp?.dropped
+              ? "MCP のツールを使えなかったため、使わずに回答しました"
+              : undefined,
             buildFinishReasonNote(result.finishReason),
+            mcpNote,
           ]
             .filter((part): part is string => part !== undefined)
             .join(" / ") || undefined,
@@ -1251,7 +1357,8 @@ export function createMessageCreateHandler(
           guildId: message.guild.id,
           messageId: message.id,
           engine: options.webSearchEngine,
-          searches: result.webSearch.calls,
+          // The model can copy what it read from an MCP server into a query.
+          searches: result.mcp ? result.webSearch.calls.length : result.webSearch.calls,
         });
       }
       const resultLinks = result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined;
@@ -1312,6 +1419,7 @@ export function createMessageCreateHandler(
               regeneration ? appendReplyNotes(partialText, REGENERATION_FAILED_NOTE) : partialText,
               modelName,
               color,
+              mcpNote,
             )
           : 0;
       await settleRecord(isDeleted() ? "stopped" : "failed", renderedPageCount, selectedModel);
@@ -1325,8 +1433,14 @@ export function createMessageCreateHandler(
           : "予期しないエラーが発生しました。問題が続く場合は管理者にお問い合わせください。";
 
       try {
-        const errorContainer = buildErrorContainer(`${userMessage}\n\nエラーID: \`${errorId}\``);
-        await refuse(errorContainer);
+        // Also when a page shows it: the write of the last one, which holds the footer, can have failed.
+        const shownNote = mcpNote ? `\n\n${mcpNote}` : "";
+        const errorContainer = buildErrorContainer(
+          `${userMessage}${shownNote}\n\nエラーID: \`${errorId}\``,
+        );
+        // The failure of a late answer is not told, but that a server was asked is.
+        if (recovered && mcpNote) await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        else await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {
           error: operationError(replyError),

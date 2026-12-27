@@ -16,6 +16,7 @@ import type {
 import { MessageSearchService } from "../../../src/services/messageSearchService";
 import { REASONING_COMPONENT_ID } from "../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 const NOW = Date.parse("2026-12-20T00:00:00Z");
 const DISCORD_EPOCH = 1_420_070_400_000;
@@ -953,7 +954,7 @@ describe("limits", () => {
       await Bun.sleep(340);
       return { id: "user" };
     });
-    expect(await f.search()).toEqual({
+    expect(await onFakeClock(() => f.search())).toEqual({
       messages: [],
       has_more: true,
       stop_reason: "fetch_deadline",
@@ -965,12 +966,14 @@ describe("limits", () => {
     const f = await setup({ channels: [here], deadlineMs: 30 }, [
       { status: "not-ready", retryAfterSeconds: 0.06 },
     ]);
-    expect(await f.search()).toEqual({
-      messages: [],
-      has_more: true,
-      stop_reason: "fetch_deadline",
+    await onFakeClock(async () => {
+      expect(await f.search()).toEqual({
+        messages: [],
+        has_more: true,
+        stop_reason: "fetch_deadline",
+      });
+      await Bun.sleep(80);
     });
-    await Bun.sleep(80);
     expect(f.searcher.search).toHaveBeenCalledTimes(1);
   });
 
@@ -982,13 +985,15 @@ describe("limits", () => {
   ])("a pending read of %s is not waited for past the deadline", async (_label, stall) => {
     const f = await setup({ channels: [here], deadlineMs: 30 }, [{ messages: [hit("here", 5)] }]);
     stall(f);
-    const started = performance.now();
-    expect(await f.search()).toEqual({
-      messages: [],
-      has_more: true,
-      stop_reason: "fetch_deadline",
+    await onFakeClock(async () => {
+      const started = Date.now();
+      expect(await f.search()).toEqual({
+        messages: [],
+        has_more: true,
+        stop_reason: "fetch_deadline",
+      });
+      expect(Date.now() - started).toBeLessThanOrEqual(30);
     });
-    expect(performance.now() - started).toBeLessThan(500);
   });
 
   test("a pending reply check is not waited for, and starts no further request afterwards", async () => {
@@ -1000,7 +1005,7 @@ describe("limits", () => {
         settle = resolve;
       }),
     );
-    expect((await f.search()).stop_reason).toBe("fetch_deadline");
+    expect((await onFakeClock(() => f.search())).stop_reason).toBe("fetch_deadline");
     settle({ status: "found", message: hit("general", 9) });
     await Bun.sleep(5);
     expect(f.reader.fetch).toHaveBeenCalledTimes(1);
@@ -1021,7 +1026,7 @@ describe("limits", () => {
         settle = () => resolve({ id: "user" });
       }),
     );
-    await f.search();
+    await onFakeClock(() => f.search());
     settle();
     await Bun.sleep(5);
     expect(f.guild.channels.fetch.mock.calls).toEqual([[]]);
@@ -1037,7 +1042,7 @@ describe("limits", () => {
       },
       [{ messages: [hit("here", 5)] }],
     );
-    const result = await f.search();
+    const result = await onFakeClock(() => f.search());
     expect(result.messages).toHaveLength(1);
     expect(result).toMatchObject({ has_more: "unknown", stop_reason: null });
   });

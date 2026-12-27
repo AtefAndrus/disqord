@@ -264,7 +264,6 @@ async function run(s: fc.Scheduler, scenario: Scenario): Promise<Run> {
       return stream(tools, turn, signal ?? new AbortController().signal);
     },
     listModelsWithPricing: unused,
-    isRateLimited: () => false,
   };
 
   if (cancel.at === "task") void s.schedule(Promise.resolve(), "cancel").then(() => cancelAfter(0));

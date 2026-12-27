@@ -140,6 +140,22 @@ describe("public command replies", () => {
     await handlers.config(c.interaction);
     expect(payload(c.reply).flags).toBe(MessageFlags.IsComponentsV2);
     expect(JSON.stringify(payload(c.reply))).toContain("cfg:page");
+    expect(JSON.stringify(payload(c.reply))).not.toContain('"value":"mcp"');
+  });
+
+  test("/config offers the MCP page when the operator turned MCP on", async () => {
+    const c = command();
+    await createCommandHandlers(
+      createMockSettingsService(),
+      new ModelService(createMockLLMClient()),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    ).config(c.interaction);
+    expect(JSON.stringify(payload(c.reply))).toContain('"value":"mcp"');
   });
 
   test("/status leaves out the switches this deployment hides", async () => {

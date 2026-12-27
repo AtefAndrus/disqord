@@ -14,7 +14,6 @@ import {
   CONVERSATION_REST_LIMIT,
   ConversationWindowService,
   NOTHING_OLDER_NOTE,
-  truncateTextByBytes,
   WINDOW_RAW_MESSAGE_LIMIT,
   WINDOW_REBUILD_AFTER_MS,
   WINDOW_SHRUNK_AGE_MS,
@@ -30,6 +29,7 @@ import {
   type RawDiscordMessage,
 } from "../../../src/utils/discordMessageNormalizer";
 import { createMessageRefResolver, linkMessageRefs } from "../../../src/utils/messageRefLinks";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 const NOW = Date.parse("2026-09-22T12:00:00.000Z");
 
@@ -1091,35 +1091,54 @@ test("keeps a reply selected by page position stable when its trigger falls befo
   expect(reader.fetchQueries).toContain("100");
 });
 
-test("shrinks one extend directly to all compact limits and renews the session once", async () => {
-  const reader = new FakeReader();
-  reader.listResponses.push({ status: "ok", messages: [message("100")] });
-  const service = new ConversationWindowService(reader, records(), () => NOW);
-  const first = await service.build(input(message("101", new Date(NOW).toISOString())));
-
-  const extension = Array.from({ length: WINDOW_RAW_MESSAGE_LIMIT + 1 }, (_, index) =>
-    message(
-      String(101 + index),
-      new Date(NOW - (WINDOW_RAW_MESSAGE_LIMIT - index) * 1_000).toISOString(),
+test.each<[string, number, RawDiscordMessage[]]>([
+  [
+    "messages",
+    0,
+    Array.from({ length: WINDOW_RAW_MESSAGE_LIMIT + 1 }, (_, index) =>
+      message(
+        String(101 + index),
+        new Date(NOW - (WINDOW_RAW_MESSAGE_LIMIT - index) * 1_000).toISOString(),
+      ),
     ),
-  );
-  reader.fetchResponses.push({ status: "found", message: message("100") });
-  reader.listResponses.push({ status: "ok", messages: extension });
-  const second = await service.build(input(message("150", new Date(NOW).toISOString())));
+  ],
+  [
+    "tokens",
+    0,
+    [101, 102, 103].map((id) => message(String(id), undefined, { content: "あ".repeat(3_500) })),
+  ],
+  ["age", 32 * 60_000, [message("101", new Date(NOW + 31 * 60_000).toISOString())]],
+])(
+  "an extended window over the %s limit shrinks once to all compact limits and renews the session",
+  async (_limit, elapsedMs, extension) => {
+    let now = NOW;
+    const reader = new FakeReader();
+    const oldest = message("100", new Date(NOW - 29 * 60_000).toISOString());
+    reader.listResponses.push({ status: "ok", messages: [oldest] });
+    const service = new ConversationWindowService(reader, records(), () => now);
+    const first = await service.build(input(message("101", new Date(now).toISOString())));
+    expect(first?.windowStartMessageId).toBe("100");
 
-  expect(second?.sessionId).not.toBe(first?.sessionId);
-  expect(second?.windowStartMessageId).not.toBe(first?.windowStartMessageId);
-  expect(second?.messages.length).toBeLessThanOrEqual(20);
-  expect(
-    second?.messages.reduce(
-      (total, entry, index) => total + estimateNormalizedMessageTokens(entry, `m${index + 1}`),
-      0,
-    ),
-  ).toBeLessThanOrEqual(4_000);
-  expect(new Date(second?.messages[0]?.time ?? 0).getTime()).toBeGreaterThanOrEqual(
-    NOW - WINDOW_SHRUNK_AGE_MS,
-  );
-});
+    now += elapsedMs;
+    reader.fetchResponses.push({ status: "found", message: oldest });
+    reader.listResponses.push({ status: "ok", messages: extension });
+    const second = await service.build(input(message("150", new Date(now).toISOString())));
+
+    expect(second?.sessionId).not.toBe(first?.sessionId);
+    expect(second?.windowStartMessageId).not.toBe(first?.windowStartMessageId);
+    expect(second?.messages.at(-1)?.id).toBe(extension.at(-1)?.id);
+    expect(second?.messages.length).toBeLessThanOrEqual(20);
+    expect(
+      second?.messages.reduce(
+        (total, entry, index) => total + estimateNormalizedMessageTokens(entry, `m${index + 1}`),
+        0,
+      ),
+    ).toBeLessThanOrEqual(4_000);
+    expect(new Date(second?.messages[0]?.time ?? 0).getTime()).toBeGreaterThanOrEqual(
+      now - WINDOW_SHRUNK_AGE_MS,
+    );
+  },
+);
 
 test("keeps the extend window state when reply-target deletion removes the over-limit exchange", async () => {
   const reader = new FakeReader();
@@ -1397,20 +1416,6 @@ test("read_earlier_messages holds back a split reply when paging fails mid-scan"
   expect(result.messages).toHaveLength(0);
   expect(result.has_more).toBe(true);
   expect(result.stop_reason).toBe("fetch_failed");
-});
-
-test("truncateTextByBytes backs off at a multibyte UTF-8 boundary", () => {
-  const text = "日本語😀abc";
-  const maxBytes = 10;
-  const encoded = new TextEncoder().encode(text);
-  const result = truncateTextByBytes(text, maxBytes);
-  const resultBytes = new TextEncoder().encode(result);
-
-  expect(result).toBe("日本語");
-  expect(resultBytes.byteLength).toBeLessThanOrEqual(maxBytes);
-  expect(new TextDecoder().decode(resultBytes)).toBe(result);
-  expect(new TextDecoder().decode(encoded.slice(0, resultBytes.byteLength + 1))).toContain("�");
-  expect(new TextEncoder().encode(`${result}😀`).byteLength).toBeGreaterThan(maxBytes);
 });
 
 test("read_earlier_messages truncates a message larger than the whole budget to fit it", async () => {
@@ -2069,16 +2074,18 @@ test("a timed-out build cannot install a late window state", async () => {
     async () => true,
     5,
   );
-  const first = service.build(input(message("1000", new Date(NOW).toISOString())));
-  while (!releaseFirst) await Bun.sleep(0);
-  expect(await first).toBeNull();
-  releaseFirst();
-  await Bun.sleep(20);
-  const states = (service as unknown as { states: Map<string, unknown> }).states;
-  expect(states.size).toBe(0);
+  await onFakeClock(async () => {
+    const first = service.build(input(message("1000", new Date(NOW).toISOString())));
+    expect(await first).toBeNull();
+    expect(listCall).toBe(1);
+    releaseFirst?.();
+    await Bun.sleep(20);
+    const states = (service as unknown as { states: Map<string, unknown> }).states;
+    expect(states.size).toBe(0);
 
-  const second = await service.build(input(message("1001", new Date(NOW).toISOString())));
-  expect(second).not.toBeNull();
+    const second = await service.build(input(message("1001", new Date(NOW).toISOString())));
+    expect(second).not.toBeNull();
+  });
   expect(listCall).toBe(2);
   expect(reader.fetch).not.toHaveBeenCalled();
 });
@@ -2100,15 +2107,17 @@ test("the authorization step is covered by the window-fetch deadline", async () 
     new Promise<boolean>((resolve) => {
       releaseAuthorize = () => resolve(true);
     });
-  const result = await service.build({
-    ...input(message("1000", new Date(NOW).toISOString())),
-    authorize: slowAuthorize,
-  });
+  await onFakeClock(async () => {
+    const result = await service.build({
+      ...input(message("1000", new Date(NOW).toISOString())),
+      authorize: slowAuthorize,
+    });
 
-  expect(result).toBeNull();
-  expect(reader.list).not.toHaveBeenCalled();
-  releaseAuthorize?.();
-  await Bun.sleep(20);
+    expect(result).toBeNull();
+    expect(reader.list).not.toHaveBeenCalled();
+    releaseAuthorize?.();
+    await Bun.sleep(20);
+  });
   const states = (service as unknown as { states: Map<string, unknown> }).states;
   expect(states.size).toBe(0);
 });
@@ -2150,11 +2159,13 @@ test("a timeout during reply-target resolution cannot install a window state", a
   const current = message("1000", new Date(NOW).toISOString(), {
     message_reference: { message_id: "800", channel_id: "channel" },
   });
-  const first = service.build(input(current));
-  while (!releaseTarget) await Bun.sleep(0);
-  expect(await first).toBeNull();
-  releaseTarget();
-  await Bun.sleep(20);
+  await onFakeClock(async () => {
+    const first = service.build(input(current));
+    expect(await first).toBeNull();
+    expect(reader.fetch).toHaveBeenCalledTimes(1);
+    releaseTarget?.();
+    await Bun.sleep(20);
+  });
 
   const states = (service as unknown as { states: Map<string, unknown> }).states;
   expect(states.size).toBe(0);

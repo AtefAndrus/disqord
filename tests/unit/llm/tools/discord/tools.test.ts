@@ -38,6 +38,33 @@ const context = (overrides: Partial<IToolContext> = {}): IToolContext => ({
 });
 
 describe("Discord client tools", () => {
+  test.each([
+    [createPinMessageTool(), {}],
+    [createCreateThreadTool(), { name: "test" }],
+    [createAddReactionTool(), { emoji: "ok" }],
+  ] as const)("$name rejects misspelled messageRef before execution", async (tool, args) => {
+    const registry = new ToolRegistry();
+    registry.register(tool);
+    const operation = mock(async () => "{}");
+    const ctx = context({
+      discord: {
+        ...discord,
+        pinMessage: operation,
+        createThread: operation,
+        addReaction: operation,
+      },
+    });
+    const invalid = { ...args, messageRef: "m7" };
+    await new ToolDispatcher(registry).dispatch(
+      { index: 0, id: "call", name: tool.name, rawArguments: JSON.stringify(invalid) },
+      { ctx, frozenToolNames: new Set([tool.name]), requestId: "request" },
+    );
+    expect(operation).not.toHaveBeenCalled();
+    expect(tool.validate(invalid)).toEqual({
+      ok: false,
+      error: "unknown argument",
+    });
+  });
   test("only offers supported guild channels when enabled", () => {
     for (const tool of tools) {
       expect(tool.isEnabled(context())).toBe(true);
@@ -62,6 +89,17 @@ describe("Discord client tools", () => {
         ),
       ).toBe(tool.name !== "create_thread");
     }
+  });
+
+  test("rejects a misspelled poll duration", () => {
+    const tool = createCreatePollTool();
+    const poll = { question: "Q", answers: ["a", "b"], allow_multiselect: true };
+    const valid = { ...poll, duration_hours: 12 };
+    expect(tool.validate(valid)).toEqual({ ok: true, value: valid });
+    expect(tool.validate({ ...poll, duration_hour: 12 })).toEqual({
+      ok: false,
+      error: "unknown argument",
+    });
   });
 
   test("validates limits before calling Discord", () => {

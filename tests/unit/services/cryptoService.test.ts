@@ -16,7 +16,14 @@ describe("CryptoService", () => {
     ).toThrow();
     expect(() => crypto.decrypt(b.ciphertext, b.iv, a.authTag, "user:one")).toThrow();
   });
-  test.each(["", "12", "gg".repeat(32)])("rejects malformed encryption key %s", (key) => {
+  test.each([
+    "",
+    "12",
+    "gg".repeat(32),
+    "12".repeat(33),
+    `0x${"12".repeat(32)}`,
+    `${"12".repeat(32)}\n`,
+  ])("rejects malformed encryption key %s", (key) => {
     expect(() => new CryptoService(key)).toThrow("ENCRYPTION_KEY");
   });
 });

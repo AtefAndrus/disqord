@@ -58,7 +58,6 @@ export function createMockLLMClient(): ILLMClient {
         },
       ]),
     ),
-    isRateLimited: mock(() => false),
   };
 }
 

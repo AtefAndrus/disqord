@@ -1,0 +1,496 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import {
+  Collection,
+  type Interaction,
+  MessageFlags,
+  PermissionFlagsBits,
+  PermissionsBitField,
+} from "discord.js";
+import {
+  type CommandHandlers,
+  createInteractionCreateHandler,
+} from "../../../../src/bot/events/interactionCreate";
+import { MCP_ERROR_MESSAGES } from "../../../../src/bot/events/mcpPanelHandler";
+import { McpServerRepository } from "../../../../src/db/repositories/mcpServer";
+import { applyMigrations } from "../../../../src/db/schema";
+import {
+  type IMcpClient,
+  McpClientError,
+  type McpEndpoint,
+  type McpToolDefinition,
+} from "../../../../src/llm/mcpClient";
+import type { IChatService } from "../../../../src/services/chatService";
+import type { ICronService } from "../../../../src/services/cronService";
+import { CryptoService } from "../../../../src/services/cryptoService";
+import { type McpServerView, McpService } from "../../../../src/services/mcpService";
+import type { IModelService } from "../../../../src/services/modelService";
+import { logger } from "../../../../src/utils/logger";
+import { type McpServerAction, mcpCustomId } from "../../../../src/utils/mcpPanel";
+import { createMockSettingsService } from "../../../helpers/mockFactories";
+
+const GUILD = "1";
+const OWNER = "owner";
+const SECRET = "token-value";
+
+interface Options {
+  kind?: "button" | "string" | "user" | "modal";
+  values?: string[];
+  bots?: string[];
+  user?: string;
+  manage?: boolean;
+  fields?: Record<string, string>;
+  sizeLimit?: number;
+}
+
+function press(customId: string, options: Options = {}) {
+  const kind = options.kind ?? "button";
+  const fields = options.fields ?? {};
+  const order: string[] = [];
+  const answer = (name: string) =>
+    mock(async (_payload?: unknown): Promise<void> => {
+      order.push(name);
+      if (name.startsWith("defer")) fixture.deferred = true;
+      else if (name !== "followUp" && name !== "editReply") fixture.replied = true;
+    });
+  const fixture = {
+    order,
+    customId,
+    guildId: GUILD,
+    user: { id: options.user ?? OWNER },
+    values: options.values ?? [],
+    users: new Collection(
+      (options.values ?? []).map((id) => [id, { id, bot: options.bots?.includes(id) === true }]),
+    ),
+    member: { roles: [] as string[] },
+    memberPermissions: new PermissionsBitField(
+      options.manage === false ? [] : [PermissionFlagsBits.ManageGuild],
+    ),
+    attachmentSizeLimit: options.sizeLimit ?? 10 * 1024 * 1024,
+    fields: {
+      fields: new Collection(Object.entries(fields)),
+      getTextInputValue: (id: string): string => {
+        if (!(id in fields)) throw new Error(`no field ${id}`);
+        return fields[id];
+      },
+    },
+    isAutocomplete: () => false,
+    isButton: () => kind === "button",
+    isStringSelectMenu: () => kind === "string",
+    isUserSelectMenu: () => kind === "user",
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isModalSubmit: () => kind === "modal",
+    replied: false,
+    deferred: false,
+    reply: answer("reply"),
+    followUp: answer("followUp"),
+    update: answer("update"),
+    editReply: answer("editReply"),
+    deferUpdate: answer("deferUpdate"),
+    deferReply: answer("deferReply"),
+    showModal: answer("showModal"),
+  };
+  return fixture;
+}
+type Fixture = ReturnType<typeof press>;
+
+function payloads(calls: Fixture["reply"][]): string {
+  return JSON.stringify(calls.flatMap(({ mock: { calls } }) => calls.map(([payload]) => payload)));
+}
+const panelOf = (fixture: Fixture): string => payloads([fixture.update, fixture.editReply]);
+const noticeOf = (fixture: Fixture): string => payloads([fixture.reply, fixture.followUp]);
+
+describe("MCP panel", () => {
+  let db: Database;
+  let repository: McpServerRepository;
+  let service: McpService;
+  let handler: (interaction: Interaction) => Promise<void>;
+  let tools: McpToolDefinition[];
+  let open: (endpoint: McpEndpoint) => void;
+
+  function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))): void {
+    const client: IMcpClient = {
+      open: async (endpoint) => {
+        open(endpoint);
+        return { tools, callTool: mock(), close: async () => {} };
+      },
+    };
+    service = new McpService(repository, client, crypto, new Map(), async () => true);
+    handler = handlerWith(service);
+  }
+  const handlerWith = (mcp?: McpService) =>
+    createInteractionCreateHandler(
+      {} as CommandHandlers,
+      createMockSettingsService(),
+      {} as IModelService,
+      { isClosing: false } as unknown as IChatService,
+      "perplexity",
+      {} as ICronService,
+      ...(Array(9).fill(undefined) as []),
+      ...([mcp] as [undefined]),
+    );
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    db.run("PRAGMA foreign_keys = ON");
+    applyMigrations(db);
+    repository = new McpServerRepository(db);
+    tools = ["alpha", "beta", "gamma"].map((name) => ({ name, inputSchema: { type: "object" } }));
+    tools.push({
+      name: "writer",
+      inputSchema: { type: "object" },
+      annotations: { readOnlyHint: false },
+    });
+    open = () => {};
+    build();
+  });
+  afterEach(() => {
+    db.close();
+    mock.restore();
+  });
+
+  async function registered(): Promise<string> {
+    const result = await service.register({
+      guildId: GUILD,
+      userId: OWNER,
+      name: "docs",
+      url: "https://docs.example/mcp",
+      token: SECRET,
+    });
+    if ("error" in result) throw new Error(result.error);
+    return result.server.id;
+  }
+  const viewOf = (id: string): McpServerView => {
+    const view = service.get(GUILD, id);
+    if (!view) throw new Error("no server");
+    return view;
+  };
+  const accessOf = (id: string): Record<string, string> =>
+    Object.fromEntries(viewOf(id).tools.map(({ name, access }) => [name, access]));
+  async function send(customId: string, options?: Options): Promise<Fixture> {
+    const fixture = press(customId, options);
+    await handler(fixture as unknown as Interaction);
+    return fixture;
+  }
+  const act = (
+    action: McpServerAction["action"],
+    serverId: string,
+    options: Options & { version?: number; page?: number } = {},
+  ): Promise<Fixture> =>
+    send(
+      mcpCustomId({
+        action,
+        serverId,
+        version: options.version ?? viewOf(serverId).server.version,
+        page: options.page ?? 0,
+      }),
+      options,
+    );
+  const submit = (fields: Record<string, string>): Promise<Fixture> =>
+    send("mcp:register", { kind: "modal", fields });
+
+  test("every action needs the permission of /config", async () => {
+    const id = await registered();
+    const before = viewOf(id);
+    const kinds: Record<McpServerAction["action"], Options> = {
+      view: {},
+      tools: {},
+      users: {},
+      definitions: {},
+      remove: {},
+      refresh: {},
+      delete: {},
+      use: { kind: "string", values: ["alpha"] },
+      read: { kind: "string", values: [] },
+      self: {},
+      everyone: {},
+      people: { kind: "user", values: ["3"] },
+    };
+    const refused = [
+      ...(await Promise.all(
+        Object.entries(kinds).map(([action, options]) =>
+          act(action as McpServerAction["action"], id, { ...options, manage: false }),
+        ),
+      )),
+      ...(await Promise.all(
+        ["open", "list", "add"].map((action) => send(`mcp:${action}`, { manage: false })),
+      )),
+      await send("mcp:register", {
+        kind: "modal",
+        manage: false,
+        fields: { name: "other", url: "https://other.example/" },
+      }),
+    ];
+    for (const fixture of refused) {
+      expect(fixture.order).toEqual(["reply"]);
+      expect(noticeOf(fixture)).toContain("サーバーの管理");
+    }
+    expect(service.list(GUILD)).toEqual([before]);
+  });
+
+  test("the list opens for the presser alone, and the form opens from it", async () => {
+    await registered();
+    const opened = await send("mcp:open");
+    expect(opened.reply.mock.calls[0]?.[0]).toMatchObject({
+      flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+    expect(noticeOf(opened)).toContain("docs.example");
+    expect(payloads([(await send("mcp:add")).showModal])).toContain('"custom_id":"token"');
+    build(null);
+    const withoutKey = payloads([(await send("mcp:add")).showModal]);
+    expect(withoutKey).toContain('"custom_id":"url"');
+    expect(withoutKey).not.toContain('"custom_id":"token"');
+  });
+
+  test("a registration defers before it connects, then shows the server", async () => {
+    let deferred: boolean | undefined;
+    const fixture = press("mcp:register", {
+      kind: "modal",
+      fields: { name: "docs", url: "https://docs.example/mcp", token: SECRET },
+    });
+    open = (endpoint) => {
+      deferred = fixture.deferred;
+      expect(endpoint.token).toBe(SECRET);
+    };
+    tools.push({ name: " ", inputSchema: { type: "object" } });
+    await handler(fixture as unknown as Interaction);
+    expect(deferred).toBe(true);
+    expect(panelOf(fixture)).toContain("登録しました");
+    expect(panelOf(fixture)).toContain("1 個を一覧から除きました");
+    expect(panelOf(fixture) + noticeOf(fixture)).not.toContain(SECRET);
+    const [view] = service.list(GUILD);
+    expect(view?.server.registeredBy).toBe(OWNER);
+    expect(Object.values(accessOf(view?.server.id ?? ""))).toEqual(Array(4).fill("unused"));
+  });
+
+  test("a form without a token field registers a server without a token", async () => {
+    build(null);
+    await submit({ name: "docs", url: "https://docs.example/mcp" });
+    expect(service.list(GUILD)[0]?.server.token).toBeNull();
+  });
+
+  test("a refused registration tells the presser why, and stores nothing", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    open = () => {
+      throw new McpClientError("unauthorized", 401);
+    };
+    const fixture = await submit({ name: "docs", url: "https://docs.example/mcp", token: SECRET });
+    expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.unauthorized);
+    expect(fixture.followUp.mock.calls[0]?.[0]).toMatchObject({
+      flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+    });
+    expect(service.list(GUILD)).toEqual([]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(SECRET);
+  });
+
+  test("an unexpected failure is logged by its kind alone", async () => {
+    const logged = spyOn(logger, "error").mockImplementation(() => {});
+    spyOn(service, "register").mockRejectedValue(new TypeError(`${SECRET} server text`));
+    const fixture = await submit({ name: "docs", url: "https://docs.example/mcp", token: SECRET });
+    expect(noticeOf(fixture)).toContain("操作中にエラーが発生しました。");
+    expect(noticeOf(fixture)).not.toContain("server text");
+    expect(logged.mock.calls).toEqual([
+      ["MCP panel interaction failed", { errorType: "TypeError" }],
+    ]);
+  });
+
+  test("a newly used tool asks first, a tool in use keeps its access, and a deselected one is off", async () => {
+    const id = await registered();
+    const use = (...values: string[]): Promise<Fixture> =>
+      act("use", id, { kind: "string", values });
+    await use("alpha", "beta");
+    expect(accessOf(id)).toEqual({
+      alpha: "write",
+      beta: "write",
+      gamma: "unused",
+      writer: "unused",
+    });
+    await act("read", id, { kind: "string", values: ["alpha"] });
+    expect(accessOf(id)).toEqual({
+      alpha: "read",
+      beta: "write",
+      gamma: "unused",
+      writer: "unused",
+    });
+    const shown = await use("alpha", "gamma");
+    expect(accessOf(id)).toEqual({
+      alpha: "read",
+      beta: "unused",
+      gamma: "write",
+      writer: "unused",
+    });
+    expect(panelOf(shown)).toContain("docs のツール");
+    await act("read", id, { kind: "string", values: ["gamma"] });
+    expect(accessOf(id)).toEqual({
+      alpha: "write",
+      beta: "unused",
+      gamma: "read",
+      writer: "unused",
+    });
+  });
+
+  test("a menu changes the tools of its own page only", async () => {
+    tools = Array.from({ length: 30 }, (_, i) => ({
+      name: `t${String(i).padStart(2, "0")}`,
+      inputSchema: { type: "object" as const },
+    }));
+    const id = await registered();
+    await act("use", id, { kind: "string", values: ["t00", "t01"] });
+    await act("use", id, { kind: "string", values: ["t29"], page: 1 });
+    await act("read", id, { kind: "string", values: ["t29"], page: 1 });
+    const used = Object.entries(accessOf(id)).filter(([, access]) => access !== "unused");
+    expect(used).toEqual([
+      ["t00", "write"],
+      ["t01", "write"],
+      ["t29", "read"],
+    ]);
+  });
+
+  test("a changed definition stays marked until that tool is chosen again", async () => {
+    const id = await registered();
+    await act("use", id, { kind: "string", values: ["alpha", "beta"] });
+    tools = tools.map((tool) => ({ ...tool, description: "changed" }));
+    const refreshed = await act("refresh", id);
+    expect(refreshed.order[0]).toBe("deferUpdate");
+    expect(panelOf(refreshed)).toContain("更新しました");
+    const changed = (): string[] =>
+      viewOf(id).tools.flatMap((tool) => (tool.changed ? [tool.name] : []));
+    expect(changed()).toEqual(["alpha", "beta"]);
+    await act("use", id, { kind: "string", values: ["alpha"] });
+    expect(changed()).toEqual(["beta"]);
+  });
+
+  test.each([
+    ["use", "missing"],
+    ["read", "gamma"],
+    ["read", "writer"],
+  ] as const)("%s refuses %s, which the menu does not offer", async (action, value) => {
+    const id = await registered();
+    await act("use", id, { kind: "string", values: ["alpha", "writer"] });
+    const before = viewOf(id);
+    const fixture = await act(action, id, { kind: "string", values: [value] });
+    expect(viewOf(id)).toEqual(before);
+    expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.stale);
+    expect(panelOf(fixture)).toContain("docs のツール");
+  });
+
+  test("a panel drawn before the last change saves nothing and is drawn again", async () => {
+    const id = await registered();
+    await act("use", id, { kind: "string", values: ["alpha"] });
+    const before = viewOf(id);
+    const opened = mock();
+    open = opened;
+    const old = { version: before.server.version - 1 };
+    for (const fixture of [
+      await act("use", id, { kind: "string", values: ["beta"], ...old }),
+      await act("read", id, { kind: "string", values: ["alpha"], ...old }),
+      await act("people", id, { kind: "user", values: ["3"], ...old }),
+      await act("everyone", id, old),
+      await act("self", id, old),
+      await act("refresh", id, old),
+      await act("delete", id, old),
+    ]) {
+      expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.stale);
+      expect(panelOf(fixture)).toContain(`:${before.server.version}:`);
+    }
+    expect(viewOf(id)).toEqual(before);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  test("another manager can look and remove, and nothing else", async () => {
+    const id = await registered();
+    await act("use", id, { kind: "string", values: ["alpha"] });
+    const before = viewOf(id);
+    const other = { user: "other" };
+    for (const fixture of [
+      await act("use", id, { kind: "string", values: ["beta"], ...other }),
+      await act("read", id, { kind: "string", values: ["alpha"], ...other }),
+      await act("people", id, { kind: "user", values: ["other"], ...other }),
+      await act("everyone", id, other),
+      await act("self", id, other),
+      await act("refresh", id, other),
+      await act("definitions", id, other),
+    ])
+      expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.not_registrant);
+    expect(viewOf(id)).toEqual(before);
+    const users = panelOf(await act("users", id, other));
+    expect(users).toContain("mcp:remove:");
+    expect(users).not.toContain("mcp:people:");
+    expect(panelOf(await act("tools", id, other))).toContain("alpha");
+    await act("delete", id, other);
+    expect(service.list(GUILD)).toEqual([]);
+  });
+
+  test("the users are the registrant, the chosen people, or everyone", async () => {
+    const id = await registered();
+    await act("people", id, { kind: "user", values: ["3", OWNER, "4"] });
+    expect(viewOf(id)).toMatchObject({ users: ["3", "4"], server: { everyone: false } });
+    await act("everyone", id);
+    expect(viewOf(id)).toMatchObject({ users: [], server: { everyone: true } });
+    await act("people", id, { kind: "user", values: ["3"] });
+    expect(viewOf(id)).toMatchObject({ users: ["3"], server: { everyone: false } });
+    const shown = await act("self", id);
+    expect(viewOf(id)).toMatchObject({ users: [], server: { everyone: false } });
+    expect(panelOf(shown)).toContain("docs を使える人");
+  });
+
+  test("a bot cannot be chosen", async () => {
+    const id = await registered();
+    const before = viewOf(id);
+    const fixture = await act("people", id, { kind: "user", values: ["3", "9"], bots: ["9"] });
+    expect(noticeOf(fixture)).toContain("Bot は選べません");
+    expect(viewOf(id)).toEqual(before);
+  });
+
+  test("removal asks once more", async () => {
+    const id = await registered();
+    const asked = await act("remove", id);
+    expect(panelOf(asked)).toContain("docs を削除しますか");
+    expect(service.list(GUILD)).toHaveLength(1);
+    expect(panelOf(await act("delete", id))).toContain("登録はありません。");
+    expect(service.list(GUILD)).toEqual([]);
+  });
+
+  test("a control of a removed server leads back to the list", async () => {
+    const id = await registered();
+    service.remove(GUILD, id);
+    const fixture = await act("tools", id, { version: 1 });
+    expect(panelOf(fixture)).toContain("登録はありません。");
+    expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.stale);
+  });
+
+  test("the definitions go to the presser alone as a JSON file of the stored rows", async () => {
+    const id = await registered();
+    tools = [];
+    const fixture = await act("definitions", id);
+    expect(fixture.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    const { files } = fixture.editReply.mock.calls[0][0] as {
+      files: { attachment: Buffer; name: string }[];
+    };
+    expect(files[0]?.name).toBe("mcp-docs-tools.json");
+    const names = (JSON.parse(String(files[0]?.attachment)) as McpToolDefinition[]).map(
+      ({ name }) => name,
+    );
+    expect(names).toEqual(["alpha", "beta", "gamma", "writer"]);
+
+    const large = await act("definitions", id, { sizeLimit: 64 * 1024 + 10 });
+    expect(JSON.stringify(large.editReply.mock.calls)).toContain("大きすぎる");
+  });
+
+  test.each([
+    ["mcp:unknown", {}],
+    ["mcp:register", {}],
+    ["mcp:list", { kind: "string" }],
+  ] as [string, Options][])("%s from %o is invalid", async (customId, options) => {
+    expect(noticeOf(await send(customId, options))).toContain("この操作は無効です");
+  });
+
+  test("answers nothing while MCP is off", async () => {
+    spyOn(logger, "warn").mockImplementation(() => {});
+    const fixture = press("mcp:open");
+    await handlerWith(undefined)(fixture as unknown as Interaction);
+    expect(fixture.order).toEqual([]);
+  });
+});

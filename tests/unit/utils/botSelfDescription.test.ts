@@ -154,6 +154,20 @@ describe("buildBotSelfDescription", () => {
     expect(description).toContain(expected);
   });
 
+  test("tells of MCP servers only where the deployment allows them", () => {
+    const describeWith = (mcpEnabled?: boolean): string =>
+      buildBotSelfDescription(
+        createMockGuildSettings(),
+        // Also false when no feature of the reply needs tools, so it must not be read as the model's.
+        { autoReply: "off", supportsTools: false, mcpEnabled },
+        "1.20.1",
+        commands,
+      );
+    expect(describeWith(true)).toContain("MCP サーバを登録し");
+    expect(describeWith(true)).not.toContain("今のモデル");
+    expect(describeWith()).not.toContain("MCP");
+  });
+
   test("lists slash commands and excludes the administrator context menu", () => {
     const description = buildBotSelfDescription(
       createMockGuildSettings(),

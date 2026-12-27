@@ -37,6 +37,8 @@ export class CreateThreadTool implements IClientTool<Arguments> {
     if (!value || typeof value !== "object" || Array.isArray(value))
       return { ok: false, error: "arguments must be an object" };
     const args = value as Record<string, unknown>;
+    if (Object.keys(args).some((key) => key !== "message_ref" && key !== "name"))
+      return { ok: false, error: "unknown argument" };
     if (typeof args.name !== "string" || args.name.length < 1 || args.name.length > 100)
       return { ok: false, error: "name must be 1-100 characters" };
     if (

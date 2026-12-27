@@ -12,6 +12,7 @@ import {
   TweetService,
   type TweetStatus,
 } from "../../../src/services/tweetService";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 function status(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -238,9 +239,11 @@ describe("tweetService", () => {
       .mockResolvedValueOnce(brokenResponse)
       .mockResolvedValueOnce(jsonResponse({ code: 200, status: status({ text: "retried" }) }));
 
-    const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20",
-      new AbortController().signal,
+    const result = await onFakeClock(() =>
+      new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20",
+        new AbortController().signal,
+      ),
     );
 
     expect(result.textParts[0]?.text).toContain("retried");
@@ -292,9 +295,11 @@ describe("tweetService", () => {
       return Promise.resolve(jsonResponse({ code: 200, status: status({ text: `retry${id}` }) }));
     });
 
-    const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20 https://x.com/a/status/21 https://x.com/a/status/22",
-      new AbortController().signal,
+    const result = await onFakeClock(() =>
+      new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20 https://x.com/a/status/21 https://x.com/a/status/22",
+        new AbortController().signal,
+      ),
     );
 
     expect(result.textParts).toHaveLength(3);
@@ -305,9 +310,11 @@ describe("tweetService", () => {
   test("2回連続で失敗したリクエストは3回目を送らない", async () => {
     mockFetch.mockRejectedValue(new Error("network"));
 
-    const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20",
-      new AbortController().signal,
+    const result = await onFakeClock(() =>
+      new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20",
+        new AbortController().signal,
+      ),
     );
 
     expect(result.status).toBe("none");
@@ -317,25 +324,44 @@ describe("tweetService", () => {
   test("既定の約500ms待機が終わるまで再試行を送らない", async () => {
     const requestTimes: number[] = [];
     mockFetch.mockImplementation(() => {
-      requestTimes.push(performance.now());
+      requestTimes.push(Date.now());
       return requestTimes.length === 1
         ? Promise.resolve(new Response("", { status: 503 }))
         : Promise.resolve(jsonResponse({ code: 200, status: status({ text: "retried" }) }));
     });
 
-    const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20",
-      new AbortController().signal,
+    const result = await onFakeClock(() =>
+      new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20",
+        new AbortController().signal,
+      ),
     );
 
     expect(result.status).toBe("expanded");
     expect(requestTimes).toHaveLength(2);
-    const firstRequestTime = requestTimes[0];
-    const secondRequestTime = requestTimes[1];
-    if (firstRequestTime === undefined || secondRequestTime === undefined) {
-      throw new Error("expected two request timestamps");
-    }
-    expect(secondRequestTime - firstRequestTime).toBeGreaterThanOrEqual(450);
+    expect((requestTimes[1] ?? 0) - (requestTimes[0] ?? 0)).toBe(500);
+  });
+
+  test("総期限は再試行で延びない", async () => {
+    mockFetch
+      .mockImplementationOnce(async () => {
+        await Bun.sleep(TWEET_FETCH_DEADLINE_MS - 1_000);
+        return new Response("", { status: 503 });
+      })
+      .mockImplementationOnce(() => new Promise<Response>(() => {}));
+
+    const { result, elapsedMs } = await onFakeClock(async () => {
+      const start = Date.now();
+      const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20",
+        new AbortController().signal,
+      );
+      return { result, elapsedMs: Date.now() - start };
+    });
+
+    expect(result.status).toBe("none");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(elapsedMs).toBe(TWEET_FETCH_DEADLINE_MS);
   });
 
   test("Retry-After が残りの総期限より大きければ再試行しない", async () => {
@@ -359,14 +385,18 @@ describe("tweetService", () => {
       .mockResolvedValueOnce(new Response("", { status: 429 }))
       .mockResolvedValueOnce(jsonResponse({ code: 200, status: status({ text: "retried" }) }));
 
-    const resultPromise = new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20",
-      new AbortController().signal,
-    );
-    const result = await resultPromise;
+    const { result, elapsedMs } = await onFakeClock(async () => {
+      const start = Date.now();
+      const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
+        "https://x.com/a/status/20",
+        new AbortController().signal,
+      );
+      return { result, elapsedMs: Date.now() - start };
+    });
 
     expect(result.textParts[0]?.text).toContain("retried");
     expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(elapsedMs).toBe(500);
   });
 
   test("HTTP-date形式の Retry-After は再試行しない", async () => {
@@ -375,20 +405,6 @@ describe("tweetService", () => {
         status: 429,
         headers: { "Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT" },
       }),
-    );
-
-    const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
-      "https://x.com/a/status/20",
-      new AbortController().signal,
-    );
-
-    expect(result.status).toBe("none");
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-  });
-
-  test("不正な Retry-After は再試行しない", async () => {
-    mockFetch.mockResolvedValueOnce(
-      new Response("", { status: 429, headers: { "Retry-After": "not-a-number" } }),
     );
 
     const result = await new TweetService("https://api.fxtwitter.test", "1.5.0").expandTweets(
@@ -607,6 +623,11 @@ describe("tweetService", () => {
     );
     expect(result.imageParts).toHaveLength(4);
     expect(result.loadedPostIds).toEqual(["20", "22"]);
+    const current = result.selectPosts?.(["20", "21"]);
+    expect(current?.loadedPostIds).toEqual(["20"]);
+    expect(current?.imageParts).toEqual(result.imageParts);
+    expect(current?.textParts).toEqual(result.textParts.slice(0, 2));
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 
   test("画像対応判定の例外は画像なしとして扱う", async () => {

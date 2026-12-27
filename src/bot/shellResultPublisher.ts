@@ -29,6 +29,7 @@ import {
   toComponentsV2Payload,
   WARNING_COMPONENT_ID,
 } from "../utils/chatContainerBuilder";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import { ellipsizeUtf16 } from "../utils/message";
 import { groupArtifacts, MAX_FILES_PER_MESSAGE } from "../utils/responseLayoutPlanner";
@@ -55,9 +56,12 @@ const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
 
 /** A zero-width space between the backticks: a run of three would close the fence around it. */
-function codeBlock(text: string, language = ""): string {
-  const safe = text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
-  return `\`\`\`${language}\n${safe || " "}\n\`\`\``;
+export function breakFences(text: string): string {
+  return text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
+}
+
+export function codeBlock(text: string, language = ""): string {
+  return `\`\`\`${language}\n${breakFences(text) || " "}\n\`\`\``;
 }
 
 /** Keeps the start and the end, where a command says what it does and how it went. */
@@ -389,7 +393,7 @@ async function lookUp(
       return "deleted";
     logger.warn("Could not check the message whose shell results are being published", {
       messageId: message.id,
-      error: error instanceof Error ? error.name : typeof error,
+      error: errorName(error),
       ...(error instanceof DiscordAPIError && { status: error.status, code: error.code }),
     });
     return "unknown";
@@ -406,7 +410,7 @@ async function deleteOwnMessage(messages: OwnMessages, id: string): Promise<void
       return;
     logger.warn("Failed to delete a message of a reply", {
       messageId: id,
-      error: error instanceof Error ? error.name : typeof error,
+      error: errorName(error),
     });
   }
 }
@@ -425,7 +429,7 @@ export async function deleteOwnMessages(
   } catch (error) {
     logger.warn("Failed to look up the messages of a reply to delete", {
       messageId: triggerId,
-      error: error instanceof Error ? error.name : typeof error,
+      error: errorName(error),
     });
   }
 }
@@ -440,7 +444,7 @@ export async function deleteShellResults(
   findMessages: () => OwnMessages | Promise<OwnMessages>,
 ): Promise<void> {
   publishing.get(triggerId)?.abort();
-  await deleteOwnMessages(triggerId, () => results.list(triggerId), findMessages);
+  await deleteOwnMessages(triggerId, () => results.list(triggerId, "shell"), findMessages);
 }
 
 export interface ShellPublication {
@@ -487,11 +491,11 @@ export async function publishShellResults({
       enforceNonce: true,
     });
     try {
-      if (results && !results.append(trigger.id, id)) throw new Error("no reply record");
+      if (results && !results.append(trigger.id, id, "shell")) throw new Error("no reply record");
     } catch (error) {
       logger.warn("Failed to record a shell result message", {
         messageId: id,
-        error: error instanceof Error ? error.name : typeof error,
+        error: errorName(error),
       });
       // Without the record, nothing would delete it together with the trigger.
       await deleteOwnMessage(channel.messages, id);
@@ -596,7 +600,7 @@ export async function publishShellResults({
       containerId: runs.containerId,
       sent: sent.length,
       // Not the error itself: it holds the request body, which quotes the commands.
-      error: error instanceof Error ? error.name : typeof error,
+      error: errorName(error),
       ...(error instanceof DiscordAPIError && { status: error.status, code: error.code }),
     });
   } finally {

@@ -23,6 +23,8 @@ import {
   splitTextIntoMessages,
   toComponentsV2Payload,
 } from "../utils/chatContainerBuilder";
+import { errorName } from "../utils/errorName";
+import { buildFinishReasonNote } from "../utils/finishReasonNote";
 import { logger } from "../utils/logger";
 import {
   describeSchedule,
@@ -44,6 +46,21 @@ const STARTUP_GRACE_MS = 10 * 60_000;
 const MAX_SCHEDULE_LENGTH = 200;
 const SILENT_MARKER = "[SILENT]";
 
+export function classifyCronResponse(
+  allowSilent: boolean,
+  raw: string,
+  reason: Awaited<ReturnType<ICronChat["generateScheduledResponse"]>>["finishReason"],
+): { text: string; silent: boolean; failed: boolean } {
+  const withoutMarker = raw.replaceAll(SILENT_MARKER, "");
+  const text = withoutMarker.trim();
+  const marked = allowSilent && raw.trimEnd().endsWith(SILENT_MARKER);
+  return {
+    text,
+    silent: marked || (!text && (allowSilent || withoutMarker !== raw)),
+    failed: !marked && !!reason && (!text || reason === "incomplete"),
+  };
+}
+
 export interface CronDestination {
   parentId: string | null;
   send(payload: MessageCreateOptions): Promise<void>;
@@ -58,13 +75,21 @@ export interface ICronChat {
     signal: AbortSignal,
   ): Promise<{
     text: string;
+    finishReason?: "length" | "content_filter" | "incomplete";
     usage?: ChatCompletionResponse["usage"];
     model: string;
     webSearch?: WebSearchTrace;
     webFetches?: WebFetchCall[];
     webSearchSkipped?: true;
   }>;
-  interpretCronSchedule(guildId: string, input: string, signal?: AbortSignal): Promise<string>;
+  interpretCronSchedule(
+    guildId: string,
+    userId: string,
+    channelId: string,
+    input: string,
+    signal?: AbortSignal,
+    logDetails?: boolean,
+  ): Promise<string>;
 }
 export interface CronProposalInput {
   guildId: string;
@@ -78,6 +103,8 @@ export interface CronProposalInput {
   targetJobId?: number;
   targetVersion?: number;
   signal?: AbortSignal;
+  /** As in `ILLMClient.chat()`, for the request that converts the schedule. */
+  logDetails?: boolean;
 }
 export interface ICronService {
   createProposal(
@@ -114,10 +141,6 @@ export interface ICronService {
     userId: string,
     actor: SettingsActor,
   ): Promise<CronJob | null>;
-  checkLimits(
-    guildId: string,
-    userId: string,
-  ): { guildCount: number; userCount: number; guildRemaining: number; userRemaining: number };
   rejectProposal(id: number, guildId: string, userId: string): boolean;
   pauseJob(
     id: number,
@@ -146,7 +169,6 @@ export interface ICronService {
     version: number,
   ): Promise<CronResult<void>>;
   listJobs(guildId: string, userId: string, actor: SettingsActor): Promise<CronJob[]>;
-  countJobs(guildId: string): number;
   catchUpOnStartup(): Promise<void>;
   tick(): Promise<void>;
   start(): void;
@@ -170,7 +192,7 @@ function runErrorCode(error: unknown): string {
     return `discord:${error.code}`;
   if (error instanceof AppError && error.statusCode !== undefined)
     return `http:${error.statusCode}`;
-  return error instanceof Error ? error.name : typeof error;
+  return errorName(error);
 }
 function isUnknownChannel(error: unknown): boolean {
   return (
@@ -335,7 +357,15 @@ export class CronService implements ICronService {
       try {
         parsed = parseSchedule(
           await withTimeout(
-            (signal) => this.chat.interpretCronSchedule(input.guildId, schedule, signal),
+            (signal) =>
+              this.chat.interpretCronSchedule(
+                input.guildId,
+                input.userId,
+                input.channelId,
+                schedule,
+                signal,
+                input.logDetails,
+              ),
             INTERPRET_TIMEOUT_MS,
             input.signal ?? new AbortController().signal,
           ),
@@ -491,28 +521,12 @@ export class CronService implements ICronService {
     const settings = await this.settings.getGuildSettings(guildId);
     return job.userId === userId || canManageGuildSettings(actor, settings) ? job : null;
   }
-  checkLimits(
-    guildId: string,
-    userId: string,
-  ): { guildCount: number; userCount: number; guildRemaining: number; userRemaining: number } {
-    const guildCount = this.repo.countJobs(guildId);
-    const userCount = this.repo.countUserJobs(guildId, userId);
-    return {
-      guildCount,
-      userCount,
-      guildRemaining: Math.max(0, 50 - guildCount),
-      userRemaining: Math.max(0, 10 - userCount),
-    };
-  }
   async listJobs(guildId: string, userId: string, actor: SettingsActor): Promise<CronJob[]> {
     const settings = await this.settings.getGuildSettings(guildId);
     return this.repo.listJobs(
       guildId,
       canManageGuildSettings(actor, settings) ? undefined : userId,
     );
-  }
-  countJobs(guildId: string): number {
-    return this.repo.countJobs(guildId);
   }
 
   async pauseJob(
@@ -748,12 +762,22 @@ export class CronService implements ICronService {
       );
       model = response.model;
       if (this.closing || signal.aborted || !this.current(job)) return interrupt();
-      const withoutMarker = response.text.replaceAll(SILENT_MARKER, "");
-      const text = withoutMarker.trim();
-      if (
-        (job.silent && response.text.trimEnd().endsWith(SILENT_MARKER)) ||
-        (!text && (job.silent || withoutMarker !== response.text))
-      ) {
+      const { text, silent, failed } = classifyCronResponse(
+        job.silent,
+        response.text,
+        response.finishReason,
+      );
+      const reason = response.finishReason;
+      if (failed) {
+        const message =
+          reason === "length"
+            ? "応答が最大出力長に達し、本文がありませんでした。"
+            : reason === "content_filter"
+              ? "プロバイダのコンテンツフィルタにより本文がありませんでした。"
+              : "応答の生成を完了できませんでした。";
+        throw new CronRunError(`response:${reason}`, message);
+      }
+      if (silent) {
         if (scheduled) this.repo.saveSuccess(job.id, job.version, this.now());
         logRun({ outcome: "silent" });
         return { ok: true, value: undefined };
@@ -761,6 +785,7 @@ export class CronService implements ICronService {
       const metadata: FinalMetadata = {
         showDetails: settings.showLlmDetails,
         model,
+        note: reason && reason !== "incomplete" ? buildFinishReasonNote(reason) : undefined,
         usage: response.usage,
         fetchCount: countFetchedPages(response.webFetches),
       };

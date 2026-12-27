@@ -499,6 +499,25 @@ describe("createMessageCreateHandler", () => {
     };
   }
 
+  describe("deleted before ready", () => {
+    test.each([true, false])("skips batch for mention=%p", async (mention) => {
+      if (!mention) await enableGate();
+      const takeFor = mock(() => []);
+      const add = mock(async () => null);
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+        {
+          batcher: { has: () => false, takeFor, add } as never,
+          replyDeletion: { isDeleted: () => true } as never,
+        },
+      )(mockMessage as never);
+      expect(takeFor).not.toHaveBeenCalled();
+      expect(add).not.toHaveBeenCalled();
+    });
+  });
   async function enableGate(): Promise<void> {
     const settings = await mockSettingsService.getGuildSettings("guild-123");
     settings.replyGateEnabled = true;
@@ -506,6 +525,52 @@ describe("createMessageCreateHandler", () => {
     mockMessage.mentions.has = mock(() => false);
     mockMessage.content = "hello";
   }
+
+  test.each([true, false])(
+    "deletion during the reply judgment stops the reaction judgment (deleted %s)",
+    async (remove) => {
+      await enableGate();
+      (await mockSettingsService.getGuildSettings("guild-123")).discordToolsEnabled = true;
+      let deleted = false;
+      const judge = mock(async () => {
+        deleted = remove;
+        return "reply" as const;
+      });
+      const reaction = mock(async () => null);
+      const window = messageRefWindow();
+      const context = await window.build({} as BuildConversationWindowInput);
+      if (!context) throw new Error("missing window");
+      context.messages.push({
+        id: "old-page",
+        channelId: "channel-123",
+        kind: "assistant",
+        author: "assistant",
+        text: "previous answer",
+        time: "now",
+        timestampMs: 1,
+        exchangeId: "old",
+        attachments: [],
+        ref: "m1",
+      });
+      await createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+        {
+          conversationWindow: window,
+          replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+          reactionGate: { judge: reaction },
+          replyDeletion: {
+            isDeleted: (id) => deleted && id === mockMessage.id,
+            deleteReply: async () => {},
+          },
+        },
+      )(mockMessage as never);
+      expect(judge).toHaveBeenCalledTimes(1);
+      expect(reaction).toHaveBeenCalledTimes(remove ? 0 : 1);
+    },
+  );
 
   test.each([
     ["<@123456789> <@1> の言ってたこと要約して", "@アリス の言ってたこと要約して"],

@@ -11,6 +11,7 @@ import { EXPLAIN_RESTARTING_MESSAGE } from "../../src/bot/commands/explain";
 import { buildHelpContainer } from "../../src/bot/commands/handlers";
 import { buildStatsContainers } from "../../src/bot/commands/stats";
 import { buildConnectionNotice } from "../../src/bot/events/connectHandler";
+import { MCP_ERROR_MESSAGES } from "../../src/bot/events/mcpPanelHandler";
 import { buildReportedNotice, buildReportPanel } from "../../src/bot/events/reportReplyCommand";
 import {
   describeServerToolOutcome,
@@ -18,6 +19,7 @@ import {
   layoutFinalMessages,
   SHELL_RUNNING,
 } from "../../src/bot/events/streamingUpdater";
+import { buildMcpApprovalCard, type McpCard } from "../../src/bot/mcpApprovalCard";
 import {
   buildAttachmentMessages,
   buildShellRunContainer,
@@ -27,6 +29,8 @@ import type { ShellCommandOutput, ShellItem } from "../../src/llm/serverTools/sh
 import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
+import type { McpGrant } from "../../src/services/mcpService";
+import { type McpServerView, serializeDefinition } from "../../src/services/mcpService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings, ResponseArtifact } from "../../src/types";
@@ -53,6 +57,13 @@ import {
 } from "../../src/utils/configPanel";
 import { buildCronDetail, buildCronList, buildCronProposalCard } from "../../src/utils/cronPanel";
 import { getColorForModel } from "../../src/utils/embedBuilder";
+import {
+  buildMcpDetail,
+  buildMcpList,
+  buildMcpRemoval,
+  buildMcpTools,
+  buildMcpUsers,
+} from "../../src/utils/mcpPanel";
 import {
   buildCurrentModelContainer,
   buildModelChangeContainer,
@@ -300,6 +311,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
         buildConfigPanel(page, settings, {
           guildConnection: CONNECTED,
           usedTranscriptionModel: "demo/preview-stt-0",
+          mcpEnabled: true,
         }).components,
       ),
     });
@@ -407,6 +419,116 @@ export async function buildFixtures(): Promise<IFixture[]> {
       ),
     ]),
   });
+
+  const mcpServer = (
+    name: string,
+    names: readonly string[],
+    server: Partial<McpServerView["server"]> = {},
+    users: string[] = [],
+  ): McpServerView => ({
+    server: {
+      id: "11111111-2222-3333-4444-555555555555",
+      guildId: settings.guildId,
+      name,
+      url: `https://${name}.example.com/mcp`,
+      registeredBy: "200000000000000000",
+      everyone: false,
+      token: null,
+      version: 1,
+      createdAt: 0,
+      ...server,
+    },
+    users,
+    tools: names.map((tool, i) => ({
+      name: tool,
+      definition: serializeDefinition({
+        name: tool,
+        description: `Runs ${tool} on the workspace. Takes an **id** and returns the text with its last update, or an empty list when nothing matches.`,
+        inputSchema: { type: "object" },
+        ...(i % 4 !== 2 && {
+          annotations: { readOnlyHint: i % 4 === 0, ...(i % 4 === 1 && { destructiveHint: true }) },
+        }),
+      }),
+      access: i % 4 === 0 ? "read" : i % 4 === 1 ? "write" : "unused",
+      changed: i === 2,
+    })),
+  });
+  const mcpDocs = mcpServer("docs", [
+    "search_pages",
+    "update_page",
+    "get_page",
+    "list_comments",
+    "get_database",
+  ]);
+  const mcpLarge = mcpServer(
+    "tracker",
+    Array.from({ length: 60 }, (_, i) => `project_tracker_operation_with_a_long_name_${i + 1}`),
+    {},
+    ["200000000000000001", "200000000000000002"],
+  );
+  const registrant = mcpDocs.server.registeredBy;
+  fixtures.push(
+    {
+      id: "config-mcp-list",
+      title: "/config · MCP · 登録の一覧",
+      note: "押した人にだけ見える一覧。登録があるとき、上限の 5 件のとき、登録が無く token を保存できないとき",
+      messages: packContainers([
+        buildMcpList([mcpDocs, mcpLarge], true),
+        buildMcpList(
+          [
+            mcpDocs,
+            mcpLarge,
+            ...["wiki", "calendar", "search"].map((name) =>
+              mcpServer(name, ["lookup"], { everyone: true }),
+            ),
+          ],
+          true,
+        ),
+        buildMcpList([], false),
+      ]),
+    },
+    {
+      id: "config-mcp-detail",
+      title: "/config · MCP · 登録の詳細",
+      note: "登録した人の画面とほかの管理者の画面、削除の確認",
+      messages: packContainers([
+        buildMcpDetail(mcpDocs, registrant),
+        buildMcpDetail(mcpLarge, "200000000000000009"),
+        buildMcpRemoval(mcpDocs),
+      ]),
+    },
+    {
+      id: "config-mcp-tools",
+      title: "/config · MCP · 使うツール",
+      note: "登録した人の画面とほかの管理者の画面",
+      messages: packContainers([
+        buildMcpTools(mcpDocs, registrant, 0),
+        buildMcpTools(mcpDocs, "200000000000000009", 0),
+      ]),
+    },
+    {
+      id: "config-mcp-tools-paged",
+      title: "/config · MCP · 使うツール（ページに分かれるとき）",
+      note: "1 ページに 25 個。説明は 1 通の上限に収まる長さで切る",
+      messages: packContainers([buildMcpTools(mcpLarge, registrant, 1)]),
+    },
+    {
+      id: "config-mcp-users",
+      title: "/config · MCP · 使える人",
+      note: "登録した人だけのとき、人を選んだとき",
+      messages: packContainers([buildMcpUsers(mcpDocs), buildMcpUsers(mcpLarge)]),
+    },
+    {
+      id: "config-mcp-error",
+      title: "/config · MCP · エラー",
+      note: "登録に失敗したとき、古い画面から操作したとき",
+      messages: packContainers(
+        (["unauthorized", "stale"] as const).map((error) =>
+          buildErrorContainer(MCP_ERROR_MESSAGES[error], "MCP サーバ"),
+        ),
+      ),
+    },
+  );
 
   const now = Date.now();
   const cronJobs: CronJob[] = [
@@ -553,6 +675,34 @@ export async function buildFixtures(): Promise<IFixture[]> {
       ).components,
     ),
   });
+  const mcpGrant: McpGrant = {
+    serverId: "s1",
+    serverName: "notes",
+    serverHost: "mcp.notes.example",
+    guildId: settings.guildId,
+    userId: "200000000000000000",
+    access: "write",
+    tool: { name: "create-page", inputSchema: { type: "object" } },
+    definition: "",
+  };
+  const mcpCard: McpCard = {
+    id: "00000000-0000-0000-0000-000000000000",
+    grant: mcpGrant,
+    args: { title: "12 月の定例の議事録", tags: ["会議"], body: "決めたこと\n- 次回は 1/8" },
+    expiresAt: now + 900_000,
+  };
+  for (const [id, title, state] of [
+    ["waiting", "確認待ち", { kind: "waiting" }],
+    ["succeeded", "実行した後", { kind: "succeeded" }],
+    ["not-run", "実行しなかったとき", { kind: "not_run", reason: "tool_changed" }],
+    ["unknown", "結果が分からないとき", { kind: "unknown" }],
+  ] as const)
+    fixtures.push({
+      id: `mcp-card-${id}`,
+      title: `MCP: 書き込みの確認カード（${title}）`,
+      note: "buildMcpApprovalCard: 接続先、ツール、引数の全体",
+      messages: packContainers([buildMcpApprovalCard(mcpCard, state)]),
+    });
   const previewCronJob = cronJobs[0];
   if (!previewCronJob) throw new Error("cron preview job is missing");
   fixtures.push({
@@ -630,6 +780,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
             stopped: 1,
             failed: 1,
             incompleteCompleted: 1,
+            incompleteInterrupted: 2,
             promptTokens: 45_791,
             completionTokens: 6_452,
             totalTokens: 52_243,

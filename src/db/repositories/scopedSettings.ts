@@ -64,9 +64,4 @@ export class ScopedSettingsRepository {
       if (result.changes === 0) throw new Error("Channel settings belong to another guild");
     });
   }
-
-  deleteForGuild(guildId: string): void {
-    this.db.query("DELETE FROM channel_settings WHERE guild_id = ?").run(guildId);
-    this.db.query("DELETE FROM user_settings WHERE guild_id = ?").run(guildId);
-  }
 }

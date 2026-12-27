@@ -1,5 +1,3 @@
-const DISCORD_MESSAGE_LIMIT = 2000;
-
 function countEdgeNewlines(text: string, fromEnd: boolean): number {
   const match = fromEnd ? /\n*$/.exec(text) : /^\n*/.exec(text);
   return match ? match[0].length : 0;
@@ -17,22 +15,6 @@ export function paragraphBreakBetween(before: string, after: string): string {
   if (after.length === 0 || before.trim().length === 0) return "";
   const existing = countEdgeNewlines(before, true) + countEdgeNewlines(after, false);
   return "\n".repeat(Math.max(0, 2 - existing));
-}
-
-export function splitIntoChunks(content: string): string[] {
-  if (content.length <= DISCORD_MESSAGE_LIMIT) {
-    return [content];
-  }
-
-  const chunks: string[] = [];
-  let pointer = 0;
-
-  while (pointer < content.length) {
-    chunks.push(content.slice(pointer, pointer + DISCORD_MESSAGE_LIMIT));
-    pointer += DISCORD_MESSAGE_LIMIT;
-  }
-
-  return chunks;
 }
 
 /**

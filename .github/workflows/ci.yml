@@ -97,6 +97,21 @@ jobs:
       - run: bun test
       - run: bun run lint:md
 
+  # formal/ のモデルを TLC で検査し、見つかった遷移を実際のコードで再現する。
+  # java は ubuntu-latest に入っているものを使う。jar は check.sh が固定した SHA-256 と照合する。
+  formal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: "2026.12.6"
+          install_args: bun
+      - run: bun install --frozen-lockfile
+      - run: bun run formal
+
   actions-security:
     runs-on: ubuntu-latest
     steps:

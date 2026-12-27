@@ -79,16 +79,16 @@ function count(value: number | null): string {
 function formatTotals(totals: UsageTotals): string[] {
   const { requests, stopped, failed, incompleteCompleted, cost, unknownCost, averageLatencyMs } =
     totals;
-  const interrupted = stopped + failed;
+  const { incompleteInterrupted } = totals;
   return [
     `リクエスト数 **${count(requests)} 件**（停止 ${count(stopped)} 件、失敗 ${count(failed)} 件）`,
     `トークン数 入力 ${count(totals.promptTokens)} / 出力 ${count(totals.completionTokens)} / 合計 ${count(totals.totalTokens)}`,
     `推定コスト **${cost === null ? "不明" : `${COST.format(cost)} USD`}**（コスト不明 ${count(unknownCost)} 件）`,
     `平均応答時間 ${averageLatencyMs === null ? "不明" : `${count(averageLatencyMs)} ms`}`,
     `停止率 ${count((stopped / requests) * 100)}%`,
-    ...(interrupted + incompleteCompleted > 0
+    ...(incompleteInterrupted + incompleteCompleted > 0
       ? [
-          `停止・失敗 ${count(interrupted)} 件と報告が不完全な完了分 ${count(incompleteCompleted)} 件は、トークンとコストの合計に含みません。`,
+          `停止・失敗 ${count(incompleteInterrupted)} 件と報告が不完全な完了分 ${count(incompleteCompleted)} 件は、トークンとコストの合計に含みません。`,
         ]
       : []),
   ];

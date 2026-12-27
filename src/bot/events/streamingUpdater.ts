@@ -27,6 +27,7 @@ import {
   toComponentsV2Payload,
   ZERO_TEXT_BUDGET,
 } from "../../utils/chatContainerBuilder";
+import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 import { splitMathAsCode, splitMathIntoPages } from "../../utils/mathPaging";
 import { drawMathImages } from "../../utils/mathRenderer";
@@ -109,7 +110,7 @@ export class ChannelReplyDestination implements IReplyDestination<Message> {
         () => {},
         (error: unknown) => {
           logger.warn("Failed to edit a page in the background", {
-            error: error instanceof Error ? error.name : typeof error,
+            error: errorName(error),
             messageId: page.id,
           });
         },
@@ -593,18 +594,7 @@ export function describeServerToolOutcome(outcome: ServerToolOutcome): string {
   }
 }
 
-export function buildFinishReasonNote(
-  finishReason: "stop" | "length" | "content_filter",
-): string | undefined {
-  switch (finishReason) {
-    case "length":
-      return "応答が最大出力長に達したため途中で打ち切られました";
-    case "content_filter":
-      return "プロバイダのコンテンツフィルタにより応答が制限されました";
-    default:
-      return undefined;
-  }
-}
+export { buildFinishReasonNote } from "../../utils/finishReasonNote";
 
 async function writePage<Page>(
   destination: IReplyDestination<Page>,
@@ -705,8 +695,9 @@ export async function updateStoppedMessages<Page>(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason,
+  note?: string,
 ): Promise<number> {
-  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason);
+  const footerText = buildStoppedFooterText(elapsedSeconds, receivedChars, reason, note);
   const chunks = splitMathAsCode(
     fullText,
     measureTextBudget(badgeText(modelName)),
@@ -723,6 +714,7 @@ export async function updateStoppedMessages<Page>(
       elapsedSeconds,
       receivedChars,
       reason,
+      note,
       regenerateMessageId: regenerateMessageIdOf(destination),
     });
     if (!(await writePage(destination, i, container))) return i;
@@ -740,9 +732,15 @@ export async function cleanupBotMessagesOnFatalError<Page>(
   fullText: string,
   modelName: string,
   color: number,
+  note?: string,
 ): Promise<number> {
+  const metadata: FinalMetadata = { showDetails: false, note };
   const chunks = fullText
-    ? splitMathAsCode(fullText, measureTextBudget(badgeText(modelName)), ZERO_TEXT_BUDGET)
+    ? splitMathAsCode(
+        fullText,
+        measureTextBudget(badgeText(modelName)),
+        note ? measureTextBudget(note) : ZERO_TEXT_BUDGET,
+      )
     : [];
 
   let written = 0;
@@ -753,7 +751,7 @@ export async function cleanupBotMessagesOnFatalError<Page>(
       color,
       isFirst: i === 0,
       isLast: i === chunks.length - 1,
-      metadata: { showDetails: false },
+      metadata,
       regenerateMessageId: regenerateMessageIdOf(destination),
     });
     try {

@@ -139,6 +139,7 @@ export function createConfigPanelHandler(
   hiddenSwitches?: HiddenSwitches,
   codeExecutionAllowedDomains: readonly string[] = [],
   mediaModels?: IMediaModelService,
+  mcpEnabled = false,
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
 
@@ -158,6 +159,7 @@ export function createConfigPanelHandler(
         apiKeys,
         hiddenSwitches,
         mediaModels,
+        mcpEnabled,
       );
       return;
     }
@@ -190,7 +192,7 @@ export function createConfigPanelHandler(
       target: ScopedSettingsTarget | null,
     ): Promise<ReturnType<typeof buildConfigPanel>> => {
       const guild = await settingsService.getGuildSettings(serverId);
-      if (!target) return buildConfigPanel("prompts", guild);
+      if (!target) return buildConfigPanel("prompts", guild, { mcpEnabled });
       const channelId =
         target.scope === "channel"
           ? target.channelId
@@ -252,7 +254,7 @@ export function createConfigPanelHandler(
       };
       return target.scope === "user"
         ? buildPersonalSettingsPanel({ target, ...view })
-        : buildConfigPanel("prompts", guild, { scopedSettings: { target, ...view } });
+        : buildConfigPanel("prompts", guild, { mcpEnabled, scopedSettings: { target, ...view } });
     };
 
     try {
@@ -388,6 +390,7 @@ export function createConfigPanelHandler(
             target,
             { item: action.item, value: null },
             { userId, actor },
+            action.version,
           );
         } else if (action.form === "systemPrompt") {
           await settingsService.writeScopedSetting(
@@ -417,6 +420,13 @@ export function createConfigPanelHandler(
           );
         }
       } catch (error) {
+        if (action.action === "remove" && error instanceof SettingsConflictError) {
+          await interaction.editReply(await render(target));
+          await refuse(
+            "パネルを表示した後に設定が変わったため、削除しませんでした。最新の内容を確かめて、必要ならもう一度押してください。",
+          );
+          return;
+        }
         if (action.action !== "submit" || submittedForm === null || !isSettingsRejection(error))
           throw error;
         const conflict = error instanceof SettingsConflictError;
@@ -581,6 +591,7 @@ async function handleConfigPanelInteraction(
   apiKeys?: IApiKeyService,
   hiddenSwitches?: HiddenSwitches,
   mediaModels?: IMediaModelService,
+  mcpEnabled = false,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
     const payload = toNoticePayload(buildErrorContainer(message, "設定エラー"), true);
@@ -608,6 +619,7 @@ async function handleConfigPanelInteraction(
     let page: ConfigPage = "page" in action ? action.page : "response";
     const options: IConfigPanelOptions = {
       hiddenSwitches,
+      mcpEnabled,
       channel: (id) => {
         const channel = interaction.guild?.channels.cache.get(id);
         if (!channel) return undefined;
@@ -637,9 +649,18 @@ async function handleConfigPanelInteraction(
     if (
       action.action === "page" &&
       interaction.isStringSelectMenu() &&
-      isConfigPage(interaction.values[0])
+      isConfigPage(interaction.values[0]) &&
+      // A panel opened before a restart can still offer a page that is hidden now.
+      (interaction.values[0] !== "mcp" || mcpEnabled)
     ) {
       page = interaction.values[0];
+      if (
+        page === "mcp" &&
+        !canManageGuildSettings(settingsActorFromInteraction(interaction), settings)
+      ) {
+        await notice(settingsPermissionDeniedMessage(settings));
+        return;
+      }
     } else if (action.action === "list" && interaction.isButton()) {
       if (action.list === "auto") options.autoPage = action.index;
       else options.allowedPage = action.index;

@@ -126,9 +126,14 @@ export class ReplyReportService implements IReplyReportService {
         new DiscordRestBudget(pageIds.length),
       );
       const present = pages.every(({ status }) => status === "found");
-      if (present) await whilePresent?.();
+      if (!this.sameReply(record, pageIds)) return "unconfirmed";
       // Discord may have answered before a deletion whose event arrived first.
       if (remaining.size < pageIds.length) return "deleted";
+      if (present && whilePresent) {
+        await whilePresent();
+        if (!this.sameReply(record, pageIds)) return "unconfirmed";
+        if (remaining.size < pageIds.length) return "deleted";
+      }
       if (pages.some(({ status }) => status === "not-found")) {
         this.repository.deleteByPages(pageIds);
         return "deleted";
@@ -157,10 +162,13 @@ export class ReplyReportService implements IReplyReportService {
     const target = this.readable(id);
     if (target.status !== "ok") return target;
     const { pageIds, report } = target;
+    const record = this.replyRecords.findByTrigger(report.triggerMsgId);
+    if (!record) return { status: "unreadable" };
     const budget = new DiscordRestBudget(pageIds.length + 2);
     const pages = await this.fetchPages(report.channelId, pageIds, budget, signal);
     const afterPages = this.readable(id);
     if (afterPages.status !== "ok") return afterPages;
+    if (!this.sameReply(record, pageIds)) return { status: "unreadable" };
     // One missing page is enough, as in `deleteByPages`, which its event would have called.
     if (pages.some(({ status }) => status === "not-found")) {
       this.repository.deleteByPages(pageIds);
@@ -193,6 +201,7 @@ export class ReplyReportService implements IReplyReportService {
       this.repository.deleteByPages(pageIds);
       return { status: "reply-deleted" };
     }
+    if (!this.sameReply(record, pageIds)) return { status: "unreadable" };
     if (before?.status !== "ok" || after?.status !== "ok") return { status: "unreadable" };
     return {
       status: "ok",
@@ -233,6 +242,18 @@ export class ReplyReportService implements IReplyReportService {
     }
     const pageIds = this.recordedPages(report.triggerMsgId);
     return left === null || !pageIds ? { status: "unreadable" } : { status: "ok", report, pageIds };
+  }
+
+  private sameReply(record: ReplyRecord, pageIds: readonly string[]): boolean {
+    const current = this.replyRecords.findByTrigger(record.triggerMsgId);
+    if (!current || current.status === "pending" || current.settledAt !== record.settledAt)
+      return false;
+    const pages = this.recordedPages(record.triggerMsgId);
+    return (
+      pages !== null &&
+      pages.length === pageIds.length &&
+      pages.every((id, index) => id === pageIds[index])
+    );
   }
 
   /** Null unless every page the reply was finalized with is recorded. */

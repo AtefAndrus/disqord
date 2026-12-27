@@ -153,6 +153,15 @@ describe("config pages", () => {
       { id: "transcription:on", label: "有効にする", style: 2 },
     ]);
   });
+  test("the MCP page is offered only when the operator turned MCP on", () => {
+    const settings = createMockGuildSettings();
+    const off = JSON.stringify(buildConfigPanel("response", settings));
+    expect(off).not.toContain("MCP");
+    expect(off).toContain('"value":"prompts"');
+    const on = JSON.stringify(buildConfigPanel("response", settings, { mcpEnabled: true }));
+    expect(on).toContain('{"label":"MCP","value":"mcp","default":false}');
+    expect(on.replace(',{"label":"MCP","value":"mcp","default":false}', "")).toBe(off);
+  });
   test("hiddenSwitches leaves exactly those switches out", () => {
     const settings = createMockGuildSettings({
       codeExecutionEnabled: true,
@@ -277,7 +286,10 @@ describe("config pages", () => {
       allowedChannels: channels.map((id) => `${BigInt(id) + 1000n}`),
       updatedBy: "200000000000000000",
     });
-    const panel = buildConfigPanel(page, settings, { usedTranscriptionModel: "demo/stt" });
+    const panel = buildConfigPanel(page, settings, {
+      usedTranscriptionModel: "demo/stt",
+      mcpEnabled: true,
+    });
     const json = panel.components[0].toJSON();
     expect(countParts(json)).toBeLessThanOrEqual(40);
     expect(panel.flags).toBe(MessageFlags.IsComponentsV2);
@@ -453,9 +465,18 @@ describe("LLM parameter forms", () => {
     expect(parseScopedConfigId("cfg:modal:llmParams:guild:0", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:modal:sampling:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:edit:sampling:user", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:systemPrompt:user:200:4", "200")).toEqual({
+      version: 4,
+      action: "remove",
+      item: "systemPrompt",
+      target: { scope: "user", userId: "200" },
+    });
+    expect(parseScopedConfigId("cfg:prompts:remove:systemPrompt:user:200", "200")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:remove:sampling:guild", "actor")).toBeUndefined();
     expect(parseScopedConfigId("cfg:prompts:remove:model:guild", "actor")).toBeUndefined();
-    expect(parseScopedConfigId("cfg:prompts:remove:llmParams:guild", "actor")).toEqual({
+    expect(parseScopedConfigId("cfg:prompts:remove:llmParams:guild", "actor")).toBeUndefined();
+    expect(parseScopedConfigId("cfg:prompts:remove:llmParams:guild:4", "actor")).toEqual({
+      version: 4,
       action: "remove",
       item: "llmParams",
       target: { scope: "guild" },
@@ -581,9 +602,9 @@ describe("LLM parameter forms", () => {
     expect(json).toContain('"label":"応答の傾向を編集"');
     expect(json).toContain('"custom_id":"cfg:prompts:edit:output:channel:101"');
     expect(json).toContain('"label":"長さと推論を編集"');
-    expect(json).toContain('"custom_id":"cfg:prompts:remove:llmParams:channel:101"');
+    expect(json).toContain('"custom_id":"cfg:prompts:remove:llmParams:channel:101:4"');
     expect(json).toContain('"custom_id":"cfg:prompts:edit:systemPrompt:channel:101"');
-    expect(json).toContain('"custom_id":"cfg:prompts:remove:systemPrompt:channel:101"');
+    expect(json).toContain('"custom_id":"cfg:prompts:remove:systemPrompt:channel:101:4"');
     expect(json).not.toContain("cfg:prompts:edit:llmParams");
     const personal = JSON.stringify(
       buildPersonalSettingsPanel({
@@ -592,6 +613,7 @@ describe("LLM parameter forms", () => {
         resolved,
       }),
     );
+    expect(personal).toContain('"custom_id":"cfg:prompts:remove:systemPrompt:user:200:4"');
     expect(personal).toContain('"custom_id":"cfg:prompts:edit:sampling:user:200"');
     expect(personal).toContain('"label":"応答の傾向を編集"');
   });

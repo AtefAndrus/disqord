@@ -14,10 +14,12 @@ import { ToolRegistry } from "../../../src/llm/tools/registry";
 import type { INormalizedToolCall } from "../../../src/llm/tools/toolHandler";
 import {
   clipToolResultBytes,
+  MAX_TOOL_RESULT_PART_BYTES,
   MIN_TOOL_TIMEOUT_MS,
   ToolDispatcher,
 } from "../../../src/llm/tools/toolHandler";
 import { logger } from "../../../src/utils/logger";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 const ctx: IToolContext = { guildId: "g1", channelId: "c1", userId: "u1" };
 const utf8Encoder = new TextEncoder();
@@ -236,8 +238,10 @@ describe("ToolDispatcher.dispatch", () => {
   test.each([
     ["undefined", undefined],
     ["a number", 42],
+    ["an image without detail auto", [{ type: "input_image", detail: "high", image_url: "data:" }]],
+    ["an unknown part type", [{ type: "input_other", filename: "a.pdf", file_data: "data:" }]],
   ])(
-    "a handler resolving with a non-string llmResult (%s) produces a bounded error result, not a false ok",
+    "a handler resolving with an unusable llmResult (%s) produces a bounded error result, not a false ok",
     async (_label, badLlmResult) => {
       const { dispatcher } = setup([
         makeTool({
@@ -256,6 +260,23 @@ describe("ToolDispatcher.dispatch", () => {
       expect(outcome.render).toBeUndefined();
     },
   );
+
+  test("parts over the multimodal limit are refused instead of sent", async () => {
+    const { dispatcher } = setup([
+      makeTool({
+        handler: async () => ({
+          llmResult: [{ type: "input_video", video_url: "a".repeat(MAX_TOOL_RESULT_PART_BYTES) }],
+        }),
+      }),
+    ]);
+    const outcome = await dispatcher.dispatch(makeCall(), {
+      ctx,
+      frozenToolNames: new Set(["echo"]),
+      requestId: "req-1",
+    });
+    expect(outcome.status).toBe("error");
+    expect(outcome.toolMessage.content).toContain("exceeds the multimodal output limit");
+  });
 
   test("a handler that throws produces a bounded error result", async () => {
     const { dispatcher } = setup([
@@ -395,22 +416,24 @@ describe("ToolDispatcher.dispatch", () => {
       process.on("unhandledRejection", onUnhandledRejection);
 
       try {
-        const start = Date.now();
-        const outcome = await dispatcher.dispatch(makeCall({ name: "slow" }), {
-          ctx,
-          frozenToolNames: new Set(["slow"]),
-          requestId: "req-1",
+        const { outcome, elapsed } = await onFakeClock(async () => {
+          const start = Date.now();
+          const outcome = await dispatcher.dispatch(makeCall({ name: "slow" }), {
+            ctx,
+            frozenToolNames: new Set(["slow"]),
+            requestId: "req-1",
+          });
+          return { outcome, elapsed: Date.now() - start };
         });
-        const elapsed = Date.now() - start;
 
         expect(outcome.status).toBe("timeout");
         expect(outcome.toolMessage.tool_call_id).toBe("call-1");
-        expect(elapsed).toBeGreaterThanOrEqual(MIN_TOOL_TIMEOUT_MS - 5);
+        expect(elapsed).toBe(1_000);
         expect(observedAbort).toBe(true);
 
         // Now let the abandoned handler promise settle (reject) late.
         rejectLate?.(new Error("late failure after timeout"));
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => setImmediate(resolve));
 
         expect(unhandled).toEqual([]);
       } finally {
@@ -541,11 +564,13 @@ describe("ToolDispatcher tool-call log", () => {
     const { dispatcher } = setup([
       makeTool({ timeoutMs: MIN_TOOL_TIMEOUT_MS, handler: () => new Promise(() => {}) }),
     ]);
-    await dispatcher.dispatch(makeCall(), {
-      ctx,
-      frozenToolNames: new Set(["echo"]),
-      requestId: "msg-1",
-    });
+    await onFakeClock(() =>
+      dispatcher.dispatch(makeCall(), {
+        ctx,
+        frozenToolNames: new Set(["echo"]),
+        requestId: "msg-1",
+      }),
+    );
 
     expect(logged().status).toBe("timeout");
   });
@@ -769,5 +794,38 @@ describe("ToolDispatcher result budget", () => {
       tool_call_id: "later",
       content: '{"error":"client_tools_stopped","reason":"result_too_large"}',
     });
+  });
+
+  test("logs only sizes for a reply that can hold private data", async () => {
+    const info = spyOn(logger, "info").mockImplementation(() => {});
+    try {
+      const registry = new ToolRegistry();
+      registry.register(
+        makeTool({
+          handler: async (args) => {
+            if ((args as { fail?: boolean }).fail) throw new Error("SECRET-ERROR");
+            return { llmResult: "SECRET-RESULT" };
+          },
+        }),
+      );
+      const dispatcher = new ToolDispatcher(registry, false);
+      const options = { ctx, frozenToolNames: new Set(["echo"]), requestId: "req-1" };
+      const rawArguments = '{"q":"SECRET-ARGUMENT"}';
+      await dispatcher.dispatch(makeCall({ rawArguments }), options);
+      await dispatcher.dispatch(
+        makeCall({ rawArguments: '{"q":"SECRET-ARGUMENT","fail":true}' }),
+        options,
+      );
+      expect(info).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(info.mock.calls)).not.toContain("SECRET");
+      expect(info.mock.calls[0]?.[1]).toMatchObject({
+        name: "echo",
+        status: "ok",
+        args: { chars: rawArguments.length },
+        result: { chars: "SECRET-RESULT".length },
+      });
+    } finally {
+      info.mockRestore();
+    }
   });
 });

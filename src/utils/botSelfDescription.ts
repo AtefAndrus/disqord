@@ -33,11 +33,14 @@ export function buildBotSelfDescription(
     supportsTools,
     model = settings.defaultModel,
     hiddenSwitches,
+    mcpEnabled = false,
   }: {
     autoReply: AutoReplyAvailability;
     supportsTools: boolean;
     model?: string;
     hiddenSwitches?: HiddenSwitches;
+    /** The deployment lets guilds register MCP servers. */
+    mcpEnabled?: boolean;
   },
   version: string,
   commands: readonly RESTPostAPIApplicationCommandsJSONBody[],
@@ -73,6 +76,11 @@ export function buildBotSelfDescription(
     `このサーバーで無効な機能は ${disabled.join("、") || "なし"}。`,
     ...(unavailable.length > 0
       ? [`今のモデルがツールに対応しないため使えない機能は ${unavailable.join("、")}。`]
+      : []),
+    ...(mcpEnabled
+      ? [
+          "/config を使える人は、外の MCP サーバを登録し、使うツールと使える人を選べる。選ばれたツールを使えるのは、使える人が Bot に直接メンションするか、Bot の発言に通知付きで返信したとき（その返答を本人が再生成したときを含む）だけである。モデルがツールに対応しないときは使えない。この返答で使えるものは、名前が mcp_ で始まるツールとして渡される。",
+        ]
       : []),
     "コマンド一覧",
     ...flattenCommandDefinitions(commands).map(

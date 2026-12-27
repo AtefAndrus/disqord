@@ -26,6 +26,7 @@ import type {
 import type { ShellRunRecord } from "../../../src/llm/toolLoop";
 import { EmbedColors } from "../../../src/types/embed";
 import { logger } from "../../../src/utils/logger";
+import { onFakeClock } from "../../helpers/fakeClock";
 
 const CONTAINER = "run_1_abcdef01";
 const PNG = Buffer.from("\x89PNG\r\n\x1a\n0000", "latin1");
@@ -440,10 +441,12 @@ describe("publishing shell runs", () => {
             )
           : client.size(file, signal),
     };
-    await publish(runs([run(["x"], [output()], ["slow.csv", "ok.csv"])]), {
-      files: slow,
-      fileDeadlineMs: 20,
-    });
+    await onFakeClock(() =>
+      publish(runs([run(["x"], [output()], ["slow.csv", "ok.csv"])]), {
+        files: slow,
+        fileDeadlineMs: 20,
+      }),
+    );
     expect(channel.files).toEqual(["ok.csv"]);
     expect(channel.texts.at(-1)).toContain("`slow.csv` の取得に失敗しました");
   });
@@ -479,9 +482,10 @@ describe("ending a publication early", () => {
 
   test("stops at the deadline, keeps what was sent, and says so", async () => {
     channel.onSend = () => Bun.sleep(30);
-    await publish(runs(three), { deadlineMs: 45 });
+    await onFakeClock(() => publish(runs(three), { deadlineMs: 45 }));
     expect(channel.texts[0]).toContain("cmd 1");
-    expect(channel.posted.length).toBeLessThan(4);
+    // Two sends of 30 ms start before the deadline, and the notice follows it.
+    expect(channel.posted).toHaveLength(3);
     expect(channel.texts.at(-1)).toContain("表示を打ち切りました");
     expect(channel.files).toEqual([]);
     expect(channel.deleted).toEqual([]);
@@ -493,7 +497,7 @@ describe("ending a publication early", () => {
       size: (_file, signal) =>
         new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
     };
-    await publish(runs(three.slice(0, 1)), { files: stuck, deadlineMs: 30 });
+    await onFakeClock(() => publish(runs(three.slice(0, 1)), { files: stuck, deadlineMs: 30 }));
     expect(channel.texts.at(-1)).toContain("表示を打ち切りました");
     expect(channel.texts.at(-1)).not.toContain("取得に失敗");
   });
@@ -617,14 +621,14 @@ describe("ending a publication early", () => {
       if (channel.posted.length === 1) await Bun.sleep(60);
       return {};
     });
-    await publish(runs(three.slice(0, 1)), { deadlineMs: 40 });
+    await onFakeClock(() => publish(runs(three.slice(0, 1)), { deadlineMs: 40 }));
     expect(channel.files).toEqual([]);
     expect(channel.texts.at(-1)).toContain("表示を打ち切りました");
   });
 
   test("does not claim to be cut short when the deadline passes after everything was sent", async () => {
     channel.onSend = () => Bun.sleep(30);
-    await publish(runs([run(["x"], [output()])]), { deadlineMs: 10 });
+    await onFakeClock(() => publish(runs([run(["x"], [output()])]), { deadlineMs: 10 }));
     expect(channel.posted).toHaveLength(1);
   });
 
@@ -674,7 +678,7 @@ describe("the messages of a publication", () => {
         recorded.push(id);
         return true;
       },
-      list: (_trigger: string): string[] => recorded,
+      list: (_trigger: string, _kind: string): string[] => recorded,
     };
     await publish(runs([run(["x"], [output()], ["a.csv"])]), { results });
     expect(recorded).toEqual(["result-1", "result-2"]);
@@ -687,7 +691,7 @@ describe("the messages of a publication", () => {
     }));
     const deletion = (d: object, t = "MESSAGE_DELETE"): Promise<void> =>
       onPacket({ t, d: { channel_id: "thread", ...d } }, results, find);
-    results.list = (trigger) => (trigger === "trigger" ? recorded : []);
+    results.list = (trigger, kind) => (trigger === "trigger" && kind === "shell" ? recorded : []);
     await deletion({ id: "trigger" }, "MESSAGE_CREATE");
     await deletion({ id: "other" });
     expect(find).not.toHaveBeenCalled();

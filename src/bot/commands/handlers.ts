@@ -76,6 +76,7 @@ export function createCommandHandlers(
   statsService?: StatsService,
   hiddenSwitches?: HiddenSwitches,
   mediaModels?: IMediaModelService,
+  mcpEnabled = false,
 ): CommandHandlers {
   return {
     stats: statsService && createStatsHandler(settingsService, statsService),
@@ -289,6 +290,7 @@ export function createCommandHandlers(
       await interaction.reply(
         buildConfigPanel("response", await settingsService.getGuildSettings(interaction.guildId), {
           hiddenSwitches,
+          mcpEnabled,
         }),
       );
     },

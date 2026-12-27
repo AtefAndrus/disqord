@@ -11,6 +11,8 @@ export interface ScenarioEnv {
   imageGenerationEnabled?: boolean;
   /** CODE_EXECUTION_ENABLED of the deployment. */
   codeExecutionEnabled?: boolean;
+  /** MCP_ENABLED of the deployment. */
+  mcpEnabled?: boolean;
   testerBotId: string;
   /** Bot under test's token, used to remove its own scheduled events. */
   botToken?: string;
@@ -89,7 +91,7 @@ export async function cronPreconditions(
   return canManageGuildSettings(actor, { adminRoleId: settings?.adminRoleId ?? null })
     ? []
     : [
-        "the tester bot has neither ManageGuild nor the admin role set in /config, so it cannot propose a job",
+        "the tester bot has neither ManageGuild nor the admin role set in /config, so it cannot propose a job or register an MCP server",
       ];
 }
 

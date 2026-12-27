@@ -20,6 +20,7 @@ import {
   normalizeHumanMessage,
   normalizePollResultNotice,
 } from "../utils/discordMessageNormalizer";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import {
@@ -393,14 +394,6 @@ function estimateFormattedMessageTokens(message: NormalizedMessage, ref: string)
   return estimateTextTokens(`${JSON.stringify(formatMessageForTool({ ...message, ref }))},`);
 }
 
-export function truncateTextByBytes(text: string, maxBytes: number): string {
-  const bytes = new TextEncoder().encode(text);
-  if (bytes.byteLength <= maxBytes) return text;
-  let end = Math.max(0, Math.min(bytes.byteLength, Math.trunc(maxBytes)));
-  while (end > 0 && end < bytes.byteLength && (bytes[end] & 0xc0) === 0x80) end -= 1;
-  return new TextDecoder().decode(bytes.slice(0, end));
-}
-
 interface ToolReference {
   ref: string;
   id: string;
@@ -677,7 +670,7 @@ export class ConversationWindowService {
       };
     } catch (error) {
       logger.warn("[conversationWindow] history read failed", {
-        error: error instanceof Error ? error.name : typeof error,
+        error: errorName(error),
       });
       return null;
     }
