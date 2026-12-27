@@ -2107,6 +2107,25 @@ describe("createMessageCreateHandler", () => {
       },
     );
 
+    test("shows the model error without starting a generation", async () => {
+      const resolve = mockSettingsService.resolveSettings;
+      mockSettingsService.resolveSettings = mock(async (...args: Parameters<typeof resolve>) => ({
+        ...(await resolve(...args)),
+        modelError: "利用できないモデルです",
+      }));
+      const handler = createMessageCreateHandler(
+        mockChatService,
+        mockSettingsService,
+        mockModelService,
+        createMockApiKeyService(),
+      );
+      await handler(mockMessage as never);
+      expect(extractTextContents(toContainerJSON(lastCallArg(mockReply))).join("\n")).toContain(
+        "利用できないモデルです",
+      );
+      expect(mockChatService.generateChatResponse).not.toHaveBeenCalled();
+    });
+
     test("画像添付 + マルチモーダル対応モデル → parts に image_url を含めて chatService を呼ぶ", async () => {
       mockMessage.attachments = makeAttachments([
         {

@@ -1564,11 +1564,18 @@ describe("ChatService", () => {
     expect(fixture.recordUsage).not.toHaveBeenCalled();
   });
 
-  test.each([false, true])(
+  test.each(["never", "lookup", "fetch"])(
     "combined current and reply URLs share the real TweetService post and image limits (deleted %s)",
     async (remove) => {
       let deleted = false;
       const fixture = createFixture({ historyEnabled: true });
+      const resolve = fixture.settingsService.resolveSettings;
+      fixture.settingsService.resolveSettings = mock(
+        async (...args: Parameters<typeof resolve>) => {
+          deleted = remove === "lookup";
+          return resolve(...args);
+        },
+      );
       const conversation = conversationContext();
       const prior = conversation.messages[0];
       if (!prior) throw new Error("prior fixture missing");
@@ -1584,7 +1591,7 @@ describe("ChatService", () => {
       globalThis.fetch = mock(async (url: string | URL | Request) => {
         const id = String(url).split("/").at(-1) ?? "";
         fetchedIds.push(id);
-        deleted = remove;
+        deleted = remove !== "never";
         return new Response(
           JSON.stringify({
             code: 200,
@@ -1641,7 +1648,7 @@ describe("ChatService", () => {
             payer: { key: "test-default", source: "default" },
           },
         );
-        expect(fetchedIds).toEqual(["20", "21", "22"]);
+        expect(fetchedIds).toEqual(remove === "lookup" ? ["20", "21"] : ["20", "21", "22"]);
         const [request] = fixture.llmClient.chatStream.mock.calls[0] as [ChatCompletionRequest];
         const parts = request.messages.at(-1)?.content;
         expect(
@@ -1649,7 +1656,7 @@ describe("ChatService", () => {
         ).toHaveLength(4);
         expect(JSON.stringify(parts)).toContain("post-20");
         expect(JSON.stringify(parts)).toContain("post-21");
-        if (remove) expect(JSON.stringify(parts)).not.toContain("post-22");
+        if (remove !== "never") expect(JSON.stringify(parts)).not.toContain("post-22");
         else expect(JSON.stringify(parts)).toContain("post-22");
         expect(JSON.stringify(parts)).not.toContain("post-23");
       } finally {

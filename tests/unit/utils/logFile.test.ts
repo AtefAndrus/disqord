@@ -80,7 +80,7 @@ describe("logFile", () => {
     w.write("[2026-01-01T00:00:00.000Z] [INFO] old");
     w.write("[2026-01-01T00:00:10.000Z] [INFO] new");
     const recent = w.getRecent({
-      since: new Date("2026-01-01T00:00:05.000Z"),
+      since: new Date("2026-01-01T00:00:10.000Z"),
       lines: 10,
     });
     expect(recent).toHaveLength(1);

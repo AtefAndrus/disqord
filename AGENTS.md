@@ -16,7 +16,7 @@ bun run lint       # biome check
 bun run format     # biome format --write
 bun run lint:md    # markdownlint-cli2
 bun run preview    # render the bot's UI to PNG under .preview/
-bun run mutation <src file[:from-to]>... <test file>...  # break lines of src in small ways and print the changes that the tests did not notice (needs Node.js 22+)
+bun run mutation [src file[:from-to] ...] [test file ...]  # check changes since origin/main or the given lines (Node.js 24+)
 bun run formal     # model-check formal/ with TLC and make the same transitions with the real code (needs Java 11+)
 bun run e2e        # drive the real bot through Discord with a tester bot (not in CI)
 bun scripts/admin.ts message <link>  # a deployed bot's conversation and logs around a message
@@ -76,7 +76,8 @@ Merge `origin/main`, take its `docs/progress.md`, and rerun `bun scripts/generat
 
 ### Mutation testing (`bun run mutation`)
 
-- Use it to look for conditions that no test checks, on the lines you changed or on a part whose tests you doubt. Give the lines of whole functions, because only what lies wholly within the lines is broken. A string is only emptied as a whole, so check a condition inside SQL by removing it yourself. Name every test file that covers the lines: a change that only an unnamed file would notice is printed as not noticed.
+- Run without arguments to check changes since the merge base with origin/main. Fetch origin/main first. For a whole file or part of it, run `bun run mutation src/services/chatService.ts:810-850 tests/unit/services/chatService.test.ts`. Omit the range for the whole file. Omit the tests to let Mutator select related tests. When naming tests, include every file that checks the lines. Give whole functions because a change overlapping the range may also affect adjacent lines.
+- The Bun runner is experimental. Read the full report in `tmp/mutation/mutation.json` when the terminal truncates a list. Check RuntimeError entries for runner failures before relying on the score. Read Survived (tests passed) and NoCoverage (no test reached the change). Use `JOBS` to set the number of sessions (default 6, up to 8 workers total).
 - Read each printed change and ask whether a user, stored data, or cost would be affected by it. Add a test for those. On a busy machine a test that only ran too slowly makes a change count as noticed or timed out; run again with a smaller `JOBS` when a count looks wrong. Leave the rest: the text of a log, a default that the caller always overrides, and code that behaves the same either way.
 - It is run by hand and has no target score, because many of the printed changes are of the kind to leave, and a run takes from seconds to minutes. It is not in CI.
 
