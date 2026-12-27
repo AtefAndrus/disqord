@@ -99,7 +99,11 @@ jobs:
 
   # formal/ のモデルを TLC で検査し、見つかった遷移を実際のコードで再現する。
   # java は ubuntu-latest に入っているものを使う。jar は check.sh が固定した SHA-256 と照合する。
-  formal:
+  formal-cases:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,7 +114,19 @@ jobs:
           version: "2026.12.6"
           install_args: bun
       - run: bun install --frozen-lockfile
-      - run: bun run formal
+      - run: scripts/formal/check.sh "$INDEX" "$TOTAL"
+        env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+
+  formal:
+    needs: formal-cases
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.formal-cases.result }}
 
   actions-security:
     runs-on: ubuntu-latest
@@ -150,11 +166,22 @@ jobs:
 
   docker-build:
     runs-on: ubuntu-latest
+    env:
+      TRIVY_IMAGE: docker.io/aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build -t disqord:ci .
+      - name: Build the image and fetch the vulnerability database
+        run: |
+          time docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            "$TRIVY_IMAGE" image --quiet --download-db-only &
+          download=$!
+          time docker build -t disqord:ci .
+          time docker save disqord:ci -o "$RUNNER_TEMP/image.tar"
+          if ! wait "$download"; then
+            echo "::warning title=trivy::database prefetch failed; retrying during scan"
+          fi
       # 本番イメージに入る OS パッケージと node_modules のうち、修正版のある脆弱性を警告する。
       # Renovate は直接依存しか動かさず (rangeStrategy: pin、lockFileMaintenance 無効)、
       # GitHub の依存グラフは package.json の直接依存しか持たず (bun.lock の推移的な依存が SBOM に無い)、
@@ -166,9 +193,8 @@ jobs:
       # 実行するバイナリをタグの付け替えから切り離すため
       - name: Scan the image for fixable vulnerabilities
         run: |
-          docker save disqord:ci -o "$RUNNER_TEMP/image.tar"
-          if ! docker run --rm -v "$RUNNER_TEMP:/scan" \
-            docker.io/aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+          if ! docker run --rm -v "$RUNNER_TEMP:/scan" -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            "$TRIVY_IMAGE" \
             image --quiet --input /scan/image.tar --scanners vuln --ignore-unfixed \
             --format json --output /scan/trivy.json; then
             echo "::warning title=trivy::could not scan the image; see the log above"; exit 0

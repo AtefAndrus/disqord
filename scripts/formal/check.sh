@@ -19,6 +19,20 @@ checks=(
   "CronRuns CronMutVersion PostsOnlyCurrent"
 )
 
+if (( $# )); then
+  if [[ $# != 2 || ! $1 =~ ^(0|[1-9][0-9]*)$ || ! $2 =~ ^[1-9][0-9]*$ ]] ||
+    (( $1 >= $2 || $2 > ${#checks[@]} )); then
+    echo "usage: check.sh [zero-based-index job-count]" >&2
+    exit 2
+  fi
+  # GitHub supplies the index and count from the same matrix, so new cases also get one owner.
+  assigned=()
+  for ((i = $1; i < ${#checks[@]}; i += $2)); do
+    assigned+=("${checks[i]}")
+  done
+  checks=("${assigned[@]}")
+fi
+
 command -v java >/dev/null || { echo "java is not on PATH" >&2; exit 1; }
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/disqord"
 jar="$cache/tla2tools-$version.jar"
