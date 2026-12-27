@@ -11,7 +11,7 @@ import { createRegenerateHandler } from "./bot/events/regenerateButton";
 import { createReplyRecordCleanupHandlers } from "./bot/events/replyRecordCleanup";
 import { createReportReplyHandler } from "./bot/events/reportReplyCommand";
 import { McpApprovals } from "./bot/mcpApprovals";
-import { ReplyDeletion } from "./bot/replyDeletion";
+import { cancelOnDeletion, ReplyDeletion } from "./bot/replyDeletion";
 import { loadConfig } from "./config";
 import { getDatabase } from "./db";
 import { ApiKeyRepository } from "./db/repositories/apiKey";
@@ -256,10 +256,7 @@ async function bootstrap(): Promise<void> {
   const replyDeletion: ReplyDeletion = new ReplyDeletion(
     replyRecordService,
     replyResults,
-    (id) => {
-      chatService.cancelRequest(id, "deleted");
-      void mcpApprovals?.cancel(id, "deleted");
-    },
+    cancelOnDeletion(chatService, mcpApprovals),
     (id) => client.channels.fetch(id),
   );
   const messageCreateHandler = createMessageCreateHandler(

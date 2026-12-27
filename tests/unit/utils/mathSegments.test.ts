@@ -12,6 +12,9 @@ const inline = (tex: string): MathSegment => ({ kind: "inline", tex });
 const display = (tex: string): MathSegment => ({ kind: "display", tex });
 
 describe("splitMathSegments", () => {
+  test("rejects inline math across a line containing only spaces", () => {
+    expect(splitMathSegments("$a\n  \nb$")).toEqual([text("$a\n  \nb$")]);
+  });
   test("splits prose, inline math, and display math", () => {
     expect(splitMathSegments("式 $x$ と \\( y \\)。\n$$\na+b\n$$\n\\[c\\] 終")).toEqual([
       text("式 "),

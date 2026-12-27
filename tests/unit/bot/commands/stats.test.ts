@@ -153,6 +153,7 @@ test("keeps all model rows when the private comparison spans messages", async ()
   expect(replies.length).toBeGreaterThan(1);
   const combined = replies.map((payload) => text(payload)).join("\n");
   expect(combined.match(/### provider\/model-\d+/g)).toHaveLength(50);
+  expect(combined).toContain("停止率 50%");
   for (const payload of replies) {
     expect(payload.flags).toBe(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
   }

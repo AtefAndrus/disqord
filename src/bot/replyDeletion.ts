@@ -1,6 +1,8 @@
 import type { Channel, Message } from "discord.js";
 import type { IReplyResultRepository } from "../db/repositories/replyResult";
+import type { IChatService } from "../services/chatService";
 import type { IReplyRecordService } from "../services/replyRecordService";
+import type { IMcpApprovals } from "./mcpApprovals";
 import { deleteOwnMessages, deleteShellResults, type OwnMessages } from "./shellResultPublisher";
 
 /** Longer than the transcription, the judgments, and the window that come before an answer can take. */
@@ -79,4 +81,14 @@ export class ReplyDeletion implements IReplyDeletion {
       }),
     );
   }
+}
+
+export function cancelOnDeletion(
+  chat: Pick<IChatService, "cancelRequest">,
+  approvals?: Pick<IMcpApprovals, "cancel">,
+): (id: string) => void {
+  return (id) => {
+    chat.cancelRequest(id, "deleted");
+    void approvals?.cancel(id, "deleted");
+  };
 }

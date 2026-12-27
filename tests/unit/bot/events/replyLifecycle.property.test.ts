@@ -14,7 +14,7 @@ import {
 import fc from "fast-check";
 import { createMessageCreateHandler } from "../../../../src/bot/events/messageCreate";
 import { createRegenerateHandler } from "../../../../src/bot/events/regenerateButton";
-import { ReplyDeletion } from "../../../../src/bot/replyDeletion";
+import { cancelOnDeletion, ReplyDeletion } from "../../../../src/bot/replyDeletion";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
 import { ReplyResultRepository } from "../../../../src/db/repositories/replyResult";
 import { applyMigrations } from "../../../../src/db/schema";
@@ -229,7 +229,8 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
     isClosing: false,
     closingSignal: new AbortController().signal,
     cancelAll: () => {},
-    cancelRequest: (id: string) => {
+    cancelRequest: (id: string, reason?: "deleted") => {
+      expect(reason).toBe(deleted.has(id) ? "deleted" : undefined);
       active.get(id)?.abort();
       return active.delete(id);
     },
@@ -271,10 +272,15 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
       return { status: "final", text, finishReason: "stop", ...rest };
     },
   } satisfies IChatService;
+  const cancelledApprovals = new Map<string, string>();
   const deletion = new ReplyDeletion(
     records,
     results,
-    (id) => chatService.cancelRequest(id),
+    cancelOnDeletion(chatService, {
+      cancel: async (id, reason) => {
+        cancelledApprovals.set(id, reason);
+      },
+    }),
     async () => channel as never,
   );
   const settings = createMockGuildSettings({ showLlmDetails: false });
@@ -400,6 +406,7 @@ async function run(s: fc.Scheduler, { rounds, generations }: Plan): Promise<void
       expect(owner).toBeDefined();
       expect(deleted.has(owner ?? "")).toBe(false);
     }
+    expect(cancelledApprovals).toEqual(new Map([...deleted].map((id) => [id, "deleted"])));
     // One answer is replaced by one generation at most, however often its button is pressed.
     expect(begun).toBeLessThanOrEqual(triggers.size + new Set(pressed).size);
   }
