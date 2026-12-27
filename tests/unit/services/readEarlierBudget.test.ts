@@ -115,11 +115,8 @@ function records(overrides: Partial<IReplyRecordRepository> = {}): IReplyRecordR
 function input(current: RawDiscordMessage): BuildConversationWindowInput {
   return {
     current,
-    guildId: "guild",
-    userId: "user-current",
     botUserId: "bot",
     botUser: {},
-    channel: {},
     historyEnabled: true,
     authorize: async () => true,
   };

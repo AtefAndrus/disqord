@@ -276,18 +276,6 @@ function readMarkdownUnit(
  * 反映しない。そのため streaming のたびに累積生テキストから再計算しても scaffold が重複しない。
  * triple backtick は1単位で走査し、その3文字の途中を chunk 境界にしない。
  */
-export function splitMarkdownByCharsAndBytes(
-  text: string,
-  maxChars: number,
-  maxBytes: number,
-  /** A smaller budget for the first chunk only (room kept on the first page for other content). */
-  firstChunk?: { maxChars: number; maxBytes: number },
-): string[] {
-  return splitMarkdownPages(text, MESSAGE_SPLIT_START, maxChars, maxBytes, firstChunk).map(
-    (page) => page.text,
-  );
-}
-
 function splitMarkdownPages(
   text: string,
   start: MessageSplitPosition,

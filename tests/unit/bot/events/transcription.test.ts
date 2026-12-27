@@ -161,10 +161,8 @@ async function run(options: Options = {}) {
     {
       getModelName: async () => "Fixture",
       isMultimodalCapable: async () => true,
-      isModelAvailable: async () => true,
       isFreeModel: async () => true,
       isFreeModelWithFreshData: async () => true,
-      supportsTools: async () => false,
       getModelDetails: async () => null,
     } as never,
     createMockApiKeyService(

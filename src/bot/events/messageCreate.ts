@@ -80,6 +80,7 @@ import {
   type RawDiscordPoll,
 } from "../../utils/discordMessageNormalizer";
 import { getColorForModel } from "../../utils/embedBuilder";
+import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 import { rewriteOutsideMath } from "../../utils/mathSegments";
 import {
@@ -136,13 +137,9 @@ async function refreshGifEmbeds(message: Message, raw: RawDiscordMessage): Promi
   } catch (error) {
     logger.warn("Failed to refresh a GIF embed", {
       messageId: message.id,
-      error: operationError(error),
+      error: errorName(error),
     });
   }
-}
-
-function operationError(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
 }
 
 /** As long as the reply gate remembers what it silenced, and for the same reason: the event can arrive again. */
@@ -331,7 +328,7 @@ export function createDeleteOwnMessage(
         await botMessage.edit(toComponentsV2EditPayload(neutralContainer));
       } catch (neutralizeError) {
         logger.warn("Failed to neutralize bot message", {
-          error: operationError(neutralizeError),
+          error: errorName(neutralizeError),
           messageId: botMessage.id,
         });
       }
@@ -343,7 +340,7 @@ export function createDeleteOwnMessage(
         if (!removed) throw new Error("removePage returned false");
       } catch (removePageError) {
         logger.warn("Failed to remove reply record, attempting to neutralize instead", {
-          error: operationError(removePageError),
+          error: errorName(removePageError),
           messageId: botMessage.id,
         });
         await neutralize();
@@ -354,7 +351,7 @@ export function createDeleteOwnMessage(
       await botMessage.delete();
     } catch (deleteError) {
       logger.warn("Failed to delete bot message, attempting to neutralize instead", {
-        error: operationError(deleteError),
+        error: errorName(deleteError),
         messageId: botMessage.id,
       });
       await neutralize();
@@ -812,11 +809,8 @@ export function createMessageCreateHandler(
       try {
         conversation = await options.conversationWindow.build({
           current: rawMessage,
-          guildId,
-          userId: message.author.id,
           botUserId: botId,
           botUser: message.client.user,
-          channel: message.channel as unknown as AuthorizationChannelLike,
           authorizationMessage,
           reauthorize: (budget, signal) =>
             reauthorizeConversationAccess(message as Message<true>, budget, signal),
@@ -828,7 +822,7 @@ export function createMessageCreateHandler(
         });
       } catch (error) {
         logger.warn("Failed to build the conversation window", {
-          error: operationError(error),
+          error: errorName(error),
           messageId: message.id,
         });
       }
@@ -1398,7 +1392,7 @@ export function createMessageCreateHandler(
       const errorId = crypto.randomUUID().slice(0, 8);
       logger.error("Failed to generate response", {
         errorId,
-        error: operationError(error),
+        error: errorName(error),
         guildId: message.guild.id,
         // message.channel はスレッドが削除されると null になるため使わない
         channelId: message.channelId,
@@ -1444,7 +1438,7 @@ export function createMessageCreateHandler(
         else await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {
-          error: operationError(replyError),
+          error: errorName(replyError),
           errorId,
           guildId: message.guild.id,
         });

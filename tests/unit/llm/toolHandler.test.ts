@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   CALL_ID_TOKEN_ALLOWANCE,
   estimateToolResultTokens,
@@ -215,7 +215,7 @@ describe("ToolDispatcher.dispatch", () => {
     expect(outcome.toolMessage.content).toContain("field 'x' is required");
   });
 
-  test("empty rawArguments is treated as {}", async () => {
+  test.each(["", " \n "])("blank rawArguments %p is treated as {}", async (rawArguments) => {
     let receivedArgs: unknown;
     const { dispatcher } = setup([
       makeTool({
@@ -226,7 +226,7 @@ describe("ToolDispatcher.dispatch", () => {
         },
       }),
     ]);
-    const outcome = await dispatcher.dispatch(makeCall({ rawArguments: "" }), {
+    const outcome = await dispatcher.dispatch(makeCall({ rawArguments }), {
       ctx,
       frozenToolNames: new Set(["echo"]),
       requestId: "req-1",
@@ -238,6 +238,12 @@ describe("ToolDispatcher.dispatch", () => {
   test.each([
     ["undefined", undefined],
     ["a number", 42],
+    ["null part", [null]],
+    ["missing text", [{ type: "input_text" }]],
+    ["missing image URL", [{ type: "input_image", detail: "auto" }]],
+    ["missing video URL", [{ type: "input_video", video_url: 42 }]],
+    ["missing filename", [{ type: "input_file", file_data: "data:" }]],
+    ["missing file data", [{ type: "input_file", filename: "a.pdf" }]],
     ["an image without detail auto", [{ type: "input_image", detail: "high", image_url: "data:" }]],
     ["an unknown part type", [{ type: "input_other", filename: "a.pdf", file_data: "data:" }]],
   ])(
@@ -294,6 +300,28 @@ describe("ToolDispatcher.dispatch", () => {
     expect(outcome.status).toBe("error");
     expect(outcome.toolMessage.content).toContain("boom");
     expect(outcome.toolMessage.tool_call_id).toBe("call-1");
+  });
+  test("cancellation during validation prevents the tool from starting", async () => {
+    const controller = new AbortController();
+    const handler = mock(async () => ({ llmResult: "unexpected" }));
+    const { dispatcher } = setup([
+      makeTool({
+        validate: (value) => {
+          controller.abort();
+          return { ok: true, value };
+        },
+        handler,
+      }),
+    ]);
+    const outcome = await dispatcher.dispatch(makeCall(), {
+      ctx,
+      requestSignal: controller.signal,
+      frozenToolNames: new Set(["echo"]),
+      requestId: "req-1",
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(outcome.status).toBe("cancelled");
+    expect(outcome.toolMessage.content).toContain("cancelled");
   });
 
   test("dispatch never invokes the handler when the request signal is already aborted", async () => {
@@ -368,11 +396,15 @@ describe("ToolDispatcher.dispatch", () => {
   });
 
   test("a request cancel that arrives before the per-tool timeout is classified as cancelled, not timeout", async () => {
+    let toolSignal: AbortSignal | undefined;
     const { dispatcher } = setup([
       makeTool({
         name: "hangs",
         timeoutMs: MIN_TOOL_TIMEOUT_MS, // clamped floor; deliberately much larger than the cancel delay below
-        handler: () => new Promise(() => {}), // never settles; ignores signal
+        handler: (_args, _ctx, signal) => {
+          toolSignal = signal;
+          return new Promise(() => {});
+        },
       }),
     ]);
     const controller = new AbortController();
@@ -386,6 +418,7 @@ describe("ToolDispatcher.dispatch", () => {
     });
 
     expect(outcome.status).toBe("cancelled");
+    expect(toolSignal?.aborted).toBe(true);
     expect(outcome.toolMessage.tool_call_id).toBe("call-1");
   });
 
@@ -530,6 +563,7 @@ describe("ToolDispatcher tool-call log", () => {
         active: { events: 1, has_more: true },
       },
     });
+    expect(JSON.stringify(logged())).not.toContain("deep");
     expect(typeof logged().elapsed).toBe("number");
     expect(JSON.stringify(logged())).not.toContain("secret");
   });
@@ -583,15 +617,15 @@ describe("ToolDispatcher tool-call log", () => {
     expect(logged()).toMatchObject({ messageId: "msg-1", status: "error", elapsed: 0 });
   });
 
-  test("a result that is not a JSON object is logged by length", async () => {
-    const { dispatcher } = setup([makeTool({ handler: async () => ({ llmResult: "plain" }) })]);
+  test.each(["plain", "null", "[123]"])("logs only the length of %s", async (raw) => {
+    const { dispatcher } = setup([makeTool({ handler: async () => ({ llmResult: raw }) })]);
     await dispatcher.dispatch(makeCall(), {
       ctx,
       frozenToolNames: new Set(["echo"]),
       requestId: "msg-1",
     });
 
-    expect(logged().result).toEqual({ chars: 5 });
+    expect(logged().result).toEqual({ chars: raw.length });
   });
 
   test("an error outcome, including a call never executed, is logged with its message", async () => {
@@ -733,7 +767,10 @@ describe("ToolDispatcher result budget", () => {
 
   test("passes a string result through whole, however long, when it fits the budget", async () => {
     const json = JSON.stringify({ messages: [{ text: "x".repeat(20_000) }] });
-    const outcome = await dispatchWith(async () => ({ llmResult: json }), 100_000);
+    const outcome = await dispatchWith(
+      async () => ({ llmResult: json }),
+      estimateToolResultTokens(json),
+    );
     expect(outcome.status).toBe("ok");
     expect(outcome.toolMessage.content).toBe(json);
     expect(() => JSON.parse(outcome.toolMessage.content as string)).not.toThrow();
@@ -772,6 +809,23 @@ describe("ToolDispatcher result budget", () => {
       10,
     );
     expect(outcome.resultTooLarge).toBe(true);
+  });
+
+  test("keeps a file with its name and data when the budget fits", async () => {
+    const parts = [
+      {
+        type: "input_file" as const,
+        filename: "a.pdf",
+        file_data: "data:application/pdf;base64,AA",
+      },
+    ];
+    const outcome = await dispatchWith(
+      async () => ({ llmResult: parts, render: { kind: "pdf" } }),
+      estimateToolResultTokens(parts),
+    );
+    expect(outcome.status).toBe("ok");
+    expect(outcome.render).toEqual({ kind: "pdf" });
+    expect(outcome.toolMessage.content).toEqual(parts);
   });
 
   test("passes a video on when 40,000 tokens and the framing fit", async () => {

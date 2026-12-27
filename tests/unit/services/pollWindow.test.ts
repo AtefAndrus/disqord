@@ -172,11 +172,8 @@ function current(overrides: Partial<RawDiscordMessage> = {}): RawDiscordMessage 
 function input(message: RawDiscordMessage): BuildConversationWindowInput {
   return {
     current: message,
-    guildId: "guild",
-    userId: "user-1000",
     botUserId: "bot",
     botUser: {},
-    channel: {},
     historyEnabled: true,
     authorize: async () => true,
   };

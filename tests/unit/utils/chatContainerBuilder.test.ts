@@ -24,7 +24,6 @@ import {
   reasoningReserve,
   STREAMING_LABEL,
   splitAtThematicBreaks,
-  splitMarkdownByCharsAndBytes,
   splitPreparedTextIntoMessages,
   splitTextByCharsAndBytes,
   splitTextIntoMessages,
@@ -40,11 +39,33 @@ import {
 
 const textEncoder = new TextEncoder();
 
+function splitPages(
+  text: string,
+  maxChars: number,
+  maxBytes: number,
+  first?: { maxChars: number; maxBytes: number },
+): string[] {
+  return splitPreparedTextIntoMessages(
+    text,
+    {
+      chars: MAX_TOTAL_CHARS_PER_MESSAGE - maxChars,
+      bytes: MAX_TOTAL_BYTES_PER_MESSAGE - maxBytes,
+    },
+    ZERO_TEXT_BUDGET,
+    undefined,
+    {
+      reserve: first
+        ? { chars: maxChars - first.maxChars, bytes: maxBytes - first.maxBytes }
+        : ZERO_TEXT_BUDGET,
+    },
+  ).map((page) => page.text);
+}
+
 test.each(["<:okay:123456789012345678>", "<a:dance:123456789012345678>"])(
   "keeps an emoji intact at a page boundary: %s",
   (emoji) => {
     const text = `${"あ".repeat(12)} ${emoji} end`;
-    const pages = splitMarkdownByCharsAndBytes(text, 50, 59);
+    const pages = splitPages(text, 50, 59);
     expect(pages).toEqual([`${"あ".repeat(12)} `, `${emoji} end`]);
   },
 );
@@ -61,7 +82,7 @@ describe("link boundaries", () => {
     `[Title (example.com)](<${url}>)`,
   ])("moves an intact link onto the next page: %s", (unit) => {
     const text = `${"あ".repeat(20)}${unit} end`;
-    const chunks = splitMarkdownByCharsAndBytes(text, 70, 100);
+    const chunks = splitPages(text, 70, 100);
     expect(chunks.join("")).toBe(text);
     expect(chunks.some((chunk) => chunk.includes(unit))).toBe(true);
     for (const chunk of chunks) {
@@ -73,27 +94,27 @@ describe("link boundaries", () => {
   test("a newline in a link's label is not used as a page boundary", () => {
     const unit = `[Alice\nの発言](${url})`;
     const text = `${"a".repeat(10)}${unit}${"b".repeat(40)}`;
-    const chunks = splitMarkdownByCharsAndBytes(text, 65, 1000);
+    const chunks = splitPages(text, 65, 1000);
     expect(chunks.join("")).toBe(text);
     expect(chunks.some((chunk) => chunk.includes(unit))).toBe(true);
   });
 
   test("a link left unclosed before a code block does not swallow the opening fence", () => {
     const text = "[doc](https://a.com/x\n```js\nf(a));\n```\nafter";
-    expect(splitMarkdownByCharsAndBytes(text, 1000, 1000)).toEqual([text]);
+    expect(splitPages(text, 1000, 1000)).toEqual([text]);
   });
 
   test.each([
     `https://example.com/${"a".repeat(200)}`,
     `[long](https://example.com/${"a".repeat(200)})`,
   ])("a unit longer than the page falls back to code points: %s", (unit) => {
-    const chunks = splitMarkdownByCharsAndBytes(unit, 50, 60);
+    const chunks = splitPages(unit, 50, 60);
     expect(chunks.join("")).toBe(unit);
     expect(chunks.every((chunk) => chunk.length <= 50 && byteLength(chunk) <= 60)).toBe(true);
   });
 
   test("a link that only fits the full page leaves the reasoning page intact", () => {
-    const chunks = splitMarkdownByCharsAndBytes(link, 100, 200, { maxChars: 10, maxBytes: 20 });
+    const chunks = splitPages(link, 100, 200, { maxChars: 10, maxBytes: 20 });
     expect(chunks).toEqual(["", link]);
   });
 
@@ -332,7 +353,7 @@ describe("chatContainerBuilder", () => {
         "```",
         "末尾",
       ].join("\n");
-      const chunks = splitMarkdownByCharsAndBytes(text, 70, 70);
+      const chunks = splitPages(text, 70, 70);
 
       expect(chunks.length).toBeGreaterThan(2);
       expect(chunks.join("")).toContain("前置き");
@@ -345,17 +366,15 @@ describe("chatContainerBuilder", () => {
     });
 
     test("全体が予算に収まるなら、最後の行が短くても1つのchunkのまま返す", () => {
-      expect(splitMarkdownByCharsAndBytes("a\nb\nc\nd\ne\nf\ng", 3000, 9000)).toEqual([
-        "a\nb\nc\nd\ne\nf\ng",
-      ]);
+      expect(splitPages("a\nb\nc\nd\ne\nf\ng", 3000, 9000)).toEqual(["a\nb\nc\nd\ne\nf\ng"]);
       const answer = `${"本文の段落。".repeat(20)}\n\n- [a](<https://a.test/1>)\n- [b](<https://a.test/2>)`;
-      expect(splitMarkdownByCharsAndBytes(answer, 3000, 9000)).toEqual([answer]);
+      expect(splitPages(answer, 3000, 9000)).toEqual([answer]);
     });
 
     test("再開したcode blockの残りが収まるなら、最後の行を別chunkにしない", () => {
       // 生成途中の未閉鎖 code block。残り（c/d/e の行）は2つ目のchunkに収まる
       const text = `\`\`\`ts\n${"a".repeat(30)}\n${"b".repeat(30)}\n${"c".repeat(20)}\n${"d".repeat(20)}\ne`;
-      expect(splitMarkdownByCharsAndBytes(text, 80, 80)).toEqual([
+      expect(splitPages(text, 80, 80)).toEqual([
         `\`\`\`ts\n${"a".repeat(30)}\n${"b".repeat(30)}\n\`\`\``,
         `\`\`\`ts\n${"c".repeat(20)}\n${"d".repeat(20)}\ne\n\`\`\``,
       ]);
@@ -364,7 +383,7 @@ describe("chatContainerBuilder", () => {
     test("末尾のopening fenceまで読んでも、fence手前で止めたchunkは改行まで戻って切る", () => {
       // 走査は fence を読み切って末尾に届くが、chunk の候補は fence の手前で止まっている。
       // 残りがある扱いになるので、従来どおり直前の改行で切る
-      expect(splitMarkdownByCharsAndBytes("aaaaaaaaa\nx```ts\n", 100, 100)).toEqual([
+      expect(splitPages("aaaaaaaaa\nx```ts\n", 100, 100)).toEqual([
         "aaaaaaaaa\n",
         "x",
         "```ts\n```",
@@ -373,15 +392,12 @@ describe("chatContainerBuilder", () => {
 
     test("予算を超えるときは、切る位置の直前20%にある改行まで戻って切る", () => {
       const text = `${"a".repeat(9)}\n${"b".repeat(5)}`;
-      expect(splitMarkdownByCharsAndBytes(text, 12, 12)).toEqual([
-        `${"a".repeat(9)}\n`,
-        "b".repeat(5),
-      ]);
+      expect(splitPages(text, 12, 12)).toEqual([`${"a".repeat(9)}\n`, "b".repeat(5)]);
     });
 
     test("chunk境界をtriple backtickの途中に置かない", () => {
       const text = `${"a".repeat(12)}\`\`\`ts\n${"b".repeat(20)}`;
-      const chunks = splitMarkdownByCharsAndBytes(text, 15, 15);
+      const chunks = splitPages(text, 15, 15);
 
       expect(
         chunks.every((chunk) => {
@@ -399,7 +415,7 @@ describe("chatContainerBuilder", () => {
 
     test("opening fenceの言語指定行が境界にかかる場合はfence手前で分割する", () => {
       const text = `${"a".repeat(3784)}\`\`\`typescript\nconst x = 1;\n\`\`\``;
-      const chunks = splitMarkdownByCharsAndBytes(text, 3800, 9000);
+      const chunks = splitPages(text, 3800, 9000);
 
       expect(chunks[0]).toBe("a".repeat(3784));
       expect(chunks[1]).toBe("```typescript\nconst x = 1;\n```");
@@ -408,8 +424,8 @@ describe("chatContainerBuilder", () => {
     });
 
     test("改行なしで閉じるtriple backtickを予算内で変形しない", () => {
-      expect(splitMarkdownByCharsAndBytes("```hello```", 3800, 9000)).toEqual(["```hello```"]);
-      expect(splitMarkdownByCharsAndBytes("before ```hello``` after", 3800, 9000)).toEqual([
+      expect(splitPages("```hello```", 3800, 9000)).toEqual(["```hello```"]);
+      expect(splitPages("before ```hello``` after", 3800, 9000)).toEqual([
         "before ```hello``` after",
       ]);
     });

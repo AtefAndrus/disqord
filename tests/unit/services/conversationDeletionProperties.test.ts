@@ -586,11 +586,8 @@ function placementScore(value: string): number {
 function buildInput(harness: ScenarioHarness): BuildConversationWindowInput {
   return {
     current: harness.current,
-    guildId: "guild",
-    userId: "user-current",
     botUserId: "bot",
     botUser: {},
-    channel: {},
     historyEnabled: true,
     authorize: async () => true,
   };

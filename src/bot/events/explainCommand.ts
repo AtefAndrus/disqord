@@ -381,7 +381,6 @@ function formatBackground(messages: readonly NormalizedMessage[]): string {
 /** The conversation before the target, or undefined when there is none or it cannot be read. */
 async function readBackground(
   interaction: MessageContextMenuCommandInteraction,
-  guildId: string,
   target: APIMessage,
   conversation: IExplainConversation,
   channel: AuthorizationChannelLike,
@@ -390,11 +389,8 @@ async function readBackground(
     const context = await conversation.window.build({
       // The message being replied to is already in the materials, so the window does not look it up.
       current: { ...target, message_reference: null } as RawDiscordMessage,
-      guildId,
-      userId: interaction.user.id,
       botUserId: interaction.client.user.id,
       botUser: interaction.client.user,
-      channel,
       authorizationMessage: {
         channel,
         author: interaction.user,
@@ -561,7 +557,6 @@ export async function handleExplainCommand(
       settings.historyEnabled && conversation && channel
         ? await readBackground(
             interaction,
-            serverId,
             material.target,
             conversation,
             channel as unknown as AuthorizationChannelLike,

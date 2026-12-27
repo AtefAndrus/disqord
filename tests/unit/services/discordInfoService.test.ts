@@ -195,11 +195,8 @@ async function fixture(
     options.deadlineMs,
   ).build({
     current: raw("999", { timestamp: new Date(NOW).toISOString() }),
-    guildId: "guild",
-    userId: "user",
     botUserId: "bot",
     botUser: bot,
-    channel: {},
     historyEnabled: true,
     authorize: async () => true,
     reauthorize: (budget, signal) => reauthorizeConversationAccess(trigger, budget, signal),

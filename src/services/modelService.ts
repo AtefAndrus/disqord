@@ -32,12 +32,10 @@ export interface IModelService {
   refreshStaleCache(): void;
   getAllModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]>;
   getFreeModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]>;
-  isModelAvailable(modelId: string): Promise<boolean>;
   isFreeModel(modelId: string): Promise<boolean>;
   isFreeModelWithFreshData(modelId: string): Promise<boolean | null>;
   getModelName(modelId: string): Promise<string | null>;
   getModelDetails(modelId: string): Promise<ModelDetails | null>;
-  supportsTools(modelId: string): Promise<boolean>;
   isMultimodalCapable(modelId: string, kind: Modality): Promise<boolean | null>;
   refreshCache(): Promise<void>;
 }
@@ -117,11 +115,6 @@ export class ModelService implements IModelService {
     return models.filter(isFree);
   }
 
-  async isModelAvailable(modelId: string): Promise<boolean> {
-    const models = await this.getAllModels();
-    return models.some((m) => m.id === modelId);
-  }
-
   async isFreeModel(modelId: string): Promise<boolean> {
     const freeModels = await this.getFreeModels();
     return freeModels.some((m) => m.id === modelId);
@@ -170,11 +163,6 @@ export class ModelService implements IModelService {
       supportsTools: (model.supportedParameters ?? []).includes("tools"),
       ...(model.maxCompletionTokens != null && { maxCompletionTokens: model.maxCompletionTokens }),
     };
-  }
-
-  async supportsTools(modelId: string): Promise<boolean> {
-    const details = await this.getModelDetails(modelId);
-    return details?.supportsTools ?? false;
   }
 
   async isMultimodalCapable(modelId: string, kind: Modality): Promise<boolean | null> {
