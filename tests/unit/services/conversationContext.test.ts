@@ -115,11 +115,8 @@ test("FakeReader reports exhausted REST budgets", async () => {
 function input(current: RawDiscordMessage): BuildConversationWindowInput {
   return {
     current,
-    guildId: "guild",
-    userId: "user-current",
     botUserId: "bot",
     botUser: {},
-    channel: {},
     historyEnabled: true,
     authorize: async () => true,
   };

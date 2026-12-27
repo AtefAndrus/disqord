@@ -416,7 +416,6 @@ describe("createMessageCreateHandler", () => {
     mockModelService = {
       getAllModels: mock(() => Promise.resolve([])),
       getFreeModels: mock(() => Promise.resolve([])),
-      isModelAvailable: mock(() => Promise.resolve(true)),
       isFreeModel: mock(() => Promise.resolve(true)),
       isFreeModelWithFreshData: mock(() => Promise.resolve<boolean | null>(true)),
       getAutocompleteModels: mock(() => []),
@@ -425,7 +424,6 @@ describe("createMessageCreateHandler", () => {
       getFreshModelDetails: mock(async () => null),
       getModelName: mock(() => Promise.resolve("Test Model (fixture)")),
       getModelDetails: mock(() => Promise.resolve(null)),
-      supportsTools: mock(() => Promise.resolve(false)),
       isMultimodalCapable: mock(() => Promise.resolve<boolean | null>(null)),
       refreshCache: mock(() => Promise.resolve()),
     };

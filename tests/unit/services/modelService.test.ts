@@ -171,17 +171,6 @@ describe("ModelService", () => {
     });
   });
 
-  describe("isModelAvailable", () => {
-    test("returns true for existing model", async () => {
-      expect(await modelService.isModelAvailable("free-model-1")).toBe(true);
-      expect(await modelService.isModelAvailable("paid-model-1")).toBe(true);
-    });
-
-    test("returns false for non-existing model", async () => {
-      expect(await modelService.isModelAvailable("non-existing-model")).toBe(false);
-    });
-  });
-
   describe("isFreeModel", () => {
     test("returns true for free model", async () => {
       expect(await modelService.isFreeModel("free-model-1")).toBe(true);
@@ -228,6 +217,7 @@ describe("ModelService", () => {
 
     test("keeps the cache write price only when the model has one", async () => {
       const priced = await modelService.getModelDetails("paid-model-2");
+      expect(priced?.supportsTools).toBe(false);
       const unpriced = await modelService.getModelDetails("paid-model-1");
 
       expect(priced?.pricing.input_cache_write).toBe("0.0125");
@@ -244,11 +234,6 @@ describe("ModelService", () => {
       const details = await modelService.getModelDetails("non-existing-model");
 
       expect(details).toBeNull();
-    });
-
-    test("detects tool support from supported_parameters", async () => {
-      expect(await modelService.supportsTools("paid-model-1")).toBe(true);
-      expect(await modelService.supportsTools("paid-model-2")).toBe(false);
     });
   });
 

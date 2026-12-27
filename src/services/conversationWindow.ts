@@ -42,7 +42,6 @@ import type {
 } from "./discordMessageReader";
 import { DiscordRestBudget as RestBudget } from "./discordMessageReader";
 import {
-  type AuthorizationChannelLike,
   type AuthorizationMessageLike,
   type ConversationAccess,
   canReadConversation,
@@ -204,11 +203,8 @@ export interface IPinsPage {
 
 export interface BuildConversationWindowInput {
   current: RawDiscordMessage;
-  guildId: string;
-  userId: string;
   botUserId: string;
   botUser: unknown;
-  channel: AuthorizationChannelLike;
   authorizationMessage?: AuthorizationMessageLike;
   authorize?: () => Promise<boolean>;
   reauthorize?: (budget: DiscordRestBudget, signal: AbortSignal) => Promise<ConversationAccess>;

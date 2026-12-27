@@ -20,6 +20,7 @@ import type { IReplyRecordService } from "../../services/replyRecordService";
 import { REGENERATE_BUTTON_PREFIX } from "../../utils/buttonBuilder";
 import { buildErrorContainer, toNoticePayload } from "../../utils/chatContainerBuilder";
 import { isDiscordMediaUrl } from "../../utils/discordMessageNormalizer";
+import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 import { EXPLAIN_RESTARTING_MESSAGE } from "../commands/explain";
 import type { ReplyRegeneration } from "./messageCreate";
@@ -117,7 +118,7 @@ export async function removeRegenerateButton(page: Message): Promise<void> {
     });
   } catch (error) {
     logger.warn("Failed to remove a regenerate button", {
-      error: error instanceof Error ? error.name : typeof error,
+      error: errorName(error),
       messageId: page.id,
     });
   }
@@ -144,7 +145,7 @@ async function clearPage(
     // A reply goes together with the message it answered.
     if (isUnknown(error, RESTJSONErrorCodes.UnknownMessage)) return;
     logger.warn("Failed to read a reply to remove its regenerate button", {
-      error: error instanceof Error ? error.name : typeof error,
+      error: errorName(error),
       messageId: pageId,
     });
   }
@@ -268,7 +269,7 @@ export function createRegenerateHandler(
       await regenerate(interaction, triggerId, pressed);
     } catch (error) {
       logger.error("Failed to regenerate a reply", {
-        error: error instanceof Error ? error.name : typeof error,
+        error: errorName(error),
         customId: interaction.customId,
       });
       if (!interaction.deferred) return;
@@ -278,7 +279,7 @@ export function createRegenerateHandler(
         );
       } catch (replyError) {
         logger.warn("Failed to report a regeneration failure", {
-          error: replyError instanceof Error ? replyError.name : typeof replyError,
+          error: errorName(replyError),
         });
       }
     }
