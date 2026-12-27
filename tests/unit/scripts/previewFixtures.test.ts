@@ -137,6 +137,15 @@ describe("プレビュー fixture", () => {
     );
   });
 
+  test("chat-final-reasoning は閉じ、chat-final-reasoning-open は同じ推論を開いて描く", () => {
+    const closed = messagesToMarkup(findFixture("chat-final-reasoning").messages);
+    const open = messagesToMarkup(findFixture("chat-final-reasoning-open").messages);
+    expect(closed).toContain("［ファイル］reasoning.md");
+    expect(closed).not.toContain(" open>");
+    expect(open.split(" open>")).toHaveLength(3);
+    expect(open.replaceAll(" open>", ">")).toBe(closed);
+  });
+
   test("chat-final-math-only は「（応答なし）」を出さない", () => {
     expect(textsOf(findFixture("chat-final-math-only"), 0)).toHaveLength(2);
   });

@@ -141,13 +141,18 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
     bytes: reasoningRoom.bytes - fileWarning.bytes,
   };
 
+  // The Collapsible with what is inside it; Discord does not count the item between them
+  // (measured 2026-12-24).
+  const reasoningComponents = reasoning
+    ? 1 + (reasoning.text ? 1 : 0) + (reasoning.needsFile ? 1 : 0)
+    : 0;
+
   const lastPage = pages.length - 1;
   const bodies = pages.map((parts, index) => {
     const isFirst = index === 0;
     const file = isFirst ? reasoningFile : undefined;
     const room: Room = {
-      components:
-        EMPTY_MESSAGE_ROOM.components - (isFirst ? 1 + (reasoning ? 1 : 0) + (file ? 1 : 0) : 0),
+      components: EMPTY_MESSAGE_ROOM.components - (isFirst ? 1 + reasoningComponents : 0),
       files: EMPTY_MESSAGE_ROOM.files - (file ? 1 : 0),
       bytes: EMPTY_MESSAGE_ROOM.bytes - (file?.byteLength ?? 0),
     };

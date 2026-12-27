@@ -124,6 +124,45 @@ describe("messagesToMarkup の Components V2 変換", () => {
     );
   });
 
+  test.each([
+    [undefined, "<details class="],
+    [true, " open>"],
+  ])("Collapsible を見出し・説明・中身とともに描画する (expanded=%s)", (expanded, opening) => {
+    const markup = messagesToMarkup([
+      {
+        embeds: [],
+        components: [
+          {
+            type: ComponentType.Container,
+            components: [
+              {
+                type: ComponentType.Collapsible,
+                items: [
+                  {
+                    label: "推論",
+                    description: "<途中>",
+                    expanded,
+                    components: [
+                      { type: ComponentType.TextDisplay, content: "考え" },
+                      { type: ComponentType.File, file: { url: "attachment://reasoning.md" } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(markup).toContain(opening);
+    expect(markup.includes(" open>")).toBe(expanded === true);
+    expect(markup).toContain(
+      '<summary>推論<span class="dq-collapsible-description">&lt;途中&gt;</span></summary>',
+    );
+    expect(markup).toContain('<div class="dq-text">考え</div>');
+    expect(markup).toContain("［ファイル］reasoning.md");
+  });
+
   test("Separator の divider 省略時は区切り線を描画する", () => {
     const message: IRenderMessage = {
       embeds: [],

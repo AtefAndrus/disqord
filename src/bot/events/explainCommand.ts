@@ -42,6 +42,7 @@ import {
   buildErrorContainer,
   buildStoppedContainer,
   buildStreamingContainer,
+  REASONING_COMPONENT_ID,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
 } from "../../utils/chatContainerBuilder";
@@ -179,9 +180,11 @@ export class InteractionReplyDestination implements IReplyDestination<string> {
 
 type MessageMaterial = Pick<APIMessage, "content" | "components" | "embeds" | "attachments">;
 
-function collectMessageText(message: MessageMaterial): string {
+/** `isOwn` leaves out the reasoning of the bot's own replies; anyone else can use the same id. */
+function collectMessageText(message: MessageMaterial, isOwn: boolean): string {
   const text = [message.content];
   function collectComponent(component: APIMessageComponent): void {
+    if (isOwn && component.id === REASONING_COMPONENT_ID) return;
     if (component.type === ComponentType.TextDisplay) text.push(component.content);
     if (component.type === ComponentType.Container || component.type === ComponentType.Section) {
       for (const child of component.components) collectComponent(child);
@@ -295,8 +298,10 @@ async function collectMaterials(
   }
   const text: string[] = [];
   const attachments = new Map<string, IAttachmentInput>();
-  const appendText = (label: string, message: MessageMaterial): void => {
-    const body = collectMessageText(message);
+  const botUserId = interaction.client.user.id;
+  const appendText = (label: string, message: MessageMaterial & Partial<APIMessage>): void => {
+    // A forwarded message names no author, so its reasoning cannot be told from another bot's text.
+    const body = collectMessageText(message, message.author?.id === botUserId);
     if (body) text.push(`${label}\n${body}`);
   };
 

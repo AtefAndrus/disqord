@@ -103,6 +103,17 @@ function componentsOf(message: PlannedMessage | undefined) {
   return message?.container.toJSON().components ?? [];
 }
 
+/** `componentsOf` followed by what is inside the Collapsible: everything Discord counts but the Container and buttons. */
+function allComponentsOf(message: PlannedMessage | undefined) {
+  const components = componentsOf(message);
+  return [
+    ...components,
+    ...components.flatMap((c) =>
+      c.type === ComponentType.Collapsible ? c.items.flatMap((item) => item.components) : [],
+    ),
+  ];
+}
+
 function textsOf(message: PlannedMessage | undefined): string[] {
   return componentsOf(message).flatMap((c) =>
     c.type === ComponentType.TextDisplay ? [c.content] : [],
@@ -115,11 +126,13 @@ function namesOf(message: PlannedMessage | undefined): (string | null)[] {
 
 /** Everything Discord checks on a message, plus that each attachment is shown once. */
 function expectAccepted(message: PlannedMessage): void {
-  const components = componentsOf(message);
+  const components = allComponentsOf(message);
   const buttons = components.filter(({ type }) => type === ComponentType.ActionRow).length;
   expect(components.length + buttons + 1).toBeLessThanOrEqual(MAX_COMPONENTS_PER_MESSAGE);
   expect(message.files.length).toBeLessThanOrEqual(MAX_FILES_PER_MESSAGE);
-  const text = measureTextBudget(textsOf(message).join(""));
+  const text = measureTextBudget(
+    components.flatMap((c) => (c.type === ComponentType.TextDisplay ? [c.content] : [])).join(""),
+  );
   expect(text.chars).toBeLessThanOrEqual(MAX_TOTAL_CHARS_PER_MESSAGE);
   expect(text.bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
   const shown = components.flatMap((c) => {
@@ -342,7 +355,7 @@ describe("planFinalMessages — math images", () => {
         for (const rest of [{}, { reasoning: longReasoning }]) {
           for (const message of planDrawn(text, { ...rest, artifacts: [file(1), image(1)] })) {
             expectAccepted(message);
-            if (componentsOf(message).length + 1 > MAX_COMPONENTS_PER_MESSAGE - 4) {
+            if (allComponentsOf(message).length + 1 > MAX_COMPONENTS_PER_MESSAGE - 4) {
               cutByComponents++;
             }
           }
@@ -374,11 +387,35 @@ describe("planFinalMessages — math images", () => {
     const rebuilt = first?.withoutFiles?.();
     if (!rebuilt) throw new Error("no rebuilt page");
     expect(rebuilt.files).toEqual([]);
-    expect(componentsOf(rebuilt).some((c) => c.type === ComponentType.File)).toBe(false);
-    const texts = textsOf(rebuilt);
-    expect(texts[1]).toStartWith("-# 推論（クリックで表示）\n||考える。");
-    expect(texts[1]).toEndWith("…||\n-# 長いため途中までです。");
-    expect(texts).toContain(buildWarningText([REASONING_FILE_FAILED_WARNING]) ?? "");
+    expect(allComponentsOf(rebuilt).some((c) => c.type === ComponentType.File)).toBe(false);
+    expect(componentsOf(rebuilt)[1]).toMatchObject({
+      type: ComponentType.Collapsible,
+      items: [
+        {
+          description: "長いため途中までです。",
+          components: [{ content: expect.stringMatching(/^考える。.*…$/u) }],
+        },
+      ],
+    });
+    expect(textsOf(rebuilt)).toContain(buildWarningText([REASONING_FILE_FAILED_WARNING]) ?? "");
+    expectAccepted(rebuilt);
+  });
+
+  test("a first page without the answer or any reasoning shows no placeholder after a refusal", () => {
+    // Both start with a link that is too long for the room, so neither has text on the first page.
+    const link = (length: number): string => `https://example.com/${"a".repeat(length)}`;
+    const [first, second] = plan(link(3000), {
+      reasoning: { text: `${link(3900)} 考えた`, model: "demo" },
+    });
+    expect(textsOf(second).join("\n")).toContain(link(3000));
+    expect(namesOf(first)).toEqual(["reasoning.md"]);
+    const rebuilt = first?.withoutFiles?.();
+    if (!rebuilt) throw new Error("no rebuilt page");
+    expect(textsOf(rebuilt)).toEqual([
+      badge,
+      buildWarningText([REASONING_FILE_FAILED_WARNING]) ?? "",
+      "ページ 1/2",
+    ]);
     expectAccepted(rebuilt);
   });
 

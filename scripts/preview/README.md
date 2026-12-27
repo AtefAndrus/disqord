@@ -36,7 +36,7 @@ UI 関数を改修すれば fixture の出力が変わり、プレビューに�
 `tests/unit/scripts/previewMarkup.test.ts` と `tests/unit/scripts/previewFixtures.test.ts` が、ブラウザを起動せずに次を検証する。
 
 - マークダウン変換: 連続する見出し、見出し直後の箇条書き、見出し直後の余分な改行、見出し以外の退避要素の直後の改行、見出し内の絵文字（退避の入れ子）、入力に退避用の私用領域文字が混ざった場合
-- Components V2 変換: Container のアクセントカラー、Separator の `divider` 既定値、Section accessory の ActionRow ラッパ
+- Components V2 変換: Container のアクセントカラー、Separator の `divider` 既定値、Section accessory の ActionRow ラッパ、Collapsible の開閉と中身
 - fixture: すべての fixture が message 数ぶん描画され退避プレースホルダを残さないこと、`chat-final-long` が複数 message へ分割されページ番号フッターを持つこと
 
 描画の見え方そのもの（余白・折り返し・フォント）は PNG の目視でしか確認できない。テストが見ているのは構造だけである。
@@ -50,7 +50,8 @@ UI 関数を改修すれば fixture の出力が変わり、プレビューに�
 これは Discord 本体の描画ではなく **近似**。以下は実機と差が出る可能性がある。
 
 - inline フィールドは Discord 同様 3 列グリッドだが、1〜2 個時の引き伸ばしは未再現（常に 1/3 幅）
-- Components V2（Container / TextDisplay / Separator / Section）は @skyra/discord-components-core に該当要素が無く、`render.ts` の CSS で Embed と同系のボックスとして近似している。角丸・余白・アクセントバーの太さは実機と一致しない
+- Components V2（Container / TextDisplay / Separator / Section / Collapsible）は @skyra/discord-components-core に該当要素が無く、`render.ts` の CSS で Embed と同系のボックスとして近似している。角丸・余白・アクセントバーの太さは実機と一致しない
+- Collapsible は `<details>` で近似し、PNG には開閉の片方だけが写る。閉じた中身を見るときは、fixture の payload で項目を `expanded: true` にする
 - Section の accessory は Button のみ対応（Thumbnail は Bot が未使用のため描画しない）
 - Premium(SKU) ボタンはラベルの無い secondary ボタンとして描画される（SKU 名や価格は再現しない）。Bot が未使用のため未対応のままにしている
 - フォントは Noto Sans JP 単一ウェイト。実機の gg sans とは字形が異なり、`@font-face` が `font-weight: 100 900` を宣言しているため Chromium は合成ボールドを作らず、**太字は太く描画されない**
@@ -59,7 +60,7 @@ UI 関数を改修すれば fixture の出力が変わり、プレビューに�
 - モバイル表示・実ユーザーアバターは対象外。添付は、中身が PNG のもの（数式の画像）だけを絵で描き、ほかは名前を書いた枠で代用する
 - テーブル記法は Discord 自体が未対応のため、本ツールも実機同様に生表示
 
-対応済みの整形: Embed/ボタン/フィールド3列グリッド・Components V2 の Container/TextDisplay/Separator/Section・見出し（H1-H3、Embed の description と TextDisplay のみ。Discord は field では未対応）・太字/斜体・インラインコード/コードブロック・チャンネル/ユーザー/ロールメンション・`<t:unix:style>` タイムスタンプ（style 省略時は実機同様に絶対日時）・footer タイムスタンプ・`<url>` 抑制リンク・素の URL 自動リンク・`-` 箇条書き・unicode 絵文字（本文/ボタン、国旗・肌色・キーキャップ・ZWJ 連結を含む）。属性値は全て `"` までエスケープ済み。
+対応済みの整形: Embed/ボタン/フィールド3列グリッド・Components V2 の Container/TextDisplay/Separator/Section/Collapsible/File・見出し（H1-H3、Embed の description と TextDisplay のみ。Discord は field では未対応）・太字/斜体・インラインコード/コードブロック・チャンネル/ユーザー/ロールメンション・`<t:unix:style>` タイムスタンプ（style 省略時は実機同様に絶対日時）・footer タイムスタンプ・`<url>` 抑制リンク・素の URL 自動リンク・`-` 箇条書き・unicode 絵文字（本文/ボタン、国旗・肌色・キーキャップ・ZWJ 連結を含む）。属性値は全て `"` までエスケープ済み。
 
 ピクセル等価が必要な最終確認は、テストサーバへ実送信して目視するのが確実（ユーザーアカウントの自動操作＝selfbot は Discord ToS 違反のため不可）。
 

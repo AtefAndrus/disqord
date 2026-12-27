@@ -21,7 +21,6 @@ import {
   measureTextBudget,
   prepareStreamingText,
   REASONING_COMPONENT_ID,
-  REASONING_HEADING,
   reasoningReserve,
   STREAMING_LABEL,
   splitAtThematicBreaks,
@@ -101,18 +100,15 @@ describe("link boundaries", () => {
   test.each([link, url])("reasoning drops a link at the truncation point: %s", (unit) => {
     const prefix = `${"x".repeat(220)} `;
     const suffix = "z".repeat(1000);
-    const truncated = fitReasoning(`${prefix}${unit} ${suffix}`, { chars: 300, bytes: 1000 });
-    expect(truncated.needsFile).toBe(true);
-    expect(truncated.text).toContain(prefix);
-    expect(truncated.text).not.toContain("https:");
-    expect(truncated.text).not.toContain("[Alice");
-    expect(truncated.text.length).toBeLessThanOrEqual(300);
+    const truncated = fitReasoning(`${prefix}${unit} ${suffix}`, { chars: 240, bytes: 1000 });
+    expect(truncated?.needsFile).toBe(true);
+    expect(truncated?.text).toBe(`${prefix}…`);
   });
 
   test("reasoning retains whole links before the truncation point", () => {
     const fitted = fitReasoning(link + "z".repeat(1000), { chars: 300, bytes: 1000 });
-    expect(fitted.needsFile).toBe(true);
-    expect(fitted.text).toContain(link);
+    expect(fitted?.needsFile).toBe(true);
+    expect(fitted?.text).toContain(link);
   });
 });
 
@@ -237,7 +233,7 @@ describe("chatContainerBuilder", () => {
 
     test("日本語長文（12000字）は各chunkが9000バイト以下になるよう分割される（文字数上限だけでは不十分）", () => {
       // 文字数上限(3800字)だけで分割すると、日本語(約3bytes/字)は1 chunk ≈ 11.4KBになり、
-      // 実測されたDiscordのUTF-8バイト内部制限(≈10.17KB)を超えて HTTP 500 になる。
+      // 実測されたDiscordのUTF-8バイト内部制限(≈10.17KB)を超えて HTTP 413 になる。
       const text = "あ".repeat(12000);
       const chunks = splitTextIntoMessages(text, ZERO_TEXT_BUDGET, ZERO_TEXT_BUDGET);
 
@@ -729,63 +725,62 @@ describe("chatContainerBuilder", () => {
 
   describe("fitReasoning", () => {
     const room = { chars: 3000, bytes: 8000 };
+    const fileOnly = { description: "長いため、全文は reasoning.md にあります。", needsFile: true };
 
-    test("収まる推論は見出しの下に spoiler で全文を入れ、ファイルを付けない", () => {
-      expect(fitReasoning("短い推論", room)).toEqual({
-        text: `${REASONING_HEADING}\n||短い推論||`,
+    test("収まる推論は全文をそのまま入れ、案内もファイルも付けない", () => {
+      for (const text of ["短い推論", "a || b", "ends with \\"]) {
+        expect(fitReasoning(text, room)).toEqual({ text, needsFile: false });
+      }
+    });
+
+    test("残りの予算にちょうど収まる推論は切らない", () => {
+      const text = "あ".repeat(500);
+      expect(fitReasoning(text, { chars: 500, bytes: 1500 })?.text).toBe(text);
+      expect(fitReasoning(text, { chars: 499, bytes: 1500 })?.needsFile).toBe(true);
+      expect(fitReasoning(text, { chars: 500, bytes: 1499 })?.needsFile).toBe(true);
+    });
+
+    test("収まらない推論は残りの予算で切り、案内を description に書いて全文を reasoning.md に回す", () => {
+      const fitted = fitReasoning("あ".repeat(5000), room);
+      const text = fitted?.text ?? "";
+      expect(fitted).toEqual({
+        text,
+        description: "長いため途中までです。全文は reasoning.md にあります。",
+        needsFile: true,
+      });
+      expect(text).toMatch(/^あ+…$/u);
+      expect(byteLength(text)).toBeLessThanOrEqual(room.bytes);
+      expect(byteLength(text)).toBeGreaterThan(room.bytes - 3);
+    });
+
+    test.each([
+      ["残りのバイトが無い", "推論".repeat(2000), { chars: 3000, bytes: 0 }],
+      ["残りがほとんど無い", "推論".repeat(100), { chars: 150, bytes: 450 }],
+      [
+        "リンクを切らないよう戻ると何も残らない",
+        `[${"長".repeat(300)}](https://example.com/)`,
+        { chars: 250, bytes: 1000 },
+      ],
+    ])("%sときは本文を出さず、ファイルだけにする", (_name, text, remaining) => {
+      expect(fitReasoning(text, remaining)).toEqual(fileOnly);
+      expect(fitReasoning(text, remaining, false)).toBeUndefined();
+    });
+
+    test("ファイルを付けられないときは、途中までであることだけを案内する", () => {
+      expect(fitReasoning("あ".repeat(5000), room, false)).toMatchObject({
+        description: "長いため途中までです。",
         needsFile: false,
       });
     });
 
-    test("末尾のバックスラッシュが閉じの || をエスケープしないよう、偶数個にそろえる", () => {
-      expect(fitReasoning("ends with \\", room).text).toBe(
-        `${REASONING_HEADING}\n||ends with \\\\||`,
-      );
-      expect(fitReasoning("two \\\\", room).text).toBe(`${REASONING_HEADING}\n||two \\\\||`);
-    });
-
-    test("推論の中の || は spoiler を閉じないようエスケープする", () => {
-      expect(fitReasoning("a || b", room).text).toBe(`${REASONING_HEADING}\n||a \\|\\| b||`);
-    });
-
-    test("収まらない推論は残りの予算で切り、全文を reasoning.md に回す", () => {
-      const fitted = fitReasoning("あ".repeat(5000), room);
-      expect(fitted.needsFile).toBe(true);
-      expect(fitted.text.length).toBeLessThanOrEqual(room.chars);
-      expect(new TextEncoder().encode(fitted.text).length).toBeLessThanOrEqual(room.bytes);
-      expect(fitted.text).toContain("reasoning.md");
-      expect(fitted.text).toMatch(/\|\|[^|]+…\|\|/u);
-    });
-
-    test("エスケープした || の途中で切っても、閉じの前に対にならないバックスラッシュを残さない", () => {
-      for (let pad = 0; pad < 8; pad += 1) {
-        const text = fitReasoning(`${"a".repeat(1200 + pad)}${"||".repeat(400)}`, {
-          chars: 1500,
-          bytes: 4500,
-        }).text;
-        const spoilerBody = text.slice(text.indexOf("||") + 2, text.lastIndexOf("||"));
-        expect(spoilerBody.endsWith("…")).toBe(true);
-        const trailingBackslashes = spoilerBody.slice(0, -1).match(/\\*$/u)?.[0].length ?? 0;
-        expect(trailingBackslashes % 2).toBe(0);
-      }
-    });
-
-    test("残りのバイトが無ければ本文を出さず、ファイルだけを案内する", () => {
-      const fitted = fitReasoning("推論".repeat(2000), { chars: 3000, bytes: 0 });
-      expect(fitted.needsFile).toBe(true);
-      expect(fitted.text).not.toContain("||");
+    test.each(["", " \n\n", " ".repeat(10_000)])("空白だけの推論は何も出さない", (text) => {
+      expect(fitReasoning(text, room)).toBeUndefined();
+      expect(reasoningReserve(text)).toEqual(ZERO_TEXT_BUDGET);
     });
 
     test("reasoningReserve は短い推論なら全体、長い推論なら上限の分だけを取る", () => {
-      const short = reasoningReserve("短い");
-      expect(short.chars).toBe(`${REASONING_HEADING}\n||短い||`.length);
+      expect(reasoningReserve("短い")).toEqual(measureTextBudget("短い"));
       expect(reasoningReserve("あ".repeat(10_000))).toEqual({ chars: 1500, bytes: 4500 });
-    });
-
-    test("残りがほとんど無ければ本文を出さず、ファイルだけを案内する", () => {
-      const fitted = fitReasoning("推論".repeat(100), { chars: 150, bytes: 450 });
-      expect(fitted.needsFile).toBe(true);
-      expect(fitted.text).not.toContain("推論推論");
     });
   });
 
@@ -881,26 +876,47 @@ describe("chatContainerBuilder", () => {
   });
 
   describe("buildFinalContainer", () => {
-    test("推論は 1 ページ目のモデル名と回答の間に、推論の component id 付きで入る", () => {
-      const json = toJSON(
-        buildFinalContainer({
-          text: "answer",
-          modelName: "gpt-5-mini",
-          color: 0x00ff00,
-          isFirst: true,
-          isLast: true,
-          metadata: { showDetails: false },
-          reasoning: { text: `${REASONING_HEADING}\n||考え||`, needsFile: true },
-        }),
-      );
-      const kinds = json.components.map((component) => [component.type, component.id]);
-      expect(kinds.slice(0, 4)).toEqual([
-        [10, undefined],
-        [10, REASONING_COMPONENT_ID],
-        [13, undefined],
-        [10, undefined],
-      ]);
-    });
+    const text = { type: 10, content: "考え" };
+    const file = { type: 13, file: { url: "attachment://reasoning.md" } };
+    test.each([
+      ["全文", { text: "考え", needsFile: false }, {}, [text]],
+      [
+        "途中まで",
+        { text: "考え", description: "途中まで", needsFile: true },
+        { description: "途中まで" },
+        [text, file],
+      ],
+      [
+        "ファイルだけ",
+        { description: "ファイル", needsFile: true },
+        { description: "ファイル" },
+        [file],
+      ],
+    ])(
+      "推論は 1 ページ目のモデル名と回答の間に、id 付きの閉じた Collapsible で入る: %s",
+      (_name, reasoning, shown, components) => {
+        const json = toJSON(
+          buildFinalContainer({
+            text: "answer",
+            modelName: "gpt-5-mini",
+            color: 0x00ff00,
+            isFirst: true,
+            isLast: true,
+            metadata: { showDetails: false },
+            reasoning,
+          }),
+        );
+        expect(json.components as unknown).toEqual([
+          { type: 10, content: badgeText("gpt-5-mini") },
+          {
+            type: 24,
+            id: REASONING_COMPONENT_ID,
+            items: [{ label: "推論", ...shown, components }],
+          },
+          { type: 10, content: "answer" },
+        ]);
+      },
+    );
 
     test.each(["", "\n\n"])(
       "本文が次のページから始まる推論だけの 1 ページ目には本文を出さない: %j",
@@ -913,7 +929,7 @@ describe("chatContainerBuilder", () => {
             isFirst: true,
             isLast: false,
             metadata: { showDetails: false },
-            reasoning: { text: `${REASONING_HEADING}\n||考え||`, needsFile: false },
+            reasoning: { text: "考え", needsFile: false },
           }),
         );
         expect(JSON.stringify(json)).not.toContain("（応答なし）");
