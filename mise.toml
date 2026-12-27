@@ -23,15 +23,15 @@ run = [
   if [ ! -f .env ]; then
     if [ "$main" != "$root" ] && [ -f "$main/.env" ]; then cp "$main/.env" .env; else cp .env.example .env; fi
   fi
+  if [ "$main" != "$root" ] && [ -L "$main/.ops" ] && [ ! -e .ops ] && [ ! -L .ops ]; then
+    target="$(readlink "$main/.ops")"
+    case "$target" in /*) ;; *) target="$main/$target" ;; esac
+    ln -s "$target" .ops || exit 1
+  fi
   if [ "$main" != "$root" ] && [ ! -f data/disqord.db ] && [ -f "$main/data/disqord.db" ] && command -v sqlite3 >/dev/null; then
     mkdir -p data && sqlite3 "$main/data/disqord.db" ".backup data/disqord.db.tmp" &&
       sqlite3 data/disqord.db.tmp "update guild_settings set release_announce_channel_id = null" &&
       mv data/disqord.db.tmp data/disqord.db
-  fi
-  if [ "$main" != "$root" ] && [ -L "$main/.ops" ] && [ ! -e .ops ] && [ ! -L .ops ]; then
-    target="$(readlink "$main/.ops")"
-    case "$target" in /*) ;; *) target="$main/$target" ;; esac
-    ln -s "$target" .ops
   fi
   """,
 ]
