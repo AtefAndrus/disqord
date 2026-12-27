@@ -8,8 +8,7 @@ import { logger } from "../utils/logger";
 import type { ICryptoService } from "./cryptoService";
 
 export type ConnectionTarget =
-  | { scope: "user"; userId: string }
-  | { scope: "guild"; guildId: string };
+  { scope: "user"; userId: string } | { scope: "guild"; guildId: string };
 export interface ConnectionHooks {
   authorize(): Promise<boolean>;
   report(result: ConnectionOutcome): Promise<void>;

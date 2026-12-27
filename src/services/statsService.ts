@@ -8,9 +8,7 @@ import type {
 export type StatsPeriod = "today" | "week" | "month" | "all";
 
 export type StatsScope =
-  | { type: "user"; userId: string }
-  | { type: "server" }
-  | { type: "model"; model?: string };
+  { type: "user"; userId: string } | { type: "server" } | { type: "model"; model?: string };
 
 export interface UsageStats {
   totals: UsageTotals;

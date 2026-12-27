@@ -67,11 +67,7 @@ export type McpRegistrationError =
 
 /** `stale` when the panel was built before the last change, or the server is gone. */
 export type McpChangeError =
-  | "stale"
-  | "not_registrant"
-  | "too_many_users"
-  | "declared_write"
-  | "too_many_tokens";
+  "stale" | "not_registrant" | "too_many_users" | "declared_write" | "too_many_tokens";
 
 export interface McpServerView {
   server: McpServerRecord;

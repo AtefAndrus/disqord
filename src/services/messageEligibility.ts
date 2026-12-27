@@ -59,9 +59,7 @@ export interface MessageEligibilityInput {
 }
 
 export type MessageEligibilityVerification =
-  | { status: "verified"; value: VerifiedReply }
-  | { status: "deleted" }
-  | { status: "failed" };
+  { status: "verified"; value: VerifiedReply } | { status: "deleted" } | { status: "failed" };
 
 interface CachedReplyVerification {
   externallyDeleted: boolean;

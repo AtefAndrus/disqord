@@ -17,8 +17,7 @@ const ACTION_LIMITS = { reaction: 3, poll: 1, thread: 1, pin: 1, event: 1 };
 type Actor = "bot" | "user";
 type Failure = { ok: false; reason: string; who?: Actor; permissions?: string[] };
 type Authorization =
-  | { channel: ActionChannel; user: GuildMember; bot: GuildMember; parent?: TextChannel }
-  | Failure;
+  { channel: ActionChannel; user: GuildMember; bot: GuildMember; parent?: TextChannel } | Failure;
 
 function result(value: { ok: true; url?: string } | Failure): string {
   return JSON.stringify(value);

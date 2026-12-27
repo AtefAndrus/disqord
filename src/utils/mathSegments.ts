@@ -6,8 +6,7 @@ import {
 } from "./messageRefLinks";
 
 export type MathSegment =
-  | { kind: "text"; text: string }
-  | { kind: "inline" | "display"; tex: string };
+  { kind: "text"; text: string } | { kind: "inline" | "display"; tex: string };
 
 interface MathSpan {
   kind: "inline" | "display";
