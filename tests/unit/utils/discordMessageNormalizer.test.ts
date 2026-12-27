@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { StickerFormatType } from "discord.js";
 import {
   REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
   WARNING_COMPONENT_ID,
 } from "../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
@@ -298,6 +299,28 @@ describe("Discord message normalization", () => {
         { ...withReasoning, page: { pageMsgId: "1", triggerMsgId: "trigger", seq: 0 } },
       ]).text,
     ).toBe("answer");
+  });
+
+  test("検索結果のリンクの Collapsible は、見出しと一緒に本文として読み戻す", () => {
+    const links = "- [A (a.test)](<https://a.test/>)\n- [B (b.test)](<https://b.test/>)";
+    const withLinks = (id: number): RawDiscordMessage => {
+      const page = botPage("1", "answer", "Tokens: 1+1=2");
+      const [container] = page.components as { components: { type: number }[] }[];
+      const separator = container?.components.findIndex(({ type }) => type === 14) ?? 0;
+      container?.components.splice(separator, 0, {
+        type: 24,
+        id,
+        items: [
+          { label: "検索結果 2 件", expanded: false, components: [{ type: 10, content: links }] },
+        ],
+      } as { type: number });
+      return page;
+    };
+    const page = withLinks(SEARCH_LINKS_COMPONENT_ID);
+
+    expect(extractComponentsV2ReplyBody(page, true)).toBe(`answer\n-# 検索結果 2 件\n${links}`);
+    expect(extractComponentsV2Footer(page)).toBe("Tokens: 1+1=2");
+    expect(extractComponentsV2ReplyBody(withLinks(7), true)).toBe("answer");
   });
 
   test("footer の後ろの再生成ボタンは、本文にも footer にも影響しない", () => {

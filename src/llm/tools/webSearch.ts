@@ -107,10 +107,8 @@ export function buildWebSearchStaticSystemMessage(webFetch: boolean): SystemChat
 export const MAX_RESULT_LINKS = 5;
 const MAX_TITLE_CHARS = 80;
 /**
- * Longer URLs are dropped. A link line is split like any other text, and the
- * splitter backs up to a newline only within the last 20% of a page (about
- * 600 characters for a mostly Japanese reply), so a line well under that is
- * not cut in two unless its host name is extremely long.
+ * Longer URLs are dropped. The links of a reply go on one page uncut, so all of
+ * them together have to leave room for its badge, warnings, and footer.
  */
 const MAX_URL_CHARS = 300;
 
@@ -147,8 +145,8 @@ function sanitizeTitle(raw: string): string {
 }
 
 /**
- * The markdown list appended to a reply, or undefined when there is nothing
- * to show. The titles and URLs come from web pages: titles keep only
+ * One markdown list item for each link shown under a reply, at most
+ * `MAX_RESULT_LINKS`. The titles and URLs come from web pages: titles keep only
  * `TITLE_CHAR`, and only http(s) URLs are kept. Every label ends with the
  * link's host as `URL` serializes it (ASCII, punycode for IDNs), so a title
  * that names another site cannot pass for a link to it.
@@ -159,7 +157,7 @@ function sanitizeTitle(raw: string): string {
  * interleaved ones, since it represents no search. With at most one search
  * holding results there is no bias to remove, so the arrival order is kept.
  */
-export function formatSearchResultLinks(trace: WebSearchTrace): string | undefined {
+export function formatSearchResultLinks(trace: WebSearchTrace): string[] {
   const sourceGroups = new Map<string, number>();
   const groups: string[][] = trace.calls.map((call, index) => {
     for (const source of call.sources) {
@@ -211,5 +209,5 @@ export function formatSearchResultLinks(trace: WebSearchTrace): string | undefin
     }
     selected.push(...unmatched.slice(0, MAX_RESULT_LINKS - selected.length));
   }
-  return selected.length > 0 ? `-# 検索結果\n${selected.join("\n")}` : undefined;
+  return selected;
 }

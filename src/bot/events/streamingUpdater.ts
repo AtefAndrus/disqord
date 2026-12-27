@@ -18,7 +18,6 @@ import {
   type MessageSplitPosition,
   measureTextBudget,
   prepareStreamingText,
-  reasoningReserve,
   remainingPageBudget,
   STREAMING_LABEL,
   type StopReason,
@@ -29,16 +28,16 @@ import {
 } from "../../utils/chatContainerBuilder";
 import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
-import { splitMathAsCode, splitMathIntoPages } from "../../utils/mathPaging";
+import { splitMathAsCode } from "../../utils/mathPaging";
 import { drawMathImages } from "../../utils/mathRenderer";
 import { paragraphBreakBetween } from "../../utils/message";
 import type { LinkedMessageText } from "../../utils/messageRefLinks";
 import {
-  finalPageReserve,
   MAX_FILES_PER_MESSAGE,
   type PlannedMessage,
   planFinalMessages,
   type ResponseLayoutInput,
+  splitFinalPages,
 } from "../../utils/responseLayoutPlanner";
 
 export type DeleteOwnMessage = (message: Message) => Promise<void>;
@@ -640,15 +639,9 @@ export async function layoutFinalMessages(
   fullText: string,
   input: Omit<ResponseLayoutInput, "pages">,
 ): Promise<PlannedMessage[]> {
-  const pages = splitMathIntoPages(
-    fullText,
-    measureTextBudget(badgeText(input.modelName)),
-    finalPageReserve(input),
-    input.reasoning && reasoningReserve(input.reasoning.text),
-  );
   return planFinalMessages({
     ...input,
-    pages: await drawMathImages(pages, requestId, MAX_FILES_PER_MESSAGE),
+    pages: await drawMathImages(splitFinalPages(fullText, input), requestId, MAX_FILES_PER_MESSAGE),
   });
 }
 
@@ -664,7 +657,7 @@ export async function updateFinalMessages<Page>(
   metadata: FinalMetadata,
   reasoningText?: string,
   reasoningModel?: string,
-  attached: Partial<Pick<ResponseLayoutInput, "artifacts" | "warnings">> = {},
+  attached: Partial<Pick<ResponseLayoutInput, "searchLinks" | "artifacts" | "warnings">> = {},
 ): Promise<number> {
   const messages = await layoutFinalMessages(destination.requestId, fullText, {
     modelName,

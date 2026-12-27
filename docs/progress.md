@@ -9,6 +9,7 @@
 <!-- AUTO:PROGRESS:START -->
 | 機能 | 優先度 | ステータス | 概要 |
 | ---- | ------ | ---------- | ---- |
+| [コード実行の結果と検索結果のリンクを折りたたみで表示する](changes/collapse-tool-results/design.md) | 中 | in-progress | コード実行のコマンドと出力、Web 検索の結果のリンクを、見出しだけを見せる Discord の折りたたみコンポーネント（Collapsible）で表示する |
 | [回答の再生成](changes/conversation-regeneration/design.md) | 中 | in-progress | 最後の返答に付くボタンで、返答のページを書き換えて同じ発言に答え直す |
 | [判定とツール選択の評価を分割し、1 変更ずつ改善する](changes/eval-hillclimbing/design.md) | 中 | in-progress | 返答判定と反応判定の評価の例を train と test に分け、ツール選択の評価を足し、1 回に 1 つの変更を両方の集合で測って採否を決める手順を定める |
 | [外の MCP サーバのツールを会話から使う](changes/mcp-client/design.md) | 中 | implemented | サーバーの管理者が /config で MCP サーバを登録し、許可された人が Bot にメンションしたとき、モデルがそのツールを呼ぶ。書き込むツールは、頼んだ本人がボタンを押すまで実行しない |

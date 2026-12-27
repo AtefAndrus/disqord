@@ -4,34 +4,36 @@ import type { WebSearchTrace } from "../../../src/types";
 
 function resultUrls(trace: WebSearchTrace): string[] {
   return Array.from(
-    (formatSearchResultLinks(trace) ?? "").matchAll(/\]\(<([^>]+)>\)/g),
+    formatSearchResultLinks(trace)
+      .join("\n")
+      .matchAll(/\]\(<([^>]+)>\)/g),
     (m) => m[1],
   );
 }
 
 describe("formatSearchResultLinks", () => {
-  test("リンクを見出し付きの箇条書きにし、ラベルに実際のホスト名を添え、埋め込みを抑止する形で書く", () => {
+  test("リンクを箇条書きの行にし、ラベルに実際のホスト名を添え、埋め込みを抑止する形で書く", () => {
     expect(
       formatSearchResultLinks({
         calls: [],
         results: [{ url: "https://bun.com/blog/bun-v1.4", title: "Bun 1.4 | Bun Blog" }],
       }),
-    ).toBe("-# 検索結果\n- [Bun 1.4 Bun Blog (bun.com)](<https://bun.com/blog/bun-v1.4>)");
+    ).toEqual(["- [Bun 1.4 Bun Blog (bun.com)](<https://bun.com/blog/bun-v1.4>)"]);
   });
 
-  test("何も表示できなければ undefined を返す", () => {
-    expect(formatSearchResultLinks({ calls: [], results: [] })).toBeUndefined();
+  test("表示できるリンクが無ければ空の配列を返す", () => {
+    expect(formatSearchResultLinks({ calls: [], results: [] })).toEqual([]);
     expect(
       formatSearchResultLinks({ calls: [], results: [{ url: "javascript:alert(1)", title: "x" }] }),
-    ).toBeUndefined();
+    ).toEqual([]);
     expect(
       formatSearchResultLinks({ calls: [], results: [{ url: "ftp://a.test/x", title: "x" }] }),
-    ).toBeUndefined();
-    expect(formatSearchResultLinks({ calls: [], results: [{ url: "not a url" }] })).toBeUndefined();
+    ).toEqual([]);
+    expect(formatSearchResultLinks({ calls: [], results: [{ url: "not a url" }] })).toEqual([]);
   });
 
   test("タイトルには文字・数字・空白と決めた記号だけを残し、無ければホスト名だけにする", () => {
-    const text = formatSearchResultLinks({
+    const lines = formatSearchResultLinks({
       calls: [],
       results: [
         { url: "https://a.test/x", title: "[evil](https://phish.test) **b** `c` @everyone\n<#1>" },
@@ -39,24 +41,18 @@ describe("formatSearchResultLinks", () => {
         { url: "https://c.test/z" },
       ],
     });
-    expect(text).toBe(
-      [
-        "-# 検索結果",
-        "- [evil https phish.test b c everyone 1 (a.test)](<https://a.test/x>)",
-        "- [【速報】Bun 1.4 リリース 技術ブログ (b.test)](<https://b.test/y>)",
-        "- [c.test](<https://c.test/z>)",
-      ].join("\n"),
-    );
+    expect(lines).toEqual([
+      "- [evil https phish.test b c everyone 1 (a.test)](<https://a.test/x>)",
+      "- [【速報】Bun 1.4 リリース 技術ブログ (b.test)](<https://b.test/y>)",
+      "- [c.test](<https://c.test/z>)",
+    ]);
   });
 
   test("文字を除いた結果として :// を作らない", () => {
-    const text =
-      formatSearchResultLinks({
-        calls: [],
-        results: [
-          { url: "https://evil.example/phish", title: "https:/\\/discord.com/login :/://x" },
-        ],
-      }) ?? "";
+    const text = formatSearchResultLinks({
+      calls: [],
+      results: [{ url: "https://evil.example/phish", title: "https:/\\/discord.com/login :/://x" }],
+    }).join("\n");
     expect(text).not.toContain("://discord");
     expect(text).not.toMatch(/\[[^\]]*:\/\//);
     expect(text).toContain("(evil.example)](<https://evil.example/phish>)");
@@ -68,12 +64,11 @@ describe("formatSearchResultLinks", () => {
         calls: [],
         results: [{ url: "https://moc.live/", title: "\u202e" }],
       }),
-    ).toBe("-# 検索結果\n- [moc.live](<https://moc.live/>)");
-    const text =
-      formatSearchResultLinks({
-        calls: [],
-        results: [{ url: "https://d.test/", title: "a\u200bb\u2066c\u0336" }],
-      }) ?? "";
+    ).toEqual(["- [moc.live](<https://moc.live/>)"]);
+    const text = formatSearchResultLinks({
+      calls: [],
+      results: [{ url: "https://d.test/", title: "a\u200bb\u2066c\u0336" }],
+    }).join("\n");
     for (const char of ["\u200b", "\u2066", "\u202e", "\u0336"]) {
       expect(text).not.toContain(char);
     }
@@ -86,24 +81,22 @@ describe("formatSearchResultLinks", () => {
         calls: [],
         results: [{ url: "https://%60trusted%60.test/", title: "x" }],
       }),
-    ).toBeUndefined();
+    ).toEqual([]);
   });
 
   test("300 文字を超える URL は表示しない", () => {
     const long = `https://a.test/${"x".repeat(300)}`;
-    expect(
-      formatSearchResultLinks({ calls: [], results: [{ url: long, title: "long" }] }),
-    ).toBeUndefined();
+    expect(formatSearchResultLinks({ calls: [], results: [{ url: long, title: "long" }] })).toEqual(
+      [],
+    );
   });
 
   test("同じ URL は 1 回だけ、先頭から 5 件まで並べる", () => {
     const results = Array.from({ length: 7 }, (_, i) => ({ url: `https://site${i}.test/` }));
-    const text =
-      formatSearchResultLinks({
-        calls: [],
-        results: [{ url: "https://site0.test/" }, ...results],
-      }) ?? "";
-    const lines = text.split("\n").slice(1);
+    const lines = formatSearchResultLinks({
+      calls: [],
+      results: [{ url: "https://site0.test/" }, ...results],
+    });
     expect(lines).toHaveLength(5);
     expect(lines[0]).toBe("- [site0.test](<https://site0.test/>)");
     expect(lines[1]).toBe("- [site1.test](<https://site1.test/>)");

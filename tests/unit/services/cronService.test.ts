@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import {
   ChannelType,
+  ComponentType,
   DiscordAPIError,
   type Guild,
   PermissionFlagsBits,
@@ -27,6 +28,7 @@ import { SettingsService } from "../../../src/services/settingsService";
 import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
+  SEARCH_LINKS_COMPONENT_ID,
 } from "../../../src/utils/chatContainerBuilder";
 import {
   createMockApiKeyService,
@@ -226,14 +228,28 @@ describe("cron service", () => {
       "本文".repeat(12_000),
       "free/model",
       { showDetails: false },
-      { notice: "検索なしで回答しました", links: "-# 検索結果\n- [source](<https://example.com>)" },
+      { notice: "検索なしで回答しました", links: ["- [source](<https://example.com>)"] },
     );
     expect(pages).toHaveLength(5);
     const first = JSON.stringify(pages[0]?.toJSON());
     const last = JSON.stringify(pages.at(-1)?.toJSON());
     expect(first).toContain("定期実行「news」\\n検索なしで回答しました");
-    expect(last).toContain("-# 検索結果");
-    expect(last).toContain("https://example.com");
+    expect(last).toContain("以降のページは省略");
+    expect(pages.at(-1)?.toJSON().components).toContainEqual({
+      type: ComponentType.Collapsible,
+      id: SEARCH_LINKS_COMPONENT_ID,
+      items: [
+        {
+          label: "検索結果 1 件",
+          components: [
+            { type: ComponentType.TextDisplay, content: "- [source](<https://example.com>)" },
+          ],
+        },
+      ],
+    });
+    expect(pages.slice(0, -1).some((page) => JSON.stringify(page).includes("検索結果"))).toBe(
+      false,
+    );
   });
   test("links that do not fit the last page split the body again within the page limits", () => {
     const texts = (node: unknown): string[] => {
@@ -245,7 +261,10 @@ describe("cron service", () => {
         ...Object.values(record).flatMap(texts),
       ];
     };
-    const links = `-# 検索結果\n${Array.from({ length: 5 }, (_, i) => `- [${"t".repeat(80)} (example.com)](<https://example.com/${"p".repeat(250)}${i}>)`).join("\n")}`;
+    const links = Array.from(
+      { length: 5 },
+      (_, i) => `- [${"t".repeat(80)} (example.com)](<https://example.com/${"p".repeat(250)}${i}>)`,
+    );
     const metadata = { showDetails: false };
     // Two pages without links, the second nearly full, so the links cannot join it.
     const body = "漢".repeat(5_500);
@@ -262,7 +281,7 @@ describe("cron service", () => {
   });
   test("body fitting in five pages without search still fits with short links", () => {
     const metadata = { showDetails: false };
-    const links = "-# 検索結果\n- [source](<https://example.com>)";
+    const links = ["- [source](<https://example.com>)"];
     const body = "x".repeat(18_500);
     expect(buildScheduledPages("news", body, "free/model", metadata)).toHaveLength(5);
     const pages = buildScheduledPages("news", body, "free/model", metadata, { links });

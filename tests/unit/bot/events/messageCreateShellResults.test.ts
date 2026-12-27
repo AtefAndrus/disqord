@@ -69,7 +69,7 @@ async function reply(result: Record<string, unknown>, isClosing = false): Promis
       sent += 1;
       const id = `m${sent}`;
       const text = contentOf(payload);
-      const kind = payload.files ? "files" : text.includes("### コード実行") ? "run" : "page";
+      const kind = payload.files ? "files" : text.includes("コード実行 1: ") ? "run" : "page";
       log.push(`send ${kind} ${id}`);
       return {
         id,

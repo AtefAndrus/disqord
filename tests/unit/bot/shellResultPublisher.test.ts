@@ -25,6 +25,7 @@ import type {
 } from "../../../src/llm/serverTools/shell";
 import type { ShellRunRecord } from "../../../src/llm/toolLoop";
 import { EmbedColors } from "../../../src/types/embed";
+import { SHELL_RUN_COMPONENT_ID } from "../../../src/utils/chatContainerBuilder";
 import { logger } from "../../../src/utils/logger";
 import { onFakeClock } from "../../helpers/fakeClock";
 
@@ -110,7 +111,16 @@ class FakeChannel {
   }
 }
 
-type Json = { type: number; content?: string; components?: Json[]; items?: unknown[] };
+type Json = {
+  type: number;
+  id?: number;
+  content?: string;
+  label?: string;
+  description?: string;
+  expanded?: boolean;
+  components?: Json[];
+  items?: Json[];
+};
 
 function jsonOf(payload: MessageCreateOptions): Json {
   const [component] = (payload.components ?? []) as unknown as { toJSON(): Json }[];
@@ -118,11 +128,27 @@ function jsonOf(payload: MessageCreateOptions): Json {
 }
 
 function textOf(payload: MessageCreateOptions): string {
-  return (jsonOf(payload).components ?? []).map(({ content }) => content ?? "").join("\n");
+  return (jsonOf(payload).components ?? [])
+    .flatMap((child) => child.items?.flatMap(({ components }) => components ?? []) ?? [child])
+    .map(({ content }) => content ?? "")
+    .join("\n");
+}
+
+/** The one item of the Collapsible that is all a run's message holds. */
+function runItemOf(item: ShellItem, number = 1): Json {
+  const { components } = buildShellRunContainer(item, number).container.toJSON() as Json;
+  expect(components).toHaveLength(1);
+  expect(components?.[0]).toMatchObject({
+    type: ComponentType.Collapsible,
+    id: SHELL_RUN_COMPONENT_ID,
+  });
+  const [shown] = components?.[0].items ?? [];
+  expect(shown.components).toHaveLength(1);
+  return shown;
 }
 
 function shownText(item: ShellItem): string {
-  return (buildShellRunContainer(item, 1).container.toJSON() as Json).components?.[0].content ?? "";
+  return runItemOf(item).components?.[0].content ?? "";
 }
 
 /** The deletion of a message whose reply has no page in the record. */
@@ -178,15 +204,48 @@ function publish(record: ShellRunRecord, change: Partial<ShellPublication> = {})
 
 describe("one shell run as a message", () => {
   test.each([
-    ["成功", EmbedColors.GREEN, [output({ stdout: "5050" })]],
-    ["失敗あり", EmbedColors.RED, [output({ outcome: { type: "exit", exit_code: 2 } })]],
-    ["タイムアウト", EmbedColors.ORANGE, [output({ outcome: { type: "timeout" } })]],
-    ["失敗あり", EmbedColors.RED, []],
-  ])("is headed %s in its color", (status, color, outputs) => {
-    const { container } = buildShellRunContainer(run(["cmd"], outputs), 3);
-    const json = container.toJSON() as unknown as Json & { accent_color: number };
-    expect(json.accent_color).toBe(color);
-    expect(json.components?.[0].content).toStartWith(`### コード実行 3: ${status}`);
+    ["成功", EmbedColors.GREEN, false, run(["cmd"], [output({ stdout: "5050" })])],
+    [
+      "失敗あり（1 コマンド中 1 件）",
+      EmbedColors.RED,
+      true,
+      run(["cmd"], [output({ outcome: { type: "exit", exit_code: 2 } })]),
+    ],
+    [
+      "タイムアウト（1 コマンド中 1 件）",
+      EmbedColors.ORANGE,
+      true,
+      run(["cmd"], [output({ outcome: { type: "timeout" } })]),
+    ],
+    ["失敗あり（1 コマンド中 1 件）", EmbedColors.RED, true, run(["cmd"], [])],
+    [
+      "途中で終わりました",
+      EmbedColors.RED,
+      true,
+      { ...run(["cmd"], [output()]), status: "incomplete" } as ShellItem,
+    ],
+    [
+      "サンドボックスで失敗しました",
+      EmbedColors.RED,
+      true,
+      {
+        type: "openrouter:shell",
+        status: "failed",
+        action: { commands: ["ls"] },
+        error: "container limit",
+      } as ShellItem,
+    ],
+  ])(
+    "is labelled %s in its color, and only a success starts closed",
+    (status, color, expanded, item) => {
+      const json = buildShellRunContainer(item, 3).container.toJSON();
+      expect(json.accent_color).toBe(color);
+      expect(runItemOf(item, 3)).toMatchObject({ label: `コード実行 3: ${status}`, expanded });
+    },
+  );
+
+  test("a run without commands still has text to show", () => {
+    expect(shownText(run([], []))).toBe("-# コマンドの記録がありません");
   });
 
   test("tells a nonzero exit, a timeout, a missing result, and a sandbox failure apart", () => {
@@ -210,7 +269,6 @@ describe("one shell run as a message", () => {
       action: { commands: ["ls"] },
       error: "container limit",
     });
-    expect(failed).toContain("サンドボックスで失敗しました");
     expect(failed).toContain("container limit");
     expect(failed).toContain("ls");
     expect(failed).toContain("実行されませんでした");
@@ -248,7 +306,7 @@ describe("one shell run as a message", () => {
     expect(shortened).toBe(true);
     expect(text.length).toBeLessThanOrEqual(4_000);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9_000);
-    expect(text).toContain(FULL_OUTPUT_FILENAME);
+    expect(runItemOf(item).description).toContain(FULL_OUTPUT_FILENAME);
     expect(text.match(/```/gu)?.length ?? 0).toBeGreaterThan(0);
     expect((text.match(/`{3,}/gu)?.length ?? 1) % 2).toBe(0);
   });
@@ -294,9 +352,9 @@ describe("one shell run as a message", () => {
   }, 2_000);
 
   test("offers no file for output that is shown whole", () => {
-    expect(buildShellRunContainer(run(["cmd"], [output({ stdout: "5050" })]), 1).shortened).toBe(
-      false,
-    );
+    const item = run(["cmd"], [output({ stdout: "5050" })]);
+    expect(buildShellRunContainer(item, 1).shortened).toBe(false);
+    expect(runItemOf(item).description).toBeUndefined();
   });
 });
 

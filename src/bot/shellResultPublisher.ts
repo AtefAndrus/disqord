@@ -26,6 +26,7 @@ import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
+  SHELL_RUN_COMPONENT_ID,
   toComponentsV2Payload,
   WARNING_COMPONENT_ID,
 } from "../utils/chatContainerBuilder";
@@ -41,7 +42,6 @@ export const CONTAINER_FILE_DEADLINE_MS = 15_000;
 export const PUBLISH_DEADLINE_MS = 60_000;
 const LOOKUP_DEADLINE_MS = 5_000;
 
-export const RUN_HEADING = "### コード実行";
 export const ATTACHMENTS_HEADING = "### コード実行の添付ファイル";
 export const FULL_OUTPUT_FILENAME = "shell-output.txt";
 const CUT_SHORT_WARNING = "時間がかかったため、コード実行の結果の表示を打ち切りました";
@@ -50,7 +50,7 @@ const REFUSED_WARNING = "ファイルを添付できませんでした";
 const SHOWN_CHARS = [1_500, 500, 150] as const;
 /** An output of short lines fills the channel long before it reaches the character limit. */
 const SHOWN_LINES = 20;
-const SHORTENED_NOTE = `-# 長いため途中を省いています。省いた部分は ${FULL_OUTPUT_FILENAME} にあります。`;
+const SHORTENED_NOTE = `長いため途中を省いています。省いた部分は ${FULL_OUTPUT_FILENAME} にあります。`;
 const MAX_NAMED_FILES = 5;
 const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
@@ -90,7 +90,7 @@ function commandsOf(item: ShellItem): string[] {
   return item.action?.commands ?? [];
 }
 
-function describeRun(item: ShellItem): { status: string; color: number } {
+function describeRun(item: ShellItem): { status: string; color: number; succeeded?: true } {
   if (!("output" in item))
     return { status: "サンドボックスで失敗しました", color: EmbedColors.RED };
   const total = commandsOf(item).length;
@@ -104,7 +104,7 @@ function describeRun(item: ShellItem): { status: string; color: number } {
   if (failed > 0)
     return { status: `失敗あり（${total} コマンド中 ${failed} 件）`, color: EmbedColors.RED };
   return item.status === "completed"
-    ? { status: "成功", color: EmbedColors.GREEN }
+    ? { status: "成功", color: EmbedColors.GREEN, succeeded: true }
     : { status: "途中で終わりました", color: EmbedColors.RED };
 }
 
@@ -128,13 +128,12 @@ function isWithinMessage(text: string): boolean {
   return chars <= MAX_TOTAL_CHARS_PER_MESSAGE && bytes <= MAX_TOTAL_BYTES_PER_MESSAGE;
 }
 
-/** One message's worth of a run, and whether any of its text had to be left out. */
+/** One message's worth of a run, closed when it succeeded, and whether any of its text had to be left out. */
 export function buildShellRunContainer(
   item: ShellItem,
   number: number,
 ): { container: ContainerBuilder; shortened: boolean } {
-  const { status, color } = describeRun(item);
-  const heading = `${RUN_HEADING} ${number}: ${status}`;
+  const { status, color, succeeded = false } = describeRun(item);
   const commands = commandsOf(item);
   const errors = "error" in item && item.error.trim() ? [item.error.trimEnd()] : [];
   const error = errors.map((text) => codeBlock(shorten(text, SHOWN_CHARS[0])));
@@ -145,21 +144,16 @@ export function buildShellRunContainer(
   const cuts = (maxChars: number): boolean =>
     texts.some((text) => shorten(text, maxChars) !== text) ||
     errors.some((text) => shorten(text, SHOWN_CHARS[0]) !== text);
-  const compose = (blocks: readonly string[], shortened: boolean): string => {
+  const compose = (blocks: readonly string[]): string => {
     const left = commands.length - blocks.length;
-    return [
-      heading,
-      ...blocks,
-      ...error,
-      ...(left > 0 ? [`-# ほか ${left} コマンド`] : []),
-      ...(shortened ? [SHORTENED_NOTE] : []),
-    ].join("\n");
+    const lines = [...blocks, ...error, ...(left > 0 ? [`-# ほか ${left} コマンド`] : [])];
+    return lines.join("\n") || "-# コマンドの記録がありません";
   };
-  let text = compose([], commands.length > 0);
+  let text = compose([]);
   let shortened = commands.length > 0;
   for (const maxChars of SHOWN_CHARS) {
     const blocks = commands.map((_, index) => commandBlock(item, index, maxChars));
-    const candidate = compose(blocks, cuts(maxChars));
+    const candidate = compose(blocks);
     if (isWithinMessage(candidate)) {
       text = candidate;
       shortened = cuts(maxChars);
@@ -169,13 +163,21 @@ export function buildShellRunContainer(
     // A command takes at least the 10 characters of its fence, so no more of them can fit. Taking
     // away the rest one by one would hold up the bot when a call lists tens of thousands.
     blocks.splice(MAX_TOTAL_CHARS_PER_MESSAGE / 10);
-    while (blocks.length > 0 && !isWithinMessage(compose(blocks, true))) blocks.pop();
-    text = compose(blocks, true);
+    while (blocks.length > 0 && !isWithinMessage(compose(blocks))) blocks.pop();
+    text = compose(blocks);
   }
   return {
     container: new ContainerBuilder()
       .setAccentColor(color)
-      .addTextDisplayComponents((display) => display.setContent(text)),
+      .addCollapsibleComponents((collapsible) =>
+        collapsible.setId(SHELL_RUN_COMPONENT_ID).addItems((run) => {
+          run
+            .setLabel(`コード実行 ${number}: ${status}`)
+            .setExpanded(!succeeded)
+            .addTextDisplayComponents((display) => display.setContent(text));
+          return shortened ? run.setDescription(SHORTENED_NOTE) : run;
+        }),
+      ),
     shortened,
   };
 }

@@ -7,10 +7,10 @@ import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
-  reasoningReserve,
+  SEARCH_LINKS_COMPONENT_ID,
   WARNING_COMPONENT_ID,
 } from "../../../src/utils/chatContainerBuilder";
-import { type MathPagePart, splitMathIntoPages } from "../../../src/utils/mathPaging";
+import type { MathPagePart } from "../../../src/utils/mathPaging";
 import {
   DISPLAY_FAILED_WARNING,
   finalPageReserve,
@@ -22,6 +22,7 @@ import {
   planFinalMessages,
   REASONING_FILE_FAILED_WARNING,
   type ResponseLayoutInput,
+  splitFinalPages,
 } from "../../../src/utils/responseLayoutPlanner";
 
 const metadata = { showDetails: false };
@@ -43,20 +44,8 @@ function plan(
   text: string,
   rest: Partial<Omit<ResponseLayoutInput, "pages" | "modelName" | "color">> = {},
 ): PlannedMessage[] {
-  const input = { metadata, ...rest };
-  const pages = splitMathIntoPages(
-    text,
-    measureTextBudget(badgeText("demo")),
-    finalPageReserve(input),
-    input.reasoning ? reasoningReserve(input.reasoning.text) : undefined,
-  );
-  return planFinalMessages({
-    pages,
-    modelName: "demo",
-    color: 1,
-    regenerateMessageId: "1",
-    ...input,
-  });
+  const input = { modelName: "demo", color: 1, regenerateMessageId: "1", metadata, ...rest };
+  return planFinalMessages({ ...input, pages: splitFinalPages(text, input) });
 }
 
 /** `plan` with an image of `size` bytes for every formula, as if all of them could be drawn. */
@@ -65,14 +54,9 @@ function planDrawn(
   rest: Partial<Omit<ResponseLayoutInput, "pages" | "modelName" | "color">> = {},
   size = 10,
 ): PlannedMessage[] {
-  const input = { metadata, ...rest };
+  const input = { modelName: "demo", color: 1, metadata, ...rest };
   let count = 0;
-  const pages = splitMathIntoPages(
-    text,
-    measureTextBudget(badgeText("demo")),
-    finalPageReserve(input),
-    input.reasoning ? reasoningReserve(input.reasoning.text) : undefined,
-  ).map((page) =>
+  const pages = splitFinalPages(text, input).map((page) =>
     page.map((part): MathPagePart => {
       if (part.kind !== "math") return part;
       const filename = `math_1_${++count}.png`;
@@ -82,7 +66,7 @@ function planDrawn(
       };
     }),
   );
-  return planFinalMessages({ pages, modelName: "demo", color: 1, ...input });
+  return planFinalMessages({ ...input, pages });
 }
 
 /** The body as `text`, `---` for a visible divider, and `[name: description]` for an image. */
@@ -103,7 +87,7 @@ function componentsOf(message: PlannedMessage | undefined) {
   return message?.container.toJSON().components ?? [];
 }
 
-/** `componentsOf` followed by what is inside the Collapsible: everything Discord counts but the Container and buttons. */
+/** `componentsOf` followed by what is inside each Collapsible: everything Discord counts but the Container and buttons. */
 function allComponentsOf(message: PlannedMessage | undefined) {
   const components = componentsOf(message);
   return [
@@ -277,6 +261,151 @@ describe("planFinalMessages", () => {
     expect(finalPageReserve({ metadata, warnings, artifacts: [image(1)] })).toEqual({
       chars: base.chars + all.chars,
       bytes: base.bytes + all.bytes,
+    });
+  });
+});
+
+describe("planFinalMessages — search links", () => {
+  const links = Array.from(
+    { length: 5 },
+    (_, i) => `- [${"題".repeat(80)} (example.com)](<https://example.com/${"p".repeat(120)}${i}>)`,
+  );
+  /** The pages that show the links, each with the place of the Collapsible on it. */
+  const shownOn = (messages: PlannedMessage[]): [page: number, place: number][] =>
+    messages.flatMap((message, page): [number, number][] => {
+      const place = componentsOf(message).findIndex(({ id }) => id === SEARCH_LINKS_COMPONENT_ID);
+      return place === -1 ? [] : [[page, place]];
+    });
+
+  test("are closed right below the answer, before the images", () => {
+    const messages = plan("answer", { searchLinks: links, artifacts: [image(1)] });
+    expect(messages).toHaveLength(1);
+    expectAccepted(messages[0] as PlannedMessage);
+    const components = componentsOf(messages[0]);
+    expect(components.map(({ type }) => type).slice(0, 4)).toEqual([
+      ComponentType.TextDisplay,
+      ComponentType.TextDisplay,
+      ComponentType.Collapsible,
+      ComponentType.MediaGallery,
+    ]);
+    expect(components[2]).toEqual({
+      type: ComponentType.Collapsible,
+      id: SEARCH_LINKS_COMPONENT_ID,
+      items: [
+        {
+          label: "検索結果 5 件",
+          components: [{ type: ComponentType.TextDisplay, content: links.join("\n") }],
+        },
+      ],
+    });
+  });
+
+  test("no links leave no Collapsible", () => {
+    const messages = plan("answer", { searchLinks: [] });
+    expect(messages.map((message) => textsOf(message).includes("answer"))).toEqual([true]);
+    expect(shownOn(messages)).toEqual([]);
+  });
+
+  test("stay on the last page of the answer when images fill further messages", () => {
+    const messages = plan("answer", {
+      searchLinks: links,
+      artifacts: Array.from({ length: 11 }, (_, i) => image(i)),
+    });
+    expect(messages).toHaveLength(2);
+    expect(shownOn(messages)).toEqual([[0, 2]]);
+  });
+
+  test("get a page of their own, without a placeholder, only when the last page is too full", () => {
+    let alone = 0;
+    let beside = 0;
+    for (let length = 1500; length <= 6200; length += 50) {
+      const text = "あ".repeat(length);
+      const without = plan(text).length;
+      const messages = plan(text, { searchLinks: links });
+      messages.forEach(expectAccepted);
+      expect(shownOn(messages).map(([page]) => page)).toEqual([messages.length - 1]);
+      expect(messages.flatMap(textsOf).join("").match(/あ/gu)).toHaveLength(length);
+      expect(messages.flatMap(textsOf).join("")).not.toContain("応答なし");
+      if (messages.length === without) beside += 1;
+      else {
+        expect(messages).toHaveLength(without + 1);
+        expect(shownOn(messages)).toEqual([[without, 0]]);
+        alone += 1;
+      }
+    }
+    expect(alone).toBeGreaterThan(0);
+    expect(beside).toBeGreaterThan(0);
+  });
+
+  test("share a single page with the reasoning, or leave it its room and go to the next", () => {
+    const reasoning = { text: "考えた。".repeat(3000), model: "demo" };
+    const pagesOf = (length: number): PlannedMessage[] => {
+      const messages = plan("あ".repeat(length), { searchLinks: links, reasoning });
+      messages.forEach(expectAccepted);
+      const [first, ...rest] = messages;
+      if (!first?.withoutFiles) throw new Error("no message to write when reasoning.md is refused");
+      const refused = [first.withoutFiles(), ...rest];
+      refused.forEach(expectAccepted);
+      expect(shownOn(refused)).toEqual(shownOn(messages));
+      const inside = allComponentsOf(messages[0]).flatMap((c) =>
+        c.type === ComponentType.TextDisplay && c.content.startsWith("考えた") ? [c.content] : [],
+      );
+      expect(inside.join("").length).toBeGreaterThan(1000);
+      return messages;
+    };
+    expect(pagesOf(100)).toHaveLength(1);
+    expect(shownOn(pagesOf(100))).toEqual([[0, 3]]);
+    expect(pagesOf(1200)).toHaveLength(2);
+    expect(shownOn(pagesOf(1200))).toEqual([[1, 0]]);
+  });
+
+  test("their components are counted when files share the page", () => {
+    const text = Array.from({ length: 16 }, (_, i) => `p${i}`).join("\n\n---\n\n");
+    const messages = plan(text, {
+      searchLinks: links,
+      reasoning: { text: "考えた。".repeat(3000), model: "demo" },
+      artifacts: Array.from({ length: 12 }, (_, i) => file(i)),
+    });
+    messages.forEach(expectAccepted);
+    expect(messages.flatMap(namesOf)).toHaveLength(13);
+  });
+
+  test("their components are counted when formulas fill the page", () => {
+    const text = Array.from({ length: 9 }, (_, i) => `t${i}\n$$x_${i}$$\nu${i}`).join(
+      "\n\n---\n\n",
+    );
+    // Everything that can follow the answer is on the page, so its components are at the limit.
+    const messages = planDrawn(text, {
+      searchLinks: links,
+      reasoning: { text: "考えた。".repeat(3000), model: "demo" },
+      warnings: ["注意"],
+      metadata: { showDetails: false, note: "note" },
+      regenerateMessageId: "1",
+    });
+    messages.forEach(expectAccepted);
+    expect(messages).toHaveLength(1);
+    expect(shownOn(messages)).toHaveLength(1);
+    // As many formulas are drawn as fit; the rest stay as text.
+    const drawn = namesOf(messages[0]).filter((name) => name?.startsWith("math_")).length;
+    expect(drawn).toBeGreaterThan(0);
+    expect(drawn).toBeLessThan(9);
+    expect(shapeOf(messages[0]).join("\n")).toContain("x_8");
+  });
+
+  test("the last links are left out when even an empty page cannot hold them all beside the footer", () => {
+    const long = Array.from(
+      { length: 5 },
+      (_, i) =>
+        `- [${"題".repeat(80)} (example.com)](<https://example.com/${"p".repeat(530)}${i}>)`,
+    );
+    const messages = plan("answer", {
+      searchLinks: long,
+      metadata: { showDetails: false, note: "n".repeat(850) },
+    });
+    messages.forEach(expectAccepted);
+    expect(shownOn(messages)).toEqual([[1, 0]]);
+    expect(componentsOf(messages[1])[0]).toMatchObject({
+      items: [{ label: "検索結果 4 件", components: [{ content: long.slice(0, 4).join("\n") }] }],
     });
   });
 });

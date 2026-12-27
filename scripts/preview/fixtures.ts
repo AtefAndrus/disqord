@@ -167,7 +167,10 @@ async function buildFinalMessages(
   text: string,
   metadata: FinalMetadata,
   rest: Partial<
-    Pick<ResponseLayoutInput, "artifacts" | "warnings" | "reasoning" | "regenerateMessageId">
+    Pick<
+      ResponseLayoutInput,
+      "searchLinks" | "artifacts" | "warnings" | "reasoning" | "regenerateMessageId"
+    >
   > = {},
 ): Promise<IRenderMessage[]> {
   const messages = await layoutFinalMessages(TRIGGER_MESSAGE_ID, text, {
@@ -1028,6 +1031,30 @@ export async function buildFixtures(): Promise<IFixture[]> {
     ),
   });
 
+  const searched = await buildFinalMessages(
+    "Bun 1.4 は 2026-08-20 に公開されました。",
+    { showDetails: false },
+    {
+      searchLinks: [
+        "- [Bun 1.4 | Bun Blog (bun.com)](<https://bun.com/blog/bun-v1.4>)",
+        "- [Release Bun v1.4.0 oven-sh/bun (github.com)](<https://github.com/oven-sh/bun/releases/tag/bun-v1.4.0>)",
+        "- [bun (www.npmjs.com)](<https://www.npmjs.com/package/bun>)",
+      ],
+    },
+  );
+  fixtures.push({
+    id: "chat-final-search",
+    title: "チャット返信: 検索結果のリンク（閉じた状態）",
+    note: "回答の下に、件数だけを見せた折りたたみ",
+    messages: searched,
+  });
+  fixtures.push({
+    id: "chat-final-search-open",
+    title: "チャット返信: 検索結果のリンク（開いた状態）",
+    note: "chat-final-search の折りたたみを開いたところ",
+    messages: withOpenCollapsibles(searched),
+  });
+
   const mathMetadata: FinalMetadata = {
     showDetails: true,
     model: DEMO_MODEL,
@@ -1080,13 +1107,13 @@ export async function buildFixtures(): Promise<IFixture[]> {
   fixtures.push({
     id: "shell-success",
     title: "コード実行: 成功",
-    note: "緑の Container に、コマンドと出力",
+    note: "緑の Container に、見出しだけを見せた折りたたみ",
     messages: packContainers([buildShellRunContainer(shellSuccess, 1).container]),
   });
   fixtures.push({
     id: "shell-failure",
     title: "コード実行: 失敗",
-    note: "赤の Container。コマンドごとの終了コードと、出力に含まれるコードブロックの区切り",
+    note: "赤の Container で、最初から開いている。コマンドごとの終了コードと、出力に含まれるコードブロックの区切り",
     messages: packContainers([
       buildShellRunContainer(
         shellRun(
@@ -1122,7 +1149,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
   fixtures.push({
     id: "shell-timeout",
     title: "コード実行: タイムアウト",
-    note: "オレンジの Container",
+    note: "オレンジの Container で、最初から開いている",
     messages: packContainers([
       buildShellRunContainer(
         shellRun(
@@ -1146,6 +1173,14 @@ export async function buildFixtures(): Promise<IFixture[]> {
     ),
     1,
   );
+  fixtures.push({
+    id: "shell-success-open",
+    title: "コード実行: 成功（開いた状態）",
+    note: "全文が入る実行と、途中を省いた実行の折りたたみを開いたところ",
+    messages: withOpenCollapsibles(
+      packContainers([buildShellRunContainer(shellSuccess, 1).container, longRun.container]),
+    ),
+  });
   const shellFile = (kind: ResponseArtifact["kind"], filename: string): ResponseArtifact => ({
     kind,
     bytes: new Uint8Array(1),

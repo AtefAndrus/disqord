@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { PermissionsBitField } from "discord.js";
 import { canManageGuildSettings } from "../../src/services/settingsAuthorization";
+import { shownSearchLinks } from "./searchLinks";
 
 type Request = (path: string, init?: RequestInit) => Promise<Response>;
 
@@ -180,12 +181,7 @@ export async function verifyCronSearch(
             const page = /ページ (\d+)\/(\d+)/u.exec(JSON.stringify(message.components ?? []));
             return page?.[2] === String(pageCount) && Number(page[1]) >= 2;
           });
-    if (
-      scheduledPages.some((message) =>
-        JSON.stringify(message.components ?? []).includes("-# 検索結果"),
-      )
-    )
-      return [];
+    if (scheduledPages.some((message) => shownSearchLinks(message).length > 0)) return [];
     if (headingSeenAt !== undefined && Date.now() - headingSeenAt > 30_000)
       return ["scheduled post has no search result links"];
     const failure = runFailure(env, jobId);
