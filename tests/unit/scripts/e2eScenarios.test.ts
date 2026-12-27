@@ -511,7 +511,8 @@ describe("e2e scenarios: check", () => {
 
   describe("search と search-recall", () => {
     const searched = `${USAGE} | Searches: 1`;
-    const urls = ["https://bun.com/blog/bun-v1.4", "https://github.com/oven-sh/bun"];
+    // 2 番目が 1 番目の先頭と一致するので、1 番目だけを答えた返答を通すと分かる
+    const urls = ["https://github.com/oven-sh/bun/releases", "https://github.com/oven-sh/bun"];
     const list = urls.map((url) => `- [Bun (${new URL(url).hostname})](<${url}>)`).join("\n");
     const collapsible = (change: object = {}, item: object = {}): object => ({
       type: 24,
@@ -592,7 +593,8 @@ describe("e2e scenarios: check", () => {
       expect(check("search", reply("公開日: 2026-08-20"))).toEqual([]);
       expect(problems(`公開日: 2026-08-20\n-# 検索結果 2 件\n${list}`)).toEqual([]);
       expect(problems("公開日: 2026-08-20")).toHaveLength(1);
-      expect(check("search-recall", [page("2", [`<${urls[1]}>`], USAGE)])).toEqual([]);
+      for (const answer of [`<${urls[1]}>`, `[Bun](${urls[1]})。`, `${urls[1]} です。`])
+        expect(check("search-recall", [page("2", [answer], USAGE)])).toEqual([]);
       expect(check("search-recall", [page("2", [`<${urls[0]}>`], USAGE)])).not.toEqual([]);
       // 新しく検索して同じリンクが付いただけでは、回答に書いたことにならない
       expect(check("search-recall", reply("分かりません。"))).toHaveLength(1);

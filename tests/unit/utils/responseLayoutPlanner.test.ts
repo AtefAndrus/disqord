@@ -301,7 +301,9 @@ describe("planFinalMessages — search links", () => {
   });
 
   test("no links leave no Collapsible", () => {
-    expect(shownOn(plan("answer", { searchLinks: [] }))).toEqual([]);
+    const messages = plan("answer", { searchLinks: [] });
+    expect(messages.map((message) => textsOf(message).includes("answer"))).toEqual([true]);
+    expect(shownOn(messages)).toEqual([]);
   });
 
   test("stay on the last page of the answer when images fill further messages", () => {
@@ -340,8 +342,11 @@ describe("planFinalMessages — search links", () => {
     const pagesOf = (length: number): PlannedMessage[] => {
       const messages = plan("あ".repeat(length), { searchLinks: links, reasoning });
       messages.forEach(expectAccepted);
-      for (const message of messages)
-        if (message.withoutFiles) expectAccepted(message.withoutFiles());
+      const [first, ...rest] = messages;
+      if (!first?.withoutFiles) throw new Error("no message to write when reasoning.md is refused");
+      const refused = [first.withoutFiles(), ...rest];
+      refused.forEach(expectAccepted);
+      expect(shownOn(refused)).toEqual(shownOn(messages));
       const inside = allComponentsOf(messages[0]).flatMap((c) =>
         c.type === ComponentType.TextDisplay && c.content.startsWith("考えた") ? [c.content] : [],
       );

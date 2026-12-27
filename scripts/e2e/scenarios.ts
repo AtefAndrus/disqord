@@ -307,6 +307,12 @@ export function toReply(messages: DiscordMessage[]): Reply {
   };
 }
 
+/** The URLs written in `text`, each also without the closing punctuation of a sentence or a Markdown link. */
+function urlsIn(text: string): string[] {
+  const urls = text.match(/https?:\/\/[\w\-.~:/?#[\]@!$&'()*+,;=%]+/gu) ?? [];
+  return urls.flatMap((url) => [url, url.replace(/[)\]*.,;:!?]+$/u, "")]);
+}
+
 function hasButton(node: unknown, idPrefix: string): boolean {
   if (Array.isArray(node)) return node.some((child) => hasButton(child, idPrefix));
   if (!isComponent(node)) return false;
@@ -1550,7 +1556,7 @@ export const SCENARIOS: Scenario[] = [
     input: { previousReply: () => searchLinks[1] && `](<${searchLinks[1]}>)` },
     check: (reply) => [
       ...(searchLinks[1]
-        ? reply.body.includes(searchLinks[1])
+        ? urlsIn(reply.body).includes(searchLinks[1])
           ? []
           : [`the reply lacks the second link ${searchLinks[1]}`]
         : ["no second link to check (search must pass first and show two links)"]),
