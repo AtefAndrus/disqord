@@ -16,7 +16,7 @@ summary: "依頼が曖昧なとき、モデルが選択肢のボタンの付い�
 ## 依存 / 関連 change
 
 - 先行（実装済み）: 会話の窓（`src/services/conversationWindow.ts`）と返答の管理記録（`reply_records`、`src/db/schema.ts`）— 選択の後の返答は、窓から質問と選択を読み、記録で同じ選択に二度答えないようにする
-- 連携: [回答の再生成](../conversation-regeneration/design.md) — ボタンを入口に生成を始める点と、ボタンを押せる人を決める点が重なる。再生成は、`messageCreate.ts` の応答の処理に、書き換えるページを渡す引数を足して生成を始める。カードを trigger とする返答は再生成の対象にしない（Decisions の「再生成との関係」）
+- 連携: [回答の再生成](https://github.com/AtefAndrus/disqord/blob/52973bd98d9e8df5d9762608432224840ff2d0fc/docs/changes/conversation-regeneration/design.md) — ボタンを入口に生成を始める点と、ボタンを押せる人を決める点が重なる。再生成は、`messageCreate.ts` の応答の処理に、書き換えるページを渡す引数を足して生成を始める。カードを trigger とする返答は再生成の対象にしない（Decisions の「再生成との関係」）
 - 連携: [生成中に同じ人が送った追加の発言の扱い](../busy-followup-handling/design.md) — 質問のカードは返答の確定の後に出すので、カードを押すのは返答が終わった後である。ただし、選択の後の返答の生成中に、同じ人が発言することはある
 
 ## Goals / Non-Goals
@@ -46,7 +46,7 @@ summary: "依頼が曖昧なとき、モデルが選択肢のボタンの付い�
 | 二度押しの防止 | 選択の後の返答の記録を、カードの message ID を `triggerMsgId` として `createPending` で作り、作れた操作だけが進む | `reply_records` の主キーは `triggerMsgId` なので、同時に押されても記録を作れるのは一つだけである。Discord のメッセージの編集には先勝ちの検査が無いので、カードの表示だけでは防げない。記録を作った後にカードの書き換えが失敗したときや、書き換えの前にプロセスが終わったときは、記録を消すか取り戻して、カードを押し直せるようにする（Design の「選択を確定できなかった記録」） |
 | 期限切れの押下と選択の確定の順序 | **要判断** | 期限切れの書き換え（Design の手順 2）は記録の取り合い（手順 5）を通らない。期限の直前に押された操作が手順 4 の確認を待っている間に、期限の後の押下がカードを期限切れの表示へ書き換えうる。Discord に届く編集の順が逆になると、選択の後の返答が始まっているのにカードは期限切れの表示で残り、後の窓は選択が無かったと読む。期限切れの書き換えも記録の取り合いに含めるか、期限切れの押下ではカードを書き換えず ephemeral で伝えるだけにするかを決める |
 | 選択の会話上の時刻と順番 | **要判断** | 窓は今回の発言の message ID より前の発言を読む（`conversationWindow.ts` の `before = input.current.id`）。カードをそのまま今回の発言にすると、カードを送ってから押されるまでの発言は選択の後の返答に入らず、後の窓でも選択はカードの位置、つまり押された時より前に現れる。カードの位置で受け入れるか、押された時刻を基準に窓を組む方法を足すかを決める。後者は窓の起点を message ID 以外で与える仕組みが要る |
-| 再生成との関係 | カードを trigger とする返答は、[回答の再生成](../conversation-regeneration/design.md) の対象にしない | 再生成は、trigger の発言を Discord から取り直して今回の発言とし、その発言の投稿者で認可する設計である。カードの投稿者は Bot なので、依頼した人は、`ManageMessages` を持たない限り認可を通れない。対象にするには、認可でカードの `customId` の依頼した人を使う分岐と、カードを今回の発言として組み直す分岐の両方を再生成に足すことになる。選択の後の返答に答え直してほしいときは、利用者が発言で依頼し直せる |
+| 再生成との関係 | カードを trigger とする返答は、[回答の再生成](https://github.com/AtefAndrus/disqord/blob/52973bd98d9e8df5d9762608432224840ff2d0fc/docs/changes/conversation-regeneration/design.md) の対象にしない | 再生成は、trigger の発言を Discord から取り直して今回の発言とし、その発言の投稿者で認可する設計である。カードの投稿者は Bot なので、依頼した人は、`ManageMessages` を持たない限り認可を通れない。対象にするには、認可でカードの `customId` の依頼した人を使う分岐と、カードを今回の発言として組み直す分岐の両方を再生成に足すことになる。選択の後の返答に答え直してほしいときは、利用者が発言で依頼し直せる |
 | 使える条件 | 会話履歴の設定が有効な guild で、クライアントツールを渡す応答だけ（`ctx.conversation` があり、`toolsAllowed` が false でない）。新しい設定は足さない | 選択の後の返答は、窓から質問と元の依頼を読む。窓は会話履歴が有効なときだけ組まれる（`messageCreate.ts` の `conversationWindow.build` は `settings.historyEnabled` のときだけ呼ばれる）。ツールは guild の状態を変えないので、Discord 操作の設定とは別にする |
 | 押せる期限 | カードの送信から一定時間。値は **要判断**（会話の窓の時間の上限 `WINDOW_RAW_AGE_MS` に揃える案） | 窓は今の時刻から一定時間より前の発言を入れない（`conversationWindow.ts` の `WINDOW_RAW_AGE_MS`、縮小後は `WINDOW_SHRUNK_AGE_MS`）。期限を窓より長くすると、選択の後の返答に元の依頼が入らない。期限はカードの作成時刻（message ID）から求めるので、DB は要らない。期限を過ぎて押されたら、カードのボタンを無効にし、ephemeral で伝える |
 | 選択肢の数と長さ | 2〜5 個、各 1〜80 文字。質問は短い上限（実装で決める）を `validate` で検査する | ボタンは 1 つの Action Row に 5 個まで、label は 80 文字までである（Discord の Components の文書）。1 行に収めれば、カードの組み立てが簡単になる |
@@ -116,7 +116,7 @@ Bot 自身の発言のうち、窓に入るのは返答のページ（記録の�
 
 戻せるのは 1 つの操作だけなので、同時の押下が両方進むことは無い。
 この CAS は `src/db/repositories/replyRecord.ts` に足す。
-[回答の再生成](../conversation-regeneration/design.md) の `reopenLatest` も記録を `pending` へ戻す CAS だが、チャンネルの最後の返答であることを条件にし、ページの無い記録は対象にしないので、そのままでは使えない。
+[回答の再生成](https://github.com/AtefAndrus/disqord/blob/52973bd98d9e8df5d9762608432224840ff2d0fc/docs/changes/conversation-regeneration/design.md) の `reopenLatest` も記録を `pending` へ戻す CAS だが、チャンネルの最後の返答であることを条件にし、ページの無い記録は対象にしないので、そのままでは使えない。
 
 6 の書き換えが終わった後、返答のページを送る前にプロセスが終わった場合は、カードは選ばれた表示になり、記録は起動の時に `failed` になる。
 この選択には答えないまま残る。
@@ -153,9 +153,9 @@ Bot 自身の発言のうち、窓に入るのは返答のページ（記録の�
 - [ ] 押せる期限、期限切れの押下と選択の確定の順序、選択の会話上の時刻と順番を決め、`status` を `planned` にする
 - [ ] ツール、`ClarifySession`、カードの組み立てを実装し、テストする
 - [ ] 返答の確定の後にカードを送る処理を実装する
-- [ ] `messageCreate.ts` の生成の流れを切り出し、押された時の処理から使う（[回答の再生成](../conversation-regeneration/design.md) が `onMessageCreate` に足した引数の形も検討する）
+- [ ] `messageCreate.ts` の生成の流れを切り出し、押された時の処理から使う（[回答の再生成](https://github.com/AtefAndrus/disqord/blob/52973bd98d9e8df5d9762608432224840ff2d0fc/docs/changes/conversation-regeneration/design.md) が `onMessageCreate` に足した引数の形も検討する）
 - [ ] 選択を確定できなかった記録を取り戻す CAS を実装し、書き換えの失敗と、書き換えの前の終了の後に押し直せることをテストする
-- [ ] [回答の再生成](../conversation-regeneration/design.md) の design に、カードを trigger とする返答を対象にしない（ボタンを付けない）ことを書き足し、ボタンを付けない条件をコードにも足す
+- [ ] [回答の再生成](https://github.com/AtefAndrus/disqord/blob/52973bd98d9e8df5d9762608432224840ff2d0fc/docs/changes/conversation-regeneration/design.md) の design に、カードを trigger とする返答を対象にしない（ボタンを付けない）ことを書き足し、ボタンを付けない条件をコードにも足す
 - [ ] 窓の規則と本文を実装し、テストする
 - [ ] プレビューを足す
 - [ ] e2e の `clarify` のシナリオを足す（実行は名前を指定したときだけ。会話履歴を有効にし、曖昧な依頼に対して、元の発言への返信としてボタンの付いたカードが届くことを確認する。ボタンは Bot から押せないので、押した後は検査しない）。カードの送信を変える PR は、このシナリオと、窓の規則を変えるときは `docs/e2e.md` の履歴のシナリオを実行する

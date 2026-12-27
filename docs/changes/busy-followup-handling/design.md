@@ -17,7 +17,7 @@ Bot の返答が生成されている間に、同じ人が「やっぱり英語�
 ## 依存 / 関連 change
 
 - 連携: [reply-message-batching](https://github.com/AtefAndrus/disqord/blob/2d7bdf9fcd48b2480e0525063300b8f3842ee870/docs/changes/reply-message-batching/design.md) — 生成が始まる前の待ちの間に届いた同じ人の発言は、そちらがまとめる。本 change は待ちが終わって生成が始まった後を受け持つ。本文のあるメンションはそちらで待たないので、メンションの直後の追加は本 change の対象になる
-- 連携: [conversation-regeneration](../conversation-regeneration/design.md) — 再生成は、同じ発言への返答のページを書き換える。本 change は答える起点の発言が変わるので、ページの書き換えではなく、前の返答を消して新しい返答を出す（Decisions）。再生成の design も生成を `activeRequests` に登録して停止ボタンで止めるので、本 change で足す中止の理由の区別を共有する
+- 連携: [conversation-regeneration](https://github.com/AtefAndrus/disqord/blob/52973bd98d9e8df5d9762608432224840ff2d0fc/docs/changes/conversation-regeneration/design.md) — 再生成は、同じ発言への返答のページを書き換える。本 change は答える起点の発言が変わるので、ページの書き換えではなく、前の返答を消して新しい返答を出す（Decisions）。再生成の design も生成を `activeRequests` に登録して停止ボタンで止めるので、本 change で足す中止の理由の区別を共有する
 
 ## Goals / Non-Goals
 

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.26.0] - 2026-12-27
+
+
+### Added
+
+- `/config` から MCP サーバを登録できるようにする ([#359](https://github.com/AtefAndrus/disqord/pull/359))
+- 登録した MCP サーバのツールを会話で使えるようにする ([#361](https://github.com/AtefAndrus/disqord/pull/361))
+- 書き込む MCP のツールを、本人の確認の後に実行する ([#362](https://github.com/AtefAndrus/disqord/pull/362))
+- MCP のツールの説明を README と Bot の自己紹介に足す ([#363](https://github.com/AtefAndrus/disqord/pull/363))
+- 推論を折りたたみで表示する ([#347](https://github.com/AtefAndrus/disqord/pull/347))
+- コード実行の結果と検索結果のリンクを折りたたみで表示する ([#374](https://github.com/AtefAndrus/disqord/pull/374))
+
+
+### Fixed
+
+- 最後ではない返答に再生成のボタンが残らないようにする ([#353](https://github.com/AtefAndrus/disqord/pull/353))
+- 打ち切られた定期実行を「通知なし」の成功にしない ([#367](https://github.com/AtefAndrus/disqord/pull/367))
+- 削除した発言や指定を誤った発言を、返答や操作の対象にしない ([#368](https://github.com/AtefAndrus/disqord/pull/368))
+- 古い画面や取得結果をもとに、設定の上書きや報告を消さない ([#369](https://github.com/AtefAndrus/disqord/pull/369))
+- 投票の作成と画像生成で、知らない引数をエラーにする ([#370](https://github.com/AtefAndrus/disqord/pull/370))
+- 定期実行の利用記録に、日時の変換と打ち切りによる失敗を反映する ([#371](https://github.com/AtefAndrus/disqord/pull/371))
+- 削除した発言を、返答の判定やモデルの入力に使わない ([#372](https://github.com/AtefAndrus/disqord/pull/372))
+
+
 ## [1.25.1] - 2026-12-23
 
 
@@ -577,6 +601,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.26.0]: https://github.com/AtefAndrus/disqord/compare/v1.25.1...v1.26.0
 [1.25.1]: https://github.com/AtefAndrus/disqord/compare/v1.25.0...v1.25.1
 [1.25.0]: https://github.com/AtefAndrus/disqord/compare/v1.24.1...v1.25.0
 [1.24.1]: https://github.com/AtefAndrus/disqord/compare/v1.24.0...v1.24.1
