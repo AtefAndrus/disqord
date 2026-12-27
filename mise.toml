@@ -29,7 +29,9 @@ run = [
       mv data/disqord.db.tmp data/disqord.db
   fi
   if [ "$main" != "$root" ] && [ -L "$main/.ops" ] && [ ! -e .ops ] && [ ! -L .ops ]; then
-    cp -P "$main/.ops" .ops
+    target="$(readlink "$main/.ops")"
+    case "$target" in /*) ;; *) target="$main/$target" ;; esac
+    ln -s "$target" .ops
   fi
   """,
 ]
