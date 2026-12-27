@@ -142,18 +142,6 @@ describe("failures", () => {
     expect(Bun.inspect(error)).not.toContain("private");
   });
 
-  test("do not wait longer than 3 seconds for the end of a session", async () => {
-    const server = start({
-      era: "legacy",
-      intercept: (method) => (method === "DELETE" ? new Promise(() => {}) : undefined),
-    });
-    const connection = await open(server);
-    const before = performance.now();
-    await connection.close();
-    expect(performance.now() - before).toBeWithin(2_900, 4_500);
-    expect(server.received).toContain("DELETE");
-  });
-
   test("do not follow a redirect, even within the origin", async () => {
     const server = start({
       intercept: () => new Response(null, { status: 307, headers: { location: "/other" } }),

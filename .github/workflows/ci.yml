@@ -94,7 +94,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run typecheck
-      - run: bun test
+      - run: bun test --parallel=4 --timings=test-timings.json
       - run: bun run lint:md
 
   # formal/ のモデルを TLC で検査し、見つかった遷移を実際のコードで再現する。
