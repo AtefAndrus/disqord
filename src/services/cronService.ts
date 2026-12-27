@@ -20,6 +20,7 @@ import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
+  searchLinksBudget,
   splitTextIntoMessages,
   toComponentsV2Payload,
 } from "../utils/chatContainerBuilder";
@@ -240,19 +241,19 @@ export function buildScheduledPages(
   text: string,
   model: string,
   metadata: FinalMetadata,
-  extras: { notice?: string; links?: string } = {},
+  extras: { notice?: string; links?: readonly string[] } = {},
 ): ContainerBuilder[] {
   const footer = estimateFinalFooterBudget(metadata);
   const note = measureTextBudget(OMITTED_NOTE);
-  const links = extras.links ? `\n${extras.links}` : "";
-  const linksBudget = measureTextBudget(links);
+  const { links = [] } = extras;
+  const linksBudget = searchLinksBudget(links);
   const body = `-# 定期実行「${name}」\n${extras.notice ? `${extras.notice}\n` : ""}${text}`;
   const badge = measureTextBudget(badgeText(model));
   const reserve = { chars: footer.chars + note.chars, bytes: footer.bytes + note.bytes };
   let chunks = splitTextIntoMessages(body, badge, reserve);
   const lastBudget = measureTextBudget(chunks.at(-1) ?? "");
   if (
-    links &&
+    links.length > 0 &&
     (chunks.length > 5 ||
       lastBudget.chars + badge.chars + reserve.chars + linksBudget.chars >
         MAX_TOTAL_CHARS_PER_MESSAGE ||
@@ -266,7 +267,6 @@ export function buildScheduledPages(
   }
   const pages = chunks.slice(0, 5);
   if (chunks.length > 5) pages[4] = `${pages[4]}${OMITTED_NOTE}`;
-  pages[pages.length - 1] += links;
   return pages.map((page, index) =>
     buildFinalContainer({
       text: page,
@@ -276,6 +276,7 @@ export function buildScheduledPages(
       isLast: index === pages.length - 1,
       metadata,
       pageInfo: { page: index + 1, total: pages.length },
+      searchLinks: index === pages.length - 1 ? links : [],
     }),
   );
 }

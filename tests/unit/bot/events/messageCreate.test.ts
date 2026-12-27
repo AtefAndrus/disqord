@@ -46,6 +46,7 @@ import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
 } from "../../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../../src/utils/discordMessageNormalizer";
 import { createMockApiKeyService, createMockSettingsService } from "../../../helpers/mockFactories";
@@ -126,6 +127,11 @@ function extractTextContents(container: ContainerJSON): string[] {
 /** 推論の Collapsible の、ただ 1 つの項目 */
 function reasoningItemOf(container: ContainerJSON | undefined): CollapsibleItemJSON | undefined {
   return container?.components.find((c) => c.id === REASONING_COMPONENT_ID)?.items?.[0];
+}
+
+/** 検索結果のリンクの Collapsible の、ただ 1 つの項目 */
+function searchLinksItemOf(container: ContainerJSON): CollapsibleItemJSON | undefined {
+  return container.components.find((c) => c.id === SEARCH_LINKS_COMPONENT_ID)?.items?.[0];
 }
 
 /** Container が Section（type 9、停止ボタン用）を含むか */
@@ -3052,7 +3058,7 @@ describe("createMessageCreateHandler", () => {
     },
   );
 
-  test("Web 検索した応答は本文の後ろに検索結果のリンクを付け、検索語と参照 URL をログに出す", async () => {
+  test("Web 検索した応答は本文の後ろに検索結果のリンクを閉じて付け、検索語と参照 URL をログに出す", async () => {
     const infoSpy = spyOn(console, "info").mockImplementation(() => {});
     const answer = createMockChatResponseFn("2026年8月20日です。");
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
@@ -3085,10 +3091,14 @@ describe("createMessageCreateHandler", () => {
     await handler(mockMessage as never);
 
     const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
-    const text = extractTextContents(toContainerJSON(lastEditArg)).join("\n");
-    expect(text).toContain(
-      "2026年8月20日です。\n\n-# 検索結果\n- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)",
-    );
+    const container = toContainerJSON(lastEditArg);
+    const texts = extractTextContents(container);
+    const text = texts.join("\n");
+    expect(texts).toContain("2026年8月20日です。");
+    expect(searchLinksItemOf(container)).toEqual({
+      label: "検索結果 1 件",
+      components: [{ type: 10, content: "- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)" }],
+    });
     expect(text).toContain("Searches: 1 (perplexity)");
     expect(text).toContain("Fetches: 1");
     const logged = infoSpy.mock.calls.map((call) => call.join(" ")).join("\n");
@@ -3097,7 +3107,7 @@ describe("createMessageCreateHandler", () => {
     expect(logged).toContain("https://bun.com/blog/bun-v1.4");
   });
 
-  test("code block の途中で打ち切られた回答は、閉じてから検索結果を付ける", async () => {
+  test("code block の途中で打ち切られた回答は、閉じて送り、検索結果のリンクを別に付ける", async () => {
     const answer = createMockChatResponseFn("```ts\nconst a = 1;", "length");
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       async (...args: Parameters<ChatResponseFn>) => ({
@@ -3115,10 +3125,11 @@ describe("createMessageCreateHandler", () => {
     await handler(mockMessage as never);
 
     const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
-    const text = extractTextContents(toContainerJSON(lastEditArg)).join("\n");
-    expect(text).toContain(
-      "```ts\nconst a = 1;\n```\n\n-# 検索結果\n- [A (a.test)](<https://a.test/>)",
-    );
+    const container = toContainerJSON(lastEditArg);
+    expect(extractTextContents(container)).toContain("```ts\nconst a = 1;\n```");
+    expect(searchLinksItemOf(container)?.components).toEqual([
+      { type: 10, content: "- [A (a.test)](<https://a.test/>)" },
+    ]);
   });
 
   test("最終描画で、回答の --- だけの行は divider 付きの Separator になり、テキストに残らない", async () => {

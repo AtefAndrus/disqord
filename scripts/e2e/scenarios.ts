@@ -1,13 +1,17 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { MessageFlags } from "discord.js";
-import { ATTACHMENTS_HEADING, RUN_HEADING } from "../../src/bot/shellResultPublisher";
+import { ATTACHMENTS_HEADING } from "../../src/bot/shellResultPublisher";
 import { ApiKeyRepository } from "../../src/db/repositories/apiKey";
 import { WINDOW_RAW_MESSAGE_LIMIT } from "../../src/services/conversationWindow";
 import { CryptoService } from "../../src/services/cryptoService";
 import { EmbedColors } from "../../src/types/embed";
 import { REGENERATE_BUTTON_PREFIX } from "../../src/utils/buttonBuilder";
-import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "../../src/utils/chatContainerBuilder";
+import {
+  REASONING_COMPONENT_ID,
+  SHELL_RUN_COMPONENT_ID,
+  WARNING_COMPONENT_ID,
+} from "../../src/utils/chatContainerBuilder";
 import { GUILD_EMOJI_LIST_LIMIT } from "../../src/utils/customEmoji";
 import {
   extractComponentsV2Footer,
@@ -45,6 +49,7 @@ import {
   verifyMcpCard,
 } from "./mcp";
 import { deleteUnansweredMention } from "./missedMention";
+import { shownSearchLinks } from "./searchLinks";
 import type { ScenarioSettings } from "./settings";
 
 export interface DiscordMessage {
@@ -218,6 +223,12 @@ function collectText(node: unknown, out: string[]): void {
   if (typeof node.content === "string") out.push(node.content);
   collectText(node.components, out);
   collectText(node.accessory, out);
+  if (node.type === COLLAPSIBLE && Array.isArray(node.items)) {
+    for (const item of node.items.filter(isComponent)) {
+      if (typeof item.label === "string") out.push(item.label);
+      collectText(item.components, out);
+    }
+  }
 }
 
 /** `buildErrorContainer`: a red container holding exactly one TextDisplay that opens with the warning heading. */
@@ -427,6 +438,8 @@ function randomSixDigits(): string {
 /** Exported so that the unit tests can build a reply that reads the image correctly. */
 export const IMAGE_TOKEN = randomSixDigits();
 const VIEW_IMAGE_TOKEN = randomSixDigits();
+/** The links search was shown, for search-recall to ask one back and to find it in the LLM input. */
+let searchLinks: string[] = [];
 /** What math-set read from its image, for math-recall to ask back and to find in the LLM input. */
 let mathFactors: string[] = [];
 let mathTex: string | undefined;
@@ -524,9 +537,9 @@ const CODE_RESULTS_TIMEOUT_MS = 75_000;
 export function isShellResult(message: DiscordMessage): boolean {
   const [first] = childrenOf(containerOf(message));
   return (
-    first?.type === TEXT_DISPLAY &&
-    (first.id === WARNING_COMPONENT_ID ||
-      (typeof first.content === "string" && first.content.startsWith(RUN_HEADING)))
+    hasShellAttachments(message) ||
+    (first?.type === TEXT_DISPLAY && first.id === WARNING_COMPONENT_ID) ||
+    (first?.type === COLLAPSIBLE && first.id === SHELL_RUN_COMPONENT_ID)
   );
 }
 
@@ -1499,12 +1512,7 @@ export const SCENARIOS: Scenario[] = [
     // a "latest version" that moves with every release. Naming the tag and
     // UTC keeps the model from answering a patch release or an announcement
     // date. `Searches: N` in the footer counts billed searches, which
-    // says nothing about their results, so it alone does not show that a search returned
-    // anything, and the result-link check is a text match
-    // on the body, which a model writing the same heading and list itself
-    // would also pass. Together they catch the common failures (search off,
-    // links not appended) without proving where the links came from; the
-    // unit tests of openrouter.ts and messageCreate.ts pin that. A model
+    // says nothing about their results, so the links are checked as well. A model
     // that already knows the date still passes, so this does not show that
     // the answer came from the search.
     name: "search",
@@ -1512,18 +1520,39 @@ export const SCENARIOS: Scenario[] = [
     manual: true,
     prompt:
       "[e2e] Web 検索で、oven-sh/bun の GitHub Release のうちタグ bun-v1.4.0 の公開日を UTC で調べて、「公開日: YYYY-MM-DD」の形の1行で答えて。",
+    check: (reply) => {
+      searchLinks = reply.messages.flatMap(shownSearchLinks);
+      return [
+        ...(/(?:^|\|)\s*Searches:\s*[1-9]\d*(?:\s*\([^)|]*\))?\s*(?=\||$)/.test(
+          lastPageFooter(reply) ?? "",
+        )
+          ? []
+          : ["the usage footer reports no web search (is /config → 機能 → Web 検索 enabled?)"]),
+        ...(searchLinks.length > 0
+          ? []
+          : ["the reply shows no closed list of search results (did the search return any?)"]),
+        ...(/^公開日:\s*2026-08-20\s*$/m.test(reply.body.normalize("NFKC").replace(/[*`]/g, ""))
+          ? []
+          : ["the reply has no 公開日: 2026-08-20 line"]),
+        ...hasUsageFooter(reply),
+      ];
+    },
+  },
+  {
+    // Paired with search, which must run right before it. The links are only in the
+    // Collapsible below that answer, so this shows that the history keeps them.
+    name: "search-recall",
+    settings: { history: true },
+    manual: true,
+    prompt:
+      "[e2e] 直前の返答に付いた検索結果の、2 番目のリンクの URL を省略せずに 1 行で書いて。新しく検索したりページを開いたりしないで。",
+    input: { previousReply: () => searchLinks[1] && `](<${searchLinks[1]}>)` },
     check: (reply) => [
-      ...(/(?:^|\|)\s*Searches:\s*[1-9]\d*(?:\s*\([^)|]*\))?\s*(?=\||$)/.test(
-        lastPageFooter(reply) ?? "",
-      )
-        ? []
-        : ["the usage footer reports no web search (is /config → 機能 → Web 検索 enabled?)"]),
-      ...(/^-# 検索結果\n- \[.+\]\(<https?:\/\/[^>\s]+>\)$/m.test(reply.body)
-        ? []
-        : ["the reply lists no search results (the search returned nothing)"]),
-      ...(/^公開日:\s*2026-08-20\s*$/m.test(reply.body.normalize("NFKC").replace(/[*`]/g, ""))
-        ? []
-        : ["the reply has no 公開日: 2026-08-20 line"]),
+      ...(searchLinks[1]
+        ? reply.body.includes(searchLinks[1])
+          ? []
+          : [`the reply lacks the second link ${searchLinks[1]}`]
+        : ["no second link to check (search must pass first and show two links)"]),
       ...hasUsageFooter(reply),
     ],
   },

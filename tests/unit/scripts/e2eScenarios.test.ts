@@ -40,6 +40,7 @@ import {
   buildStoppedContainer,
   buildStreamingContainer,
   REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
 } from "../../../src/utils/chatContainerBuilder";
 
 const USAGE = "Tokens: 1+2=3 | Cost: $0.000001 | Model: vendor/model-x | Time: 0.0s | Provider: P";
@@ -508,29 +509,92 @@ describe("e2e scenarios: check", () => {
     expect(check("image", [page("1", [`数字: ${IMAGE_TOKEN}`], USAGE)])).toEqual([]);
   });
 
-  test("search: footer に検索回数、本文に検索結果のリンクと「公開日: 2026-08-20」の行があるときだけ通る", () => {
+  describe("search と search-recall", () => {
     const searched = `${USAGE} | Searches: 1`;
-    const links = "-# 検索結果\n- [Bun 1.4 (bun.com)](<https://bun.com/blog/bun-v1.4>)";
-    const body = (answer: string): string[] => [`${answer}\n\n${links}`];
-    expect(check("search", [page("1", body("公開日: 2026-08-20"), searched)])).toEqual([]);
-    // 検索エンジン名つきのフッター（実際の表示）
-    expect(
-      check("search", [
-        page("1", body("公開日: 2026-08-20"), `${USAGE} | Searches: 3 (perplexity) | TPS: 1.00`),
-      ]),
-    ).toEqual([]);
-    // 太字や全角コロンで書かれても同じ行として読む
-    expect(check("search", [page("1", body("**公開日：2026-08-20**"), searched)])).toEqual([]);
-    // 検索していない、または本文だけが検索回数を名乗っている
-    expect(check("search", [page("1", body("公開日: 2026-08-20"), USAGE)])).not.toEqual([]);
-    expect(
-      check("search", [page("1", body("公開日: 2026-08-20\nSearches: 1"), USAGE)]),
-    ).not.toEqual([]);
-    // 検索は要求されたが結果が返らなかった（リンクが無い）
-    expect(check("search", [page("1", ["公開日: 2026-08-20"], searched)])).not.toEqual([]);
-    // 日付違いと、指定の形になっていない回答
-    expect(check("search", [page("1", body("公開日: 2026-08-21"), searched)])).not.toEqual([]);
-    expect(check("search", [page("1", body("2026年8月20日です。"), searched)])).not.toEqual([]);
+    const urls = ["https://bun.com/blog/bun-v1.4", "https://github.com/oven-sh/bun"];
+    const list = urls.map((url) => `- [Bun (${new URL(url).hostname})](<${url}>)`).join("\n");
+    const collapsible = (change: object = {}, item: object = {}): object => ({
+      type: 24,
+      id: SEARCH_LINKS_COMPONENT_ID,
+      items: [
+        {
+          label: "検索結果 2 件",
+          expanded: false,
+          components: [{ type: 10, content: list }],
+          ...item,
+        },
+      ],
+      ...change,
+    });
+    const reply = (answer: string, footer = searched, links = collapsible()): DiscordMessage[] => {
+      const message = page("1", [answer], footer);
+      const container = message.components?.[0] as { components: unknown[] };
+      container.components.splice(1, 0, links);
+      return [message];
+    };
+
+    test("footer に検索回数、閉じた検索結果のリンク、「公開日: 2026-08-20」の行があるときだけ通る", () => {
+      expect(check("search", reply("公開日: 2026-08-20"))).toEqual([]);
+      // 検索エンジン名つきのフッター（実際の表示）
+      expect(
+        check(
+          "search",
+          reply("公開日: 2026-08-20", `${USAGE} | Searches: 3 (perplexity) | TPS: 1.00`),
+        ),
+      ).toEqual([]);
+      // 太字や全角コロンで書かれても同じ行として読む
+      expect(check("search", reply("**公開日：2026-08-20**"))).toEqual([]);
+      // 検索していない、または本文だけが検索回数を名乗っている
+      expect(check("search", reply("公開日: 2026-08-20", USAGE))).not.toEqual([]);
+      expect(check("search", reply("公開日: 2026-08-20\nSearches: 1", USAGE))).not.toEqual([]);
+      // 日付違いと、指定の形になっていない回答
+      expect(check("search", reply("公開日: 2026-08-21"))).not.toEqual([]);
+      expect(check("search", reply("2026年8月20日です。"))).not.toEqual([]);
+    });
+
+    test.each([
+      ["リンクが無い", [page("1", ["公開日: 2026-08-20"], searched)]],
+      [
+        "モデルが本文に同じ一覧を書いた",
+        [page("1", [`公開日: 2026-08-20\n検索結果 2 件\n${list}`], searched)],
+      ],
+      ["別の折りたたみ", reply("公開日: 2026-08-20", searched, collapsible({ id: 7 }))],
+      [
+        "最初から開いている",
+        reply("公開日: 2026-08-20", searched, collapsible({}, { expanded: true })),
+      ],
+      ["見出しが違う", reply("公開日: 2026-08-20", searched, collapsible({}, { label: "推論" }))],
+    ])("%sと search は落ち、search-recall にリンクを渡さない", (_name, messages) => {
+      expect(check("search", reply("公開日: 2026-08-20"))).toEqual([]);
+      expect(check("search", messages)).toHaveLength(1);
+      expect(check("search-recall", [page("2", [urls[1] ?? ""], USAGE)])).not.toEqual([]);
+    });
+
+    test("search-recall は、直前の返答の 2 番目のリンクが送信内容と回答にあることを確かめる", () => {
+      const names = SCENARIOS.map(({ name }) => name);
+      expect(names.indexOf("search-recall")).toBe(names.indexOf("search") + 1);
+      const scenario = SCENARIOS.find((item) => item.name === "search-recall");
+      const expectation = scenario?.input;
+      if (!expectation) throw new Error("search-recall input assertion missing");
+      expect(scenario.manual).toBe(true);
+      const marker = "[e2e-input:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee]";
+      const problems = (text: string): string[] =>
+        checkInput(expectation, {
+          marker,
+          observations: [
+            [
+              { role: "assistant", text: `[m2] assistant: ${text}` },
+              { role: "user", text: `[current] tester: 答えて\n${marker}` },
+            ],
+          ],
+        });
+
+      expect(check("search", reply("公開日: 2026-08-20"))).toEqual([]);
+      expect(problems(`公開日: 2026-08-20\n-# 検索結果 2 件\n${list}`)).toEqual([]);
+      expect(problems("公開日: 2026-08-20")).toHaveLength(1);
+      expect(check("search-recall", [page("2", [`<${urls[1]}>`], USAGE)])).toEqual([]);
+      expect(check("search-recall", [page("2", [`<${urls[0]}>`], USAGE)])).not.toEqual([]);
+    });
   });
 
   test("reasoning: モデル名の直後に閉じた Collapsible の推論があるときだけ通り、本文には数えない", () => {

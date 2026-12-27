@@ -43,6 +43,8 @@ import {
   buildStoppedContainer,
   buildStreamingContainer,
   REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
+  SHELL_RUN_COMPONENT_ID,
   toComponentsV2EditPayload,
   toComponentsV2Payload,
 } from "../../utils/chatContainerBuilder";
@@ -186,6 +188,16 @@ function collectMessageText(message: MessageMaterial, isOwn: boolean): string {
   function collectComponent(component: APIMessageComponent): void {
     if (isOwn && component.id === REASONING_COMPONENT_ID) return;
     if (component.type === ComponentType.TextDisplay) text.push(component.content);
+    // Any other Collapsible can be the reasoning in a forwarded reply, which `isOwn` cannot tell.
+    if (
+      component.type === ComponentType.Collapsible &&
+      (component.id === SEARCH_LINKS_COMPONENT_ID || component.id === SHELL_RUN_COMPONENT_ID)
+    ) {
+      for (const item of component.items) {
+        text.push(item.label, item.description ?? "");
+        for (const child of item.components) collectComponent(child);
+      }
+    }
     if (component.type === ComponentType.Container || component.type === ComponentType.Section) {
       for (const child of component.components) collectComponent(child);
     }
@@ -641,11 +653,7 @@ export async function handleExplainCommand(
         : modelName;
     await updateFinalMessages(
       destination,
-      appendReplyNotes(
-        updater.text || "（応答なし）",
-        result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined,
-        replyNote,
-      ),
+      appendReplyNotes(updater.text || "（応答なし）", replyNote),
       answeredModelName,
       color,
       {
@@ -667,6 +675,7 @@ export async function handleExplainCommand(
       },
       settings.reasoningDisplayEnabled ? result.reasoningText : undefined,
       result.model ?? model,
+      { searchLinks: result.webSearch && formatSearchResultLinks(result.webSearch) },
     );
   }
 

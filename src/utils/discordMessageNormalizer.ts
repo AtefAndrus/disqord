@@ -1,6 +1,10 @@
 import { StickerFormatType } from "discord.js";
 import type { ReplyPage } from "../db/repositories/replyRecord";
-import { REASONING_COMPONENT_ID, WARNING_COMPONENT_ID } from "./chatContainerBuilder";
+import {
+  REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
+  WARNING_COMPONENT_ID,
+} from "./chatContainerBuilder";
 import { CUSTOM_EMOJI_MARKUP } from "./customEmoji";
 import { GENERATED_IMAGE_PREFIX, MATH_IMAGE_PREFIX } from "./generatedImage";
 import { estimateTextTokens } from "./tokenEstimate";
@@ -131,6 +135,7 @@ const TEXT_DISPLAY = 10;
 const MEDIA_GALLERY = 12;
 const SEPARATOR = 14;
 const CONTAINER = 17;
+const COLLAPSIBLE = 24;
 
 type Component = Record<string, unknown>;
 
@@ -140,6 +145,10 @@ function isComponent(value: unknown): value is Component {
 
 function childrenOf(container: Component | undefined): Component[] {
   return Array.isArray(container?.components) ? container.components.filter(isComponent) : [];
+}
+
+function itemsOf(component: Component): Component[] {
+  return Array.isArray(component.items) ? component.items.filter(isComponent) : [];
 }
 
 function containerOf(message: RawDiscordMessage): Component | undefined {
@@ -196,8 +205,7 @@ function mediaAttachmentName(item: Component): string | undefined {
  * image as one line with its prompt, so that a later request can refer to either.
  */
 function galleryLines(gallery: Component): string[] {
-  const items = Array.isArray(gallery.items) ? gallery.items.filter(isComponent) : [];
-  return items.flatMap((item) => {
+  return itemsOf(gallery).flatMap((item) => {
     const filename = mediaAttachmentName(item);
     const description = typeof item.description === "string" ? item.description : "";
     if (filename?.startsWith(MATH_IMAGE_PREFIX)) {
@@ -207,6 +215,15 @@ function galleryLines(gallery: Component): string[] {
     const prompt = description.replace(/\s+/gu, " ").trim();
     return [`[生成した画像${prompt && `: ${prompt}`}]`];
   });
+}
+
+/** The links of a web search, which a later request can refer to; the reasoning is left out. */
+function searchLinkLines(collapsible: Component): string[] {
+  if (collapsible.id !== SEARCH_LINKS_COMPONENT_ID) return [];
+  return itemsOf(collapsible).flatMap((item) => [
+    `-# ${item.label}`,
+    ...textDisplays(childrenOf(item)),
+  ]);
 }
 
 function stripModelBadge(texts: string[]): string[] {
@@ -226,6 +243,7 @@ export function extractComponentsV2ReplyBody(
   // A divider Separator is a thematic break in the answer; put it back as `---`.
   const parts = bodyChildren.flatMap((child) => {
     if (child.type === SEPARATOR) return ["---"];
+    if (child.type === COLLAPSIBLE) return searchLinkLines(child);
     return child.type === MEDIA_GALLERY ? galleryLines(child) : textDisplays([child]);
   });
   const withoutBadge = isFirstPage ? stripModelBadge(parts) : parts;

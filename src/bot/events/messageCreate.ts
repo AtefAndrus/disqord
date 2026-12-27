@@ -1361,16 +1361,13 @@ export function createMessageCreateHandler(
           searches: result.mcp ? result.webSearch.calls.length : result.webSearch.calls,
         });
       }
-      const resultLinks = result.webSearch ? formatSearchResultLinks(result.webSearch) : undefined;
       // 表示には updater が保持する全表示テキスト（commit 済み過去ターンの preamble + 最終ターンの
       // content）を使う。result.text は最終ターンの content のみのため、tool_calls を挟んだ場合に
       // 使うと commit 済み preamble が最終描画から消えてしまう（tool 未登録時は preamble が無く
       // updater.text === result.text になるため挙動は変わらない）。
       // OpenRouter が空文字列で完了した場合、setContent("") の同期 throw を避けるためフォールバックする
       // （画像などを返した回答は本文が空でも応答なしではないため、空のまま渡す）
-      // 検索結果のリンクは本文の後ろに足してから分割し、長い回答では最終ページに載るようにする
-      const answerText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
-      const finalText = appendReplyNotes(answerText, resultLinks);
+      const finalText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
           ? resolveRef
@@ -1389,7 +1386,11 @@ export function createMessageCreateHandler(
         metadata,
         reasoningText,
         result.model ?? selectedModel,
-        { artifacts: result.artifacts, warnings: result.warnings },
+        {
+          searchLinks: result.webSearch && formatSearchResultLinks(result.webSearch),
+          artifacts: result.artifacts,
+          warnings: result.warnings,
+        },
       );
       await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
     } catch (error) {

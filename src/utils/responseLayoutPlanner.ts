@@ -1,17 +1,26 @@
 import { AttachmentBuilder, type ContainerBuilder } from "discord.js";
 import type { MessageId, ResponseArtifact } from "../types";
 import {
+  badgeText,
   buildFinalContainer,
   buildWarningText,
   estimateFinalFooterBudget,
   type FinalMetadata,
   fitReasoning,
   measureTextBudget,
+  reasoningReserve,
   remainingPageBudget,
+  searchLinksBudget,
   type TextBudget,
   ZERO_TEXT_BUDGET,
 } from "./chatContainerBuilder";
-import { type MathPagePart, type MathPart, pageTextOf, placeMathImages } from "./mathPaging";
+import {
+  type MathPagePart,
+  type MathPart,
+  pageTextOf,
+  placeMathImages,
+  splitMathIntoPages,
+} from "./mathPaging";
 
 /** Discord counts nested components and the Container itself (measured 2026-12-22). */
 export const MAX_COMPONENTS_PER_MESSAGE = 40;
@@ -32,12 +41,14 @@ export interface PlannedMessage {
 }
 
 export interface ResponseLayoutInput {
-  /** The answer, split with `finalPageReserve()` as the footer budget; its math may have images. */
+  /** The answer as `splitFinalPages()` split it; its math may have images. */
   pages: readonly (readonly MathPagePart[])[];
   modelName: string;
   color: number;
   metadata: FinalMetadata;
   reasoning?: { text: string; model: string };
+  /** Shown on the last page of the answer, before the artifacts. */
+  searchLinks?: readonly string[];
   artifacts?: readonly ResponseArtifact[];
   warnings?: readonly string[];
   regenerateMessageId?: MessageId;
@@ -55,6 +66,33 @@ export function finalPageReserve({
   );
   const warning = text ? measureTextBudget(text) : ZERO_TEXT_BUDGET;
   return { chars: footer.chars + warning.chars, bytes: footer.bytes + warning.bytes };
+}
+
+/**
+ * Splits the answer into the pages `planFinalMessages` takes. Search links that do not fit below
+ * the last page get an empty page after it: which page is the last is known only after the split,
+ * so making room for them would shorten every page.
+ */
+export function splitFinalPages(
+  text: string,
+  input: Omit<ResponseLayoutInput, "pages">,
+): MathPagePart[][] {
+  const { modelName, searchLinks = [] } = input;
+  const reserve = finalPageReserve(input);
+  const reasoning = input.reasoning ? reasoningReserve(input.reasoning.text) : ZERO_TEXT_BUDGET;
+  const pages = splitMathIntoPages(
+    text,
+    measureTextBudget(badgeText(modelName)),
+    reserve,
+    reasoning,
+  );
+  if (searchLinks.length === 0) return pages;
+  const room = remainingPageBudget(pageTextOf(pages.at(-1) ?? []), modelName, reserve);
+  const links = searchLinksBudget(searchLinks);
+  const beside = pages.length === 1 ? reasoning : ZERO_TEXT_BUDGET;
+  const fitsLastPage =
+    links.chars + beside.chars <= room.chars && links.bytes + beside.bytes <= room.bytes;
+  return fitsLastPage ? pages : [...pages, []];
 }
 
 interface Room {
@@ -123,11 +161,18 @@ function chooseMathImages(
 
 export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] {
   const { pages, modelName, color, metadata, artifacts = [], warnings = [] } = input;
-  const reasoningRoom = remainingPageBudget(
+  const { searchLinks = [] } = input;
+  const lastPage = pages.length - 1;
+  const firstPageRoom = remainingPageBudget(
     pageTextOf(pages[0] ?? []),
     modelName,
     finalPageReserve(input),
   );
+  const linksBesideReasoning = lastPage === 0 ? searchLinksBudget(searchLinks) : ZERO_TEXT_BUDGET;
+  const reasoningRoom: TextBudget = {
+    chars: firstPageRoom.chars - linksBesideReasoning.chars,
+    bytes: firstPageRoom.bytes - linksBesideReasoning.bytes,
+  };
   const reasoning = input.reasoning && fitReasoning(input.reasoning.text, reasoningRoom);
   const reasoningFile =
     reasoning?.needsFile && input.reasoning
@@ -141,18 +186,21 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
     bytes: reasoningRoom.bytes - fileWarning.bytes,
   };
 
-  // The Collapsible with what is inside it; Discord does not count the item between them
+  // A Collapsible with what is inside it; Discord does not count the item between them
   // (measured 2026-12-24).
   const reasoningComponents = reasoning
     ? 1 + (reasoning.text ? 1 : 0) + (reasoning.needsFile ? 1 : 0)
     : 0;
+  const linksComponents = searchLinks.length > 0 ? 2 : 0;
 
-  const lastPage = pages.length - 1;
   const bodies = pages.map((parts, index) => {
     const isFirst = index === 0;
     const file = isFirst ? reasoningFile : undefined;
     const room: Room = {
-      components: EMPTY_MESSAGE_ROOM.components - (isFirst ? 1 + reasoningComponents : 0),
+      components:
+        EMPTY_MESSAGE_ROOM.components -
+        (isFirst ? 1 + reasoningComponents : 0) -
+        (index === lastPage ? linksComponents : 0),
       files: EMPTY_MESSAGE_ROOM.files - (file ? 1 : 0),
       bytes: EMPTY_MESSAGE_ROOM.bytes - (file?.byteLength ?? 0),
     };
@@ -201,7 +249,8 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
       pageInfo: { page: index + 1, total },
       artifacts: withFiles ? own : [],
       warning: buildWarningText(ownWarnings),
-      omitEmptyBody: artifacts.length > 0 && index >= lastPage,
+      omitEmptyBody: (artifacts.length > 0 || searchLinks.length > 0) && index >= lastPage,
+      searchLinks: index === lastPage ? searchLinks : [],
       ...(shownReasoning && { reasoning: shownReasoning }),
       regenerateMessageId: input.regenerateMessageId,
     });

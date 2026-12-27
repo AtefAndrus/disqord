@@ -43,6 +43,8 @@ import type { GuildSettings } from "../../../../src/types";
 import {
   buildErrorContainer,
   REASONING_COMPONENT_ID,
+  SEARCH_LINKS_COMPONENT_ID,
+  SHELL_RUN_COMPONENT_ID,
 } from "../../../../src/utils/chatContainerBuilder";
 import { createInFlightTracker, type IInFlightTracker } from "../../../../src/utils/inFlight";
 import { logger } from "../../../../src/utils/logger";
@@ -648,6 +650,60 @@ describe("解説する", () => {
       );
       await f.run();
       expect(f.generate.mock.calls[0]?.[1]?.text).toBe("対象メッセージ\n質問\n\n返信先\n回答");
+    });
+  });
+
+  describe("what a reply of the bot shows closed", () => {
+    const collapsible = (id: number, label: string, content: string, description?: string) => ({
+      type: ComponentType.Collapsible,
+      id,
+      items: [
+        {
+          label,
+          ...(description && { description }),
+          components: [{ type: ComponentType.TextDisplay, content }],
+        },
+      ],
+    });
+    const links = collapsible(
+      SEARCH_LINKS_COMPONENT_ID,
+      "検索結果 1 件",
+      "- [a](<https://a.test/>)",
+    );
+    const shell = collapsible(SHELL_RUN_COMPONENT_ID, "コード実行 1: 成功", "出力", "省略あり");
+    const reasoning = collapsible(REASONING_COMPONENT_ID, "推論", "secret");
+    const container = (...components: object[]) => ({
+      components: [{ type: ComponentType.Container, components }],
+    });
+    const own = { type: MessageType.Default, content: "", author: { id: "bot", bot: true } };
+
+    test.each([
+      [
+        "the search links",
+        { ...own, ...container({ type: ComponentType.TextDisplay, content: "回答" }, links) },
+        "対象メッセージ\n回答\n検索結果 1 件\n- [a](<https://a.test/>)",
+      ],
+      [
+        "a code execution",
+        { ...own, ...container(shell) },
+        "対象メッセージ\nコード実行 1: 成功\n省略あり\n出力",
+      ],
+      [
+        "both when forwarded, still without the reasoning",
+        {
+          type: MessageType.Default,
+          content: "",
+          author: { id: "user" },
+          message_reference: { type: MessageReferenceType.Forward },
+          message_snapshots: [{ message: { content: "", ...container(reasoning, links, shell) } }],
+        },
+        "転送されたメッセージ\n検索結果 1 件\n- [a](<https://a.test/>)\nコード実行 1: 成功\n省略あり\n出力",
+      ],
+    ])("reaches the model: %s", async (_name, target, text) => {
+      setSystemTime(NOW);
+      const f = fixture(target);
+      await f.run();
+      expect(f.generate.mock.calls[0]?.[1]?.text).toBe(text);
     });
   });
 

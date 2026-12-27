@@ -856,6 +856,8 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
   body?: readonly MathPagePart[];
   /** Reasoning shown between the badge and the answer on the first page. */
   reasoning?: FittedReasoning;
+  /** `formatSearchResultLinks()` output, shown closed right after the answer. */
+  searchLinks?: readonly string[];
   /** Shown between the answer and the warning. */
   artifacts?: readonly ResponseArtifact[];
   /** `buildWarningText()` output, shown right before the footer. */
@@ -868,6 +870,29 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
 
 /** Component id of the warnings about a reply, by which readers of a page keep them out of the answer. */
 export const WARNING_COMPONENT_ID = 1_000_001;
+
+/** Component id of the Collapsible with the links of a web search, by which readers of a page find them. */
+export const SEARCH_LINKS_COMPONENT_ID = 1_000_002;
+/** Component id of the Collapsible with one code execution (shellResultPublisher). */
+export const SHELL_RUN_COMPONENT_ID = 1_000_003;
+
+/** What the links take of a page's text budget; the label is not counted. */
+export function searchLinksBudget(links: readonly string[]): TextBudget {
+  return measureTextBudget(links.join("\n"));
+}
+
+function addSearchLinks(container: ContainerBuilder, links: readonly string[]): void {
+  if (links.length === 0) return;
+  container.addCollapsibleComponents((collapsible) =>
+    collapsible
+      .setId(SEARCH_LINKS_COMPONENT_ID)
+      .addItems((item) =>
+        item
+          .setLabel(`検索結果 ${links.length} 件`)
+          .addTextDisplayComponents((td) => td.setContent(links.join("\n"))),
+      ),
+  );
+}
 
 /** One line per warning. The warnings are fixed sentences of the bot's own, so nothing is escaped. */
 export function buildWarningText(warnings: readonly string[]): string | undefined {
@@ -886,6 +911,7 @@ export function buildFinalContainer(params: FinalContainerParams): ContainerBuil
     ...params,
     reasoning: params.isFirst ? params.reasoning : undefined,
   });
+  addSearchLinks(container, params.searchLinks ?? []);
   addArtifacts(container, params.artifacts ?? []);
   const { warning } = params;
   if (warning) {

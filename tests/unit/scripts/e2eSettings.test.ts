@@ -116,6 +116,7 @@ describe("requiredSettings", () => {
       "image-generate": { image_generation: true },
       "code-execution": { code_execution: true },
       search: { web_search: true },
+      "search-recall": history,
       fetch: { web_search: true },
       reasoning: { reasoning_display: true, history: true },
       "history-set": history,
