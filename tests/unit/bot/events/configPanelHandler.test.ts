@@ -36,6 +36,8 @@ type FieldValues = string[] | Record<string, string | string[]>;
 
 const SELECT_FIELDS = ["reasoning_effort", "verbosity"];
 
+let followUpSeq = 0;
+
 function interaction(
   customId: string,
   kind = "button",
@@ -50,6 +52,7 @@ function interaction(
     permissions: memberPermissions,
     roles: { cache: new Map(roles.map((id) => [id, {}])) },
   }));
+  const followUpMessage = { id: `follow-up-${++followUpSeq}` };
   const fixture = {
     customId,
     guildId: "guild",
@@ -103,7 +106,7 @@ function interaction(
     replied: false,
     deferred: false,
     reply: mock(async (_payload: unknown): Promise<void> => {}),
-    followUp: mock(async (_payload: unknown): Promise<void> => {}),
+    followUp: mock(async (_payload: unknown): Promise<{ id: string }> => followUpMessage),
     // discord.js marks the interaction replied once update() succeeds.
     update: mock(async (_payload: unknown): Promise<void> => {
       fixture.replied = true;
@@ -118,7 +121,7 @@ function interaction(
       fixture.deferred = true;
     }),
   };
-  return fixture;
+  return Object.assign(fixture, { followUpMessage });
 }
 /** A posted message as discord.js returns it, holding only the given buttons. */
 function messageWithButtons(...customIds: string[]) {
@@ -866,7 +869,7 @@ describe("config panel interactions", () => {
     const confirm = `cfg:features:confirm:${key}`;
     async function press(
       customId: string,
-      options: { manage?: boolean; roles?: string[] } = {},
+      options: { manage?: boolean; roles?: string[]; messageId?: string } = {},
       handle = handler,
     ): Promise<ReturnType<typeof interaction>> {
       const value = interaction(
@@ -876,33 +879,116 @@ describe("config panel interactions", () => {
         options.manage ?? true,
         options.roles ?? [],
       );
+      if (options.messageId !== undefined) value.message = { id: options.messageId };
       await handle(value as unknown as Interaction);
       return value;
     }
 
-    test("takes a private confirmation to turn on and one press to turn off", async () => {
+    test("takes a private confirmation and updates the panel before deleting the card", async () => {
       const first = await press(on);
-      expect((await service.getGuildSettings("guild"))[field]).toBe(false);
+      expect(first.deferUpdate).toHaveBeenCalledTimes(1);
+      expect(first.reply).not.toHaveBeenCalled();
       expect(first.update).not.toHaveBeenCalled();
-      const reply = first.reply.mock.calls[0][0];
+      expect((await service.getGuildSettings("guild"))[field]).toBe(false);
+      const reply = first.followUp.mock.calls[0][0];
       expect(flags(reply) & MessageFlags.Ephemeral).toBeTruthy();
       expect(JSON.stringify(reply)).toContain(confirm);
 
-      const second = await press(confirm);
+      first.fetchReply.mockResolvedValue(messageWithButtons(on));
+      const second = await press(confirm, { messageId: first.followUpMessage.id });
+      expect(second.deferUpdate).toHaveBeenCalledTimes(1);
       const enabled = await service.getGuildSettings("guild");
       expect(enabled[field]).toBe(true);
       expect(enabled.updatedBy).toBe("actor");
-      expect(second.update).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(second.update.mock.calls[0][0])).not.toContain(confirm);
+      expect(JSON.stringify(first.editReply.mock.calls[0][0])).toContain(
+        `cfg:features:set:${key}:off`,
+      );
+      expect(second.deleteReply).toHaveBeenCalledTimes(1);
+      expect(second.editReply).not.toHaveBeenCalled();
+      expect(second.update).not.toHaveBeenCalled();
 
       await press(off);
       expect((await service.getGuildSettings("guild"))[field]).toBe(false);
     });
 
+    test("shows the success notice when the panel is gone", async () => {
+      const second = await press(confirm, { messageId: "gone-confirmation" });
+      expect(second.deferUpdate).toHaveBeenCalledTimes(1);
+      expect(second.deleteReply).not.toHaveBeenCalled();
+      expect(JSON.stringify(second.editReply.mock.calls[0][0])).toContain(
+        `${CONFIG_SWITCHES[key].label}を **有効** にしました。`,
+      );
+      expect((await service.getGuildSettings("guild"))[field]).toBe(true);
+    });
+
+    test("shows the success notice when the panel shows another page", async () => {
+      const first = await press(on);
+      first.fetchReply.mockResolvedValue(messageWithButtons("cfg:response:set:history:on"));
+      const second = await press(confirm, { messageId: first.followUpMessage.id });
+      expect(first.editReply).not.toHaveBeenCalled();
+      expect(second.deleteReply).not.toHaveBeenCalled();
+      expect(JSON.stringify(second.editReply.mock.calls[0][0])).toContain(
+        `${CONFIG_SWITCHES[key].label}を **有効** にしました。`,
+      );
+      expect((await service.getGuildSettings("guild"))[field]).toBe(true);
+    });
+
+    test("shows the success notice and warns when the panel cannot be read or edited", async () => {
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const unreadable = await press(on);
+        unreadable.fetchReply.mockRejectedValue(new Error("gone"));
+        const afterRead = await press(confirm, { messageId: unreadable.followUpMessage.id });
+        expect(afterRead.deleteReply).not.toHaveBeenCalled();
+        expect(JSON.stringify(afterRead.editReply.mock.calls[0][0])).toContain(
+          `${CONFIG_SWITCHES[key].label}を **有効** にしました。`,
+        );
+
+        await service.setSwitch("guild", field, false);
+        const uneditable = await press(on);
+        uneditable.fetchReply.mockResolvedValue(messageWithButtons(on));
+        uneditable.editReply.mockRejectedValue(new Error("gone"));
+        const afterEdit = await press(confirm, { messageId: uneditable.followUpMessage.id });
+        expect(afterEdit.deleteReply).not.toHaveBeenCalled();
+        expect(JSON.stringify(afterEdit.editReply.mock.calls[0][0])).toContain(
+          `${CONFIG_SWITCHES[key].label}を **有効** にしました。`,
+        );
+        expect(
+          warn.mock.calls.filter(([line]) =>
+            String(line).includes("Failed to update the settings panel after confirming a switch"),
+          ),
+        ).toHaveLength(2);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    test("keeps the updated panel when the confirmation card is already gone", async () => {
+      const debug = spyOn(console, "debug").mockImplementation(() => {});
+      try {
+        const first = await press(on);
+        first.fetchReply.mockResolvedValue(messageWithButtons(on));
+        const second = interaction(confirm, "button", [], true, []);
+        second.message = { id: first.followUpMessage.id };
+        second.deleteReply.mockRejectedValue(new Error("Unknown Message"));
+        await handler(second as unknown as Interaction);
+        expect(first.editReply).toHaveBeenCalledTimes(1);
+        expect(second.editReply).not.toHaveBeenCalled();
+        expect(
+          debug.mock.calls.filter(([line]) =>
+            String(line).includes("Failed to delete the switch confirmation card"),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        debug.mockRestore();
+      }
+    });
+
     test("refuses both presses to someone who cannot manage the settings", async () => {
       await service.setAdminRoleId("guild", "admin");
       const first = await press(on, { manage: false, roles: ["admin"] });
-      expect(JSON.stringify(first.reply.mock.calls[0][0])).toContain(confirm);
+      expect(JSON.stringify(first.followUp.mock.calls[0][0])).toContain(confirm);
+      expect(first.reply).not.toHaveBeenCalled();
       await service.setAdminRoleId("guild", "replacement");
       const before = await service.getGuildSettings("guild");
       for (const customId of [on, confirm]) {
@@ -1276,10 +1362,12 @@ describe("config panel interactions", () => {
     expect(press.editReply).not.toHaveBeenCalled();
     expect(flags(press.followUp.mock.calls[0][0]) & MessageFlags.Ephemeral).toBeTruthy();
   });
-  test("read operations are public and do not write", async () => {
+  test("read operations do not write and the panel button opens it privately", async () => {
     const open = interaction("cfg:open", "button", [], false);
     await handler(open as unknown as Interaction);
-    expect(flags(open.reply.mock.calls[0][0])).toBe(MessageFlags.IsComponentsV2);
+    expect(flags(open.reply.mock.calls[0][0])).toBe(
+      MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+    );
     const page = interaction("cfg:page", "string", ["channels"], false);
     await handler(page as unknown as Interaction);
     expect(page.update).toHaveBeenCalledTimes(1);

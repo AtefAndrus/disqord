@@ -22,6 +22,7 @@ interface StatusMessageData {
     payer: GuildPayer;
     channelOverride?: ScopedSettings;
     hiddenSwitches?: HiddenSwitches;
+    defaultImageModel?: string;
   };
 }
 
@@ -62,6 +63,8 @@ export function buildStatusMessage(data: StatusMessageData): {
   const guild = data.guild;
   if (guild) {
     const { settings, payer, channelOverride } = guild;
+    const defaultImageModel = guild.defaultImageModel;
+    const showImageModel = defaultImageModel !== undefined && settings.imageGenerationEnabled;
     const features = visibleSwitches(guild.hiddenSwitches)
       .filter(([, { field }]) => field !== "cronEnabled" && settings[field])
       .map(([key, { field, label }]) => {
@@ -74,8 +77,17 @@ export function buildStatusMessage(data: StatusMessageData): {
           ? label
           : `${label}（コード実行が無効のため停止中）`;
       });
+    container.addTextDisplayComponents((text) =>
+      text.setContent(`**サーバーのモデル**\n\`${settings.defaultModel}\``),
+    );
+    if (showImageModel) {
+      container.addTextDisplayComponents((text) =>
+        text.setContent(
+          `**サーバーの画像生成のモデル**\n\`${settings.imageModel ?? defaultImageModel}\``,
+        ),
+      );
+    }
     container.addTextDisplayComponents(
-      (text) => text.setContent(`**サーバーのモデル**\n\`${settings.defaultModel}\``),
       (text) => text.setContent(`**このチャンネルでの応答**\n${describeResponse(guild)}`),
       (text) =>
         text.setContent(
@@ -88,13 +100,23 @@ export function buildStatusMessage(data: StatusMessageData): {
       channelOverride &&
       (channelOverride.model !== null ||
         channelOverride.llmParams !== null ||
-        channelOverride.systemPrompt !== null)
+        channelOverride.systemPrompt !== null ||
+        (showImageModel && channelOverride.imageModel !== null))
     ) {
       container.addTextDisplayComponents((text) =>
         text.setContent(
           [
             "**このチャンネルの上書き**",
             `モデル ${channelOverride.model ? `\`${channelOverride.model}\`` : "継承"}`,
+            ...(showImageModel
+              ? [
+                  `画像生成のモデル ${
+                    channelOverride.imageModel !== null
+                      ? `\`${channelOverride.imageModel}\``
+                      : "継承"
+                  }`,
+                ]
+              : []),
             `LLM パラメータ ${channelOverride.llmParams === null ? "なし" : "あり"}`,
             `システムプロンプト ${channelOverride.systemPrompt === null ? "なし" : "あり"}`,
           ].join("\n"),

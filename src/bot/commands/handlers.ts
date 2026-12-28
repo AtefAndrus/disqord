@@ -274,6 +274,7 @@ export function createCommandHandlers(
           }),
           payer,
           hiddenSwitches,
+          defaultImageModel: mediaModels?.defaultImageModel,
         },
       });
       if (cachedChannel) await interaction.reply(status);
@@ -287,12 +288,15 @@ export function createCommandHandlers(
         );
         return;
       }
-      await interaction.reply(
-        buildConfigPanel("response", await settingsService.getGuildSettings(interaction.guildId), {
+      const payload = buildConfigPanel(
+        "response",
+        await settingsService.getGuildSettings(interaction.guildId),
+        {
           hiddenSwitches,
           mcpEnabled,
-        }),
+        },
       );
+      await interaction.reply({ ...payload, flags: payload.flags | MessageFlags.Ephemeral });
     },
 
     async releaseNote(interaction: ChatInputCommandInteraction): Promise<void> {

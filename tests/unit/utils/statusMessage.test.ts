@@ -97,6 +97,78 @@ describe("buildStatusMessage", () => {
     expect(text).toContain("自分のクレジットで支払います");
   });
 
+  test("shows the server image model only when enabled and offered by the deployment", () => {
+    const status = (
+      settings: ReturnType<typeof createMockGuildSettings>,
+      defaultImageModel?: string,
+    ): string =>
+      statusText(
+        buildStatusMessage({
+          version: "1.3.2",
+          guild: {
+            settings,
+            channelId: "channel",
+            payer: "default",
+            ...(defaultImageModel === undefined ? {} : { defaultImageModel }),
+          },
+        }),
+      );
+    const enabled = createMockGuildSettings({
+      imageModel: "guild/image",
+      imageGenerationEnabled: true,
+    });
+    expect(status(enabled, "default/image")).toContain(
+      "**サーバーのモデル**\n`test-model:fixture`\n**サーバーの画像生成のモデル**\n`guild/image`",
+    );
+    expect(
+      status(createMockGuildSettings({ imageGenerationEnabled: true }), "default/image"),
+    ).toContain("**サーバーの画像生成のモデル**\n`default/image`");
+    expect(status(enabled)).not.toContain("**サーバーの画像生成のモデル**");
+    expect(
+      status(createMockGuildSettings({ imageGenerationEnabled: false }), "default/image"),
+    ).not.toContain("**サーバーの画像生成のモデル**");
+  });
+
+  test("adds the channel image model override beside the model only with image generation", () => {
+    const status = (
+      imageGenerationEnabled: boolean,
+      imageModel: string | null,
+      model: string | null,
+      defaultImageModel?: string,
+    ): string =>
+      statusText(
+        buildStatusMessage({
+          version: "1.3.2",
+          guild: {
+            settings: createMockGuildSettings({ imageGenerationEnabled }),
+            channelId: "channel",
+            payer: "default",
+            channelOverride: {
+              model,
+              imageModel,
+              llmParams: null,
+              systemPrompt: null,
+              version: 1,
+            },
+            ...(defaultImageModel === undefined ? {} : { defaultImageModel }),
+          },
+        }),
+      );
+    const own = status(true, "channel/image", null, "default/image");
+    expect(own).toContain(
+      "**このチャンネルの上書き**\nモデル 継承\n画像生成のモデル `channel/image`",
+    );
+    const inherited = status(true, null, "channel/model", "default/image");
+    expect(inherited).toContain("モデル `channel/model`\n画像生成のモデル 継承");
+    expect(status(false, "channel/image", null, "default/image")).not.toContain(
+      "**このチャンネルの上書き**",
+    );
+    expect(status(true, "channel/image", null)).not.toContain("**このチャンネルの上書き**");
+    const withoutImageGeneration = status(false, "channel/image", "channel/model", "default/image");
+    expect(withoutImageGeneration).toContain("**このチャンネルの上書き**");
+    expect(withoutImageGeneration).not.toContain("画像生成のモデル");
+  });
+
   test("DM shows only the version and has no controls", () => {
     const message = buildStatusMessage({ version: "1.3.2" });
     expect(statusText(message)).toBe("## ステータス\n**バージョン** v1.3.2");

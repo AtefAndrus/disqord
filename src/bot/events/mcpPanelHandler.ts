@@ -137,7 +137,7 @@ function screenOf(view: McpServerView, action: McpServerAction, userId: string):
   }
 }
 
-/** Every panel but the page of `/config` is ephemeral: it names the users and the destinations. */
+/** Panels are ephemeral, including the pages of `/config`: they name the users and the destinations. */
 export function createMcpPanelHandler(
   mcp: McpService,
   settingsService: ISettingsService,

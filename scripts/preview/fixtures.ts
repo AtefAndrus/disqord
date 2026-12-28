@@ -740,9 +740,10 @@ export async function buildFixtures(): Promise<IFixture[]> {
   const statusGuild = buildStatusMessage({
     version: "1.4.0",
     guild: {
-      settings: { ...settings, replyGateEnabled: true },
+      settings: { ...settings, replyGateEnabled: true, imageGenerationEnabled: true },
       channelId: "300000000000000000",
       payer: "guild",
+      defaultImageModel: "meta/muse-image-2",
     },
   });
   fixtures.push({
