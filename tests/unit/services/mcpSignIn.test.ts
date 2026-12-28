@@ -140,6 +140,14 @@ describe("a registration without a token", () => {
       status: undefined,
     });
   });
+
+  test("does not offer a link that is too long for a panel", async () => {
+    const endpoint = `${auth.url}/authorize?x=`;
+    auth.metadata = { authorization_endpoint: endpoint + "0".repeat(1_500) };
+    expect(await register()).toHaveProperty("signIn");
+    auth.metadata = { authorization_endpoint: endpoint + "0".repeat(2_000) };
+    expect(await register()).toEqual({ error: "signin_unsupported" });
+  });
 });
 
 describe("the pasted address", () => {
@@ -198,6 +206,18 @@ describe("the pasted address", () => {
     expect(auth.tokenRequests).toEqual([]);
   });
 
+  test("works while other users sign in as well", async () => {
+    managers.add("2");
+    const input = { guildId: GUILD, userId: "2", name: "other", url: auth.mcp.url };
+    const other = await service.register(input);
+    if (!("signIn" in other)) throw new Error("no sign-in");
+    expect(await complete(await begin())).toHaveProperty("server");
+    const { id, url } = other.signIn;
+    expect(await service.completeSignIn(GUILD, "2", id, approvedAddress(url))).toMatchObject({
+      server: { registeredBy: "2" },
+    });
+  });
+
   test("saves nothing when another sign-in started during the exchange", async () => {
     const signIn = await begin();
     const newTokens = { access_token: "access-x", token_type: "Bearer" };
@@ -209,6 +229,23 @@ describe("the pasted address", () => {
     expect(await complete(signIn)).toEqual({ error: "signin_expired" });
     expect(repository.list(GUILD)).toEqual([]);
   });
+
+  test.each(["invalid_grant", "invalid_client"])(
+    "that fails with %s leaves the sign-in that started in the meantime",
+    async (error) => {
+      const signIn = await begin();
+      const started: McpSignInView[] = [];
+      auth.answer = async () => {
+        started.push(await begin("other"));
+        return failWith(error)();
+      };
+      const result = await complete(signIn);
+      expect(result).toHaveProperty("error");
+      expect(result).not.toHaveProperty("signIn");
+      auth.answer = undefined;
+      expect(await complete(started[0])).toMatchObject({ server: { name: "other" } });
+    },
+  );
 
   test("starts over when the server forgot the client, and tries again otherwise", async () => {
     const signIn = await begin();
@@ -309,8 +346,12 @@ describe("a stored sign-in", () => {
     const connections = [await service.connect(grant), await service.connect(grant)];
     clock += MINUTE;
     auth.accepted.clear();
+    auth.mcp.received.length = 0;
     for (const connection of connections)
-      await expect(connection.callTool(grant.tool, {}, { timeoutMs: 5_000 })).rejects.toThrow();
+      await expect(connection.callTool(grant.tool, {}, { timeoutMs: 5_000 })).rejects.toMatchObject(
+        { failure: "unauthorized" },
+      );
+    expect(auth.mcp.received).toEqual(["tools/call", "tools/call"]);
     expect(refreshes()).toBe(1);
   });
 
@@ -373,6 +414,18 @@ describe("a stored sign-in", () => {
     auth.answer = undefined;
     await service.connect(grant);
     expect(lastToken()).toBe("Bearer access-2");
+  });
+
+  test("does not connect with a token that ended during a refresh that failed", async () => {
+    const { grant } = await granted();
+    clock += 59 * MINUTE;
+    auth.answer = () => {
+      clock += MINUTE;
+      return new Response(null, { status: 503 });
+    };
+    const before = auth.mcp.headers.length;
+    await expect(service.connect(grant)).rejects.toMatchObject({ failure: "failed" });
+    expect(auth.mcp.headers).toHaveLength(before);
   });
 
   test("without a refresh token lasts until its end or a refusal", async () => {
@@ -452,6 +505,15 @@ describe("signing in again", () => {
     const edited = { ...ECHO_TOOL, description: "of the old account" };
     service.compareWithCurrent(grant, [edited]);
     expect(service.checkStored(current)).toBeNull();
+  });
+
+  test("takes in the tools that the new account lists", async () => {
+    const { id } = await granted();
+    const result = await again(id);
+    if (!("signIn" in result)) throw new Error(result.error);
+    auth.mcp.tools = [{ ...ECHO_TOOL, description: "of the new account" }];
+    expect(await complete(result.signIn)).toHaveProperty("server");
+    expect(service.get(GUILD, id)?.tools).toMatchObject([{ access: "unused", changed: true }]);
   });
 
   test("works after the sign-in ended, and when the server lists its tools to anyone", async () => {
@@ -572,6 +634,22 @@ describe("signing in again", () => {
     answer.resolve();
     await connecting;
     expect(lastToken()).toBe("Bearer new-2");
+    expect(service.get(GUILD, id)?.signedOut).toBe(false);
+  });
+
+  test("is not renewed or ended by a refused call of the old sign-in with the same token", async () => {
+    const { id, grant } = await granted();
+    const connection = await service.connect(grant);
+    const result = await again(id);
+    if (!("signIn" in result)) throw new Error(result.error);
+    auth.answer = () => Response.json({ access_token: "access-1", token_type: "Bearer" });
+    expect(await complete(result.signIn)).toHaveProperty("server");
+    clock += MINUTE;
+    auth.accepted.clear();
+    await expect(connection.callTool(grant.tool, {}, { timeoutMs: 5_000 })).rejects.toMatchObject({
+      failure: "unauthorized",
+    });
+    expect(refreshes()).toBe(0);
     expect(service.get(GUILD, id)?.signedOut).toBe(false);
   });
 

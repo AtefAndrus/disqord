@@ -210,4 +210,19 @@ describe("tokens", () => {
     expect((await failureOf(oauth.refresh(grant, "r", anywhere))).failure).toBe("signin_failed");
     expect(auth.tokenRequests).toHaveLength(5);
   });
+
+  test.each([429, 503])(
+    "a failure with status %i ends nothing, whatever its body says",
+    async (status) => {
+      const grant = await prepare();
+      for (const error of ["invalid_grant", "invalid_client", "unauthorized_client"]) {
+        auth.answer = () => Response.json({ error }, { status });
+        const failure = { failure: "signin_failed", status };
+        expect(await failureOf(oauth.refresh(grant, "r", anywhere))).toMatchObject(failure);
+        expect(
+          await failureOf(oauth.exchange(grant, { ...answer, iss: auth.url }, anywhere)),
+        ).toMatchObject(failure);
+      }
+    },
+  );
 });

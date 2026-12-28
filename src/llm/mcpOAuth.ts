@@ -262,9 +262,9 @@ export class McpOAuth implements IMcpOAuth {
       );
     } catch (error) {
       if (hasCode(error, OAuthErrorCode.InvalidClient))
-        throw new McpOAuthError("signin_rejected", trace.status);
+        throw toFailure(error, trace, "signin_rejected");
       if (hasCode(error, OAuthErrorCode.UnauthorizedClient))
-        throw new McpOAuthError("signin_unsupported", trace.status);
+        throw toFailure(error, trace, "signin_unsupported");
       throw toFailure(error, trace, "signin_failed");
     }
   }
@@ -291,16 +291,13 @@ export class McpOAuth implements IMcpOAuth {
         // previous one again for a short time, so this cannot wait for the next use.
         const unanswered = trace.error !== undefined && !(trace.error instanceof FetchRefusedError);
         if (unanswered && attempt === 1) continue;
-        if (
-          hasCode(
-            error,
-            OAuthErrorCode.InvalidGrant,
-            OAuthErrorCode.InvalidClient,
-            OAuthErrorCode.UnauthorizedClient,
-          )
-        )
-          throw new McpOAuthError("signin_rejected", trace.status);
-        throw toFailure(error, trace, "signin_failed");
+        const rejected = hasCode(
+          error,
+          OAuthErrorCode.InvalidGrant,
+          OAuthErrorCode.InvalidClient,
+          OAuthErrorCode.UnauthorizedClient,
+        );
+        throw toFailure(error, trace, rejected ? "signin_rejected" : "signin_failed");
       }
     }
   }

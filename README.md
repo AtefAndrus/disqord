@@ -174,7 +174,7 @@ bot は Discord との接続が切れている間 `/health` に 503 を返すの
 | DISCORD_TOKEN | Yes | Discord Bot Token |
 | DISCORD_APPLICATION_ID | Yes | Discord Application ID |
 | OPENROUTER_API_KEY | Yes | OpenRouter API Key |
-| ENCRYPTION_KEY | No | OpenRouter 接続キーと MCP サーバの token の暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化し、token の要る MCP サーバを登録できない |
+| ENCRYPTION_KEY | No | OpenRouter 接続キーと MCP サーバの token の暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化し、認証の要る MCP サーバを登録できない |
 | ALLOW_UNAUTHENTICATED | No | 未接続時にデフォルトキーを使わせる（false には ENCRYPTION_KEY が必要）（デフォルト: `true`） |
 | OAUTH_CALLBACK_URL | No | OpenRouter 接続の公開コールバック URL。未設定ならコードを貼り付けて接続 |
 | NODE_ENV | No | アプリ動作モード（development または production）（デフォルト: `development`） |

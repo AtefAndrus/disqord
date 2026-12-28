@@ -115,15 +115,21 @@ export class McpTokenStore {
 
   private async current(server: McpServerRecord, signal?: AbortSignal): Promise<InUse> {
     const stored = requireSignedIn(this.read(server));
-    const left = (stored.expiresAt ?? Number.POSITIVE_INFINITY) - this.now();
+    const left = this.timeLeft(stored);
     if (left >= REFRESH_BEFORE_MS || (left > 0 && stored.refreshToken === undefined)) return stored;
     try {
       return await this.refresh(server, stored.accessToken, signal);
     } catch (error) {
-      if (left <= 0 || signal?.aborted) throw error;
+      if (signal?.aborted) throw error;
       // Read again: the sign-in can have ended, or been replaced by one to another account.
-      return { ...this.reread(server.id), refreshFailed: true };
+      const latest = this.reread(server.id);
+      if (this.timeLeft(latest) <= 0) throw error;
+      return { ...latest, refreshFailed: true };
     }
+  }
+
+  private timeLeft({ expiresAt }: SignedIn): number {
+    return (expiresAt ?? Number.POSITIVE_INFINITY) - this.now();
   }
 
   /** After the MCP server refused `used`. */
@@ -142,14 +148,14 @@ export class McpTokenStore {
    * on when `signal` aborts: the server can have replaced the token already.
    */
   private async refresh(
-    { id, signInId }: McpServerRecord,
+    server: McpServerRecord,
     usedToken: string,
     signal: AbortSignal | undefined,
   ): Promise<SignedIn> {
-    const key = `${id}:${signInId}`;
+    const key = `${server.id}:${server.signInId}`;
     let running = this.refreshes.get(key);
     if (!running) {
-      running = this.runRefresh(id, usedToken).finally(() => this.refreshes.delete(key));
+      running = this.runRefresh(server, usedToken).finally(() => this.refreshes.delete(key));
       this.refreshes.set(key, running);
     }
     try {
@@ -159,12 +165,15 @@ export class McpTokenStore {
     }
   }
 
-  private async runRefresh(serverId: string, usedToken: string): Promise<SignedIn> {
+  private async runRefresh(
+    { id: serverId, signInId }: McpServerRecord,
+    usedToken: string,
+  ): Promise<SignedIn> {
     const server = this.repository.find(serverId);
     if (!server?.token) throw new McpClientError("failed");
     const stored = requireSignedIn(this.read(server));
-    // Another reply replaced it in the meantime.
-    if (stored.accessToken !== usedToken) return stored;
+    // Another reply or a new sign-in replaced it in the meantime.
+    if (server.signInId !== signInId || stored.accessToken !== usedToken) return stored;
     const { grant, refreshToken } = stored;
     if (refreshToken === undefined) return this.signOut(server, server.token, grant);
     let tokens: McpTokens;
@@ -190,9 +199,9 @@ export class McpTokenStore {
 
   /** Keeps the ciphertext, without which an earlier version would connect without a token. */
   private signOut(server: McpServerRecord, token: EncryptedToken, grant: McpOAuthGrant): SignedIn {
-    if (!this.replace(server, token, { grant, obtainedAt: this.now() }))
-      return this.reread(server.id);
-    throw new McpClientError("signin_required");
+    this.replace(server, token, { grant, obtainedAt: this.now() });
+    // Rejects with `signin_required`, unless a new sign-in was saved first.
+    return this.reread(server.id);
   }
 
   /** False when the server was removed or signed in to again since `token` was read. */
