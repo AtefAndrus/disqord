@@ -20,6 +20,7 @@ import {
   type McpEndpoint,
   type McpToolDefinition,
 } from "../../../../src/llm/mcpClient";
+import { type IMcpOAuth, McpOAuthError, type McpOAuthGrant } from "../../../../src/llm/mcpOAuth";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
 import { CryptoService } from "../../../../src/services/cryptoService";
@@ -158,7 +159,7 @@ describe("MCP panel", () => {
       url: "https://docs.example/mcp",
       token: SECRET,
     });
-    if ("error" in result) throw new Error(result.error);
+    if (!("server" in result)) throw new Error(JSON.stringify(result));
     return result.server.id;
   }
   const viewOf = (id: string): McpServerView => {
@@ -206,6 +207,7 @@ describe("MCP panel", () => {
       self: {},
       everyone: {},
       people: { kind: "user", values: ["3"] },
+      signin: {},
     };
     const refused = [
       ...(await Promise.all(
@@ -485,6 +487,110 @@ describe("MCP panel", () => {
     ["mcp:list", { kind: "string" }],
   ] as [string, Options][])("%s from %o is invalid", async (customId, options) => {
     expect(noticeOf(await send(customId, options))).toContain("この操作は無効です");
+  });
+
+  describe("sign-in", () => {
+    const grant = { server: { issuer: "https://auth.example" } } as McpOAuthGrant;
+    let requests: number;
+    const oauth: IMcpOAuth = {
+      prepare: async () => grant,
+      authorize: async () => {
+        requests += 1;
+        const state = `state-${requests}`;
+        return { url: `https://auth.example/?state=${state}`, state, codeVerifier: "v" };
+      },
+      exchange: async () => ({ accessToken: SECRET }),
+      refresh: async () => {
+        throw new McpOAuthError("signin_rejected");
+      },
+    };
+    const address = (state: string): string =>
+      `http://127.0.0.1:47631/callback?code=${SECRET}&state=${state}&iss=https%3A%2F%2Fauth.example`;
+    const paste = (id: string, value: string, options: Options = {}): Promise<Fixture> =>
+      send(`mcp:answer:${id}`, { kind: "modal", fields: { address: value }, ...options });
+    const idIn = (fixture: Fixture): string =>
+      /mcp:paste:([0-9a-f-]{36})/.exec(panelOf(fixture))?.[1] ?? "";
+
+    beforeEach(() => {
+      requests = 0;
+      open = ({ token }) => {
+        if (!token) throw new McpClientError("unauthorized", 401);
+      };
+      const client: IMcpClient = {
+        open: async (endpoint) => {
+          open(endpoint);
+          return { tools, callTool: mock(), close: async () => {} };
+        },
+      };
+      service = new McpService(
+        repository,
+        client,
+        new CryptoService("12".repeat(32)),
+        new Map(),
+        async () => true,
+        Date.now,
+        oauth,
+      );
+      handler = handlerWith(service);
+      spyOn(logger, "warn").mockImplementation(() => {});
+    });
+
+    test("leads from a form without a token to the registration", async () => {
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      expect(panelOf(started)).toContain("https://auth.example/?state=state-1");
+      expect(service.list(GUILD)).toEqual([]);
+      const id = idIn(started);
+      expect(payloads([(await send(`mcp:paste:${id}`)).showModal])).toContain(`mcp:answer:${id}`);
+
+      const wrong = await paste(id, address("other"));
+      expect(wrong.order[0]).toBe("deferUpdate");
+      expect(noticeOf(wrong)).toContain(MCP_ERROR_MESSAGES.signin_wrong_address);
+      expect(panelOf(wrong)).toContain("state=state-1");
+      const denied = await paste(id, "http://127.0.0.1/?state=state-1&error=access_denied");
+      expect(noticeOf(denied)).toContain(MCP_ERROR_MESSAGES.signin_denied);
+      expect(panelOf(denied)).toContain("state=state-2");
+
+      const done = await paste(id, address("state-2"));
+      expect(panelOf(done)).toContain("サインインして、登録しました");
+      expect(panelOf(done) + noticeOf(done)).not.toContain(SECRET);
+      expect(service.list(GUILD)).toHaveLength(1);
+
+      for (const late of [await paste(id, address("state-2")), await send(`mcp:paste:${id}`)]) {
+        expect(noticeOf(late)).toContain(MCP_ERROR_MESSAGES.signin_expired);
+        expect(panelOf(late)).toContain("notes.example");
+      }
+    });
+
+    test("needs the permission of /config, and the user who started it", async () => {
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      const id = idIn(started);
+      for (const fixture of [
+        await send(`mcp:paste:${id}`, { manage: false }),
+        await paste(id, address("state-1"), { manage: false }),
+      ]) {
+        expect(fixture.order).toEqual(["reply"]);
+        expect(noticeOf(fixture)).toContain("サーバーの管理");
+      }
+      expect(noticeOf(await paste(id, address("state-1"), { user: "2" }))).toContain(
+        MCP_ERROR_MESSAGES.signin_expired,
+      );
+      expect(service.list(GUILD)).toEqual([]);
+    });
+
+    test("replaces the account from the panel of the registration", async () => {
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      await paste(idIn(started), address("state-1"));
+      const [{ server }] = service.list(GUILD);
+      expect(noticeOf(await act("signin", server.id, { user: "2" }))).toContain(
+        MCP_ERROR_MESSAGES.not_registrant,
+      );
+      const again = await act("signin", server.id);
+      expect(again.order[0]).toBe("deferUpdate");
+      expect(panelOf(again)).toContain("使える人");
+      const done = await paste(idIn(again), address("state-2"));
+      expect(panelOf(done)).toContain("サインインし直しました");
+      expect(viewOf(server.id).server.signInId).not.toBe(server.signInId);
+    });
   });
 
   test("answers nothing while MCP is off", async () => {

@@ -5,13 +5,16 @@ import type { McpToolDefinition } from "../../../src/llm/mcpClient";
 import {
   MAX_MCP_USERS,
   type McpServerView,
+  type McpSignInView,
   serializeDefinition,
 } from "../../../src/services/mcpService";
 import {
+  buildMcpAddressModal,
   buildMcpDetail,
   buildMcpList,
   buildMcpRegistrationModal,
   buildMcpRemoval,
+  buildMcpSignIn,
   buildMcpTools,
   buildMcpUsers,
   formatMcpDefinitions,
@@ -47,10 +50,12 @@ function view(
       registeredBy: OWNER,
       everyone: false,
       token: { ciphertext: "CIPHERTEXT", iv: "IV", authTag: "TAG" },
+      signInId: null,
       version: 7,
       createdAt: 0,
       ...server,
     },
+    signedOut: false,
     users,
     tools,
   };
@@ -332,5 +337,68 @@ describe("registration screens", () => {
         { id: "4", type: "user" },
       ],
     });
+  });
+});
+
+describe("sign-in", () => {
+  const signIn: McpSignInView = {
+    id: SERVER_ID,
+    name: "notes",
+    serverHost: "mcp.example",
+    signInHost: "auth.example",
+    url: "https://auth.example/authorize?state=1",
+    expiresAt: 1_800_000_000_000,
+  };
+  const linkOf = (container: ContainerBuilder): unknown =>
+    nodes(container).find(({ url }) => url !== undefined)?.url;
+  const idsOf = (container: ContainerBuilder): unknown[] =>
+    nodes(container).flatMap(({ custom_id }) => (custom_id === undefined ? [] : [custom_id]));
+
+  test("shows both hosts and the link, in the text when a button cannot hold it", () => {
+    const panel = buildMcpSignIn(signIn);
+    expect(textOf(panel)).toContain("`mcp.example`");
+    expect(textOf(panel)).toContain("`auth.example`");
+    expect(textOf(panel)).toContain("<t:1800000000:R>");
+    expect(linkOf(panel)).toBe(signIn.url);
+
+    const fits = `${signIn.url}${"0".repeat(512 - signIn.url.length)}`;
+    expect(linkOf(buildMcpSignIn({ ...signIn, url: fits }))).toBe(fits);
+    const long = buildMcpSignIn({ ...signIn, url: `${fits}(1)` });
+    expect(linkOf(long)).toBeUndefined();
+    expect(textOf(long)).toContain(`](${fits}%281%29)`);
+  });
+
+  test("warns who will use a new account of a registration", () => {
+    const current = view([tool("a", "read")], { signInId: "s" }, ["3"]);
+    const text = textOf(buildMcpSignIn({ ...signIn, current }));
+    expect(text).toContain(`<@${OWNER}> <@3>`);
+    expect(text).toContain("**使うツール** 1 個");
+    expect(textOf(buildMcpSignIn(signIn))).not.toContain("使える人");
+  });
+
+  test("its controls name the sign-in", () => {
+    for (const action of ["paste", "answer"] as const)
+      expect(parseMcpCustomId(mcpCustomId({ action, signInId: SERVER_ID }))).toEqual({
+        action,
+        signInId: SERVER_ID,
+      });
+    expect(parseMcpCustomId(`mcp:view:${SERVER_ID}`)).toBeUndefined();
+    expect(parseMcpCustomId(`mcp:paste:${SERVER_ID}:1:0`)).toBeUndefined();
+    expect(parseMcpCustomId("mcp:paste")).toBeUndefined();
+    expect(idsOf(buildMcpSignIn(signIn))).toContain(`mcp:paste:${SERVER_ID}`);
+    expect(JSON.stringify(buildMcpAddressModal(SERVER_ID))).toContain(`mcp:answer:${SERVER_ID}`);
+  });
+
+  test("a registration says that it ended, and offers it to its registrant alone", () => {
+    const ended = { ...view([], { signInId: "s" }), signedOut: true };
+    const id = mcpCustomId({ action: "signin", serverId: SERVER_ID, version: 7, page: 0 });
+    expect(textOf(buildMcpList([ended], true))).toContain("サインインが切れています");
+    expect(textOf(buildMcpDetail(ended, OWNER))).toContain("サインインが切れています");
+    expect(idsOf(buildMcpDetail(ended, OWNER))).toContain(id);
+    expect(idsOf(buildMcpDetail(ended, "3"))).not.toContain(id);
+    const working = view([], { signInId: "s" });
+    expect(textOf(buildMcpDetail(working, OWNER))).not.toContain("サインインが切れています");
+    expect(idsOf(buildMcpDetail(working, OWNER))).toContain(id);
+    expect(idsOf(buildMcpDetail(view(), OWNER))).not.toContain(id);
   });
 });

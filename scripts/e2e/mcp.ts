@@ -102,7 +102,10 @@ export async function registerMcpFixture(
     );
     const userId = env.testerBotId;
     const registered = await service.register({ guildId, userId, name: SERVER_NAME, url: URL });
-    if ("error" in registered) return [`cannot register the server: ${registered.error}`];
+    if (!("server" in registered))
+      return [
+        `cannot register the server: ${"error" in registered ? registered.error : "it asks for a sign-in"}`,
+      ];
     const { id: serverId, version } = registered.server;
     const refused = service.setAccess(
       { guildId, serverId, userId, version },

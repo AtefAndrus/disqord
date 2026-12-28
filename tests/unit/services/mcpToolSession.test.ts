@@ -25,6 +25,7 @@ function grant(name: string, extra: Partial<McpGrant> = {}): McpGrant {
     serverHost: "docs.example",
     guildId: "1",
     userId: "3",
+    signInId: null,
     access: "read",
     tool,
     definition: JSON.stringify(tool),

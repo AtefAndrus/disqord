@@ -96,6 +96,7 @@ describe("e2e: MCP fixture", () => {
           registeredBy,
           everyone: false,
           token: null,
+          signInId: null,
           version: 1,
           createdAt: 1,
         });

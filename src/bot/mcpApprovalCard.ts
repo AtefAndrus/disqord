@@ -38,6 +38,9 @@ const NOT_RUN_REASONS = {
   user_not_allowed: "この MCP サーバを使える人に入っていません。",
   registrant_not_allowed:
     "MCP サーバを登録した人が、今もサーバーの設定を変えられることを確認できませんでした。",
+  signin_required:
+    "MCP サーバへのサインインが切れています。登録した人が `/config` からサインインし直すと使えます。",
+  signin_changed: "登録した人が MCP サーバにサインインし直しました。もう一度頼んでください。",
   tool_changed: "ツールの定義か設定が変わりました。もう一度頼むと、今の定義で確認できます。",
   tool_unavailable: "MCP サーバの今の一覧に、このツールがありません。",
   timeout: "MCP サーバの応答が時間内に終わりませんでした。",

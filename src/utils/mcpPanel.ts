@@ -17,6 +17,7 @@ import {
   MAX_MCP_SERVERS_PER_GUILD,
   MAX_MCP_USERS,
   type McpServerView,
+  type McpSignInView,
   parseDefinition,
 } from "../services/mcpService";
 import { EmbedColors } from "../types/embed";
@@ -37,8 +38,15 @@ const MAX_NAME_CHARS = 100;
 const MAX_DESCRIPTION_CHARS = 150;
 /** What a long name leaves for the description of the same tool. */
 const DESCRIPTION_RESERVE: TextBudget = { chars: 24, bytes: 60 };
+/** Discord's limit on the URL of a link button. */
+const MAX_BUTTON_URL_CHARS = 512;
 
-export const MCP_MODAL_FIELDS = { name: "name", url: "url", token: "token" } as const;
+export const MCP_MODAL_FIELDS = {
+  name: "name",
+  url: "url",
+  token: "token",
+  address: "address",
+} as const;
 
 const GUILD_ACTIONS = ["open", "list", "add", "register"] as const;
 const SERVER_ACTIONS = [
@@ -54,7 +62,9 @@ const SERVER_ACTIONS = [
   "self",
   "everyone",
   "people",
+  "signin",
 ] as const;
+const SIGN_IN_ACTIONS = ["paste", "answer"] as const;
 
 /** What a control of one server's panel does, and which version and page of it the panel showed. */
 export interface McpServerAction {
@@ -63,23 +73,34 @@ export interface McpServerAction {
   version: number;
   page: number;
 }
-export type McpAction = { action: (typeof GUILD_ACTIONS)[number] } | McpServerAction;
+/** What a control of a sign-in does that waits for the user. */
+export interface McpSignInAction {
+  action: (typeof SIGN_IN_ACTIONS)[number];
+  signInId: string;
+}
+export type McpAction =
+  { action: (typeof GUILD_ACTIONS)[number] } | McpServerAction | McpSignInAction;
 
 export function mcpCustomId(action: McpAction): string {
+  if ("signInId" in action) return `mcp:${action.action}:${action.signInId}`;
   return "serverId" in action
     ? `mcp:${action.action}:${action.serverId}:${action.version}:${action.page}`
     : `mcp:${action.action}`;
 }
 
 export function parseMcpCustomId(value: string): McpAction | undefined {
-  const [, name, serverId, version, page] =
-    /^mcp:([a-z]+)(?::([0-9a-f-]{36}):(\d{1,15}):(\d{1,3}))?$/.exec(value) ?? [];
-  if (serverId === undefined) {
+  const [, name, id, version, page] =
+    /^mcp:([a-z]+)(?::([0-9a-f-]{36})(?::(\d{1,15}):(\d{1,3}))?)?$/.exec(value) ?? [];
+  if (id === undefined) {
     const action = GUILD_ACTIONS.find((known) => known === name);
     return action && { action };
   }
+  if (version === undefined) {
+    const action = SIGN_IN_ACTIONS.find((known) => known === name);
+    return action && { action, signInId: id };
+  }
   const action = SERVER_ACTIONS.find((known) => known === name);
-  return action && { action, serverId, version: Number(version), page: Number(page) };
+  return action && { action, serverId: id, version: Number(version), page: Number(page) };
 }
 
 /**
@@ -98,10 +119,16 @@ function subtract(budget: TextBudget, text: string): TextBudget {
   return { chars: budget.chars - used.chars, bytes: budget.bytes - used.bytes };
 }
 
-function hostOf({ server }: McpServerView): string {
-  // A host can hold characters that Markdown reads, such as `*` and `~`.
-  return literal(new URL(server.url).host, { chars: 260, bytes: 260 });
+/** A host can hold characters that Markdown reads, such as `*` and `~`. */
+function showHost(host: string): string {
+  return literal(host, { chars: 260, bytes: 260 });
 }
+
+function hostOf({ server }: McpServerView): string {
+  return showHost(new URL(server.url).host);
+}
+
+const SIGNED_OUT = "**サインインが切れています。** サインインし直すまで、ツールは使われません。";
 
 function usedTools(view: McpServerView): McpToolRecord[] {
   return view.tools.filter(({ access }) => access !== "unused");
@@ -181,6 +208,7 @@ export function buildMcpList(
               `**登録した人** <@${server.registeredBy}>`,
               `**使える人** ${scope}`,
               describeTools(view),
+              ...(view.signedOut ? [SIGNED_OUT] : []),
             ].join("\n"),
           ),
         )
@@ -230,7 +258,7 @@ export function buildMcpRegistrationModal(acceptsTokens: boolean): ModalBuilder 
       new LabelBuilder()
         .setLabel("token（要る場合だけ）")
         .setDescription(
-          "入力は Discord を通って Bot に届きます。Bot は暗号化して保存し、画面に表示しません。",
+          "空のまま送ると、認証が要る場合はサインインに進みます。入力は Discord を通って Bot に届きます。Bot は暗号化して保存します。",
         )
         .setTextInputComponent(
           new TextInputBuilder()
@@ -240,6 +268,68 @@ export function buildMcpRegistrationModal(acceptsTokens: boolean): ModalBuilder 
         ),
     );
   return modal;
+}
+
+/** The link itself is all that is needed to have another account registered, so only the presser sees it. */
+export function buildMcpSignIn(signIn: McpSignInView, note?: string): ContainerBuilder {
+  const { current, url } = signIn;
+  const fitsButton = url.length <= MAX_BUTTON_URL_CHARS;
+  const container = panel(
+    ...(note ? [note] : []),
+    [
+      `## ${signIn.name} へのサインイン`,
+      `**接続先** ${showHost(signIn.serverHost)}`,
+      `**サインインするページ** ${showHost(signIn.signInHost)}`,
+    ].join("\n"),
+    ...(current
+      ? [
+          [
+            `**使える人** ${describeUsers(current)}`,
+            describeTools(current),
+            "サインインしたアカウントは、すぐに、使える人の全員に使われます。アカウントやワークスペースを変える場合は、先に使える人を確認してください。",
+          ].join("\n"),
+        ]
+      : []),
+    [
+      fitsButton
+        ? "1. 「サインインのページを開く」を押し、ブラウザで承認します。"
+        : `1. [サインインのページを開く](${url.replaceAll("(", "%28").replaceAll(")", "%29")})を押し、ブラウザで承認します。`,
+      "2. 承認すると「接続できません」のようなページになりますが、失敗ではありません。そのページのアドレスを、すべてコピーします。",
+      "3. 「アドレスを貼り付ける」を押し、コピーしたアドレスを貼り付けます。",
+      `-# <t:${Math.floor(signIn.expiresAt / 1000)}:R> に期限が切れます。リンクをほかの人に渡さず、自分で承認したページのアドレスだけを貼り付けてください。`,
+    ].join("\n"),
+  );
+  return container.addActionRowComponents(
+    row(
+      ...(fitsButton
+        ? [
+            new ButtonBuilder()
+              .setStyle(ButtonStyle.Link)
+              .setURL(url)
+              .setLabel("サインインのページを開く"),
+          ]
+        : []),
+      button({ action: "paste", signInId: signIn.id }, "アドレスを貼り付ける", ButtonStyle.Primary),
+      button({ action: "list" }, "一覧へ戻る"),
+    ),
+  );
+}
+
+export function buildMcpAddressModal(signInId: string): ModalBuilder {
+  return new ModalBuilder()
+    .setCustomId(mcpCustomId({ action: "answer", signInId }))
+    .setTitle("アドレスを貼り付ける")
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel("承認した後のページのアドレス")
+        .setDescription("http://127.0.0.1 で始まるアドレスを、最後まで貼り付けてください。")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId(MCP_MODAL_FIELDS.address)
+            .setStyle(TextInputStyle.Paragraph)
+            .setRequired(true),
+        ),
+    );
 }
 
 const VISIBILITY_WARNING = "返答はチャンネルを読める全員に見えます。";
@@ -284,6 +374,7 @@ export function buildMcpDetail(
       `**登録した人** <@${server.registeredBy}>`,
       `**使える人** ${describeUsers(view)}`,
       describeTools(view),
+      ...(view.signedOut ? [SIGNED_OUT] : []),
     ].join("\n"),
     RISKS,
   );
@@ -299,6 +390,15 @@ export function buildMcpDetail(
       )
       .addActionRowComponents(
         row(
+          ...(server.signInId !== null
+            ? [
+                button(
+                  to("signin"),
+                  "サインインし直す",
+                  view.signedOut ? ButtonStyle.Primary : ButtonStyle.Secondary,
+                ),
+              ]
+            : []),
           button(to("remove"), "削除", ButtonStyle.Danger),
           button({ action: "list" }, "一覧へ戻る"),
         ),
@@ -488,6 +588,9 @@ export function buildMcpUsers(view: McpServerView): ContainerBuilder {
     [
       `## ${server.name} を使える人`,
       `**今の設定** ${describeUsers(view)}`,
+      ...(server.token
+        ? ["- 使える人は全員、登録した人のアカウントの権限で、この MCP サーバを使います。"]
+        : []),
       `- ${VISIBILITY_WARNING}`,
       `- ${PROVIDER_WARNING}`,
       `- ${PAYER_WARNING}`,
@@ -524,7 +627,7 @@ export function buildMcpRemoval(view: McpServerView): ContainerBuilder {
       `## ${view.server.name} を削除しますか`,
       `**接続先** ${hostOf(view)}`,
       "登録、使える人、使うツールの選択、保存した token を消します。元に戻せません。",
-      "MCP サーバの側では token が有効なままなので、不要なら MCP サーバの側でも無効にしてください。",
+      "MCP サーバの側では、token やサインインの許可が有効なままなので、不要なら MCP サーバの側でも無効にしてください。",
     ].join("\n"),
   ).addActionRowComponents(
     row(button(to("delete"), "削除する", ButtonStyle.Danger), button(to("view"), "やめる")),

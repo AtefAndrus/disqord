@@ -3,6 +3,10 @@ import { MCP_MODAL_FIELDS } from "../../src/utils/mcpPanel";
 
 export const INTERACTION_PREFIX = "[e2e-interaction] ";
 
+const SECRET_MCP_FIELDS: readonly string[] = [MCP_MODAL_FIELDS.token, MCP_MODAL_FIELDS.address];
+/** The link to sign in to an MCP server. Whoever has it can have their own account registered. */
+const SIGN_IN_LINK = /https?:\/\/[^\s)]*[?&]code_challenge=[^\s)]*/g;
+
 const RESPONSES = [
   "reply",
   "followUp",
@@ -25,7 +29,7 @@ export function responseTexts(payload: unknown): string[] {
     if (node === null || typeof node !== "object") return;
     const part = node as Record<string, unknown>;
     for (const key of ["content", "title", "description"]) {
-      if (typeof part[key] === "string") texts.push(part[key]);
+      if (typeof part[key] === "string") texts.push(part[key].replace(SIGN_IN_LINK, "(hidden)"));
     }
     if (part.type === ComponentType.Button && typeof part.label === "string") {
       texts.push(`[${part.label}]`);
@@ -57,7 +61,7 @@ function received(interaction: Interaction): Record<string, unknown> | undefined
   if (interaction.isModalSubmit()) {
     const input = interaction.fields.fields.map((field) => [
       field.customId,
-      secret || (id.startsWith("mcp:") && field.customId === MCP_MODAL_FIELDS.token)
+      secret || (id.startsWith("mcp:") && SECRET_MCP_FIELDS.includes(field.customId))
         ? "(hidden)"
         : "value" in field
           ? field.value

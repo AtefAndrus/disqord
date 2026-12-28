@@ -432,6 +432,7 @@ export function applyMigrations(db: Database): void {
     ["guild_settings", "transcription_model"],
     ["channel_settings", "image_model"],
     ["user_settings", "image_model"],
+    ["mcp_servers", "sign_in_id"], // ブラウザでのサインインごとの UUID。サインインしていない登録では NULL
   ] as const) {
     const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
     if (!columns.some((column) => column.name === name))

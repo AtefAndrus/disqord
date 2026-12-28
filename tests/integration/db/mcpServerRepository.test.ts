@@ -12,6 +12,7 @@ function server(id: string, guildId = "g1", overrides: Partial<McpServerRecord> 
     registeredBy: "owner",
     everyone: false,
     token: null,
+    signInId: null,
     version: 1,
     createdAt: 1,
     ...overrides,
@@ -83,6 +84,26 @@ describe("MCP server persistence", () => {
         { id: "d" },
       ]);
     expect(repo.deleteGuildsNotIn([])).toBe(1);
+  });
+
+  test("replaces a token only while it is the one that was read", () => {
+    const token = (iv: string) => ({ ciphertext: `of ${iv}`, iv, authTag: "tag" });
+    repo.insert(server("a", "g1", { token: token("1"), signInId: "first" }));
+    repo.insert(server("b", "g1", { token: token("1") }));
+    expect(repo.replaceToken("a", "1", token("2"))).toBe(true);
+    expect(repo.replaceToken("a", "1", token("3"))).toBe(false);
+    expect(repo.find("a")).toMatchObject({ token: token("2"), signInId: "first" });
+    repo.setSignIn("a", "second", token("4"));
+    expect(repo.find("a")).toMatchObject({ token: token("4"), signInId: "second" });
+    expect(repo.find("b")).toMatchObject({ token: token("1"), signInId: null });
+    expect(repo.replaceToken("missing", "1", token("2"))).toBe(false);
+  });
+
+  test("a registration of an earlier version has no sign-in", () => {
+    repo.insert(server("a"));
+    db.run("ALTER TABLE mcp_servers DROP COLUMN sign_in_id");
+    applyMigrations(db);
+    expect(repo.find("a")).toEqual(server("a"));
   });
 
   test("undoes a transaction that throws", () => {
