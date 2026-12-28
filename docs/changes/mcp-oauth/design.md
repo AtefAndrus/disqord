@@ -196,9 +196,9 @@ OAuth の登録では最後のサインインの UUID、それ以外では NULL 
 - [x] `sign_in_id` の列、token の更新、サインインが要る状態
 - [x] サインインのパネルと貼り付けのフォーム
 - [x] README とプレビュー
-- [ ] `mcp` と `mcp-card` の e2e で、token の無い MCP サーバと確認カードが今までどおり使えることを確認する
+- [x] `mcp` と `mcp-card` の e2e で、token の無い MCP サーバと確認カードが今までどおり使えることを確認する
 - [ ] 手動確認: 開発用の Bot で Notion MCP にサインインし、検索と、確認カードからのページの作成を行う
-- [ ] 保存した期限を過去にして、Notion の token の更新と、その後の接続を確認する
+- [ ] 手動確認: サインインの後で、保存した期限を過去にして、Notion の token の更新と、その後の接続を確認する
 - [ ] `docs/changes/mcp-oauth/` 削除（リリース完了時、git 履歴がアーカイブ）
 
 ## Open Questions / Risks
