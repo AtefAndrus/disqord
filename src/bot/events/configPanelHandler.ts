@@ -743,7 +743,8 @@ async function handleConfigPanelInteraction(
         if (panel) {
           try {
             const shown = await panel.fetchReply();
-            if (JSON.stringify(shown.components).includes("cfg:features:set:")) {
+            // The key is matched too, so that user text shown on another page cannot pass for a button.
+            if (JSON.stringify(shown.components).includes(`"custom_id":"cfg:features:set:`)) {
               await panel.editReply(await renderPanel("features", panel));
               await interaction.deleteReply().catch((error: unknown) => {
                 logger.debug("Failed to delete the switch confirmation card", { error });

@@ -190,7 +190,7 @@ describe("config panel interactions", () => {
       return fixture;
     };
 
-    test("names no registration, because the panel is public, and needs the permission", async () => {
+    test("names no registration on the page itself and needs the permission", async () => {
       const shown = await choose(withMcp(), "mcp");
       expect(JSON.stringify(shown.update.mock.calls[0][0])).toContain('"custom_id":"mcp:open"');
       const refused = await choose(withMcp(), "mcp", false);
@@ -217,7 +217,7 @@ describe("config panel interactions", () => {
     });
   });
 
-  test("opens the public page and shows inherited channel values without exposing personal values", async () => {
+  test("opens the channel page and shows inherited channel values without exposing personal values", async () => {
     const actor = {
       permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
       roleIds: [],
@@ -867,6 +867,11 @@ describe("config panel interactions", () => {
     const on = `cfg:features:set:${key}:on`;
     const off = `cfg:features:set:${key}:off`;
     const confirm = `cfg:features:confirm:${key}`;
+    /** The panel as Discord returns it: the switch buttons are accessories of sections. */
+    async function panelShowing(page: "response" | "features"): Promise<{ components: unknown }> {
+      const settings = await service.getGuildSettings("guild");
+      return { components: buildConfigPanel(page, settings).components };
+    }
     async function press(
       customId: string,
       options: { manage?: boolean; roles?: string[]; messageId?: string } = {},
@@ -894,7 +899,7 @@ describe("config panel interactions", () => {
       expect(flags(reply) & MessageFlags.Ephemeral).toBeTruthy();
       expect(JSON.stringify(reply)).toContain(confirm);
 
-      first.fetchReply.mockResolvedValue(messageWithButtons(on));
+      first.fetchReply.mockResolvedValue(await panelShowing("features"));
       const second = await press(confirm, { messageId: first.followUpMessage.id });
       expect(second.deferUpdate).toHaveBeenCalledTimes(1);
       const enabled = await service.getGuildSettings("guild");
@@ -923,7 +928,7 @@ describe("config panel interactions", () => {
 
     test("shows the success notice when the panel shows another page", async () => {
       const first = await press(on);
-      first.fetchReply.mockResolvedValue(messageWithButtons("cfg:response:set:history:on"));
+      first.fetchReply.mockResolvedValue(await panelShowing("response"));
       const second = await press(confirm, { messageId: first.followUpMessage.id });
       expect(first.editReply).not.toHaveBeenCalled();
       expect(second.deleteReply).not.toHaveBeenCalled();
@@ -931,6 +936,22 @@ describe("config panel interactions", () => {
         `${CONFIG_SWITCHES[key].label}を **有効** にしました。`,
       );
       expect((await service.getGuildSettings("guild"))[field]).toBe(true);
+    });
+
+    test("does not take text on another page for a switch button", async () => {
+      const first = await press(on);
+      first.fetchReply.mockResolvedValue({
+        components: [
+          {
+            type: ComponentType.Container,
+            components: [
+              { type: ComponentType.TextDisplay, content: `"custom_id":"cfg:features:set:` },
+            ],
+          },
+        ],
+      });
+      await press(confirm, { messageId: first.followUpMessage.id });
+      expect(first.editReply).not.toHaveBeenCalled();
     });
 
     test("shows the success notice and warns when the panel cannot be read or edited", async () => {
@@ -946,7 +967,7 @@ describe("config panel interactions", () => {
 
         await service.setSwitch("guild", field, false);
         const uneditable = await press(on);
-        uneditable.fetchReply.mockResolvedValue(messageWithButtons(on));
+        uneditable.fetchReply.mockResolvedValue(await panelShowing("features"));
         uneditable.editReply.mockRejectedValue(new Error("gone"));
         const afterEdit = await press(confirm, { messageId: uneditable.followUpMessage.id });
         expect(afterEdit.deleteReply).not.toHaveBeenCalled();
@@ -967,7 +988,7 @@ describe("config panel interactions", () => {
       const debug = spyOn(console, "debug").mockImplementation(() => {});
       try {
         const first = await press(on);
-        first.fetchReply.mockResolvedValue(messageWithButtons(on));
+        first.fetchReply.mockResolvedValue(await panelShowing("features"));
         const second = interaction(confirm, "button", [], true, []);
         second.message = { id: first.followUpMessage.id };
         second.deleteReply.mockRejectedValue(new Error("Unknown Message"));
@@ -1377,7 +1398,7 @@ describe("config panel interactions", () => {
     expect((await service.getGuildSettings("guild")).settingsVersion).toBe(0);
   });
   test.each(["connected", "unreadable"] as const)(
-    "public admin page renders the %s connection controls",
+    "admin page renders the %s connection controls",
     async (status) => {
       const keys = createMockApiKeyService();
       keys.getConnection = mock(() =>
