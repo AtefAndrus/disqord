@@ -363,9 +363,9 @@ describe("sign-in", () => {
 
     const fits = `${signIn.url}${"0".repeat(512 - signIn.url.length)}`;
     expect(linkOf(buildMcpSignIn({ ...signIn, url: fits }))).toBe(fits);
-    const long = buildMcpSignIn({ ...signIn, url: `${fits}(1)` });
+    const long = buildMcpSignIn({ ...signIn, url: `${fits}1` });
     expect(linkOf(long)).toBeUndefined();
-    expect(textOf(long)).toContain(`](${fits}%281%29)`);
+    expect(textOf(long)).toContain(`](${fits}1)`);
   });
 
   test("warns who will use a new account of a registration", () => {

@@ -102,7 +102,12 @@ export function startFakeAuthServer(options: FakeMcpOptions = {}): FakeAuthServe
 export function approvedAddress(url: string, changes: Record<string, string | null> = {}): string {
   const { origin, searchParams } = new URL(url);
   const address = new URL(searchParams.get("redirect_uri") ?? "");
-  const answer = { code: "code", state: searchParams.get("state"), iss: origin, ...changes };
+  const answer = {
+    code: "private-code",
+    state: searchParams.get("state"),
+    iss: origin,
+    ...changes,
+  };
   for (const [name, value] of Object.entries(answer))
     if (value !== null) address.searchParams.set(name, value);
   return address.href;

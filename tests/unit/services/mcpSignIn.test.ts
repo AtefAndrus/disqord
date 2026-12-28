@@ -55,7 +55,9 @@ beforeEach(() => {
 });
 afterEach(async () => {
   // Whatever happened, no secret reached the log.
-  expect(JSON.stringify(warn.mock.calls)).not.toMatch(/access-|refresh-|code=|private detail/);
+  expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+    /access-|refresh-|private-code|private detail/,
+  );
   warn.mockRestore();
   db.close();
   await auth.stop();
@@ -145,8 +147,12 @@ describe("a registration without a token", () => {
     const endpoint = `${auth.url}/authorize?x=`;
     auth.metadata = { authorization_endpoint: endpoint + "0".repeat(1_500) };
     expect(await register()).toHaveProperty("signIn");
-    auth.metadata = { authorization_endpoint: endpoint + "0".repeat(2_000) };
-    expect(await register()).toEqual({ error: "signin_unsupported" });
+    for (const rest of ["0".repeat(2_000), "(".repeat(600)]) {
+      auth.metadata = { authorization_endpoint: endpoint + rest };
+      expect(await register()).toEqual({ error: "signin_unsupported" });
+    }
+    auth.metadata = { authorization_endpoint: `${endpoint}(1)` };
+    expect((await begin()).url).toContain("x=%281%29&");
   });
 });
 
@@ -255,6 +261,11 @@ describe("the pasted address", () => {
     expect(result.error).toBe("signin_failed");
     auth.answer = failWith("invalid_client");
     expect(await complete(result.signIn)).toEqual({ error: "signin_rejected" });
+    // The first one is the refusal that led to the sign-in.
+    expect(warn.mock.calls.slice(1).map(([, detail]) => detail)).toEqual([
+      { stage: "exchange", failure: "signin_failed", status: 400 },
+      { stage: "exchange", failure: "signin_rejected", status: 400 },
+    ]);
     expect(service.findSignIn(GUILD, OWNER, signIn.id)).toBeNull();
   });
 
@@ -390,9 +401,16 @@ describe("a stored sign-in", () => {
     const { id, grant } = await granted();
     clock += 56 * MINUTE;
     auth.answer = failWith("invalid_grant");
+    expect(service.checkStored(grant)).toBeNull();
     await expect(service.connect(grant)).rejects.toMatchObject({ failure: "signin_required" });
     await expect(service.connect(grant)).rejects.toMatchObject({ failure: "signin_required" });
     expect(refreshes()).toBe(1);
+    // The first one is the refusal that led to the sign-in.
+    expect(warn.mock.calls.slice(1).map(([, detail]) => detail)).toEqual([
+      { serverId: id, failure: "signin_rejected", status: 400 },
+    ]);
+    // Also for a reply that connected before, whose token the MCP server still accepts.
+    expect(await service.check(grant)).toBe("signin_required");
     expect(service.get(GUILD, id)).toMatchObject({
       server: { token: { ciphertext: expect.any(String) } },
       signedOut: true,

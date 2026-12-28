@@ -67,6 +67,7 @@ export type McpRefusal =
   | "user_not_allowed"
   | "registrant_not_allowed"
   | "signin_changed"
+  | "signin_required"
   | "tool_changed"
   | "tool_unavailable";
 
@@ -497,6 +498,8 @@ export class McpService {
     if (!server) return "server_removed";
     if (!this.isAllowedUser(server, grant.userId)) return "user_not_allowed";
     if (server.signInId !== grant.signInId) return "signin_changed";
+    // A connection from before the sign-in ended could still work.
+    if (this.tokens.isSignedOut(server)) return "signin_required";
     const tool = this.repository.findTool(server.id, grant.tool.name);
     return tool?.definition === grant.definition && tool.access === grant.access
       ? null

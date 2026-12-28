@@ -233,9 +233,10 @@ export class McpOAuth implements IMcpOAuth {
         state,
         resource: new URL(resource),
       });
-      if (authorizationUrl.href.length > MAX_AUTHORIZATION_URL_CHARS)
-        throw new McpOAuthError("signin_unsupported");
-      return { url: authorizationUrl.href, state, codeVerifier };
+      // A parenthesis would end a Markdown link.
+      const url = authorizationUrl.href.replaceAll("(", "%28").replaceAll(")", "%29");
+      if (url.length > MAX_AUTHORIZATION_URL_CHARS) throw new McpOAuthError("signin_unsupported");
+      return { url, state, codeVerifier };
     } catch (error) {
       throw toFailure(error, {}, "signin_unsupported");
     }
