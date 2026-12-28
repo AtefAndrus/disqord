@@ -144,7 +144,7 @@ describe("a registration without a token", () => {
   });
 
   test("does not offer a link that is too long for a panel", async () => {
-    const endpoint = `${auth.url}/authorize?x=`;
+    const endpoint = `${auth.url}/authorize`;
     auth.metadata = { authorization_endpoint: endpoint + "0".repeat(1_500) };
     expect(await register()).toHaveProperty("signIn");
     for (const rest of ["0".repeat(2_000), "(".repeat(600)]) {
@@ -152,7 +152,7 @@ describe("a registration without a token", () => {
       expect(await register()).toEqual({ error: "signin_unsupported" });
     }
     auth.metadata = { authorization_endpoint: `${endpoint}(1)` };
-    expect((await begin()).url).toContain("x=%281%29&");
+    expect((await begin()).url).toContain("/authorize%281%29?");
   });
 });
 
