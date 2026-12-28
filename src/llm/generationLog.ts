@@ -1,8 +1,7 @@
 import { OPENROUTER_BASE_URL } from "./openrouter";
 
 export type GenerationLookup =
-  | { ok: true; data: unknown }
-  | { ok: false; status?: number; reason: string };
+  { ok: true; data: unknown } | { ok: false; status?: number; reason: string };
 
 export interface IGenerationLogClient {
   getGeneration(id: string, signal?: AbortSignal): Promise<GenerationLookup>;

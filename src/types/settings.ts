@@ -2,9 +2,7 @@ import type { LlmParameters } from "../llm/parameters";
 import type { ApiKeySource } from "./index";
 
 export type ScopedSettingsTarget =
-  | { scope: "guild" }
-  | { scope: "channel"; channelId: string }
-  | { scope: "user"; userId: string };
+  { scope: "guild" } | { scope: "channel"; channelId: string } | { scope: "user"; userId: string };
 
 export interface ScopedSettings {
   model: string | null;

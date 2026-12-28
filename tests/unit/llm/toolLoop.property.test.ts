@@ -42,9 +42,7 @@ type ToolKind = "ok" | "fail" | "tooLarge";
 type Ending = "stop" | "throw" | "disconnect";
 type UpdaterBehaviour = "sync" | "async" | "throw" | "reject";
 type Cancel =
-  | { at: "never" }
-  | { at: "task" }
-  | { at: Call | "chunk"; moment: number; microtasks: number };
+  { at: "never" } | { at: "task" } | { at: Call | "chunk"; moment: number; microtasks: number };
 
 interface Scenario {
   /** The tools each turn calls before the last turn. */

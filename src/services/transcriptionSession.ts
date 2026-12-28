@@ -27,8 +27,7 @@ const MODEL_REFUSED_STATUSES: readonly (number | undefined)[] = [400, 403, 404, 
 const KEY_REFUSED_STATUSES: readonly (number | undefined)[] = [401, 402];
 
 export type TranscriptionResult =
-  | { text: string }
-  | { error: AttachmentRejectReason; detail?: string };
+  { text: string } | { error: AttachmentRejectReason; detail?: string };
 
 /** A missing field means the total is not known. */
 interface TranscriptionUsage {

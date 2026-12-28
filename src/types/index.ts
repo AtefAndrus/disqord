@@ -116,10 +116,7 @@ export interface VideoContentPart {
 }
 
 export type ChatMessageContent =
-  | TextContentPart
-  | ImageContentPart
-  | FileContentPart
-  | VideoContentPart;
+  TextContentPart | ImageContentPart | FileContentPart | VideoContentPart;
 
 export interface FileParserPlugin {
   id: "file-parser";
@@ -148,10 +145,7 @@ export interface ServerTool {
 export type Tool = FunctionTool | ServerTool;
 
 export type ToolChoice =
-  | "auto"
-  | "none"
-  | "required"
-  | { type: "function"; function: { name: string } };
+  "auto" | "none" | "required" | { type: "function"; function: { name: string } };
 
 export interface ToolCallFunction {
   name: string;

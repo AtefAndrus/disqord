@@ -35,9 +35,7 @@ const REASON_PREFIX = `${REPORT_REPLY_PREFIX}reason:`;
 const CANCEL_PREFIX = `${REPORT_REPLY_PREFIX}cancel:`;
 
 export type ReportReplyInteraction =
-  | MessageContextMenuCommandInteraction
-  | StringSelectMenuInteraction
-  | ButtonInteraction;
+  MessageContextMenuCommandInteraction | StringSelectMenuInteraction | ButtonInteraction;
 
 const REASON_LABELS: Record<ReplyReportReason, string> = {
   wrong_facts: "事実の誤り",

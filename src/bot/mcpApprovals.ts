@@ -44,10 +44,7 @@ export interface McpProposal {
 }
 
 export type McpProposalOutcome =
-  | "awaiting_approval"
-  | "arguments_too_long"
-  | "cancelled"
-  | "discord_failed";
+  "awaiting_approval" | "arguments_too_long" | "cancelled" | "discord_failed";
 
 export interface IMcpApprovals {
   /** Never rejects. */
