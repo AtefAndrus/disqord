@@ -32,6 +32,7 @@
       "!!data",
       "!!node_modules",
       "!!.claude",
+      "!!.ops",
       "!!.preview",
       "!!.e2e-failures"
     ]
