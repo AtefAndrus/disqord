@@ -126,7 +126,48 @@ describe("public command replies", () => {
     expect(rendered).not.toContain("0.25");
   });
 
-  test("/config opens publicly in the guild with no permission requirement", async () => {
+  test("/status shows the image model and channel override when image generation is enabled", async () => {
+    const settings = createMockSettingsService();
+    settings.getGuildSettings = mock(async () =>
+      createMockGuildSettings({ imageGenerationEnabled: true, imageModel: "guild/image" }),
+    );
+    settings.getScopedSettings = mock(async () => ({
+      model: null,
+      imageModel: "channel/image",
+      llmParams: null,
+      systemPrompt: null,
+      version: 1,
+    }));
+    const mediaModels = createMockMediaModels({ defaultImageModel: "default/image" });
+    const c = command();
+    await createCommandHandlers(
+      settings,
+      new ModelService(createMockLLMClient()),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mediaModels,
+    ).status(c.interaction);
+    const rendered = repliedText(c.reply);
+    expect(rendered).toContain("**サーバーの画像生成のモデル**\n`guild/image`");
+    expect(rendered).toContain("画像生成のモデル `channel/image`");
+    expect(payload(c.reply).flags & MessageFlags.Ephemeral).toBe(0);
+
+    const withoutDeploymentModel = command();
+    await createCommandHandlers(
+      settings,
+      new ModelService(createMockLLMClient()),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      createMockMediaModels(),
+    ).status(withoutDeploymentModel.interaction);
+    expect(repliedText(withoutDeploymentModel.reply)).not.toContain("画像生成のモデル");
+  });
+
+  test("/config opens only for the presser in the guild with no permission requirement", async () => {
     expect(configCommand.toJSON()).toMatchObject({
       options: [],
       contexts: [InteractionContextType.Guild],
@@ -138,7 +179,7 @@ describe("public command replies", () => {
     );
     const c = command();
     await handlers.config(c.interaction);
-    expect(payload(c.reply).flags).toBe(MessageFlags.IsComponentsV2);
+    expect(payload(c.reply).flags).toBe(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
     expect(JSON.stringify(payload(c.reply))).toContain("cfg:page");
     expect(JSON.stringify(payload(c.reply))).not.toContain('"value":"mcp"');
   });

@@ -768,7 +768,8 @@ export function buildConfigPanel(
   }
   if (page === "prompts") addScopedSettings(container, options.scopedSettings);
   if (page === "mcp") {
-    // This message is public, and the registrations name users and destinations.
+    // Not listed here: a panel that was posted publicly stays public, and registrations name users
+    // and destinations.
     container
       .addTextDisplayComponents((text) =>
         text.setContent(

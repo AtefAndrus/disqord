@@ -125,7 +125,7 @@ interface SettingsDraft {
   panel?: ModalSubmitInteraction;
 }
 
-const DRAFT_TTL_MS = 15 * 60 * 1000;
+const INTERACTION_TOKEN_TTL_MS = 15 * 60 * 1000;
 const DRAFT_ID_PREFIX = "cfg:draft:";
 const STALE_PANEL_MESSAGE =
   "パネルを表示した後に設定が変わったため、保存しませんでした。最新の一覧でもう一度選んでください。";
@@ -142,6 +142,7 @@ export function createConfigPanelHandler(
   mcpEnabled = false,
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
+  const confirmations = new Map<string, ButtonInteraction>();
 
   return async function onConfig(interaction: ConfigInteraction): Promise<void> {
     const action = parseScopedConfigId(interaction.customId, interaction.user.id);
@@ -156,6 +157,7 @@ export function createConfigPanelHandler(
         modelService,
         webSearchEngine,
         codeExecutionAllowedDomains,
+        confirmations,
         apiKeys,
         hiddenSwitches,
         mediaModels,
@@ -440,10 +442,10 @@ export function createConfigPanelHandler(
           value: systemPromptValue,
           parameterValues: parameterValues ?? undefined,
           version: latest?.version ?? action.version,
-          expiresAt: now() + DRAFT_TTL_MS,
+          expiresAt: now() + INTERACTION_TOKEN_TTL_MS,
           panel: panel || undefined,
         });
-        setTimeout(() => drafts.delete(id), DRAFT_TTL_MS).unref();
+        setTimeout(() => drafts.delete(id), INTERACTION_TOKEN_TTL_MS).unref();
         const notice = buildErrorContainer(
           conflict ? "編集中に設定が変わったため、保存しませんでした。" : error.userMessage,
           "設定エラー",
@@ -588,6 +590,7 @@ async function handleConfigPanelInteraction(
   modelService: IModelService,
   webSearchEngine: WebSearchEngine,
   codeExecutionAllowedDomains: readonly string[],
+  confirmations: Map<string, ButtonInteraction>,
   apiKeys?: IApiKeyService,
   hiddenSwitches?: HiddenSwitches,
   mediaModels?: IMediaModelService,
@@ -616,34 +619,53 @@ async function handleConfigPanelInteraction(
       await notice(settingsPermissionDeniedMessage(current));
       return false;
     };
-    let page: ConfigPage = "page" in action ? action.page : "response";
-    const options: IConfigPanelOptions = {
-      hiddenSwitches,
-      mcpEnabled,
-      channel: (id) => {
-        const channel = interaction.guild?.channels.cache.get(id);
-        if (!channel) return undefined;
-        // Not the CHANNEL_OBFUSCATED flag: a channel object in an interaction is not
-        // obfuscated and carries no overwrites, so caching it clears the flag and
-        // restores the name while the bot still cannot view the channel.
-        const hidden =
-          channel
-            .permissionsFor(interaction.client.user.id)
-            ?.has(PermissionFlagsBits.ViewChannel) === false;
-        return {
-          name: hidden ? null : channel.name,
-          parentId: channel.isThread() ? channel.parentId : null,
-        };
-      },
+    const renderPanel = async (
+      targetPage: ConfigPage,
+      source: ConfigInteraction,
+      pageOptions: Pick<IConfigPanelOptions, "autoPage" | "allowedPage"> = {},
+      knownSettings?: GuildSettings,
+    ): Promise<ReturnType<typeof buildConfigPanel>> => {
+      const options: IConfigPanelOptions = {
+        ...pageOptions,
+        hiddenSwitches,
+        mcpEnabled,
+        channel: (id) => {
+          const channel = source.guild?.channels.cache.get(id);
+          if (!channel) return undefined;
+          // Not the CHANNEL_OBFUSCATED flag: a channel object in an interaction is not
+          // obfuscated and carries no overwrites, so caching it clears the flag and
+          // restores the name while the bot still cannot view the channel.
+          const hidden =
+            channel.permissionsFor(source.client.user.id)?.has(PermissionFlagsBits.ViewChannel) ===
+            false;
+          return {
+            name: hidden ? null : channel.name,
+            parentId: channel.isThread() ? channel.parentId : null,
+          };
+        },
+      };
+      if (targetPage === "admin" && apiKeys?.enabled) {
+        options.guildConnection = apiKeys.getConnection({ scope: "guild", guildId });
+      }
+      const shown = knownSettings ?? (await settingsService.getGuildSettings(guildId));
+      if (targetPage === "features" && mediaModels) {
+        options.usedTranscriptionModel = await mediaModels.resolveTranscriptionModel(
+          shown.transcriptionModel,
+        );
+      }
+      return buildConfigPanel(targetPage, shown, options);
     };
+    let page: ConfigPage = "page" in action ? action.page : "response";
+    const pageOptions: Pick<IConfigPanelOptions, "autoPage" | "allowedPage"> = {};
     const settings = await settingsService.getGuildSettings(guildId);
     let staleEdit = false;
     if (action.action === "list" || action.action === "add" || action.action === "remove") {
-      options.autoPage = action.autoPage;
-      options.allowedPage = action.allowedPage;
+      pageOptions.autoPage = action.autoPage;
+      pageOptions.allowedPage = action.allowedPage;
     }
     if (action.action === "open" && interaction.isButton()) {
-      await interaction.reply(buildConfigPanel(page, settings, options));
+      const payload = await renderPanel(page, interaction, pageOptions, settings);
+      await interaction.reply({ ...payload, flags: payload.flags | MessageFlags.Ephemeral });
       return;
     }
     if (
@@ -662,8 +684,8 @@ async function handleConfigPanelInteraction(
         return;
       }
     } else if (action.action === "list" && interaction.isButton()) {
-      if (action.list === "auto") options.autoPage = action.index;
-      else options.allowedPage = action.index;
+      if (action.list === "auto") pageOptions.autoPage = action.index;
+      else pageOptions.allowedPage = action.index;
     } else {
       const valid =
         (action.action === "release" &&
@@ -715,8 +737,25 @@ async function handleConfigPanelInteraction(
         return;
       }
       if (action.action === "confirm" && interaction.isButton()) {
+        await interaction.deferUpdate();
         await settingsService.setSwitch(guildId, CONFIG_SWITCHES[action.key].field, true, actorId);
-        await interaction.update(
+        const panel = confirmations.get(interaction.message.id);
+        if (panel) {
+          try {
+            const shown = await panel.fetchReply();
+            // The key is matched too, so that user text shown on another page cannot pass for a button.
+            if (JSON.stringify(shown.components).includes(`"custom_id":"cfg:features:set:`)) {
+              await panel.editReply(await renderPanel("features", panel));
+              await interaction.deleteReply().catch((error: unknown) => {
+                logger.debug("Failed to delete the switch confirmation card", { error });
+              });
+              return;
+            }
+          } catch (error) {
+            logger.warn("Failed to update the settings panel after confirming a switch", { error });
+          }
+        }
+        await interaction.editReply(
           toNoticeEditPayload(
             buildSuccessNoticeContainer(
               `${CONFIG_SWITCHES[action.key].label}を **有効** にしました。設定パネルの表示は、ページを選び直すと更新されます。`,
@@ -729,11 +768,15 @@ async function handleConfigPanelInteraction(
         action.action === "set" &&
         action.enabled &&
         needsConfirmation(action.key) &&
-        !settings[CONFIG_SWITCHES[action.key].field]
+        !settings[CONFIG_SWITCHES[action.key].field] &&
+        interaction.isButton()
       ) {
-        await interaction.reply(
+        await interaction.deferUpdate();
+        const confirmation = await interaction.followUp(
           toNoticePayload(buildSwitchConfirmation(action.key, codeExecutionAllowedDomains), true),
         );
+        confirmations.set(confirmation.id, interaction);
+        setTimeout(() => confirmations.delete(confirmation.id), INTERACTION_TOKEN_TTL_MS).unref();
         return;
       }
       if (action.action === "release" || action.action === "release-clear") {
@@ -837,22 +880,12 @@ async function handleConfigPanelInteraction(
         else await settingsService.removeAllowedChannel(guildId, interaction.values[0], actorId);
       }
     }
-    if (page === "admin" && apiKeys?.enabled) {
-      options.guildConnection = apiKeys.getConnection({ scope: "guild", guildId });
-    }
-    let shown: GuildSettings | undefined;
-    if (page === "features" && mediaModels) {
+    if (page === "features" && mediaModels && !interaction.deferred) {
       // Finding out which model is used can wait for the lists of models past Discord's 3-second
       // deadline.
-      if (!interaction.deferred) await interaction.deferUpdate();
-      shown = await settingsService.getGuildSettings(guildId);
-      options.usedTranscriptionModel = await mediaModels.resolveTranscriptionModel(
-        shown.transcriptionModel,
-      );
+      await interaction.deferUpdate();
     }
-    // Read once: the model in use is shown beside the choice it was worked out from.
-    shown ??= await settingsService.getGuildSettings(guildId);
-    const payload = buildConfigPanel(page, shown, options);
+    const payload = await renderPanel(page, interaction, pageOptions);
     if (interaction.deferred) await interaction.editReply(payload);
     else await interaction.update(payload);
     if (staleEdit) {
