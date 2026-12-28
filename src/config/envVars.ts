@@ -13,7 +13,7 @@ export const envVarDefinitions: EnvVarDefinition[] = [
     name: "ENCRYPTION_KEY",
     required: false,
     description:
-      "OpenRouter 接続キーと MCP サーバの token の暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化し、token の要る MCP サーバを登録できない",
+      "OpenRouter 接続キーと MCP サーバの token の暗号化用キー（hex 64 文字）。未設定なら接続機能を無効化し、認証の要る MCP サーバを登録できない",
   },
   {
     name: "ALLOW_UNAUTHENTICATED",

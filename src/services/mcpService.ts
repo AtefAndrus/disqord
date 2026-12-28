@@ -8,15 +8,26 @@ import type {
 import {
   type IMcpClient,
   type IMcpConnection,
+  type McpChallenge,
   McpClientError,
   type McpFailure,
   type McpToolDefinition,
 } from "../llm/mcpClient";
+import {
+  type IMcpOAuth,
+  type McpAuthorizationRequest,
+  McpOAuth,
+  McpOAuthError,
+  type McpOAuthFailure,
+  type McpOAuthGrant,
+  type McpTokens,
+} from "../llm/mcpOAuth";
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import { estimateTextTokens } from "../utils/tokenEstimate";
 import { revealInvisible } from "../utils/visibleText";
 import type { ICryptoService } from "./cryptoService";
+import { McpTokenStore } from "./mcpTokenStore";
 
 export const MAX_MCP_SERVERS_PER_GUILD = 5;
 export const MAX_MCP_TOOLS_PER_SERVER = 200;
@@ -30,6 +41,7 @@ const MAX_TOOL_LABEL_CHARS = 100;
 const MAX_DEFINITION_CHARS = 32_000;
 const PERMISSION_TIMEOUT_MS = 5_000;
 const MAX_FUNCTION_NAME_CHARS = 64;
+const SIGN_IN_TIMEOUT_MS = 15 * 60_000;
 
 const WRITE_NOTICE =
   "This tool does not run now. It sends the user a card that shows the arguments, and runs only if the user approves it there. The result never returns to you. Tell the user to check the card, and do not say that the action was done.";
@@ -42,6 +54,8 @@ export interface McpGrant {
   serverHost: string;
   guildId: string;
   userId: string;
+  /** The sign-in whose account the tool was offered for. Null for a server without one. */
+  signInId: string | null;
   access: Exclude<McpAccess, "unused">;
   tool: McpToolDefinition;
   /** The stored text of `tool`, compared before the tool runs. */
@@ -52,6 +66,8 @@ export type McpRefusal =
   | "server_removed"
   | "user_not_allowed"
   | "registrant_not_allowed"
+  | "signin_changed"
+  | "signin_required"
   | "tool_changed"
   | "tool_unavailable";
 
@@ -63,14 +79,40 @@ export type McpRegistrationError =
   | "too_many_servers"
   | "name_taken"
   | "too_many_tools"
-  | McpFailure;
+  | McpFailure
+  | McpOAuthFailure;
 
 /** `stale` when the panel was built before the last change, or the server is gone. */
 export type McpChangeError =
   "stale" | "not_registrant" | "too_many_users" | "declared_write" | "too_many_tokens";
 
+export type McpSignInError =
+  | McpRegistrationError
+  | McpChangeError
+  /** The time ran out, or the user started another one. */
+  | "signin_expired"
+  | "signin_wrong_address"
+  | "signin_denied"
+  /** The users or the tools are not those that the panel of the sign-in showed. */
+  | "signin_sharing_changed";
+
+/** A sign-in that waits for the user, to show in a panel. */
+export interface McpSignInView {
+  id: string;
+  name: string;
+  serverHost: string;
+  /** The host whose page the user signs in on. */
+  signInHost: string;
+  url: string;
+  expiresAt: number;
+  /** The registration that is signed in to again. */
+  current?: McpServerView;
+}
+
 export interface McpServerView {
   server: McpServerRecord;
+  /** The registrant has to sign in again before any tool runs. */
+  signedOut: boolean;
   users: string[];
   tools: McpToolRecord[];
 }
@@ -82,6 +124,24 @@ export interface McpRegistration {
   url: string;
   token?: string;
 }
+
+interface PendingSignIn {
+  readonly id: string;
+  /** Rises with each start, because an earlier one can finish its preparation last. */
+  readonly order: number;
+  readonly guildId: string;
+  readonly userId: string;
+  readonly name: string;
+  readonly url: string;
+  /** The registration to sign in to again, as the last panel showed it. */
+  readonly existing?: { serverId: string; version: number };
+  readonly grant: McpOAuthGrant;
+  readonly expiresAt: number;
+  /** Missing while its code is exchanged, because a code is used only once. */
+  readonly request?: McpAuthorizationRequest;
+}
+
+type ListedTools = { tools: McpToolDefinition[]; excluded: number };
 
 function sortKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeys);
@@ -156,6 +216,11 @@ function withDefinition(row: McpToolRecord, definition: string): McpToolRecord {
 }
 
 export class McpService {
+  /** By guild and user, who have one at a time. A restart ends them. */
+  private readonly signIns = new Map<string, PendingSignIn>();
+  private startedSignIns = 0;
+  private readonly tokens: McpTokenStore;
+
   constructor(
     private readonly repository: IMcpServerRepository,
     private readonly client: IMcpClient,
@@ -166,7 +231,17 @@ export class McpService {
     /** Whether the user is in the guild and may use `/config`, asked of Discord each time. */
     private readonly canManage: (guildId: string, userId: string) => Promise<boolean>,
     private readonly now: () => number = Date.now,
-  ) {}
+    private readonly oauth: IMcpOAuth = new McpOAuth(),
+  ) {
+    this.tokens = new McpTokenStore(
+      repository,
+      client,
+      crypto,
+      oauth,
+      (guildId, url) => this.isPrivateAllowed(guildId, url),
+      now,
+    );
+  }
 
   get acceptsTokens(): boolean {
     return this.crypto !== null;
@@ -181,10 +256,17 @@ export class McpService {
     return server?.guildId === guildId ? this.view(server) : null;
   }
 
-  /** Connects before saving, so a server that cannot be used is never stored. */
+  /**
+   * Connects before saving, so a server that cannot be used is never stored. A server that asks for
+   * a token none was given for is stored by `completeSignIn`.
+   */
   async register(
     input: McpRegistration,
-  ): Promise<{ server: McpServerRecord; excluded: number } | { error: McpRegistrationError }> {
+  ): Promise<
+    | { server: McpServerRecord; excluded: number }
+    | { signIn: McpSignInView }
+    | { error: McpRegistrationError | "signin_expired" }
+  > {
     const { guildId, userId, name } = input;
     const token = input.token?.trim() || undefined;
     if (!/^[a-z0-9]{1,16}$/.test(name)) return { error: "invalid_name" };
@@ -195,39 +277,114 @@ export class McpService {
     const conflict = this.findConflict(guildId, name);
     if (conflict) return { error: conflict };
 
-    const listed = await this.fetchTools({
-      url,
-      token,
-      allowPrivate: this.isPrivateAllowed(guildId, url),
-    });
-    if ("error" in listed) return listed;
+    const listed = await this.fetchTools(() => this.openWith(guildId, url, token));
+    if ("error" in listed) {
+      if (listed.error !== "unauthorized" || token) return { error: listed.error };
+      if (!this.crypto) return { error: "token_unsupported" };
+      return this.startSignIn({ guildId, userId, name, url }, listed.challenge);
+    }
     if (!(await this.mayManage(guildId, userId))) return { error: "not_permitted" };
 
     const id = crypto.randomUUID();
-    const server: McpServerRecord = {
-      id,
-      guildId,
-      name,
-      url,
-      registeredBy: userId,
-      everyone: false,
-      token: token && this.crypto ? this.crypto.encrypt(token, tokenContext(guildId, id)) : null,
-      version: 1,
-      createdAt: this.now(),
-    };
-    return this.repository.transaction(() => {
-      const taken = this.findConflict(guildId, name);
-      if (taken) return { error: taken };
-      this.repository.insert(server);
-      for (const tool of listed.tools)
-        this.repository.putTool(id, {
-          name: tool.name,
-          definition: serializeDefinition(tool),
-          access: "unused",
-          changed: false,
-        });
-      return { server, excluded: listed.excluded };
-    });
+    return this.insert(
+      {
+        id,
+        guildId,
+        name,
+        url,
+        registeredBy: userId,
+        token: token ? this.tokens.sealFixed(guildId, id, token) : null,
+        signInId: null,
+      },
+      listed,
+    );
+  }
+
+  /** The sign-in with this id, while it waits for the user. */
+  findSignIn(guildId: string, userId: string, id: string): McpSignInView | null {
+    const pending = this.pendingSignIn(guildId, userId, id);
+    return pending?.request ? this.viewSignIn(pending, pending.request) : null;
+  }
+
+  /**
+   * Starts to replace the account of a registration, which stays as it is until `completeSignIn`.
+   * The caller checks that the user may still use `/config`, as for a `McpChange`.
+   */
+  async signInAgain(
+    change: McpChange,
+  ): Promise<{ signIn: McpSignInView } | { error: McpSignInError }> {
+    const { guildId, serverId, userId, version } = change;
+    const server = this.repository.find(serverId);
+    if (server?.guildId !== guildId || server.version !== version) return { error: "stale" };
+    if (server.registeredBy !== userId) return { error: "not_registrant" };
+    if (server.signInId === null) return { error: "stale" };
+    const { name, url } = server;
+    // Only to be told where to sign in. A server can list its tools to anyone, and ask later.
+    const listed = await this.fetchTools(() => this.openWith(guildId, url));
+    return this.startSignIn(
+      { guildId, userId, name, url, existing: { serverId, version } },
+      "error" in listed ? listed.challenge : undefined,
+    );
+  }
+
+  /**
+   * Takes the address that the browser ended on. After a failure that another try can solve, the
+   * sign-in goes on with a new link, which the result holds.
+   */
+  async completeSignIn(
+    guildId: string,
+    userId: string,
+    id: string,
+    address: string,
+  ): Promise<
+    | { server: McpServerRecord; excluded: number }
+    | { error: McpSignInError; signIn?: McpSignInView }
+  > {
+    const pending = this.pendingSignIn(guildId, userId, id);
+    if (!pending?.request) return { error: "signin_expired" };
+    const { request, grant } = pending;
+    const answer = readAnswer(address);
+    if (answer?.state !== request.state)
+      return { error: "signin_wrong_address", signIn: this.offerSignIn(pending, request) };
+
+    // Before any wait, so that the code is sent once.
+    const using: PendingSignIn = { ...pending, request: undefined };
+    this.signIns.set(signInKey(using), using);
+    const retry = (error: McpSignInError): ReturnType<McpService["renewSignIn"]> =>
+      this.renewSignIn(using, error);
+    if (answer.code === undefined)
+      return retry(answer.error === "access_denied" ? "signin_denied" : "signin_failed");
+    // The only sign that the page the user approved belongs to the server that will get the code.
+    if (answer.iss !== grant.server.issuer) return retry("signin_failed");
+
+    let tokens: McpTokens;
+    try {
+      tokens = await this.oauth.exchange(
+        grant,
+        { code: answer.code, iss: answer.iss, codeVerifier: request.codeVerifier },
+        (url) => this.isPrivateAllowed(guildId, url),
+      );
+    } catch (error) {
+      const failure = logSignInFailure("exchange", error);
+      if (failure !== "signin_rejected" && failure !== "signin_unsupported") return retry(failure);
+      this.endSignIn(using);
+      return { error: failure };
+    }
+    const receivedAt = this.now();
+    const listed = await this.fetchTools(() =>
+      this.openWith(guildId, using.url, tokens.accessToken),
+    );
+    if ("error" in listed) return retry(listed.error);
+    const permitted = await this.mayManage(guildId, userId);
+    if (this.pendingSignIn(guildId, userId, id) !== using) return { error: "signin_expired" };
+    if (!permitted) {
+      this.endSignIn(using);
+      return { error: "not_permitted" };
+    }
+    const saved = this.saveSignIn(using, tokens, receivedAt, listed);
+    if ("error" in saved && saved.error === "signin_sharing_changed") return retry(saved.error);
+    this.endSignIn(using);
+    return saved;
   }
 
   /** Any user of `/config` can remove a server; the caller checks that permission. */
@@ -277,22 +434,13 @@ export class McpService {
     const server = this.repository.find(serverId);
     if (server?.guildId !== guildId) return { error: "stale" };
     if (server.registeredBy !== userId) return { error: "not_registrant" };
-    const endpoint = this.endpointOf(server);
-    if (!endpoint) return { error: "token_unreadable" };
-    const listed = await this.fetchTools(endpoint);
-    if ("error" in listed) return listed;
+    const listed = await this.fetchTools(() => this.tokens.open(server));
+    if ("error" in listed) return { error: listed.error };
     return this.repository.transaction(() => {
-      if (!this.repository.find(serverId)) return { error: "stale" as const };
-      const current = new Map(listed.tools.map((tool) => [tool.name, serializeDefinition(tool)]));
-      for (const row of this.repository.listTools(serverId)) {
-        const definition = current.get(row.name);
-        if (definition === undefined) this.repository.deleteTool(serverId, row.name);
-        else this.repository.putTool(serverId, withDefinition(row, definition));
-        current.delete(row.name);
-      }
-      for (const [name, definition] of current)
-        this.repository.putTool(serverId, { name, definition, access: "unused", changed: false });
-      this.repository.bumpVersion(serverId);
+      // The list of another account must not replace that of the present one.
+      if (this.repository.find(serverId)?.signInId !== server.signInId)
+        return { error: "stale" as const };
+      this.takeIn(serverId, listed.tools);
       return { excluded: listed.excluded };
     });
   }
@@ -331,6 +479,7 @@ export class McpService {
           serverHost: new URL(server.url).host,
           guildId,
           userId,
+          signInId: server.signInId,
           access,
           tool,
           definition,
@@ -345,6 +494,9 @@ export class McpService {
     const server = this.repository.find(grant.serverId);
     if (!server) return "server_removed";
     if (!this.isAllowedUser(server, grant.userId)) return "user_not_allowed";
+    if (server.signInId !== grant.signInId) return "signin_changed";
+    // A connection from before the sign-in ended could still work.
+    if (this.tokens.isSignedOut(server)) return "signin_required";
     const tool = this.repository.findTool(server.id, grant.tool.name);
     return tool?.definition === grant.definition && tool.access === grant.access
       ? null
@@ -366,9 +518,7 @@ export class McpService {
   async connect(grant: McpGrant, signal?: AbortSignal): Promise<IMcpConnection> {
     const server = this.repository.find(grant.serverId);
     if (!server) throw new McpClientError("failed");
-    const endpoint = this.endpointOf(server);
-    if (!endpoint) throw new McpClientError("token_unreadable");
-    return this.client.open(endpoint, signal);
+    return this.tokens.open(server, signal);
   }
 
   /**
@@ -388,6 +538,7 @@ export class McpService {
     const definition = serializeDefinition(tool);
     if (definition === grant.definition) return null;
     this.repository.transaction(() => {
+      if (this.repository.find(grant.serverId)?.signInId !== grant.signInId) return;
       const row = this.repository.findTool(grant.serverId, grant.tool.name);
       if (row?.definition !== grant.definition) return;
       this.repository.putTool(grant.serverId, withDefinition(row, definition));
@@ -407,6 +558,7 @@ export class McpService {
   private view(server: McpServerRecord): McpServerView {
     return {
       server,
+      signedOut: this.tokens.isSignedOut(server),
       users: this.repository.listUsers(server.id),
       tools: this.repository.listTools(server.id),
     };
@@ -431,46 +583,164 @@ export class McpService {
     return servers.length >= MAX_MCP_SERVERS_PER_GUILD ? "too_many_servers" : null;
   }
 
+  private pendingSignIn(guildId: string, userId: string, id: string): PendingSignIn | undefined {
+    const pending = this.signIns.get(signInKey({ guildId, userId }));
+    return pending?.id === id && this.now() < pending.expiresAt ? pending : undefined;
+  }
+
+  private endSignIn(pending: PendingSignIn): void {
+    if (this.signIns.get(signInKey(pending)) === pending) this.signIns.delete(signInKey(pending));
+  }
+
+  private async startSignIn(
+    target: Pick<PendingSignIn, "guildId" | "userId" | "name" | "url" | "existing">,
+    challenge: McpChallenge = {},
+  ): Promise<{ signIn: McpSignInView } | { error: McpOAuthFailure | "signin_expired" }> {
+    this.startedSignIns += 1;
+    const order = this.startedSignIns;
+    let grant: McpOAuthGrant;
+    let request: McpAuthorizationRequest;
+    try {
+      grant = await this.oauth.prepare(target.url, challenge, (url) =>
+        this.isPrivateAllowed(target.guildId, url),
+      );
+      request = await this.oauth.authorize(grant);
+    } catch (error) {
+      return { error: logSignInFailure("start", error) };
+    }
+    const now = this.now();
+    for (const [key, { expiresAt }] of this.signIns) if (expiresAt <= now) this.signIns.delete(key);
+    if ((this.signIns.get(signInKey(target))?.order ?? 0) > order)
+      return { error: "signin_expired" };
+    const pending = {
+      ...target,
+      id: crypto.randomUUID(),
+      order,
+      grant,
+      expiresAt: now + SIGN_IN_TIMEOUT_MS,
+    };
+    return { signIn: this.offerSignIn(pending, request) };
+  }
+
+  /** Reports `error` with a link for another try, unless the user has started another sign-in. */
+  private async renewSignIn(
+    pending: PendingSignIn,
+    error: McpSignInError,
+  ): Promise<{ error: McpSignInError; signIn?: McpSignInView }> {
+    const request = await this.oauth.authorize(pending.grant);
+    if (!this.pendingSignIn(pending.guildId, pending.userId, pending.id))
+      return { error: "signin_expired" };
+    return { error, signIn: this.offerSignIn(pending, request) };
+  }
+
+  /** For a panel, which shows the present users and tools. A change after it refuses the sign-in. */
+  private offerSignIn(pending: PendingSignIn, request: McpAuthorizationRequest): McpSignInView {
+    const { existing } = pending;
+    const version = existing && this.repository.find(existing.serverId)?.version;
+    this.signIns.set(signInKey(pending), {
+      ...pending,
+      request,
+      ...(existing && version !== undefined && { existing: { ...existing, version } }),
+    });
+    return this.viewSignIn(pending, request);
+  }
+
+  private viewSignIn(pending: PendingSignIn, { url }: McpAuthorizationRequest): McpSignInView {
+    const { existing, guildId } = pending;
+    return {
+      id: pending.id,
+      name: pending.name,
+      serverHost: new URL(pending.url).host,
+      signInHost: new URL(url).host,
+      url,
+      expiresAt: pending.expiresAt,
+      current: (existing && this.get(guildId, existing.serverId)) ?? undefined,
+    };
+  }
+
+  private saveSignIn(
+    { guildId, userId, name, url, existing, grant }: PendingSignIn,
+    tokens: McpTokens,
+    receivedAt: number,
+    listed: ListedTools,
+  ): { server: McpServerRecord; excluded: number } | { error: McpSignInError } {
+    const signInId = crypto.randomUUID();
+    if (!existing) {
+      const id = crypto.randomUUID();
+      const token = this.tokens.sealSignIn(guildId, id, grant, tokens, receivedAt);
+      return this.insert({ id, guildId, name, url, registeredBy: userId, token, signInId }, listed);
+    }
+    const { serverId, version } = existing;
+    return this.repository.transaction(() => {
+      const server = this.repository.find(serverId);
+      if (!server) return { error: "stale" as const };
+      if (server.version !== version) return { error: "signin_sharing_changed" as const };
+      const token = this.tokens.sealSignIn(guildId, serverId, grant, tokens, receivedAt);
+      this.repository.setSignIn(serverId, signInId, token);
+      this.takeIn(serverId, listed.tools);
+      return { server: { ...server, token, signInId }, excluded: listed.excluded };
+    });
+  }
+
+  private insert(
+    registration: Omit<McpServerRecord, "everyone" | "version" | "createdAt">,
+    { tools, excluded }: ListedTools,
+  ): { server: McpServerRecord; excluded: number } | { error: McpRegistrationError } {
+    const server = { ...registration, everyone: false, version: 1, createdAt: this.now() };
+    return this.repository.transaction(() => {
+      const taken = this.findConflict(server.guildId, server.name);
+      if (taken) return { error: taken };
+      this.repository.insert(server);
+      for (const tool of tools)
+        this.repository.putTool(server.id, {
+          name: tool.name,
+          definition: serializeDefinition(tool),
+          access: "unused",
+          changed: false,
+        });
+      return { server, excluded };
+    });
+  }
+
+  /** Replaces the stored list by the server's current one. Runs in a transaction of the caller. */
+  private takeIn(serverId: string, tools: readonly McpToolDefinition[]): void {
+    const current = new Map(tools.map((tool) => [tool.name, serializeDefinition(tool)]));
+    for (const row of this.repository.listTools(serverId)) {
+      const definition = current.get(row.name);
+      if (definition === undefined) this.repository.deleteTool(serverId, row.name);
+      else this.repository.putTool(serverId, withDefinition(row, definition));
+      current.delete(row.name);
+    }
+    for (const [name, definition] of current)
+      this.repository.putTool(serverId, { name, definition, access: "unused", changed: false });
+    this.repository.bumpVersion(serverId);
+  }
+
+  private openWith(guildId: string, url: string, token?: string): Promise<IMcpConnection> {
+    return this.client.open({ url, token, allowPrivate: this.isPrivateAllowed(guildId, url) });
+  }
+
   private async fetchTools(
-    endpoint: Parameters<IMcpClient["open"]>[0],
-  ): Promise<
-    { tools: McpToolDefinition[]; excluded: number } | { error: "too_many_tools" | McpFailure }
-  > {
+    open: () => Promise<IMcpConnection>,
+  ): Promise<ListedTools | { error: "too_many_tools" | McpFailure; challenge?: McpChallenge }> {
     let connection: IMcpConnection;
     try {
-      connection = await this.client.open(endpoint);
+      connection = await open();
     } catch (error) {
       const failure = error instanceof McpClientError ? error.failure : "failed";
       logger.warn("Listing the tools of an MCP server failed", {
         failure,
         status: error instanceof McpClientError ? error.status : undefined,
       });
-      return { error: failure };
+      return {
+        error: failure,
+        challenge: error instanceof McpClientError ? error.challenge : undefined,
+      };
     }
     void connection.close();
     if (connection.tools.length > MAX_MCP_TOOLS_PER_SERVER) return { error: "too_many_tools" };
     const tools = acceptTools(connection.tools);
     return { tools, excluded: connection.tools.length - tools.length };
-  }
-
-  private endpointOf(server: McpServerRecord): Parameters<IMcpClient["open"]>[0] | null {
-    const endpoint = {
-      url: server.url,
-      allowPrivate: this.isPrivateAllowed(server.guildId, server.url),
-    };
-    if (!server.token) return endpoint;
-    try {
-      const { ciphertext, iv, authTag } = server.token;
-      const token = this.crypto?.decrypt(
-        ciphertext,
-        iv,
-        authTag,
-        tokenContext(server.guildId, server.id),
-      );
-      return token === undefined ? null : { ...endpoint, token };
-    } catch {
-      return null;
-    }
   }
 
   private change(change: McpChange, apply: () => McpChangeError | null): McpChangeError | null {
@@ -530,9 +800,28 @@ export interface McpChange {
   version: number;
 }
 
-/** Bound to the row, so that a ciphertext moved to another row cannot be decrypted. */
-function tokenContext(guildId: string, serverId: string): string {
-  return `mcp:${guildId}:${serverId}`;
+function signInKey({ guildId, userId }: { guildId: string; userId: string }): string {
+  return `${guildId}:${userId}`;
+}
+
+/** What the authorization server put into the address of the callback, or null for other text. */
+function readAnswer(
+  address: string,
+): { state: string; iss?: string; code?: string; error?: string } | null {
+  const text = address.trim();
+  // Some browsers copy the address without its scheme.
+  const url = URL.parse(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+  const read = (name: string): string | undefined => url?.searchParams.get(name) ?? undefined;
+  const [state, code, error] = [read("state"), read("code"), read("error")];
+  if (state === undefined || (code === undefined && error === undefined)) return null;
+  return { state, iss: read("iss"), code, error };
+}
+
+function logSignInFailure(stage: "start" | "exchange", error: unknown): McpOAuthFailure {
+  if (!(error instanceof McpOAuthError)) throw error;
+  const { failure, status } = error;
+  logger.warn("Signing in to an MCP server failed", { stage, failure, status });
+  return failure;
 }
 
 /** The server itself says that the tool writes, so the registrant cannot say that it only reads. */

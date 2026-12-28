@@ -2,6 +2,13 @@ import type { Database } from "bun:sqlite";
 
 export type McpAccess = "unused" | "read" | "write";
 
+export interface EncryptedToken {
+  ciphertext: string;
+  /** Different for every encryption, so it also tells whether the token was replaced. */
+  iv: string;
+  authTag: string;
+}
+
 export interface McpServerRecord {
   id: string;
   guildId: string;
@@ -9,7 +16,9 @@ export interface McpServerRecord {
   url: string;
   registeredBy: string;
   everyone: boolean;
-  token: { ciphertext: string; iv: string; authTag: string } | null;
+  token: EncryptedToken | null;
+  /** Of the last sign-in in a browser, which `token` then holds the result of. Null for a fixed token. */
+  signInId: string | null;
   /** Increases with every change to the users, the definitions, or the access. */
   version: number;
   createdAt: number;
@@ -34,6 +43,7 @@ interface ServerRow {
   encrypted_token: string | null;
   iv: string | null;
   auth_tag: string | null;
+  sign_in_id: string | null;
   version: number;
   created_at: number;
 }
@@ -53,6 +63,9 @@ export interface IMcpServerRepository {
   find(id: string): McpServerRecord | null;
   insert(server: McpServerRecord): void;
   bumpVersion(id: string): void;
+  /** Only while the stored token is still the one with `iv`. */
+  replaceToken(id: string, iv: string, token: EncryptedToken): boolean;
+  setSignIn(id: string, signInId: string, token: EncryptedToken): void;
   delete(id: string): boolean;
   deleteByGuild(guildId: string): number;
   deleteGuildsNotIn(guildIds: readonly string[]): number;
@@ -77,6 +90,7 @@ function toServer(row: ServerRow): McpServerRecord {
       row.encrypted_token !== null && row.iv !== null && row.auth_tag !== null
         ? { ciphertext: row.encrypted_token, iv: row.iv, authTag: row.auth_tag }
         : null,
+    signInId: row.sign_in_id,
     version: row.version,
     createdAt: row.created_at,
   };
@@ -113,8 +127,8 @@ export class McpServerRepository implements IMcpServerRepository {
     this.db
       .query(
         `INSERT INTO mcp_servers
-           (id, guild_id, name, url, registered_by, everyone, encrypted_token, iv, auth_tag, version, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, guild_id, name, url, registered_by, everyone, encrypted_token, iv, auth_tag, sign_in_id, version, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         server.id,
@@ -126,6 +140,7 @@ export class McpServerRepository implements IMcpServerRepository {
         server.token?.ciphertext ?? null,
         server.token?.iv ?? null,
         server.token?.authTag ?? null,
+        server.signInId,
         server.version,
         server.createdAt,
       );
@@ -133,6 +148,24 @@ export class McpServerRepository implements IMcpServerRepository {
 
   bumpVersion(id: string): void {
     this.db.query("UPDATE mcp_servers SET version = version + 1 WHERE id = ?").run(id);
+  }
+
+  replaceToken(id: string, iv: string, token: EncryptedToken): boolean {
+    return (
+      this.db
+        .query(
+          "UPDATE mcp_servers SET encrypted_token = ?, iv = ?, auth_tag = ? WHERE id = ? AND iv = ?",
+        )
+        .run(token.ciphertext, token.iv, token.authTag, id, iv).changes > 0
+    );
+  }
+
+  setSignIn(id: string, signInId: string, token: EncryptedToken): void {
+    this.db
+      .query(
+        "UPDATE mcp_servers SET encrypted_token = ?, iv = ?, auth_tag = ?, sign_in_id = ? WHERE id = ?",
+      )
+      .run(token.ciphertext, token.iv, token.authTag, signInId, id);
   }
 
   delete(id: string): boolean {

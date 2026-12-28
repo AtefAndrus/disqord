@@ -42,9 +42,9 @@ How a run works, the model it uses, and the rule for choosing scenarios before a
   `mcp` asks for two headings of a table of contents that only the server's tool returns, and checks them in the reply, the tool's name in the footer, and the call in the bot's log.
   `mcp-card` registers the same tool as one that writes, and checks that a card with a 実行 button and the argument replies to the request, and that neither the reply nor its footer shows that the tool ran.
   Both read the bot's log, so `--no-spawn` cannot run them, and both turn 会話履歴 off, because an earlier reply would hold the answer, so a scenario that needs it on goes into another run.
-  Neither covers the settings screen or what happens after a press, because a bot cannot press a button.
+  Neither covers the settings screen, a sign-in in a browser, or what happens after a press, because a bot cannot press a button.
   The server belongs to someone else: when it is down or no longer offers the tool, both stop before posting anything.
-  Run it before merging a PR that changes `src/services/mcpService.ts` or `src/services/mcpToolSession.ts` (both), `src/llm/mcpClient.ts`, `src/utils/publicFetch.ts`, or `src/db/repositories/mcpServer.ts` (`mcp`), or `src/bot/mcpApprovals.ts` or `src/bot/mcpApprovalCard.ts` (`mcp-card`).
+  Run it before merging a PR that changes `src/services/mcpService.ts`, `src/services/mcpTokenStore.ts`, or `src/services/mcpToolSession.ts` (both), `src/llm/mcpClient.ts`, `src/utils/publicFetch.ts`, or `src/db/repositories/mcpServer.ts` (`mcp`), or `src/bot/mcpApprovals.ts` or `src/bot/mcpApprovalCard.ts` (`mcp-card`).
 - `bun run e2e cron-search` runs only when named and needs the tester bot permissions required by `cron`. It inserts a one-off job with `web_search = 1`, waits for its post, checks for the closed Collapsible with the result links, and deletes the job. Run it before merging a PR that changes scheduled Web search.
 - `bun run e2e byok-invalid-key` runs only when named and requires `ENCRYPTION_KEY` to match the spawned bot and the tester bot to have no existing user connection.
   It encrypts an invalid user credential into the bot's database, mentions the bot, requires an authentication error with `/account` guidance, and deletes the inserted row in cleanup.

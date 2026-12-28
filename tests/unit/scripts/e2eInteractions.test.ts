@@ -148,6 +148,9 @@ test("the token of an MCP server is not logged, and the other fields are", async
   expect(await form("token", "secret-token")).toEqual([
     { got: "mcp:register", input: [["token", "(hidden)"]] },
   ]);
+  expect(await form("address", "http://127.0.0.1:47631/callback?code=secret")).toEqual([
+    { got: "mcp:register", input: [["address", "(hidden)"]] },
+  ]);
   expect(await form("name", "docs")).toEqual([{ got: "mcp:register", input: [["name", "docs"]] }]);
 });
 
@@ -166,6 +169,11 @@ test("response texts cover nested components, button labels, and prefilled field
       files: [{ name: "a.md", description: "bytes" }],
     }),
   ).toEqual(["**temperature**: 0〜2", "[もう一度入力]", 'seed="7"']);
+  expect(
+    responseTexts({
+      content: "1. [開く](https://auth.example/authorize?state=a&code_challenge=b&x=c)を押す",
+    }),
+  ).toEqual(["1. [開く]((hidden))を押す"]);
   expect(responseTexts("plain")).toEqual(["plain"]);
   expect(responseTexts(undefined)).toEqual([]);
 });

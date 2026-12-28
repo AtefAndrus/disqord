@@ -17,6 +17,7 @@ import {
   type McpRegistrationError,
   type McpServerView,
   type McpService,
+  type McpSignInError,
 } from "../../services/mcpService";
 import {
   canManageGuildSettings,
@@ -33,10 +34,12 @@ import {
 import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 import {
+  buildMcpAddressModal,
   buildMcpDetail,
   buildMcpList,
   buildMcpRegistrationModal,
   buildMcpRemoval,
+  buildMcpSignIn,
   buildMcpTools,
   buildMcpUsers,
   formatMcpDefinitions,
@@ -52,7 +55,9 @@ import {
 const REQUEST_OVERHEAD_BYTES = 64 * 1024;
 const INVALID_MESSAGE = "この操作は無効です。`/config` から開き直してください。";
 
-export const MCP_ERROR_MESSAGES: Record<McpRegistrationError | McpChangeError, string> = {
+type McpError = McpRegistrationError | McpChangeError | McpSignInError;
+
+export const MCP_ERROR_MESSAGES: Record<McpError, string> = {
   invalid_name: "名前は、英小文字と数字で 1〜16 文字にしてください。",
   invalid_url:
     "この URL は登録できません。`https://` で始まり、ユーザー名、パスワード、`?`、`#` を含まない URL を入力してください。",
@@ -71,7 +76,21 @@ export const MCP_ERROR_MESSAGES: Record<McpRegistrationError | McpChangeError, s
   token_unreadable: "保存した token を読み取れません。この登録を削除して、登録し直してください。",
   timeout: "MCP サーバの応答が時間内に終わりませんでした。時間をおいてやり直してください。",
   unauthorized:
-    "MCP サーバに認証を断られました。token が正しいか確認してください。固定の token を受け付けない MCP サーバは使えません。",
+    "MCP サーバに認証を断られました。token を入力した場合は、正しいか確認してください。token を空にして登録すると、ブラウザでサインインできることがあります。",
+  signin_required:
+    "MCP サーバへのサインインが切れています。「サインインし直す」からサインインしてください。",
+  signin_unsupported:
+    "この MCP サーバのサインインには対応していません。固定の token を発行できる MCP サーバなら、token を入力して登録してください。",
+  signin_rejected: "サインインを続けられなくなりました。始めからやり直してください。",
+  signin_failed: "サインインを終えられませんでした。時間をおいて、もう一度サインインしてください。",
+  signin_expired:
+    "このサインインは、期限が切れたか、新しく始めたサインインに替わりました。始めからやり直してください。",
+  signin_wrong_address:
+    "貼り付けたアドレスでは、サインインを確認できませんでした。承認した後のページのアドレスを、最後までコピーして貼り付けてください。",
+  signin_denied:
+    "サインインのページで承認されませんでした。使う場合は、もう一度サインインしてください。",
+  signin_sharing_changed:
+    "サインインの間に、使える人か使うツールが変わったため、アカウントを替えませんでした。今の内容を確認して、もう一度サインインしてください。",
   input_required: "この MCP サーバは、接続の途中で追加の入力を求めるため使えません。",
   failed:
     "MCP サーバからツールの一覧を取得できませんでした。URL を確認するか、時間をおいてやり直してください。",
@@ -83,7 +102,6 @@ export const MCP_ERROR_MESSAGES: Record<McpRegistrationError | McpChangeError, s
   too_many_tokens: `このサーバーで使うツールの定義の合計が、上限（${MAX_MCP_DEFINITION_TOKENS.toLocaleString("en-US")} トークン）を超えるため、保存しませんでした。使うツールを減らしてください。`,
 };
 
-type McpError = McpRegistrationError | McpChangeError;
 type McpInteraction =
   | ButtonInteraction
   | StringSelectMenuInteraction
@@ -168,6 +186,46 @@ export function createMcpPanelHandler(
       const userId = interaction.user.id;
       const list = (): ContainerBuilder => buildMcpList(mcp.list(guildId), mcp.acceptsTokens);
 
+      const showRegistered = async (
+        { server, excluded }: { server: { id: string }; excluded: number },
+        done: string,
+      ): Promise<void> => {
+        const view = mcp.get(guildId, server.id);
+        await show(
+          view ? buildMcpDetail(view, userId, `${done}${describeExcluded(excluded)}`) : list(),
+        );
+      };
+
+      if ("signInId" in action) {
+        const { signInId } = action;
+        const waiting = mcp.findSignIn(guildId, userId, signInId);
+        if (action.action === "paste" && interaction.isButton()) {
+          if (waiting) await interaction.showModal(buildMcpAddressModal(signInId));
+          else {
+            await show(list());
+            await notice(MCP_ERROR_MESSAGES.signin_expired);
+          }
+        } else if (action.action === "answer" && interaction.isModalSubmit()) {
+          await interaction.deferUpdate();
+          const result = await mcp.completeSignIn(
+            guildId,
+            userId,
+            signInId,
+            interaction.fields.getTextInputValue(MCP_MODAL_FIELDS.address),
+          );
+          if ("error" in result) {
+            await show(result.signIn ? buildMcpSignIn(result.signIn) : list());
+            await notice(MCP_ERROR_MESSAGES[result.error]);
+          } else
+            await showRegistered(
+              result,
+              waiting?.current
+                ? "**サインインし直しました。**"
+                : "**サインインして、登録しました。**「使うツールを選ぶ」で選ぶまで、どのツールも使われません。",
+            );
+        } else await notice(INVALID_MESSAGE);
+        return;
+      }
       if (!("serverId" in action)) {
         if (action.action === "register" && interaction.isModalSubmit()) {
           await interaction.deferUpdate();
@@ -187,15 +245,18 @@ export function createMcpPanelHandler(
             await notice(MCP_ERROR_MESSAGES[result.error]);
             return;
           }
-          const view = mcp.get(guildId, result.server.id);
-          await show(
-            view
-              ? buildMcpDetail(
-                  view,
-                  userId,
-                  `**登録しました。**「使うツールを選ぶ」で選ぶまで、どのツールも使われません。${describeExcluded(result.excluded)}`,
-                )
-              : list(),
+          if ("signIn" in result) {
+            await show(
+              buildMcpSignIn(
+                result.signIn,
+                "**この MCP サーバを使うには、サインインが要ります。** まだ登録していません。",
+              ),
+            );
+            return;
+          }
+          await showRegistered(
+            result,
+            "**登録しました。**「使うツールを選ぶ」で選ぶまで、どのツールも使われません。",
           );
         } else if (action.action === "open" && interaction.isButton()) {
           await interaction.reply(toNoticePayload(list(), true));
@@ -251,6 +312,14 @@ export function createMcpPanelHandler(
           return;
         }
         error = "stale";
+      } else if (action.action === "signin") {
+        await interaction.deferUpdate();
+        const result = await mcp.signInAgain(change);
+        if ("signIn" in result) {
+          await show(buildMcpSignIn(result.signIn));
+          return;
+        }
+        error = result.error;
       } else if (action.action === "refresh") {
         if (view.server.version === version) {
           await interaction.deferUpdate();

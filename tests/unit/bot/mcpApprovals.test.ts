@@ -38,6 +38,7 @@ const GRANT: McpGrant = {
   serverHost: "notes.example",
   guildId: "1",
   userId: "3",
+  signInId: null,
   access: "write",
   tool: TOOL,
   definition: JSON.stringify(TOOL),

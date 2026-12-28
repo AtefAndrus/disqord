@@ -56,7 +56,7 @@ describe("McpService", () => {
       url: `https://${name}.example/mcp`,
       ...extra,
     });
-    if ("error" in result) throw new Error(result.error);
+    if (!("server" in result)) throw new Error(JSON.stringify(result));
     return result.server.id;
   }
 
@@ -201,7 +201,13 @@ describe("McpService", () => {
         onOpen = () => {
           throw new McpClientError("unauthorized", 401);
         };
-        const input = { guildId: GUILD, userId: OWNER, name: "docs", url: "https://a.example/" };
+        const input = {
+          guildId: GUILD,
+          userId: OWNER,
+          name: "docs",
+          url: "https://a.example/",
+          token: "wrong",
+        };
         expect(await service.register(input)).toEqual({ error: "unauthorized" });
         onOpen = () => {
           throw new Error("private detail");
@@ -253,7 +259,7 @@ describe("McpService", () => {
         name: "docs",
         url: "https://a.example/",
       });
-      if ("error" in result) throw new Error(result.error);
+      if (!("server" in result)) throw new Error(JSON.stringify(result));
       expect(result.excluded).toBe(14);
       expect(service.get(GUILD, result.server.id)?.tools.map(({ name }) => name)).toEqual([
         "kept",

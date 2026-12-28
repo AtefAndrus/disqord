@@ -1,6 +1,7 @@
 import {
   type CallToolResult,
   Client,
+  extractWWWAuthenticateParams,
   InsufficientScopeError,
   SdkError,
   SdkErrorCode,
@@ -52,14 +53,24 @@ export type McpFailure =
   | "token_unreadable"
   | "timeout"
   | "unauthorized"
+  /** The registrant has to sign in again, so nothing was sent. */
+  | "signin_required"
   | "input_required"
   | "failed";
 
-/** Carries no text from the server, so that it can be logged. */
+/** How a server that answered 401 says to sign in. */
+export interface McpChallenge {
+  resourceMetadataUrl?: URL;
+  scope?: string;
+}
+
+/** The failure and the status hold no text from the server, so that they can be logged. */
 export class McpClientError extends Error {
   constructor(
     readonly failure: McpFailure,
     readonly status?: number,
+    /** Written by the server. Only of an `unauthorized` connection. */
+    readonly challenge?: McpChallenge,
   ) {
     super(`MCP request failed: ${failure}`);
     this.name = "McpClientError";
@@ -147,16 +158,22 @@ export class McpClient implements IMcpClient {
     });
     // Until the handshake ends, closing the SDK's client does not stop the transport's requests.
     const closed = new AbortController();
+    let challenge: McpChallenge | undefined;
     const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
       fetch: async (url, init) => {
         // The stream for notifications, which the bot does not use. 405 is how a server says it
         // has none. A stream that resumes a response has this header.
         if (init?.method === "GET" && !new Headers(init.headers).has("last-event-id"))
           return new Response(null, { status: 405 });
-        return publicFetch(url, {
+        const response = await publicFetch(url, {
           ...init,
           signal: AbortSignal.any([closed.signal, ...(init?.signal ? [init.signal] : [])]),
         });
+        if (response.status === 401) {
+          const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
+          challenge = { resourceMetadataUrl, scope };
+        }
+        return response;
       },
       ...(endpoint.token !== undefined && {
         requestInit: { headers: { Authorization: `Bearer ${endpoint.token}` } },
@@ -199,7 +216,8 @@ export class McpClient implements IMcpClient {
       tools = await abortable(connectAndList(), options.signal);
     } catch (error) {
       void close();
-      throw toClientError(error, refused.signal, deadline, signal);
+      const { failure, status } = toClientError(error, refused.signal, deadline, signal);
+      throw new McpClientError(failure, status, failure === "unauthorized" ? challenge : undefined);
     }
 
     return {

@@ -30,7 +30,11 @@ import type { ConnectionStatus } from "../../src/services/apiKeyService";
 import { nextThreeRuns } from "../../src/services/cronSchedule";
 import { buildScheduledPages } from "../../src/services/cronService";
 import type { McpGrant } from "../../src/services/mcpService";
-import { type McpServerView, serializeDefinition } from "../../src/services/mcpService";
+import {
+  type McpServerView,
+  type McpSignInView,
+  serializeDefinition,
+} from "../../src/services/mcpService";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings, ResponseArtifact } from "../../src/types";
@@ -61,6 +65,7 @@ import {
   buildMcpDetail,
   buildMcpList,
   buildMcpRemoval,
+  buildMcpSignIn,
   buildMcpTools,
   buildMcpUsers,
 } from "../../src/utils/mcpPanel";
@@ -437,10 +442,12 @@ export async function buildFixtures(): Promise<IFixture[]> {
       registeredBy: "200000000000000000",
       everyone: false,
       token: null,
+      signInId: null,
       version: 1,
       createdAt: 0,
       ...server,
     },
+    signedOut: false,
     users,
     tools: names.map((tool, i) => ({
       name: tool,
@@ -470,6 +477,23 @@ export async function buildFixtures(): Promise<IFixture[]> {
     ["200000000000000001", "200000000000000002"],
   );
   const registrant = mcpDocs.server.registeredBy;
+  const mcpSignedOut: McpServerView = {
+    ...mcpServer(
+      "notion",
+      ["search", "create-page"],
+      { signInId: "s", token: { ciphertext: "", iv: "", authTag: "" } },
+      ["200000000000000001"],
+    ),
+    signedOut: true,
+  };
+  const mcpSignIn: McpSignInView = {
+    id: "11111111-2222-3333-4444-555555555555",
+    name: "notion",
+    serverHost: "mcp.notion.example",
+    signInHost: "auth.notion.example",
+    url: "https://auth.notion.example/authorize?state=1",
+    expiresAt: Date.now() + 15 * 60_000,
+  };
   fixtures.push(
     {
       id: "config-mcp-list",
@@ -498,6 +522,29 @@ export async function buildFixtures(): Promise<IFixture[]> {
         buildMcpDetail(mcpDocs, registrant),
         buildMcpDetail(mcpLarge, "200000000000000009"),
         buildMcpRemoval(mcpDocs),
+      ]),
+    },
+    {
+      id: "config-mcp-signin",
+      title: "/config · MCP · サインイン",
+      note: "登録するとき、リンクがボタンに収まらない長さのとき、サインインし直すとき",
+      messages: packContainers([
+        buildMcpSignIn(
+          mcpSignIn,
+          "**この MCP サーバを使うには、サインインが要ります。** まだ登録していません。",
+        ),
+        buildMcpSignIn({ ...mcpSignIn, url: `${mcpSignIn.url}${"0".repeat(600)}` }),
+        buildMcpSignIn({ ...mcpSignIn, current: mcpSignedOut }),
+      ]),
+    },
+    {
+      id: "config-mcp-signed-out",
+      title: "/config · MCP · サインインが切れたとき",
+      note: "一覧、登録した人の詳細、使える人",
+      messages: packContainers([
+        buildMcpList([mcpSignedOut], true),
+        buildMcpDetail(mcpSignedOut, registrant),
+        buildMcpUsers(mcpSignedOut),
       ]),
     },
     {
@@ -684,6 +731,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     serverHost: "mcp.notes.example",
     guildId: settings.guildId,
     userId: "200000000000000000",
+    signInId: null,
     access: "write",
     tool: { name: "create-page", inputSchema: { type: "object" } },
     definition: "",
