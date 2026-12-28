@@ -1,3 +1,10 @@
+# 既定では通った検査の出力もすべて出る。テストのログだけで 100 KB を超え、
+# 最後に出るコミットの成否が埋もれるので、成否の一覧と失敗した検査の出力だけを出す。
+output:
+  - summary
+  - success
+  - failure
+
 pre-commit:
   piped: true
   commands:
