@@ -60,8 +60,9 @@ export class McpTokenStore {
     serverId: string,
     grant: McpOAuthGrant,
     tokens: McpTokens,
+    receivedAt: number,
   ): EncryptedToken {
-    return this.seal(guildId, serverId, this.toSignedIn(grant, tokens));
+    return this.seal(guildId, serverId, toSignedIn(grant, tokens, receivedAt));
   }
 
   /** Whether the registrant has to sign in again. False for a token that cannot be read. */
@@ -193,7 +194,7 @@ export class McpTokenStore {
         failure === "signin_failed" || failure === "signin_unsupported" ? "failed" : failure,
       );
     }
-    const next = this.toSignedIn(grant, { refreshToken, ...tokens });
+    const next = toSignedIn(grant, { refreshToken, ...tokens }, this.now());
     return this.replace(server, server.token, next) ? next : this.reread(serverId);
   }
 
@@ -219,19 +220,6 @@ export class McpTokenStore {
     return requireSignedIn(this.read(server));
   }
 
-  private toSignedIn(grant: McpOAuthGrant, tokens: McpTokens): SignedIn {
-    const now = this.now();
-    return {
-      grant,
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      ...(tokens.expiresInSeconds !== undefined && {
-        expiresAt: now + tokens.expiresInSeconds * 1000,
-      }),
-      obtainedAt: now,
-    };
-  }
-
   private seal(guildId: string, serverId: string, signIn: StoredSignIn): EncryptedToken {
     return this.encrypt(JSON.stringify(signIn), signInContext(guildId, serverId));
   }
@@ -254,6 +242,18 @@ export class McpTokenStore {
       throw new McpClientError("token_unreadable");
     }
   }
+}
+
+function toSignedIn(grant: McpOAuthGrant, tokens: McpTokens, obtainedAt: number): SignedIn {
+  return {
+    grant,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    ...(tokens.expiresInSeconds !== undefined && {
+      expiresAt: obtainedAt + tokens.expiresInSeconds * 1000,
+    }),
+    obtainedAt,
+  };
 }
 
 function requireSignedIn(stored: StoredSignIn): SignedIn {

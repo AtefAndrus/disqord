@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { McpServerRepository } from "../../../src/db/repositories/mcpServer";
 import { applyMigrations } from "../../../src/db/schema";
 import { McpClient } from "../../../src/llm/mcpClient";
+import { McpOAuth } from "../../../src/llm/mcpOAuth";
 import { CryptoService } from "../../../src/services/cryptoService";
 import { type McpGrant, McpService, type McpSignInView } from "../../../src/services/mcpService";
 import { logger } from "../../../src/utils/logger";
@@ -101,6 +102,19 @@ const refreshes = (): number =>
   auth.tokenRequests.filter(({ grant_type }) => grant_type === "refresh_token").length;
 const failWith = (error: string) => () =>
   Response.json({ error, error_description: "private detail" }, { status: 400 });
+
+/** Runs `step` while the next sign-in asks the servers. */
+function duringNextStart(step: () => unknown): void {
+  const prepare = McpOAuth.prototype.prepare;
+  const spy = spyOn(McpOAuth.prototype, "prepare").mockImplementation(async function (
+    this: McpOAuth,
+    ...args
+  ) {
+    spy.mockRestore();
+    await step();
+    return prepare.apply(this, args);
+  });
+}
 
 describe("a registration without a token", () => {
   test("is stored only after the sign-in, with the tokens encrypted", async () => {
@@ -210,6 +224,16 @@ describe("the pasted address", () => {
     clock += 15 * MINUTE;
     expect(await complete(second)).toEqual({ error: "signin_expired" });
     expect(auth.tokenRequests).toEqual([]);
+  });
+
+  test("works for the sign-in that started last, also when it was ready first", async () => {
+    let second: McpSignInView | undefined;
+    duringNextStart(async () => {
+      second = await begin("other");
+    });
+    expect(await register()).toEqual({ error: "signin_expired" });
+    if (!second) throw new Error("not started");
+    expect(await complete(second)).toMatchObject({ server: { name: "other" } });
   });
 
   test("works while other users sign in as well", async () => {
@@ -336,6 +360,21 @@ describe("a stored sign-in", () => {
     expect(service.get(GUILD, id)?.signedOut).toBe(false);
   });
 
+  test("counts the age of its first token from the time it arrived", async () => {
+    beforeAnswer = async (method) => {
+      if (method === "tools/list") {
+        beforeAnswer = undefined;
+        clock += MINUTE / 2;
+      }
+      return undefined;
+    };
+    const { grant } = await granted();
+    clock += MINUTE / 2;
+    auth.accepted.clear();
+    await service.connect(grant);
+    expect(lastToken()).toBe("Bearer access-2");
+  });
+
   test("is renewed after a refused call, which is not repeated", async () => {
     const { grant } = await granted();
     const connection = await service.connect(grant);
@@ -446,7 +485,10 @@ describe("a stored sign-in", () => {
     expect(auth.mcp.headers).toHaveLength(before);
   });
 
-  test("without a refresh token lasts until its end or a refusal", async () => {
+  test.each([
+    ["its end", () => (clock += MINUTE)],
+    ["a refusal", () => auth.accepted.clear()],
+  ])("without a refresh token lasts until %s", async (_name, end) => {
     auth.accepted.add("only");
     auth.answer = () =>
       Response.json({ access_token: "only", token_type: "Bearer", expires_in: 3600 });
@@ -454,7 +496,7 @@ describe("a stored sign-in", () => {
     clock += 59 * MINUTE;
     await service.connect(grant);
     expect(service.get(GUILD, id)?.signedOut).toBe(false);
-    clock += MINUTE;
+    end();
     await expect(service.connect(grant)).rejects.toMatchObject({ failure: "signin_required" });
     expect(service.get(GUILD, id)?.signedOut).toBe(true);
     expect(refreshes()).toBe(0);
@@ -569,6 +611,21 @@ describe("signing in again", () => {
     const signInId = repository.find(id)?.signInId;
     expect(signInId).toEqual(expect.any(String));
     expect(signInId).not.toBe(before?.signInId);
+  });
+
+  test("is saved after a change that its panel already showed", async () => {
+    const { id } = await granted();
+    duringNextStart(() => {
+      const version = repository.find(id)?.version ?? 0;
+      service.setUsers(
+        { guildId: GUILD, serverId: id, userId: OWNER, version },
+        { everyone: true, userIds: [] },
+      );
+    });
+    const result = await again(id);
+    if (!("signIn" in result)) throw new Error(result.error);
+    expect(result.signIn.current?.server.everyone).toBe(true);
+    expect(await complete(result.signIn)).toHaveProperty("server");
   });
 
   test("is for the registrant, from a current panel", async () => {

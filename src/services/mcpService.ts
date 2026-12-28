@@ -127,11 +127,13 @@ export interface McpRegistration {
 
 interface PendingSignIn {
   readonly id: string;
+  /** Rises with each start, because an earlier one can finish its preparation last. */
+  readonly order: number;
   readonly guildId: string;
   readonly userId: string;
   readonly name: string;
   readonly url: string;
-  /** The registration to sign in to again, as the panel showed it. */
+  /** The registration to sign in to again, as the last panel showed it. */
   readonly existing?: { serverId: string; version: number };
   readonly grant: McpOAuthGrant;
   readonly expiresAt: number;
@@ -216,6 +218,7 @@ function withDefinition(row: McpToolRecord, definition: string): McpToolRecord {
 export class McpService {
   /** By guild and user, who have one at a time. A restart ends them. */
   private readonly signIns = new Map<string, PendingSignIn>();
+  private startedSignIns = 0;
   private readonly tokens: McpTokenStore;
 
   constructor(
@@ -262,7 +265,7 @@ export class McpService {
   ): Promise<
     | { server: McpServerRecord; excluded: number }
     | { signIn: McpSignInView }
-    | { error: McpRegistrationError }
+    | { error: McpRegistrationError | "signin_expired" }
   > {
     const { guildId, userId, name } = input;
     const token = input.token?.trim() || undefined;
@@ -342,7 +345,7 @@ export class McpService {
     const { request, grant } = pending;
     const answer = readAnswer(address);
     if (answer?.state !== request.state)
-      return { error: "signin_wrong_address", signIn: this.viewSignIn(pending, request) };
+      return { error: "signin_wrong_address", signIn: this.offerSignIn(pending, request) };
 
     // Before any wait, so that the code is sent once.
     const using: PendingSignIn = { ...pending, request: undefined };
@@ -367,6 +370,7 @@ export class McpService {
       this.endSignIn(using);
       return { error: failure };
     }
+    const receivedAt = this.now();
     const listed = await this.fetchTools(() =>
       this.openWith(guildId, using.url, tokens.accessToken),
     );
@@ -377,15 +381,8 @@ export class McpService {
       this.endSignIn(using);
       return { error: "not_permitted" };
     }
-    const saved = this.saveSignIn(using, tokens, listed);
-    if ("error" in saved && saved.error === "signin_sharing_changed") {
-      const version = this.repository.find(using.existing?.serverId ?? "")?.version;
-      if (using.existing && version !== undefined)
-        return this.renewSignIn(
-          { ...using, existing: { ...using.existing, version } },
-          saved.error,
-        );
-    }
+    const saved = this.saveSignIn(using, tokens, receivedAt, listed);
+    if ("error" in saved && saved.error === "signin_sharing_changed") return retry(saved.error);
     this.endSignIn(using);
     return saved;
   }
@@ -598,7 +595,9 @@ export class McpService {
   private async startSignIn(
     target: Pick<PendingSignIn, "guildId" | "userId" | "name" | "url" | "existing">,
     challenge: McpChallenge = {},
-  ): Promise<{ signIn: McpSignInView } | { error: McpOAuthFailure }> {
+  ): Promise<{ signIn: McpSignInView } | { error: McpOAuthFailure | "signin_expired" }> {
+    this.startedSignIns += 1;
+    const order = this.startedSignIns;
     let grant: McpOAuthGrant;
     let request: McpAuthorizationRequest;
     try {
@@ -611,15 +610,16 @@ export class McpService {
     }
     const now = this.now();
     for (const [key, { expiresAt }] of this.signIns) if (expiresAt <= now) this.signIns.delete(key);
+    if ((this.signIns.get(signInKey(target))?.order ?? 0) > order)
+      return { error: "signin_expired" };
     const pending = {
       ...target,
       id: crypto.randomUUID(),
+      order,
       grant,
-      request,
       expiresAt: now + SIGN_IN_TIMEOUT_MS,
     };
-    this.signIns.set(signInKey(pending), pending);
-    return { signIn: this.viewSignIn(pending, request) };
+    return { signIn: this.offerSignIn(pending, request) };
   }
 
   /** Reports `error` with a link for another try, unless the user has started another sign-in. */
@@ -630,8 +630,19 @@ export class McpService {
     const request = await this.oauth.authorize(pending.grant);
     if (!this.pendingSignIn(pending.guildId, pending.userId, pending.id))
       return { error: "signin_expired" };
-    this.signIns.set(signInKey(pending), { ...pending, request });
-    return { error, signIn: this.viewSignIn(pending, request) };
+    return { error, signIn: this.offerSignIn(pending, request) };
+  }
+
+  /** For a panel, which shows the present users and tools. A change after it refuses the sign-in. */
+  private offerSignIn(pending: PendingSignIn, request: McpAuthorizationRequest): McpSignInView {
+    const { existing } = pending;
+    const version = existing && this.repository.find(existing.serverId)?.version;
+    this.signIns.set(signInKey(pending), {
+      ...pending,
+      request,
+      ...(existing && version !== undefined && { existing: { ...existing, version } }),
+    });
+    return this.viewSignIn(pending, request);
   }
 
   private viewSignIn(pending: PendingSignIn, { url }: McpAuthorizationRequest): McpSignInView {
@@ -650,12 +661,13 @@ export class McpService {
   private saveSignIn(
     { guildId, userId, name, url, existing, grant }: PendingSignIn,
     tokens: McpTokens,
+    receivedAt: number,
     listed: ListedTools,
   ): { server: McpServerRecord; excluded: number } | { error: McpSignInError } {
     const signInId = crypto.randomUUID();
     if (!existing) {
       const id = crypto.randomUUID();
-      const token = this.tokens.sealSignIn(guildId, id, grant, tokens);
+      const token = this.tokens.sealSignIn(guildId, id, grant, tokens, receivedAt);
       return this.insert({ id, guildId, name, url, registeredBy: userId, token, signInId }, listed);
     }
     const { serverId, version } = existing;
@@ -663,7 +675,7 @@ export class McpService {
       const server = this.repository.find(serverId);
       if (!server) return { error: "stale" as const };
       if (server.version !== version) return { error: "signin_sharing_changed" as const };
-      const token = this.tokens.sealSignIn(guildId, serverId, grant, tokens);
+      const token = this.tokens.sealSignIn(guildId, serverId, grant, tokens, receivedAt);
       this.repository.setSignIn(serverId, signInId, token);
       this.takeIn(serverId, listed.tools);
       return { server: { ...server, token, signInId }, excluded: listed.excluded };
