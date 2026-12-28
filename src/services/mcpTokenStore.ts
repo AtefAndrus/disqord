@@ -25,6 +25,8 @@ interface StoredSignIn {
   obtainedAt: number;
 }
 type SignedIn = StoredSignIn & { accessToken: string };
+/** `refreshFailed`: the refresh before the connection failed, so the same use does not repeat it. */
+type InUse = SignedIn & { refreshFailed?: true };
 
 /** Bound to the row, so that a ciphertext moved to another row cannot be decrypted. */
 function fixedTokenContext(guildId: string, serverId: string): string {
@@ -87,13 +89,13 @@ export class McpTokenStore {
     if (server.signInId === null)
       return connect(this.decrypt(server.token, fixedTokenContext(server.guildId, server.id)));
 
-    let used = await this.current(server, signal);
+    let used: InUse = await this.current(server, signal);
     let connection: IMcpConnection;
     try {
       connection = await connect(used.accessToken);
     } catch (error) {
       if (!isUnauthorized(error)) throw error;
-      used = await this.renew(server.id, used, signal);
+      used = await this.renew(server, used, signal);
       connection = await connect(used.accessToken);
     }
     return {
@@ -104,48 +106,51 @@ export class McpTokenStore {
           return await connection.callTool(definition, args, options);
         } catch (error) {
           // The call is not repeated. The next connection has the new token.
-          if (isUnauthorized(error)) await this.renew(server.id, used, options.signal);
+          if (isUnauthorized(error)) await this.renew(server, used, options.signal);
           throw error;
         }
       },
     };
   }
 
-  private async current(server: McpServerRecord, signal?: AbortSignal): Promise<SignedIn> {
+  private async current(server: McpServerRecord, signal?: AbortSignal): Promise<InUse> {
     const stored = requireSignedIn(this.read(server));
     const left = (stored.expiresAt ?? Number.POSITIVE_INFINITY) - this.now();
     if (left >= REFRESH_BEFORE_MS || (left > 0 && stored.refreshToken === undefined)) return stored;
     try {
-      return await this.refresh(server.id, stored.accessToken, signal);
+      return await this.refresh(server, stored.accessToken, signal);
     } catch (error) {
-      const temporary =
-        error instanceof McpClientError &&
-        error.failure !== "signin_required" &&
-        error.failure !== "cancelled";
-      if (temporary && left > 0) return stored;
-      throw error;
+      if (left <= 0 || signal?.aborted) throw error;
+      // Read again: the sign-in can have ended, or been replaced by one to another account.
+      return { ...this.reread(server.id), refreshFailed: true };
     }
   }
 
   /** After the MCP server refused `used`. */
-  private async renew(serverId: string, used: SignedIn, signal?: AbortSignal): Promise<SignedIn> {
-    if (this.now() - used.obtainedAt < NEW_TOKEN_MS) throw new McpClientError("unauthorized", 401);
-    return this.refresh(serverId, used.accessToken, signal);
+  private async renew(
+    server: McpServerRecord,
+    used: InUse,
+    signal?: AbortSignal,
+  ): Promise<SignedIn> {
+    if (used.refreshFailed || this.now() - used.obtainedAt < NEW_TOKEN_MS)
+      throw new McpClientError("unauthorized", 401);
+    return this.refresh(server, used.accessToken, signal);
   }
 
   /**
-   * One refresh at a time for each server, because the refresh token is valid only once. It goes
+   * One refresh at a time for each sign-in, because the refresh token is valid only once. It goes
    * on when `signal` aborts: the server can have replaced the token already.
    */
   private async refresh(
-    serverId: string,
+    { id, signInId }: McpServerRecord,
     usedToken: string,
     signal: AbortSignal | undefined,
   ): Promise<SignedIn> {
-    let running = this.refreshes.get(serverId);
+    const key = `${id}:${signInId}`;
+    let running = this.refreshes.get(key);
     if (!running) {
-      running = this.runRefresh(serverId, usedToken).finally(() => this.refreshes.delete(serverId));
-      this.refreshes.set(serverId, running);
+      running = this.runRefresh(id, usedToken).finally(() => this.refreshes.delete(key));
+      this.refreshes.set(key, running);
     }
     try {
       return await abortable(running, signal);

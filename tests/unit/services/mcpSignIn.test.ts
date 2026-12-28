@@ -24,7 +24,7 @@ let service: McpService;
 let managers: Set<string>;
 let clock: number;
 /** Runs before the MCP server answers. */
-let beforeAnswer: ((method: string) => Promise<void>) | undefined;
+let beforeAnswer: ((method: string) => Promise<Response | undefined>) | undefined;
 let warn: ReturnType<typeof spyOn<typeof logger, "warn">>;
 
 function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))): McpService {
@@ -42,10 +42,7 @@ function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))
 beforeEach(() => {
   beforeAnswer = undefined;
   auth = startFakeAuthServer({
-    intercept: async (method) => {
-      await beforeAnswer?.(method);
-      return undefined;
-    },
+    intercept: async (method) => beforeAnswer?.(method),
   });
   db = new Database(":memory:");
   db.run("PRAGMA foreign_keys = ON");
@@ -301,9 +298,51 @@ describe("a stored sign-in", () => {
       failure: "unauthorized",
     });
     expect(auth.mcp.received).toEqual(["tools/call"]);
+    expect(refreshes()).toBe(1);
     await service.connect(grant);
     expect(lastToken()).toBe("Bearer access-2");
     expect(refreshes()).toBe(1);
+  });
+
+  test("is renewed once for two connections that used the same token", async () => {
+    const { grant } = await granted();
+    const connections = [await service.connect(grant), await service.connect(grant)];
+    clock += MINUTE;
+    auth.accepted.clear();
+    for (const connection of connections)
+      await expect(connection.callTool(grant.tool, {}, { timeoutMs: 5_000 })).rejects.toThrow();
+    expect(refreshes()).toBe(1);
+  });
+
+  test("is not renewed after a failure other than a refusal", async () => {
+    const { grant } = await granted();
+    const connection = await service.connect(grant);
+    clock += MINUTE;
+    beforeAnswer = async () => new Response("private detail", { status: 503 });
+    await expect(connection.callTool(grant.tool, {}, { timeoutMs: 5_000 })).rejects.toMatchObject({
+      failure: "failed",
+    });
+    await expect(service.connect(grant)).rejects.toMatchObject({ failure: "failed" });
+    expect(refreshes()).toBe(0);
+  });
+
+  test("is not renewed again in the use whose first refresh failed", async () => {
+    const { grant } = await granted();
+    clock += 56 * MINUTE;
+    auth.answer = () => new Response(null, { status: 503 });
+    const connection = await service.connect(grant);
+    expect(refreshes()).toBe(1);
+    auth.accepted.clear();
+    const unauthorized = { failure: "unauthorized" };
+    await expect(connection.callTool(grant.tool, {}, { timeoutMs: 5_000 })).rejects.toMatchObject(
+      unauthorized,
+    );
+    expect(refreshes()).toBe(1);
+    await expect(service.connect(grant)).rejects.toMatchObject(unauthorized);
+    expect(refreshes()).toBe(2);
+    auth.answer = undefined;
+    await service.connect(grant);
+    expect(lastToken()).toBe("Bearer access-2");
   });
 
   test("ends when the server rejects it, and keeps the tools and a ciphertext", async () => {
@@ -383,6 +422,16 @@ describe("a stored sign-in", () => {
   });
 });
 
+test("a ciphertext moved to another registration cannot be read", async () => {
+  const { id, grant } = await granted();
+  expect(await complete(await begin("other"))).toHaveProperty("server");
+  const other = repository.list(GUILD).find((server) => server.id !== id);
+  if (!other?.token) throw new Error("not registered");
+  expect(repository.replaceToken(id, repository.find(id)?.token?.iv ?? "", other.token)).toBe(true);
+  await expect(service.connect(grant)).rejects.toMatchObject({ failure: "token_unreadable" });
+  expect(service.get(GUILD, id)?.signedOut).toBe(false);
+});
+
 describe("signing in again", () => {
   test("replaces the account, keeps the choices, and ends what the old account was asked", async () => {
     const { id, grant } = await granted();
@@ -437,7 +486,9 @@ describe("signing in again", () => {
     });
     expect(repository.find(id)?.token).toEqual(before?.token ?? null);
     expect(await complete(refused.signIn)).toHaveProperty("server");
-    expect(repository.find(id)?.signInId).not.toBe(before?.signInId);
+    const signInId = repository.find(id)?.signInId;
+    expect(signInId).toEqual(expect.any(String));
+    expect(signInId).not.toBe(before?.signInId);
   });
 
   test("is for the registrant, from a current panel", async () => {
@@ -479,9 +530,49 @@ describe("signing in again", () => {
     expect(await complete(result.signIn)).toHaveProperty("server");
     answer.resolve();
     await connecting;
+    expect(lastToken()).toBe("Bearer access-new");
     const [current] = await service.grantsFor(GUILD, OWNER);
     await service.connect(current);
     expect(lastToken()).toBe("Bearer access-new");
+  });
+
+  test.each([
+    ["fails", () => new Response(null, { status: 503 })],
+    ["is rejected", failWith("invalid_grant")],
+  ])("is not held up or ended by a refresh of the old account that %s", async (_name, end) => {
+    const { id, grant } = await granted();
+    clock += 56 * MINUTE;
+    const result = await again(id);
+    if (!("signIn" in result)) throw new Error(result.error);
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    auth.answer = async (form) => {
+      if (form.get("refresh_token") === "refresh-1") {
+        asked.resolve();
+        await answer.promise;
+        return end();
+      }
+      const name = form.has("refresh_token") ? "new-2" : "new-1";
+      auth.accepted.add(name);
+      // Ends so soon that the next connection renews it.
+      const expires = name === "new-1" ? 60 : 3600;
+      return Response.json({
+        access_token: name,
+        refresh_token: `of ${name}`,
+        token_type: "Bearer",
+        expires_in: expires,
+      });
+    };
+    const connecting = service.connect(grant);
+    await asked.promise;
+    expect(await complete(result.signIn)).toHaveProperty("server");
+    const [current] = await service.grantsFor(GUILD, OWNER);
+    await service.connect(current);
+    expect(lastToken()).toBe("Bearer new-2");
+    answer.resolve();
+    await connecting;
+    expect(lastToken()).toBe("Bearer new-2");
+    expect(service.get(GUILD, id)?.signedOut).toBe(false);
   });
 
   test("is not given the tools that the old account listed", async () => {
@@ -491,11 +582,12 @@ describe("signing in again", () => {
     const asked = Promise.withResolvers<void>();
     const answer = Promise.withResolvers<void>();
     beforeAnswer = async (method) => {
-      if (method !== "tools/list") return;
+      if (method !== "tools/list") return undefined;
       beforeAnswer = undefined;
       asked.resolve();
       await answer.promise;
       auth.mcp.tools = [];
+      return undefined;
     };
     const listing = service.refresh(GUILD, id, OWNER);
     await asked.promise;
