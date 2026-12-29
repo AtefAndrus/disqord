@@ -46,6 +46,11 @@ interface CacheEntry<T> {
 }
 
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+/**
+ * The lookups one message makes share a failed fetch for this long instead of each waiting out
+ * the request timeout. Not longer, so that a later message asks again.
+ */
+const RETRY_AFTER_FAILURE_MS = 10 * 1000;
 
 function isFree(model: OpenRouterModel): boolean {
   return model.pricing.prompt === "0" && model.pricing.completion === "0";
@@ -56,6 +61,8 @@ export class ModelService implements IModelService {
   private refresh: Promise<OpenRouterModel[]> | null = null;
   private refreshVersion = 0;
   private cachedVersion = 0;
+  /** `error` is what the fetch threw; absent when it answered with no models. */
+  private failure: { at: number; error?: unknown } | null = null;
 
   constructor(
     private readonly llmClient: ILLMClient,
@@ -85,8 +92,12 @@ export class ModelService implements IModelService {
   }
 
   async getAllModels(options?: { noCache?: boolean }): Promise<OpenRouterModel[]> {
-    if (!options?.noCache && this.modelsCache && this.modelsCache.expiresAt > this.now()) {
-      return this.modelsCache.data;
+    if (!options?.noCache) {
+      if (this.modelsCache && this.modelsCache.expiresAt > this.now()) return this.modelsCache.data;
+      if (this.failure && this.now() - this.failure.at < RETRY_AFTER_FAILURE_MS) {
+        if (this.failure.error !== undefined) throw this.failure.error;
+        return this.modelsCache?.data ?? [];
+      }
     }
     this.refresh ??= this.fetchModels(false).finally(() => {
       this.refresh = null;
@@ -96,13 +107,21 @@ export class ModelService implements IModelService {
 
   private async fetchModels(strict: boolean): Promise<OpenRouterModel[]> {
     const version = ++this.refreshVersion;
-    const models = await (strict
-      ? this.llmClient.listModelsWithPricing({ throwOnFailure: true })
-      : this.llmClient.listModelsWithPricing());
+    let models: OpenRouterModel[];
+    try {
+      models = await (strict
+        ? this.llmClient.listModelsWithPricing({ throwOnFailure: true })
+        : this.llmClient.listModelsWithPricing());
+    } catch (error) {
+      if (!strict) this.failure = { at: this.now(), error };
+      throw error;
+    }
     if (models.length === 0) {
       if (strict) throw new Error("Models API returned an empty list");
+      this.failure = { at: this.now() };
       return this.modelsCache?.data ?? [];
     }
+    this.failure = null;
     if (version > this.cachedVersion) {
       this.cachedVersion = version;
       this.modelsCache = { data: models, expiresAt: this.now() + CACHE_TTL_MS };
@@ -127,10 +146,10 @@ export class ModelService implements IModelService {
     return model ? isFree(model) : null;
   }
 
+  /** Null also when the list cannot be fetched, so that a reply goes on under the id. */
   async getModelName(modelId: string): Promise<string | null> {
-    const models = await this.getAllModels();
-    const model = models.find((m) => m.id === modelId);
-    return model?.name ?? null;
+    const details = await this.getModelDetails(modelId).catch(() => null);
+    return details?.name ?? null;
   }
 
   async getModelDetails(modelId: string): Promise<ModelDetails | null> {
@@ -166,7 +185,7 @@ export class ModelService implements IModelService {
   }
 
   async isMultimodalCapable(modelId: string, kind: Modality): Promise<boolean | null> {
-    const details = await this.getModelDetails(modelId);
+    const details = await this.getModelDetails(modelId).catch(() => null);
     if (!details) {
       return null;
     }
