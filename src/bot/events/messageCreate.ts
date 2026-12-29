@@ -1,6 +1,7 @@
 import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
 import type {
   CreateReplyRecordInput,
+  IContinuedRecords,
   ReplyGeneration,
   ReplyRecordStatus,
 } from "../../db/repositories/replyRecord";
@@ -26,13 +27,17 @@ import {
   type ConversationWindowService,
   untilAborted,
 } from "../../services/conversationWindow";
-import type { ICronService } from "../../services/cronService";
+import { classifyCronResponse, type ICronService } from "../../services/cronService";
 import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
 import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import type { McpService } from "../../services/mcpService";
-import { describeUsedMcpTools, McpToolSession } from "../../services/mcpToolSession";
+import {
+  describeUsedMcpTools,
+  type McpReplyStep,
+  McpToolSession,
+} from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
 import {
   type AuthorizationChannelLike,
@@ -97,6 +102,7 @@ import {
   type ShellPublication,
 } from "../shellResultPublisher";
 import {
+  clearPage,
   clearRegenerateButton,
   REGENERATE_REFUSED_TITLE,
   removeRegenerateButton,
@@ -308,6 +314,17 @@ async function showRegenerating(
     );
 }
 
+/** Discord shows the indicator for ten seconds. */
+const TYPING_INTERVAL_MS = 8_000;
+
+function keepTyping(channel: Message["channel"]): () => void {
+  if (!("sendTyping" in channel)) return () => {};
+  const show = (): void => void channel.sendTyping().catch(() => {});
+  show();
+  const timer = setInterval(show, TYPING_INTERVAL_MS);
+  return () => clearInterval(timer);
+}
+
 export function createDeleteOwnMessage(
   replyRecordService: IReplyRecordService | undefined,
   triggerMessageId: string | undefined,
@@ -379,7 +396,11 @@ export function createMessageCreateHandler(
     /** Audio is transcribed only with it. */
     mediaModels?: ITranscriptionModels;
     /** Undefined when the deployment has MCP off. */
-    mcp?: { service: McpService; approvals: Pick<IMcpApprovals, "propose" | "cancel"> };
+    mcp?: {
+      service: McpService;
+      approvals: Pick<IMcpApprovals, "propose" | "cancel" | "replyEnded">;
+      records: IContinuedRecords;
+    };
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
@@ -391,6 +412,8 @@ export function createMessageCreateHandler(
   /**
    * `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record.
    * `earlier` is given only once the wait for the author's next message is over.
+   * `mcpSteps` is given to go on with a completed reply: what follows is added to it as further pages,
+   * once it is whole, because the model may have nothing to say.
    */
   return async function onMessageCreate(
     message: Message,
@@ -398,6 +421,7 @@ export function createMessageCreateHandler(
     regeneration?: ReplyRegeneration,
     earlier?: readonly MessageFragment[],
     batch: { session?: TranscriptionSession; payerKey?: string; cancelled?: () => boolean } = {},
+    mcpSteps?: readonly McpReplyStep[],
   ): Promise<void> {
     const recovered = claimRecovered !== undefined;
     const deleted = (id: string): boolean => options.replyDeletion?.isDeleted(id) ?? false;
@@ -461,6 +485,15 @@ export function createMessageCreateHandler(
     }
 
     const directMention = message.mentions.has(botId, { ignoreEveryone: true, ignoreRoles: true });
+    const continued = mcpSteps && options.replyRecordService?.findByTrigger(message.id);
+    // An edit can have removed the mention since, and a regeneration replaces the answer.
+    if (mcpSteps && (!directMention || continued?.status !== "completed")) return;
+    /** From then on, the cards of the reply belong to the answer that took its place. */
+    const wasAnsweredAnew = (): boolean => {
+      if (!mcpSteps) return false;
+      const record = options.replyRecordService?.findByTrigger(message.id);
+      return record?.status !== "completed" || record.settledAt !== continued?.settledAt;
+    };
     let payer: ResolvedApiKey | null;
     try {
       payer = directMention
@@ -497,6 +530,7 @@ export function createMessageCreateHandler(
       options.batcher &&
       !earlier &&
       !regeneration &&
+      !mcpSteps &&
       (options.batcher.has(message.id) ||
         (!recovered &&
           (answeredWithReaction.has(message.id) ||
@@ -519,6 +553,7 @@ export function createMessageCreateHandler(
       isMention &&
       !recovered &&
       !regeneration &&
+      !mcpSteps &&
       !earlier &&
       (nameOtherMentions(message.content, message, botId) ||
         message.attachments.size > 0 ||
@@ -783,7 +818,7 @@ export function createMessageCreateHandler(
     // when the first one ends and deletes its record, and that can also land while this awaits, after
     // createPending saw the record and before findByTrigger looks for it.
     if (answeredWithReaction.has(message.id)) return;
-    if (options.replyRecordService && !recovered && !regeneration) {
+    if (options.replyRecordService && !recovered && !regeneration && !mcpSteps) {
       replyRecordCreated = await options.replyRecordService.createPending({
         triggerMsgId: message.id,
         channelId: message.channel.id,
@@ -961,6 +996,7 @@ export function createMessageCreateHandler(
     if (needsRestart()) return endDeleted();
     if (
       !regeneration &&
+      !mcpSteps &&
       options.reactionGate &&
       judgedConversation &&
       (!rawMessage.message_reference?.message_id || judgedConversation.replyTarget) &&
@@ -1095,7 +1131,7 @@ export function createMessageCreateHandler(
     );
     const isLatestReply = (): boolean => {
       const records = options.replyRecordService;
-      if (!replyRecordCreated || hasUnrecordedPage || !records) return false;
+      if (!(replyRecordCreated || continued) || hasUnrecordedPage || !records) return false;
       try {
         return records.strict.findLatestReply(message.channelId)?.triggerMsgId === message.id;
       } catch (error) {
@@ -1109,6 +1145,8 @@ export function createMessageCreateHandler(
     // so the record cannot be left pending over an answer that is still shown.
     if (regeneration) {
       if (!(await regeneration.begin())) return;
+      // The reply can be going on after a card.
+      chatService.cancelRequest(message.id);
       // They show what the old answer ran. Not awaited, because it never rejects and the pages come first.
       if (options.replyResults)
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
@@ -1127,12 +1165,60 @@ export function createMessageCreateHandler(
       if (generations?.length)
         await options.replyRecordService?.saveGenerations(message.id, generations);
       // A reply that started while this one was drawing its last page found it pending and left the button.
+      clearButtonIfOvertaken();
+    };
+    const clearButtonIfOvertaken = (): void => {
       const settled = options.replyRecordService?.findByTrigger(message.id);
       const latest = options.replyRecordService?.findLatestReply(message.channelId);
       if (options.replyRecordService && settled && latest && latest.triggerMsgId !== message.id)
         void clearRegenerateButton(message.channel, options.replyRecordService, settled);
     };
+    /** Adds the pages that go on with the reply to it, or takes them back when it was answered anew. */
+    const settleContinuation = async (
+      pages: readonly Message[],
+      model: string,
+    ): Promise<boolean> => {
+      if (!mcp || !continued || !options.replyRecordService) return false;
+      const earlierLast = options.replyRecordService.listPages(message.id).at(-1);
+      let added: boolean;
+      try {
+        added = mcp.records.appendToCompleted(
+          message.id,
+          continued.settledAt,
+          pages.map(({ id }) => id),
+        );
+      } catch (error) {
+        logger.error("Failed to record the pages that go on with a reply", {
+          error: errorName(error),
+          messageId: message.id,
+        });
+        const last = pages.at(-1);
+        if (last) await removeRegenerateButton(last);
+        return true;
+      }
+      if (!added) {
+        await Promise.all(pages.map(deleteMessage));
+        return false;
+      }
+      if (generations?.length)
+        await options.replyRecordService.saveGenerations(message.id, generations);
+      logger.info("Went on with a reply after an MCP confirmation card", {
+        guildId,
+        messageId: message.id,
+        model,
+      });
+      if (earlierLast)
+        void clearPage(
+          message.channel,
+          options.replyRecordService,
+          message.id,
+          earlierLast.pageMsgId,
+        );
+      clearButtonIfOvertaken();
+      return true;
+    };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
+    const stopTyping = mcpSteps ? keepTyping(message.channel) : undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
       const initialContainer = buildStreamingContainer({
@@ -1143,11 +1229,15 @@ export function createMessageCreateHandler(
         isLast: true,
         triggerMessageId: message.id,
       });
-      const initialPages = regeneration?.pages ?? [
-        recovered
-          ? await message.reply(toComponentsV2ReplyPayload(initialContainer))
-          : await message.channel.send(toComponentsV2Payload(initialContainer)),
-      ];
+      const initialPages =
+        regeneration?.pages ??
+        (mcpSteps
+          ? []
+          : [
+              recovered
+                ? await message.reply(toComponentsV2ReplyPayload(initialContainer))
+                : await message.channel.send(toComponentsV2Payload(initialContainer)),
+            ]);
       destination = new ChannelReplyDestination(
         message,
         initialPages,
@@ -1158,6 +1248,9 @@ export function createMessageCreateHandler(
       updater = new DiscordStreamingUpdater(destination, modelName, color, transformWithPositions);
       if (regeneration) {
         await showRegenerating(destination, initialContainer, modelName, color);
+      } else if (mcpSteps) {
+        // From here on it only collects the text.
+        updater.markFinalized();
       } else {
         const previous = replyRecordCreated
           ? options.replyRecordService?.findLatestReply(message.channelId)
@@ -1254,6 +1347,7 @@ export function createMessageCreateHandler(
                   mcp.approvals.propose({ trigger: message, grant, args, signal }),
               ),
             }),
+          ...(mcpSteps && { mcpSteps }),
           rendersArtifacts: true,
         },
         message.id,
@@ -1285,6 +1379,10 @@ export function createMessageCreateHandler(
           completed: result.status === "final" && result.finishReason === "stop",
         };
 
+      if (result.status === "cancelled" && mcpSteps) {
+        if (!wasAnsweredAnew()) await mcp?.approvals.cancel(message.id, "stopped");
+        return;
+      }
       if (result.status === "cancelled") {
         const cancelling = mcp?.approvals.cancel(message.id, "stopped");
         const reason = chatService.isClosing ? "shutdown" : "user";
@@ -1358,7 +1456,7 @@ export function createMessageCreateHandler(
           messageId: message.id,
           engine: options.webSearchEngine,
           // The model can copy what it read from an MCP server into a query.
-          searches: result.mcp ? result.webSearch.calls.length : result.webSearch.calls,
+          searches: result.mcp || mcpSteps ? result.webSearch.calls.length : result.webSearch.calls,
         });
       }
       // 表示には updater が保持する全表示テキスト（commit 済み過去ターンの preamble + 最終ターンの
@@ -1367,7 +1465,17 @@ export function createMessageCreateHandler(
       // updater.text === result.text になるため挙動は変わらない）。
       // OpenRouter が空文字列で完了した場合、setContent("") の同期 throw を避けるためフォールバックする
       // （画像などを返した回答は本文が空でも応答なしではないため、空のまま渡す）
-      const finalText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
+      let finalText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
+      if (mcpSteps) {
+        const { text, silent } = classifyCronResponse(true, updater.text, undefined);
+        // What a server was asked without a confirmation is always shown.
+        if (silent && !result.artifacts?.length && !result.mcp?.usedTools.length) {
+          if (!wasAnsweredAnew())
+            mcp?.approvals.replyEnded(message.id, { answer: "", earlier: mcpSteps });
+          return;
+        }
+        finalText = text || (result.artifacts?.length ? "" : "（伝えることはありません）");
+      }
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
           ? resolveRef
@@ -1393,7 +1501,11 @@ export function createMessageCreateHandler(
           usedTools: result.mcp?.usedTools,
         },
       );
-      await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
+      if (mcpSteps) {
+        if (!(await settleContinuation(destination.messages, result.model ?? selectedModel)))
+          return;
+      } else await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
+      mcp?.approvals.replyEnded(message.id, { answer: finalText, earlier: mcpSteps ?? [] });
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）
       const errorId = crypto.randomUUID().slice(0, 8);
@@ -1407,14 +1519,20 @@ export function createMessageCreateHandler(
         model: selectedModel,
       });
 
+      if (!wasAnsweredAnew()) mcp?.approvals.replyEnded(message.id);
+
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、
       // これから行うクリーンアップ表示を停止ボタン付きの stale な内容で上書きさせない。
       updater?.markFinalized();
 
+      // Part of what was to follow is not recorded, and would stay when the reply is deleted.
+      if (mcpSteps && destination)
+        for (const page of [...destination.messages]) await destination.delete(page);
+
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
       const partialText = updater ? transformText(updater.text) : "";
       const renderedPageCount =
-        destination && updater && !isDeleted()
+        destination && updater && !mcpSteps && !isDeleted()
           ? await cleanupBotMessagesOnFatalError(
               destination,
               // The old answer is gone from the pages, so one has to stay and say what happened.
@@ -1451,6 +1569,7 @@ export function createMessageCreateHandler(
         });
       }
     } finally {
+      stopTyping?.();
       // The deletion removed the pages it found, but some can have been sent since.
       if (isDeleted())
         await options.replyDeletion?.deleteReply(

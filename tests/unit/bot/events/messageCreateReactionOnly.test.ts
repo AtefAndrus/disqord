@@ -87,6 +87,7 @@ function setup(
   } as unknown as Message;
   const generateChatResponse = mock(async () => GENERATION);
   const chatService = {
+    cancelRequest: () => false,
     get isClosing() {
       return options.closing?.() ?? false;
     },

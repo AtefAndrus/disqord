@@ -29,6 +29,7 @@ import {
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
 import type { McpGrant, McpRefusal } from "../../../src/services/mcpService";
+import type { McpReplyStep } from "../../../src/services/mcpToolSession";
 import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
@@ -95,6 +96,7 @@ describe("McpApprovals", () => {
   const deleteMessage = mock(async (_id: string) => {});
   const warn = spyOn(logger, "warn");
   const track = mock((_work: Promise<unknown>) => {});
+  const goOn = mock(async (_trigger: Message, _steps: readonly McpReplyStep[]) => {});
   let card: string;
   /** Every heading the card had, in order. */
   let headings: (string | undefined)[];
@@ -160,7 +162,15 @@ describe("McpApprovals", () => {
   }
 
   beforeEach(() => {
-    for (const each of [callTool, close, append, deleteMessage, track, ...Object.values(service)])
+    for (const each of [
+      callTool,
+      close,
+      append,
+      deleteMessage,
+      track,
+      goOn,
+      ...Object.values(service),
+    ])
       each.mockClear();
     callTool.mockImplementation(async () => ({
       isError: false,
@@ -179,9 +189,12 @@ describe("McpApprovals", () => {
       { append, list: () => [] },
       (id) => id === TRIGGER && deleted,
       track,
+      goOn,
     );
   });
   afterEach(() => {
+    // Until then, the arguments wait for the model to go on.
+    approvals.replyEnded(TRIGGER);
     const kept = Bun.inspect(approvals, { depth: 9 });
     if (!card.includes("mcpw:run:")) expect(kept).not.toContain("SECRET-ARGUMENT");
     expect(Bun.inspect(warn.mock.calls, { depth: 9 })).not.toContain("SECRET");
@@ -262,7 +275,7 @@ describe("McpApprovals", () => {
   });
 
   test("does not run a card that has expired", async () => {
-    approvals = new McpApprovals(service, { append, list: () => [] }, () => false, track, 5);
+    approvals = new McpApprovals(service, { append, list: () => [] }, () => false, track, goOn, 5);
     await propose();
     await Bun.sleep(20);
     expect(card).toContain("期限が切れました");
@@ -504,15 +517,18 @@ describe("McpApprovals", () => {
     card = "";
   });
 
-  test("keeps the arguments only while the card can still be changed", async () => {
+  test("keeps the arguments only while the card can still be changed or the reply can go on", async () => {
     const kept = (): boolean =>
       /SECRET-(ARGUMENT|RESULT)/.test(Bun.inspect(approvals, { depth: 9 }));
     await propose();
     expect(kept()).toBe(true);
+    approvals.replyEnded(TRIGGER, { answer: "", earlier: [] });
     await press("stop").done;
     expect(kept()).toBe(false);
     await propose();
     await press("run").done;
+    expect(kept()).toBe(true);
+    approvals.replyEnded(TRIGGER);
     expect(kept()).toBe(false);
   });
 
@@ -735,4 +751,176 @@ describe("McpApprovals", () => {
       expect(shown(3_600, 1)[0]).toContain("x".repeat(3_600));
     },
   );
+
+  describe("going on with the reply", () => {
+    const said = { answer: "カードを確認してください。", earlier: [] };
+    const outcomesOf = (call = 0): (string | undefined)[][] | undefined =>
+      goOn.mock.calls[call]?.[1].map(({ calls }) => calls.map(({ outcome }) => outcome));
+
+    test.each([["the reply ends"], ["the card is pressed"]])(
+      "waits for both, when %s last",
+      async (last) => {
+        await propose();
+        if (last === "the reply ends") {
+          await press("run").done;
+          expect(goOn).not.toHaveBeenCalled();
+          approvals.replyEnded(TRIGGER, said);
+        } else {
+          approvals.replyEnded(TRIGGER, said);
+          expect(goOn).not.toHaveBeenCalled();
+          await press("run").done;
+        }
+        expect(goOn.mock.calls).toEqual([
+          [
+            trigger,
+            [
+              {
+                answer: said.answer,
+                calls: [
+                  {
+                    tool: "notes/post",
+                    args: ARGS,
+                    outcome: "実行しました",
+                    result: { isError: false, text: "SECRET-RESULT", omitted: 0 },
+                  },
+                ],
+              },
+            ],
+          ],
+        ]);
+        expect(track).toHaveBeenLastCalledWith(expect.any(Promise));
+        // A press on a card that is over starts nothing.
+        await press("run").done;
+        expect(goOn).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    test("happens once for all the cards of an answer, and tells which were declined", async () => {
+      const pressLater: (() => Promise<void>)[] = [];
+      for (const action of ["run", "stop"] as const) {
+        await propose();
+        const payload = sentPayload;
+        pressLater.push(() => {
+          sentPayload = payload;
+          return press(action).done;
+        });
+      }
+      approvals.replyEnded(TRIGGER, said);
+      await pressLater[0]?.();
+      expect(goOn).not.toHaveBeenCalled();
+      await pressLater[1]?.();
+      expect(goOn).toHaveBeenCalledTimes(1);
+      expect(outcomesOf()).toEqual([
+        ["実行しました", "取り消しました。「やめる」が押されました。"],
+      ]);
+    });
+
+    test("puts what the reply said before in front", async () => {
+      await propose();
+      const earlier = [{ answer: "先の返答", calls: [] }];
+      approvals.replyEnded(TRIGGER, { answer: "", earlier });
+      await press("run").done;
+      expect(goOn.mock.calls[0]?.[1].map(({ answer }) => answer)).toEqual(["先の返答", ""]);
+    });
+
+    test("tells an error that the server returned", async () => {
+      callTool.mockImplementationOnce(async () => ({ isError: true, text: "no", omitted: 0 }));
+      await propose();
+      approvals.replyEnded(TRIGGER, said);
+      await press("run").done;
+      expect(outcomesOf()).toEqual([["失敗しました。MCP サーバがエラーを返しました。"]]);
+    });
+
+    test.each([
+      ["was declined", async () => press("stop").done],
+      [
+        "has an unknown end",
+        async () => {
+          callTool.mockImplementationOnce(async () => {
+            throw new McpClientError("timeout");
+          });
+          await press("run").done;
+        },
+      ],
+      [
+        "did not run",
+        async () => {
+          service.check.mockImplementationOnce(async () => "user_not_allowed");
+          await press("run").done;
+        },
+      ],
+    ])("does not happen when the only card %s", async (_name, decide) => {
+      await propose();
+      approvals.replyEnded(TRIGGER, said);
+      await decide();
+      expect(goOn).not.toHaveBeenCalled();
+    });
+
+    test("does not happen when the last card expires", async () => {
+      approvals = new McpApprovals(
+        service,
+        { append, list: () => [] },
+        () => false,
+        track,
+        goOn,
+        40,
+      );
+      await propose();
+      await press("run").done;
+      await propose();
+      approvals.replyEnded(TRIGGER, said);
+      await Bun.sleep(80);
+      expect(card).toContain("期限が切れました");
+      await press("run").done;
+      expect(goOn).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ["failed", () => approvals.replyEnded(TRIGGER)],
+      ["was made anew", () => approvals.cancel(TRIGGER, "regenerated")],
+    ])("does not happen when the reply %s while the call ran", async (_name, end) => {
+      await propose();
+      callTool.mockImplementationOnce(async () => {
+        await end();
+        return { isError: false, text: "", omitted: 0 };
+      });
+      await press("run").done;
+      approvals.replyEnded(TRIGGER, said);
+      expect(goOn).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      [
+        "the message was deleted",
+        () => {
+          deleted = true;
+        },
+      ],
+      ["the bot shuts down", () => approvals.close()],
+    ])("does not happen once %s", async (_name, stop) => {
+      await propose();
+      await press("run").done;
+      stop();
+      approvals.replyEnded(TRIGGER, said);
+      expect(goOn).not.toHaveBeenCalled();
+    });
+
+    test("a failure of it is logged", async () => {
+      const error = spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        goOn.mockImplementationOnce(async () => {
+          throw new Error("SECRET");
+        });
+        await propose();
+        approvals.replyEnded(TRIGGER, said);
+        await press("run").done;
+        await track.mock.calls.at(-1)?.[0];
+        expect(error.mock.calls).toEqual([
+          [expect.any(String), { messageId: TRIGGER, error: "Error" }],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+    });
+  });
 });

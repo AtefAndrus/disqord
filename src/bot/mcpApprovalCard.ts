@@ -265,6 +265,12 @@ function noticeContainer(text: string): ContainerBuilder {
     .addTextDisplayComponents((display) => display.setContent(text));
 }
 
+/** For the model, which is told only of a card that is over. */
+export function describeMcpOutcome(state: McpCardState): string {
+  const { heading, note } = describe(state);
+  return note ? `${heading}。${note}` : heading;
+}
+
 export function describeMcpState(state: McpCardState): string {
   if (state.kind === "running")
     return "いま実行しています。結果が出るまで待ってください。もう一度頼むと、二重に実行されることがあります。";

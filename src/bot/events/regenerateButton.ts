@@ -126,7 +126,7 @@ export async function removeRegenerateButton(page: Message): Promise<void> {
 
 type ReplyLookup = Pick<IReplyRecordService, "findByTrigger" | "listPages">;
 
-async function clearPage(
+export async function clearPage(
   channel: Message["channel"],
   records: ReplyLookup,
   triggerId: string,

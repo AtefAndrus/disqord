@@ -42,7 +42,6 @@ import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings"
 import {
   badgeText,
   buildErrorContainer,
-  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
