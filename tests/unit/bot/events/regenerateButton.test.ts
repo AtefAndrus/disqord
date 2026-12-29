@@ -17,13 +17,14 @@ import {
 import {
   createMessageCreateHandler,
   type ReplyRegeneration,
+  toRawDiscordMessage,
 } from "../../../../src/bot/events/messageCreate";
 import {
   clearRegenerateButton,
   createRegenerateHandler,
   withoutRegenerateButton,
 } from "../../../../src/bot/events/regenerateButton";
-import type { McpProposal } from "../../../../src/bot/mcpApprovals";
+import type { McpProposal, McpReplySaid } from "../../../../src/bot/mcpApprovals";
 import { ReplyDeletion } from "../../../../src/bot/replyDeletion";
 import { ReplyRecordRepository } from "../../../../src/db/repositories/replyRecord";
 import { ReplyResultRepository } from "../../../../src/db/repositories/replyResult";
@@ -37,6 +38,7 @@ import type {
   IChatService,
 } from "../../../../src/services/chatService";
 import type { McpService } from "../../../../src/services/mcpService";
+import type { McpReplyStep, McpRequest } from "../../../../src/services/mcpToolSession";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { IReplyGateService } from "../../../../src/services/replyGateService";
 import { ReplyRecordService } from "../../../../src/services/replyRecordService";
@@ -99,6 +101,7 @@ describe("regenerate button", () => {
   const apiKeys = createMockApiKeyService();
   const propose = mock(async (_proposal: McpProposal) => "awaiting_approval" as const);
   const cancel = mock(async (_triggerId: string, _reason: string) => {});
+  const replyEnded = mock((_triggerId: string, _said?: McpReplySaid) => {});
   const grantsFor = mock(async (_guildId: string, _userId: string) => []);
   const judgeReply = mock(async () => "silent" as const);
   let chatService: IChatService;
@@ -265,7 +268,10 @@ describe("regenerate button", () => {
     onMessage = createMessageCreateHandler(
       chatService,
       { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
-      { getModelName: mock(async () => "Model") } as unknown as IModelService,
+      {
+        getModelName: mock(async () => "Model"),
+        isMultimodalCapable: async () => true,
+      } as unknown as IModelService,
       apiKeys,
       {
         replyRecordService: records,
@@ -276,7 +282,11 @@ describe("regenerate button", () => {
         } as unknown as IReplyGateService,
         replyResults,
         replyDeletion: deletion,
-        mcp: { service: { grantsFor } as unknown as McpService, approvals: { propose, cancel } },
+        mcp: {
+          service: { grantsFor } as unknown as McpService,
+          approvals: { propose, cancel, replyEnded },
+          records: repository,
+        },
       },
     );
     const respond = (message: Message, regeneration: ReplyRegeneration): Promise<void> =>
@@ -960,7 +970,7 @@ describe("regenerate button", () => {
       expect(received()?.mcp).toBeUndefined();
     });
 
-    const usedTools = ["docs/search"];
+    const usedTools = [{ name: "docs/search", args: { q: "会議" }, result: "1 件" }];
     const NOTE = "使った MCP ツール: `docs/search`";
     const partly =
       (text: string, result: Partial<GeneratedReply>): Generate =>
@@ -976,13 +986,14 @@ describe("regenerate button", () => {
       };
     const failed = { status: "error", error: new AppError("boom", "失敗") } as const;
 
-    test("are named under the answer, though the details are off", async () => {
+    test("are shown with the answer, though the details are off", async () => {
       generate = async (...args) => ({
         ...(await answer("回答")(...args)),
         mcp: { usedTools, dropped: false },
       });
       await onMessage(ask());
-      expect(shown()[0]).toContain(NOTE);
+      expect(shown()[0]).toContain('"label":"docs/search"');
+      expect(shown()[0]).toContain("1 件");
     });
 
     test("are named on a stopped and on a failed reply", async () => {
@@ -1053,6 +1064,453 @@ describe("regenerate button", () => {
       } finally {
         info.mockRestore();
       }
+    });
+  });
+
+  describe("going on after an MCP card", () => {
+    const steps: McpReplyStep[] = [{ answer: "最初の回答", calls: [] }];
+    const asked = (trigger: Message, text: string): McpRequest => ({
+      text,
+      message: toRawDiscordMessage(trigger),
+      attachments: [],
+      otherIds: [],
+    });
+    const goOn = async (trigger: Message): Promise<void> => {
+      await onMessage(trigger, undefined, undefined, undefined, undefined, {
+        request: asked(trigger, "元の頼み"),
+        steps,
+      });
+      // The button of the earlier last page goes without holding up the reply.
+      await Bun.sleep(0);
+    };
+    const pagesOf = (trigger: Message): string[] =>
+      records.listPages(trigger.id).map(({ pageMsgId }) => pageMsgId);
+    beforeEach(() => {
+      replyEnded.mockClear();
+      cancel.mockClear();
+    });
+
+    test("adds pages to the reply, and moves the button to the new last one", async () => {
+      const trigger = await reply();
+      expect(replyEnded.mock.calls).toEqual([
+        [trigger.id, { request: asked(trigger, "質問"), answer: "最初の回答", earlier: [] }],
+      ]);
+      const before = records.findByTrigger(trigger.id);
+      let given: ChatUserInput | undefined;
+      let status: string | undefined;
+      generate = async (updater, input, ctx) => {
+        given = input;
+        // The window of another message can still read the reply meanwhile.
+        status = records.findByTrigger(trigger.id)?.status;
+        const result = await answer("続きの回答")(updater, input, ctx);
+        expect(shown()).toHaveLength(1);
+        return result;
+      };
+      // The cards belong to what was asked before the edit.
+      trigger.content = "<@30> 別の頼み";
+      await goOn(trigger);
+      expect(given?.text).toBe("元の頼み");
+      expect(given?.mcpSteps).toBe(steps);
+      expect(given?.mcp).toBeDefined();
+      expect(status).toBe("completed");
+      expect(shown()).toHaveLength(2);
+      expect(shown()[0]).toContain("最初の回答");
+      expect(shown()[0]).not.toContain("regenerate_response_");
+      expect(shown()[1]).toContain("続きの回答");
+      expect(shown()[1]).toContain("regenerate_response_");
+      expect(shown()[0]).toContain("**Model:**");
+      expect(shown()[1]).not.toContain("**Model:**");
+      const after = records.findByTrigger(trigger.id);
+      expect(pagesOf(trigger)).toHaveLength(2);
+      expect(after).toMatchObject({
+        status: "completed",
+        pageCount: 2,
+        finalizedAt: before?.finalizedAt,
+      });
+      expect(records.listGenerations(trigger.id).map(({ id }) => id)).toEqual([
+        "gen-最初の回答",
+        "gen-続きの回答",
+      ]);
+      expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
+        request: asked(trigger, "元の頼み"),
+        answer: "続きの回答",
+        earlier: steps,
+      });
+      expect(cancel).not.toHaveBeenCalledWith(trigger.id, "stopped");
+
+      // Both go when the answer is made anew.
+      generate = answer("作り直した回答");
+      await onPress(press(trigger.id).interaction);
+      expect(shown()).toHaveLength(1);
+      expect(shown()[0]).toContain("作り直した回答");
+    });
+
+    test.each(["[SILENT]", "", "済んだ。[SILENT]"])(
+      "shows nothing for %j, and can still go on after further cards",
+      async (text) => {
+        const trigger = await reply();
+        const before = records.findByTrigger(trigger.id);
+        generate = async (...args) => ({
+          ...(await answer(text)(...args)),
+          shellRuns: { runs: [], omitted: 1, files: [], aborted: false } as never,
+        });
+        await goOn(trigger);
+        expect(shown()).toHaveLength(1);
+        expect(withButton()).toBe(1);
+        expect(records.findByTrigger(trigger.id)).toEqual(before);
+        expect(records.listGenerations(trigger.id)).toHaveLength(2);
+        expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
+          request: asked(trigger, "元の頼み"),
+          answer: "",
+          earlier: steps,
+        });
+      },
+    );
+
+    describe("with the history off", () => {
+      const withImage = (id: string): Message =>
+        Object.assign(ask(), {
+          attachments: new Collection([
+            [
+              id,
+              {
+                id,
+                name: `${id}.png`,
+                contentType: "image/png",
+                size: 1,
+                url: `https://cdn.discordapp.com/attachments/1/${id}/${id}.png`,
+              },
+            ],
+          ]),
+        }) as Message;
+      let inputs: ChatUserInput[];
+      let first: Message;
+      let trigger: Message;
+      /** Answers two messages together, and goes on with what the cards are told. */
+      const answerTogether = async (): Promise<() => Promise<void>> => {
+        generate = async (updater, input, ctx) => {
+          inputs.push(input);
+          return answer("最初の回答")(updater, input, ctx);
+        };
+        await onMessage(trigger, undefined, undefined, [
+          { message: first, text: "前の発言", plain: false },
+        ]);
+        const request = replyEnded.mock.lastCall?.[1]?.request ?? asked(trigger, "");
+        return () =>
+          onMessage(trigger, undefined, undefined, undefined, undefined, { request, steps });
+      };
+      beforeEach(() => {
+        settings = createMockGuildSettings({ historyEnabled: false });
+        inputs = [];
+        first = withImage("501");
+        trigger = withImage("502");
+      });
+
+      test("is given what the messages answered together held before an edit", async () => {
+        const png = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+          "base64",
+        );
+        const fetched = spyOn(globalThis, "fetch").mockImplementation(
+          (async () => new Response(png, { headers: { "content-type": "image/png" } })) as never,
+        );
+        trigger.content = "<@30> 頼み <:old:111111111111111112>";
+        const goOnWith = await answerTogether();
+        trigger.attachments = new Collection();
+        trigger.content = "<@30> 別の頼み <:new:111111111111111111>";
+        await goOnWith();
+        fetched.mockRestore();
+        expect(inputs).toHaveLength(2);
+        expect(inputs[0]?.text).toContain("前の発言");
+        expect(JSON.stringify(inputs[0]?.parts)).toMatch(/501\.png.*502\.png/);
+        expect(JSON.stringify(inputs[0]?.parts)).toContain("[絵文字 :old: の画像]");
+        expect(inputs[1]?.text).toBe(inputs[0]?.text ?? "");
+        expect(inputs[1]?.parts).toEqual(inputs[0]?.parts ?? []);
+      });
+
+      test("does not start once one of them is deleted", async () => {
+        const goOnWith = await answerTogether();
+        spyOn(deletion, "isDeleted").mockImplementation((id) => id === first.id);
+        await goOnWith();
+        expect(inputs).toHaveLength(1);
+      });
+
+      test("asks no model when one of them is deleted right before the request", async () => {
+        const goOnWith = await answerTogether();
+        let refused: boolean | undefined;
+        generate = async (_updater, input) => {
+          spyOn(deletion, "isDeleted").mockImplementation((id) => id === first.id);
+          refused = input.cancelBeforeFirstRequest?.();
+          return { status: "cancelled", stoppedByUser: false } as never;
+        };
+        await goOnWith();
+        expect(refused).toBe(true);
+        expect(shown()).toHaveLength(1);
+      });
+    });
+
+    const shellRuns = {
+      containerId: "container",
+      items: [
+        {
+          type: "openrouter:shell",
+          status: "completed",
+          container_id: "container",
+          action: { commands: ["ls"] },
+          output: [{ stdout: "a", stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+        },
+      ],
+    } as never;
+
+    test("waits until what the shell did is posted", async () => {
+      let posted = 0;
+      replyEnded.mockImplementationOnce(() => {
+        posted = shown().length;
+      });
+      generate = async (...args) => ({
+        ...(await answer("回答")(...args)),
+        shellRuns,
+      });
+      await onMessage(ask());
+      expect(posted).toBe(2);
+    });
+
+    test("says nothing of an answer that was made anew while its shell results were posted", async () => {
+      const trigger = ask();
+      generate = async (...args) => ({
+        ...(await answer("最初の回答")(...args)),
+        shellRuns,
+      });
+      send.mockImplementation(async (payload) => {
+        if (records.findByTrigger(trigger.id)?.status === "completed") {
+          send.mockImplementation(async (next) => addPage(next as never));
+          generate = answer("作り直した回答");
+          await onPress(press(trigger.id).interaction);
+        }
+        return addPage(payload as never);
+      });
+      await onMessage(trigger);
+      expect(replyEnded.mock.calls.map(([, said]) => said?.answer)).toEqual(["作り直した回答"]);
+      expect(shown()[0]).toContain("作り直した回答");
+    });
+
+    test("shows a call that ran without a confirmation, though there is nothing to say", async () => {
+      const trigger = await reply();
+      generate = async (...args) => ({
+        ...(await answer("[SILENT]")(...args)),
+        mcp: { usedTools: [{ name: "docs/search", args: {}, result: "1 件" }], dropped: false },
+      });
+      await goOn(trigger);
+      expect(shown()[1]).toContain("docs/search");
+      expect(shown()[1]).not.toContain("SILENT");
+    });
+
+    test("leaves no page behind when the reply was made anew meanwhile", async () => {
+      const trigger = await reply();
+      const cancelled = spyOn(chatService, "cancelRequest");
+      send.mockClear();
+      replyEnded.mockClear();
+      generate = async (...args) => {
+        generate = answer("作り直した回答");
+        await onPress(press(trigger.id).interaction);
+        return answer("続きの回答")(...args);
+      };
+      await goOn(trigger);
+      // The cards are those of the new answer by now.
+      expect(replyEnded.mock.calls).toEqual([
+        [
+          trigger.id,
+          {
+            request: asked(trigger, "質問"),
+            answer: "作り直した回答",
+            earlier: [],
+          },
+        ],
+      ]);
+      expect(cancelled).toHaveBeenCalledWith(trigger.id);
+      expect(send).not.toHaveBeenCalled();
+      expect(shown()).toHaveLength(1);
+      expect(shown()[0]).toContain("作り直した回答");
+      expect(pagesOf(trigger)).toHaveLength(1);
+    });
+
+    test.each([
+      ["says nothing", answer("[SILENT]")],
+      ["is stopped", async () => ({ status: "cancelled", history: [], generations: [] })],
+      [
+        "fails",
+        async () => ({ status: "error", error: new Error(), history: [], generations: [] }),
+      ],
+    ] as [string, Generate][])(
+      "leaves the cards of the new answer alone when it %s",
+      async (_name, end) => {
+        const error = spyOn(logger, "error").mockImplementation(() => {});
+        const trigger = await reply();
+        generate = async (...args) => {
+          generate = answer("作り直した回答");
+          await onPress(press(trigger.id).interaction);
+          cancel.mockClear();
+          replyEnded.mockClear();
+          return end(...args);
+        };
+        await goOn(trigger);
+        error.mockRestore();
+        expect(trigger.reply).not.toHaveBeenCalled();
+        expect(cancel).not.toHaveBeenCalled();
+        expect(replyEnded).not.toHaveBeenCalled();
+      },
+    );
+
+    test("does not start while the reply is made anew, or once the mention is gone", async () => {
+      const trigger = await reply();
+      const generated = chatService.generateChatResponse as ReturnType<typeof mock>;
+      generated.mockClear();
+      repository.reopenLatest(trigger.id, records.findByTrigger(trigger.id)?.settledAt ?? null);
+      await goOn(trigger);
+      expect(generated).not.toHaveBeenCalled();
+      const other = await reply();
+      generated.mockClear();
+      other.mentions.has = mock(() => false) as never;
+      await goOn(other);
+      await goOn(ask());
+      expect(generated).not.toHaveBeenCalled();
+    });
+
+    test("a page below a newer reply gets no button", async () => {
+      const trigger = await reply();
+      await reply("別の回答");
+      generate = answer("続きの回答");
+      await goOn(trigger);
+      expect(shown().map((page) => page.includes("regenerate_response_"))).toEqual([
+        false,
+        true,
+        false,
+      ]);
+      expect(pagesOf(trigger)).toHaveLength(2);
+    });
+
+    test("a failure is told, and leaves neither a page nor a part of the text", async () => {
+      const error = spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        const trigger = await reply();
+        generate = async (updater) => {
+          updater.beginTurn();
+          await updater.stageContent("途中");
+          return {
+            status: "error",
+            error: new AppError("boom", "モデルが応答しません。"),
+            history: [],
+            generations: [],
+          };
+        };
+        await goOn(trigger);
+        expect(JSON.stringify((trigger.reply as ReturnType<typeof mock>).mock.calls)).toContain(
+          "モデルが応答しません。",
+        );
+        // Its second page cannot be sent.
+        generate = answer("あ".repeat(5_000));
+        send.mockImplementationOnce(async (payload) => addPage(payload as never));
+        send.mockImplementationOnce(async () => {
+          throw new Error("send failed");
+        });
+        await goOn(trigger);
+        expect(shown()).toHaveLength(1);
+        expect(shown()[0]).toContain("最初の回答");
+        expect(records.findByTrigger(trigger.id)?.status).toBe("completed");
+        expect(replyEnded).toHaveBeenLastCalledWith(trigger.id);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    test("takes back a page that was sent while the reply was made anew", async () => {
+      const trigger = await reply();
+      generate = answer("続きの回答");
+      send.mockImplementationOnce(async (payload) => {
+        generate = answer("作り直した回答");
+        await onPress(press(trigger.id).interaction);
+        return addPage(payload as never);
+      });
+      replyEnded.mockClear();
+      await goOn(trigger);
+      expect(shown()).toHaveLength(1);
+      expect(shown()[0]).toContain("作り直した回答");
+      expect(pagesOf(trigger)).toHaveLength(1);
+      expect(replyEnded).toHaveBeenCalledTimes(1);
+    });
+
+    test("runs nothing when the reply is made anew before the model is asked", async () => {
+      const trigger = await reply();
+      generate = answer("作り直した回答");
+      const generated = chatService.generateChatResponse as ReturnType<typeof mock>;
+      generated.mockClear();
+      let regenerated = false;
+      const sendTyping = mock(async () => {
+        if (regenerated) return;
+        regenerated = true;
+        const { settledAt } = records.findByTrigger(trigger.id) ?? { settledAt: null };
+        repository.reopenLatest(trigger.id, settledAt);
+        repository.finalize(trigger.id, "completed", 1, Date.now());
+      });
+      Object.assign(channel, { sendTyping });
+      await goOn(trigger);
+      Reflect.deleteProperty(channel, "sendTyping");
+      expect(sendTyping).toHaveBeenCalled();
+      expect(generated).not.toHaveBeenCalled();
+    });
+
+    test("does not tell what an earlier turn announced when the last one is silent", async () => {
+      const trigger = await reply();
+      const used = [{ name: "docs/search", args: {}, result: "1 件" }];
+      const silentAfter =
+        (usedTools: typeof used): Generate =>
+        async (updater, ...rest) => {
+          updater.beginTurn();
+          await updater.stageContent("調べます。");
+          await updater.commitTurn("tool_calls");
+          expect(shown()).toHaveLength(1);
+          return {
+            ...(await answer("[SILENT]")(updater, ...rest)),
+            mcp: { usedTools, dropped: false },
+          };
+        };
+      generate = silentAfter([]);
+      await goOn(trigger);
+      expect(shown()).toHaveLength(1);
+      generate = silentAfter(used);
+      await goOn(trigger);
+      expect(shown()[1]).toContain("docs/search");
+      expect(shown()[1]).toContain("（伝えることはありません）");
+      expect(shown()[1]).not.toContain("調べます");
+    });
+
+    test("the pages go when they cannot be recorded, and the asker hears of it", async () => {
+      const error = spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        const trigger = await reply();
+        generate = answer("続きの回答");
+        spyOn(repository, "appendToCompleted").mockImplementationOnce(() => {
+          throw new Error("database is locked");
+        });
+        await goOn(trigger);
+        expect(shown()).toHaveLength(1);
+        expect(withButton()).toBe(1);
+        expect(trigger.reply).toHaveBeenCalledTimes(1);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    test("one that is stopped shows nothing and withdraws its cards", async () => {
+      const trigger = await reply();
+      generate = async (updater) => {
+        updater.beginTurn();
+        await updater.stageContent("途中");
+        return { status: "cancelled", history: [], generations: [] };
+      };
+      await goOn(trigger);
+      expect(shown()).toHaveLength(1);
+      expect(cancel).toHaveBeenLastCalledWith(trigger.id, "stopped");
     });
   });
 

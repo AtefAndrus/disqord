@@ -137,6 +137,7 @@ describe("consecutive messages of one person", () => {
     const handler = createMessageCreateHandler(
       {
         isClosing: false,
+        cancelRequest: () => false,
         closingSignal: new AbortController().signal,
         generateChatResponse: generate,
       } as unknown as IChatService,

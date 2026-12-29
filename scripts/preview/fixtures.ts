@@ -35,7 +35,6 @@ import {
   type McpSignInView,
   serializeDefinition,
 } from "../../src/services/mcpService";
-import { describeUsedMcpTools } from "../../src/services/mcpToolSession";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings, ResponseArtifact } from "../../src/types";
@@ -43,7 +42,6 @@ import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings"
 import {
   badgeText,
   buildErrorContainer,
-  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
@@ -174,7 +172,7 @@ async function buildFinalMessages(
   rest: Partial<
     Pick<
       ResponseLayoutInput,
-      "searchLinks" | "artifacts" | "warnings" | "reasoning" | "regenerateMessageId"
+      "usedTools" | "searchLinks" | "artifacts" | "warnings" | "reasoning" | "regenerateMessageId"
     >
   > = {},
 ): Promise<IRenderMessage[]> {
@@ -747,26 +745,41 @@ export async function buildFixtures(): Promise<IFixture[]> {
         buildMcpApprovalCard(mcpCard, state, { isError: id === "failed", text, omitted: 0 }),
       ]),
     });
+  const withTools = await buildFinalMessages(
+    "「忘年会」で検索したところ、1 件見つかりました。",
+    {
+      showDetails: true,
+      model: DEMO_MODEL,
+      latency: 11_300,
+      usage: { prompt_tokens: 31_385, completion_tokens: 841, total_tokens: 32_226 },
+    },
+    {
+      reasoning: { text: "忘年会のページを検索してから、本文を読む。", model: DEMO_MODEL },
+      usedTools: [
+        {
+          name: "notion/notion-search",
+          args: { query: "忘年会" },
+          result: '{"results":[{"id":"1","title":"忘年会の段取り"}]}',
+        },
+        {
+          name: "notion/notion-fetch",
+          args: { id: "1" },
+          result: "# 忘年会の段取り\n\n- 会場の候補を 3 つ挙げる\n- 12/10 までに人数を決める",
+        },
+      ],
+    },
+  );
   fixtures.push({
     id: "chat-mcp-tools",
     title: "チャット返信（MCP のツールを使ったとき）",
-    note: "buildFinalContainer: 使ったツールの行と、LLM 詳細情報の行",
-    messages: packContainers([
-      buildFinalContainer({
-        text: "「忘年会」で検索したところ、1 件見つかりました。",
-        modelName: DEMO_MODEL,
-        color: DEMO_COLOR,
-        isFirst: true,
-        isLast: true,
-        metadata: {
-          showDetails: true,
-          model: DEMO_MODEL,
-          latency: 11_300,
-          usage: { prompt_tokens: 31_385, completion_tokens: 841, total_tokens: 32_226 },
-          usedTools: describeUsedMcpTools(["notion/notion-search", "notion/notion-fetch"]),
-        },
-      }),
-    ]),
+    note: "推論の下に、ツールの呼び出しが 1 件ずつ並ぶ",
+    messages: withTools,
+  });
+  fixtures.push({
+    id: "chat-mcp-tools-open",
+    title: "チャット返信（MCP のツールの呼び出しを開いた状態）",
+    note: "chat-mcp-tools の折りたたみを開いたところ",
+    messages: withOpenCollapsibles(withTools),
   });
   const previewCronJob = cronJobs[0];
   if (!previewCronJob) throw new Error("cron preview job is missing");

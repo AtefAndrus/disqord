@@ -8,6 +8,7 @@ import {
 import type { IReplyResultRepository } from "../db/repositories/replyResult";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
 import type { McpGrant, McpService } from "../services/mcpService";
+import type { McpContinuation, McpReplyStep } from "../services/mcpToolSession";
 import { abortable } from "../utils/abortable";
 import { toComponentsV2EditPayload, toComponentsV2Payload } from "../utils/chatContainerBuilder";
 import { errorName } from "../utils/errorName";
@@ -16,6 +17,7 @@ import {
   buildMcpApprovalCard,
   buildMcpNotice,
   buildMcpOutcome,
+  describeMcpOutcome,
   describeMcpState,
   fitsInCard,
   MCP_CARD_GONE_MESSAGE,
@@ -45,10 +47,21 @@ export interface McpProposal {
 export type McpProposalOutcome =
   "awaiting_approval" | "arguments_too_long" | "cancelled" | "discord_failed";
 
+export interface McpReplySaid extends Omit<McpContinuation, "steps"> {
+  answer: string;
+  /** The steps before the answer. */
+  earlier: readonly McpReplyStep[];
+}
+
 export interface IMcpApprovals {
   /** Never rejects. */
   propose(proposal: McpProposal): Promise<McpProposalOutcome>;
-  /** Cancels the cards of a reply that still wait. Never rejects. */
+  /**
+   * Tells that a reply is over. With what it said, the reply goes on once each of its cards is
+   * decided and one of them ran.
+   */
+  replyEnded(triggerId: string, said?: McpReplySaid): void;
+  /** Cancels the cards of a reply that still wait, and does not go on with it. Never rejects. */
   cancel(triggerId: string, reason: McpCancelReason): Promise<void>;
   /** Never rejects. */
   press(interaction: ButtonInteraction): Promise<void>;
@@ -56,13 +69,20 @@ export interface IMcpApprovals {
 
 interface Approval {
   readonly id: string;
-  readonly triggerId: string;
+  readonly trigger: Message;
   readonly grant: McpGrant;
   readonly expiresAt: number;
   /** Gone once the card shows how it ended. */
   args?: Record<string, unknown>;
   /** Gone with `args`. */
   result?: McpCallResult;
+  /** What the model is told, and undefined once nothing goes on after the card. */
+  next?: {
+    args: Record<string, unknown>;
+    result?: McpCallResult;
+    /** Set when the reply that asked for the call has ended. */
+    said?: McpReplySaid;
+  };
   /** Whether the card shows how it ended. */
   endShown: boolean;
   state: McpCardState;
@@ -88,6 +108,8 @@ export class McpApprovals implements IMcpApprovals {
     private readonly isDeleted: (triggerId: string) => boolean,
     /** What a shutdown waits for. A stopped reply does not wait for its card. */
     private readonly track: (work: Promise<unknown>) => void,
+    /** Lets the model go on with the reply to `trigger`. */
+    private readonly goOn: (trigger: Message, continuation: McpContinuation) => Promise<void>,
     private readonly expiryMs = EXPIRY_MS,
   ) {}
 
@@ -113,7 +135,8 @@ export class McpApprovals implements IMcpApprovals {
     if (signal.aborted || this.closing.signal.aborted) return "cancelled";
     const approval: Approval = {
       ...card,
-      triggerId: trigger.id,
+      trigger,
+      next: { args },
       state: { kind: "waiting" },
       recorded: false,
       endShown: false,
@@ -165,10 +188,59 @@ export class McpApprovals implements IMcpApprovals {
 
   async cancel(triggerId: string, reason: McpCancelReason): Promise<void> {
     await Promise.all(
-      [...this.approvals.values()]
-        .filter((approval) => approval.triggerId === triggerId)
-        .map((approval) => this.cancelOne(approval, reason)),
+      this.cardsOf(triggerId).map((approval) => {
+        approval.next = undefined;
+        return this.cancelOne(approval, reason);
+      }),
     );
+  }
+
+  replyEnded(triggerId: string, said?: McpReplySaid): void {
+    for (const approval of this.cardsOf(triggerId)) {
+      if (!approval.next || approval.next.said) continue;
+      if (said) approval.next.said = said;
+      else approval.next = undefined;
+    }
+    this.goOnIfDecided(triggerId);
+  }
+
+  /** Goes on once for all the cards of an answer, not once for each. */
+  private goOnIfDecided(triggerId: string): void {
+    const cards = this.cardsOf(triggerId).flatMap(({ next, ...approval }) =>
+      next ? [{ ...approval, next }] : [],
+    );
+    const [first] = cards;
+    const said = first?.next.said;
+    if (!said) return;
+    if (cards.some(({ state }) => state.kind === "waiting" || state.kind === "running")) return;
+    this.endNext(triggerId);
+    // Without a result, the card already says all there is.
+    if (!cards.some(({ state }) => state.kind === "succeeded" || state.kind === "failed")) return;
+    if (this.closing.signal.aborted || this.isDeleted(triggerId)) return;
+    const calls = cards.map(({ grant, state, next: { args, result } }) => ({
+      tool: `${grant.serverName}/${grant.tool.name}`,
+      args,
+      outcome: describeMcpOutcome(state),
+      result,
+    }));
+    const { request, answer, earlier } = said;
+    const steps = [...earlier, { answer, calls }];
+    this.track(
+      this.goOn(first.trigger, { request, steps }).catch((error: unknown) => {
+        logger.error("Failed to go on after an MCP confirmation card", {
+          messageId: triggerId,
+          error: errorName(error),
+        });
+      }),
+    );
+  }
+
+  private endNext(triggerId: string): void {
+    for (const approval of this.cardsOf(triggerId)) approval.next = undefined;
+  }
+
+  private cardsOf(triggerId: string): Approval[] {
+    return [...this.approvals.values()].filter(({ trigger }) => trigger.id === triggerId);
   }
 
   async press(interaction: ButtonInteraction): Promise<void> {
@@ -179,6 +251,8 @@ export class McpApprovals implements IMcpApprovals {
         error: errorName(error),
       });
     }
+    const pressed = this.approvals.get(parseMcpApprovalId(interaction.customId)?.id ?? "");
+    if (pressed) this.goOnIfDecided(pressed.trigger.id);
   }
 
   /**
@@ -211,7 +285,7 @@ export class McpApprovals implements IMcpApprovals {
         return await tell(describeMcpState(approval.state));
       } finally {
         // Its deletion did not know of a card whose sending seemed to fail.
-        if (this.isDeleted(approval.triggerId))
+        if (this.isDeleted(approval.trigger.id))
           await this.removeCard(approval, interaction.message);
       }
     }
@@ -236,15 +310,16 @@ export class McpApprovals implements IMcpApprovals {
       await accepting;
     } catch (error) {
       logger.warn("Failed to accept a press on an MCP confirmation card", {
-        messageId: approval.triggerId,
+        messageId: approval.trigger.id,
         error: errorName(error),
       });
       this.setState(approval, { kind: "not_run", reason: "no_response" });
       return this.draw(approval);
     }
     approval.edit = (payload) => interaction.editReply(payload);
-    const { state, result } = await this.run(grant, args, approval.triggerId);
+    const { state, result } = await this.run(grant, args, approval.trigger.id);
     approval.result = result;
+    if (approval.next) approval.next.result = result;
     this.setState(approval, state);
     await this.draw(approval);
     // The card can be gone by now, and what was written still has to be told.
@@ -291,9 +366,9 @@ export class McpApprovals implements IMcpApprovals {
     }
   }
 
-  private removeCard({ triggerId }: Approval, { id, channel }: Message): Promise<void> {
+  private removeCard({ trigger }: Approval, { id, channel }: Message): Promise<void> {
     return deleteOwnMessages(
-      triggerId,
+      trigger.id,
       () => [id],
       () => channel.messages,
     );
@@ -306,6 +381,13 @@ export class McpApprovals implements IMcpApprovals {
   private async cancelOne(approval: Approval, reason: McpCancelReason): Promise<void> {
     if (approval.state.kind !== "waiting") return;
     this.setState(approval, { kind: "cancelled", reason });
+    // The model was not told of a card that was sent too late.
+    if (reason === "too_late") approval.next = undefined;
+    // Nobody waits for an answer that would come this late.
+    const isDecided = this.cardsOf(approval.trigger.id).every(
+      ({ state }) => state.kind !== "waiting" && state.kind !== "running",
+    );
+    if (reason === "expired" && isDecided) this.endNext(approval.trigger.id);
     await this.draw(approval);
   }
 
@@ -313,6 +395,8 @@ export class McpApprovals implements IMcpApprovals {
   private drop(approval: Approval, reason: McpCancelReason): void {
     if (this.wasRun(approval)) return;
     this.setState(approval, { kind: "cancelled", reason });
+    // The model was told that there is no card.
+    approval.next = undefined;
     approval.args = undefined;
   }
 
@@ -327,7 +411,7 @@ export class McpApprovals implements IMcpApprovals {
   private record(approval: Approval, cardId: string): boolean {
     if (approval.recorded) return true;
     try {
-      approval.recorded = this.results.append(approval.triggerId, cardId, "mcp_card");
+      approval.recorded = this.results.append(approval.trigger.id, cardId, "mcp_card");
     } catch (error) {
       logger.warn("Failed to record an MCP confirmation card", {
         messageId: cardId,
@@ -357,13 +441,13 @@ export class McpApprovals implements IMcpApprovals {
       const over = state.kind !== "waiting" && state.kind !== "running";
       try {
         // A deleted card needs no change, and its arguments no longer have to be kept for one.
-        if (!this.isDeleted(approval.triggerId)) {
+        if (!this.isDeleted(approval.trigger.id)) {
           await edit(this.render(approval, args));
           approval.endShown = over;
         }
       } catch (error) {
         logger.warn("Failed to update an MCP confirmation card", {
-          messageId: approval.triggerId,
+          messageId: approval.trigger.id,
           error: errorName(error),
         });
       }

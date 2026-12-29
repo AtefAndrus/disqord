@@ -3225,6 +3225,33 @@ describe("ChatService", () => {
     expect(fixture.chatService.cancelRequest("late")).toBe(false);
   });
 
+  test("a cancelled reply that ends late leaves the one that took its place cancellable", async () => {
+    const fixture = createFixture();
+    const resolve = fixture.settingsService.getGuildSettings;
+    const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    let started = 0;
+    fixture.settingsService.getGuildSettings = mock(async (guildId: string) => {
+      await gates[started++]?.promise;
+      return resolve(guildId);
+    });
+    const start = (): Promise<{ status: string }> =>
+      fixture.chatService.generateChatResponse(
+        "guild",
+        { text: "now" },
+        "replaced",
+        createUpdater(),
+        { channelId: "channel", userId: "user", payer: { key: "test-default", source: "default" } },
+      );
+    const first = start();
+    expect(fixture.chatService.cancelRequest("replaced")).toBe(true);
+    const second = start();
+    gates[0]?.resolve();
+    expect((await first).status).toBe("cancelled");
+    expect(fixture.chatService.cancelRequest("replaced")).toBe(true);
+    gates[1]?.resolve();
+    expect((await second).status).toBe("cancelled");
+  });
+
   test("cancelRequest は未知の requestId には false を返す", () => {
     const fixture = createFixture();
 

@@ -30,6 +30,7 @@ import {
   toComponentsV2Payload,
   WARNING_COMPONENT_ID,
 } from "../utils/chatContainerBuilder";
+import { codeBlock } from "../utils/codeBlock";
 import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import { ellipsizeUtf16 } from "../utils/message";
@@ -54,15 +55,6 @@ const SHORTENED_NOTE = `長いため途中を省いています。省いた部�
 const MAX_NAMED_FILES = 5;
 const MAX_FILENAME_CHARS = 80;
 const IMAGE_EXTENSION = /\.(png|jpe?g)$/iu;
-
-/** A zero-width space between the backticks: a run of three would close the fence around it. */
-export function breakFences(text: string): string {
-  return text.replace(/`{3,}/gu, (ticks) => ticks.split("").join("\u200B"));
-}
-
-export function codeBlock(text: string, language = ""): string {
-  return `\`\`\`${language}\n${breakFences(text) || " "}\n\`\`\``;
-}
 
 /** Keeps the start and the end, where a command says what it does and how it went. */
 function shorten(text: string, maxChars: number): string {

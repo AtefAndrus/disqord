@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { BadRequestError } from "../../../src/errors";
+import { estimateToolResultTokens } from "../../../src/llm/contextBudget";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import {
   type CronToolContext,
@@ -8,10 +9,17 @@ import {
 } from "../../../src/llm/tools/registry";
 import { ChatService, type GeneratedReply } from "../../../src/services/chatService";
 import { MCP_DESCRIBE_TOOL } from "../../../src/services/mcpService";
-import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "../../../src/services/mcpToolSession";
+import {
+  type IMcpToolSession,
+  MCP_CONTINUATION_SYSTEM_MESSAGE,
+  MCP_SYSTEM_MESSAGE,
+  type McpDecidedCall,
+  type McpReplyStep,
+} from "../../../src/services/mcpToolSession";
 import { ModelService } from "../../../src/services/modelService";
 import type { ChatCompletionRequest, FunctionTool } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
+import type { UsedToolCall } from "../../../src/utils/usedToolItems";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -19,6 +27,8 @@ import {
   createMockSettingsService,
   createMockTweetService,
 } from "../../helpers/mockFactories";
+
+const USED: UsedToolCall = { name: "docs/search", args: {}, result: "SECRET-RESULT" };
 
 const COMMON: IClientTool = {
   name: "common",
@@ -43,6 +53,7 @@ interface Options {
   load?: () => Promise<IClientTool[]>;
   propose?: CronToolContext["propose"];
   stop?: Promise<unknown>;
+  steps?: McpReplyStep[];
 }
 
 async function run(options: Options): Promise<{
@@ -143,9 +154,9 @@ async function run(options: Options): Promise<{
     undefined,
     { allowedDomains: [] },
   );
-  const used: string[] = [];
+  const used: UsedToolCall[] = [];
   const read = mock(async () => {
-    used.push("docs/search");
+    used.push(USED);
     return { llmResult: "SECRET-RESULT" };
   });
   const close = mock(() => {});
@@ -170,6 +181,7 @@ async function run(options: Options): Promise<{
     {
       text: "question",
       ...(options.mcp !== false && { mcp: session }),
+      ...(options.steps && { mcpSteps: options.steps }),
       ...(options.propose && { cron: { channelType: 0, propose: options.propose } }),
     },
     "42",
@@ -211,7 +223,7 @@ describe("ChatService with MCP tools", () => {
     expect(requests.map(instructed)).toEqual([true, true]);
     expect(read).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(requests[1]?.messages)).toContain("SECRET-RESULT");
-    expect(result.mcp).toEqual({ usedTools: ["docs/search"], dropped: false });
+    expect(result.mcp).toEqual({ usedTools: [USED], dropped: false });
     // Also the first one, whose request held no result yet: the reply is refused as a whole.
     expect(result.generations).toEqual([
       expect.objectContaining({ id: "gen-1", mcp: true }),
@@ -302,7 +314,7 @@ describe("ChatService with MCP tools", () => {
     expect(late.result.status).toBe("error");
     expect(late.requests).toHaveLength(2);
     expect(late.read).toHaveBeenCalledTimes(1);
-    expect(late.result.mcp).toEqual({ usedTools: ["docs/search"], dropped: false });
+    expect(late.result.mcp).toEqual({ usedTools: [USED], dropped: false });
     expect(late.result.generations).toEqual([expect.objectContaining({ id: "gen-1", mcp: true })]);
   });
 
@@ -322,5 +334,77 @@ describe("ChatService with MCP tools", () => {
     expect(result.status).toBe("cancelled");
     expect(requests).toEqual([]);
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  test("a reply that goes on is given what was decided, and stays out of the log without a tool too", async () => {
+    const steps: McpReplyStep[] = [
+      {
+        answer: "確認してください。",
+        calls: [
+          {
+            tool: "docs/post",
+            args: { title: "a" },
+            outcome: "実行しました",
+            result: { isError: false, text: "x".repeat(100_000), omitted: 1 },
+          },
+          { tool: "docs/post", args: {}, outcome: "取り消しました" },
+        ],
+      },
+      { answer: "", calls: [{ tool: "docs/post", args: {}, outcome: "失敗しました" }] },
+    ];
+    const { requests, result, logDetails } = await run({ turns: ["answer"], mcp: false, steps });
+    const messages = requests[0]?.messages ?? [];
+    expect(messages.slice(-4).map(({ role }) => role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "user",
+    ]);
+    expect(messages).toContain(MCP_CONTINUATION_SYSTEM_MESSAGE);
+    expect(messages).toContain(MCP_SYSTEM_MESSAGE);
+    const told = String(messages.at(-2)?.content);
+    const [first, second] = JSON.parse(told.slice(told.indexOf("\n") + 1));
+    expect(first).toMatchObject({ tool: "docs/post", arguments: { title: "a" } });
+    // Each may take what one result takes.
+    expect(first.result.length).toBeLessThan(50_000);
+    expect(first.result.length).toBeGreaterThan(5_000);
+    expect(second).toEqual({ tool: "docs/post", arguments: {}, outcome: "取り消しました" });
+    expect(logDetails).toEqual([false]);
+    expect(result.generations).toEqual([expect.objectContaining({ mcp: true })]);
+    // Written out, line breaks take more than they do in the text.
+    const broken = await run({
+      turns: ["answer"],
+      mcp: false,
+      steps: [
+        {
+          answer: "",
+          calls: [
+            {
+              tool: "docs/post",
+              args: {},
+              outcome: "実行しました",
+              result: { isError: false, text: "a\n".repeat(50_000), omitted: 0 },
+            },
+          ],
+        },
+      ],
+    });
+    const written = String(broken.requests[0]?.messages.at(-1)?.content);
+    expect(estimateToolResultTokens(written)).toBeLessThan(8_100);
+    expect(estimateToolResultTokens(written)).toBeGreaterThan(4_000);
+    // More of them share what a reply may read.
+    const many = Array.from({ length: 6 }, () => steps[0]?.calls[0] as McpDecidedCall);
+    const crowded = await run({
+      turns: ["answer"],
+      mcp: false,
+      steps: [{ answer: "", calls: many }],
+    });
+    const shared = String(crowded.requests[0]?.messages.at(-1)?.content);
+    const [oneOfMany] = JSON.parse(shared.slice(shared.indexOf("\n") + 1));
+    expect(oneOfMany.result.length).toBeLessThan(first.result.length * 0.6);
+    const ordinary = await run({ turns: ["answer"], mcp: false });
+    expect(ordinary.requests[0]?.messages).not.toContain(MCP_CONTINUATION_SYSTEM_MESSAGE);
+    expect(ordinary.requests[0]?.messages).not.toContain(MCP_SYSTEM_MESSAGE);
+    expect(ordinary.logDetails).toEqual([true]);
   });
 });

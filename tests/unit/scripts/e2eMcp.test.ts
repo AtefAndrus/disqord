@@ -63,7 +63,7 @@ describe("e2e: MCP fixture", () => {
     ]);
   });
 
-  test("the tool's name counts in the reasoning, for the read and against the card", () => {
+  test("the tool's name counts below the reasoning, for the read and against the card", () => {
     const container = buildFinalContainer({
       text: "答え",
       modelName: "m",
@@ -71,7 +71,7 @@ describe("e2e: MCP fixture", () => {
       isFirst: true,
       isLast: true,
       metadata: { showDetails: false },
-      reasoning: { text: `**使ったツール:** \`${MCP_TOOL_LABEL}\``, needsFile: false },
+      toolItems: [{ label: MCP_TOOL_LABEL, text: "結果" }],
     }).toJSON();
     const message = {
       id: "1",
@@ -88,14 +88,14 @@ describe("e2e: MCP fixture", () => {
           isError: false,
         }) ?? []
       ).join();
-    expect(problems("mcp")).not.toContain("nor the footer names");
+    expect(problems("mcp")).not.toContain("the reply does not show");
     expect(problems("mcp-card")).toContain(MCP_TOOL_LABEL);
   });
 
   test("a reply without the tool's name fails, and one whose entries are not known", () => {
     const scenario = SCENARIOS.find(({ name }) => name === "mcp");
     const problems = scenario?.check({ messages: [], body: "", footers: [], isError: false });
-    expect(problems).toContainEqual(expect.stringContaining("nor the footer names"));
+    expect(problems).toContainEqual(expect.stringContaining("the reply does not show"));
     expect(problems).toContainEqual(expect.stringContaining("not known"));
   });
 

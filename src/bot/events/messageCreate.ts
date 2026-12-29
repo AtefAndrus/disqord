@@ -1,6 +1,7 @@
 import { type ContainerBuilder, type Message, MessageType, type Poll } from "discord.js";
 import type {
   CreateReplyRecordInput,
+  IContinuedRecords,
   ReplyGeneration,
   ReplyRecordStatus,
 } from "../../db/repositories/replyRecord";
@@ -26,13 +27,18 @@ import {
   type ConversationWindowService,
   untilAborted,
 } from "../../services/conversationWindow";
-import type { ICronService } from "../../services/cronService";
+import { classifyCronResponse, type ICronService } from "../../services/cronService";
 import { CronToolSession } from "../../services/cronToolContext";
 import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
 import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import type { McpService } from "../../services/mcpService";
-import { describeUsedMcpTools, McpToolSession } from "../../services/mcpToolSession";
+import {
+  describeUsedMcpTools,
+  type McpContinuation,
+  type McpRequest,
+  McpToolSession,
+} from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
 import {
   type AuthorizationChannelLike,
@@ -69,7 +75,6 @@ import {
   toComponentsV2EditPayload,
   toComponentsV2Payload,
   toComponentsV2ReplyPayload,
-  type UsedTools,
 } from "../../utils/chatContainerBuilder";
 import { createGuildEmojiCache, readEmojiShortcode } from "../../utils/customEmoji";
 import {
@@ -90,7 +95,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
-import type { IMcpApprovals } from "../mcpApprovals";
+import type { IMcpApprovals, McpReplySaid } from "../mcpApprovals";
 import type { IReplyDeletion } from "../replyDeletion";
 import {
   deleteShellResults,
@@ -98,6 +103,7 @@ import {
   type ShellPublication,
 } from "../shellResultPublisher";
 import {
+  clearPage,
   clearRegenerateButton,
   REGENERATE_REFUSED_TITLE,
   removeRegenerateButton,
@@ -309,6 +315,17 @@ async function showRegenerating(
     );
 }
 
+/** Discord shows the indicator for ten seconds. */
+const TYPING_INTERVAL_MS = 8_000;
+
+function keepTyping(channel: Message["channel"]): () => void {
+  if (!("sendTyping" in channel)) return () => {};
+  const show = (): void => void channel.sendTyping().catch(() => {});
+  show();
+  const timer = setInterval(show, TYPING_INTERVAL_MS);
+  return () => clearInterval(timer);
+}
+
 export function createDeleteOwnMessage(
   replyRecordService: IReplyRecordService | undefined,
   triggerMessageId: string | undefined,
@@ -380,7 +397,11 @@ export function createMessageCreateHandler(
     /** Audio is transcribed only with it. */
     mediaModels?: ITranscriptionModels;
     /** Undefined when the deployment has MCP off. */
-    mcp?: { service: McpService; approvals: Pick<IMcpApprovals, "propose" | "cancel"> };
+    mcp?: {
+      service: McpService;
+      approvals: Pick<IMcpApprovals, "propose" | "cancel" | "replyEnded">;
+      records: IContinuedRecords;
+    };
   } = {},
 ) {
   // Deleting the reply record is what ends a reaction-only reply, and the record is also what stops
@@ -392,6 +413,8 @@ export function createMessageCreateHandler(
   /**
    * `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record.
    * `earlier` is given only once the wait for the author's next message is over.
+   * `continuation` is given to go on with a completed reply: what follows is added to it as further pages,
+   * once it is whole, because the model may have nothing to say.
    */
   return async function onMessageCreate(
     message: Message,
@@ -399,7 +422,9 @@ export function createMessageCreateHandler(
     regeneration?: ReplyRegeneration,
     earlier?: readonly MessageFragment[],
     batch: { session?: TranscriptionSession; payerKey?: string; cancelled?: () => boolean } = {},
+    continuation?: McpContinuation,
   ): Promise<void> {
+    const mcpSteps = continuation?.steps;
     const recovered = claimRecovered !== undefined;
     const deleted = (id: string): boolean => options.replyDeletion?.isDeleted(id) ?? false;
     const isDeleted = (): boolean => deleted(message.id);
@@ -462,6 +487,15 @@ export function createMessageCreateHandler(
     }
 
     const directMention = message.mentions.has(botId, { ignoreEveryone: true, ignoreRoles: true });
+    const continued = mcpSteps && options.replyRecordService?.findByTrigger(message.id);
+    // An edit can have removed the mention since, and a regeneration replaces the answer.
+    if (mcpSteps && (!directMention || continued?.status !== "completed")) return;
+    /** From then on, the cards of the reply belong to the answer that took its place. */
+    const wasAnsweredAnew = (): boolean => {
+      if (!mcpSteps) return false;
+      const record = options.replyRecordService?.findByTrigger(message.id);
+      return record?.status !== "completed" || record.settledAt !== continued?.settledAt;
+    };
     let payer: ResolvedApiKey | null;
     try {
       payer = directMention
@@ -498,6 +532,7 @@ export function createMessageCreateHandler(
       options.batcher &&
       !earlier &&
       !regeneration &&
+      !mcpSteps &&
       (options.batcher.has(message.id) ||
         (!recovered &&
           (answeredWithReaction.has(message.id) ||
@@ -511,7 +546,7 @@ export function createMessageCreateHandler(
         await onMessageCreate(last.message, undefined, undefined, remaining.slice(0, -1), batch);
     };
 
-    const rawMessage = toRawDiscordMessage(message);
+    const rawMessage = continuation?.request.message ?? toRawDiscordMessage(message);
     let fragments = earlier ?? [];
     // Not after the GIF wait below, during which the batch could settle and get a reply of its own.
     // A mention with nothing else is only refused, so the batch keeps waiting for its own judgment.
@@ -520,6 +555,7 @@ export function createMessageCreateHandler(
       isMention &&
       !recovered &&
       !regeneration &&
+      !mcpSteps &&
       !earlier &&
       (nameOtherMentions(message.content, message, botId) ||
         message.attachments.size > 0 ||
@@ -531,7 +567,7 @@ export function createMessageCreateHandler(
       if (!taken) return;
       fragments = taken;
     }
-    if (isMention) await refreshGifEmbeds(message, rawMessage);
+    if (isMention && !continuation) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
     const content = isMention
       ? nameOtherMentions(expressions.text, message, botId)
@@ -542,13 +578,11 @@ export function createMessageCreateHandler(
     const pollText = message.poll
       ? formatPoll(toRawDiscordPoll(message.poll), Date.now(), false)
       : "";
-    const inputText = [
-      content,
-      pollText,
-      ...embeddedExpressions.map((attachment) => formatExpression(attachment)),
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const inputText =
+      continuation?.request.text ??
+      [content, pollText, ...embeddedExpressions.map((attachment) => formatExpression(attachment))]
+        .filter(Boolean)
+        .join("\n");
 
     // The tester bot must mention this bot and say something. Without this,
     // two development instances that name each other as tester in an
@@ -580,13 +614,19 @@ export function createMessageCreateHandler(
     }
 
     const fragmentIds = new Set(fragments.map((fragment) => fragment.message.id));
+    const otherIds = continuation?.request.otherIds ?? [...fragmentIds];
     const replying = rawMessage.message_reference?.message_id
       ? undefined
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
-    const needsRestart = (): boolean =>
-      isDeleted() || fragments.some((item) => deleted(item.message.id));
+    // History can have been turned off during the wait, and then no tool opens the earlier ones'.
+    const attachments =
+      continuation?.request.attachments ??
+      [...(settings.historyEnabled ? [] : fragments.map((item) => item.message)), message].flatMap(
+        (source) => [...source.attachments.values()],
+      );
+    const needsRestart = (): boolean => isDeleted() || otherIds.some(deleted);
     batch.cancelled = needsRestart;
     const audioUse = audioAvailability(settings);
     let transcription: TranscriptionSession | undefined;
@@ -619,15 +659,7 @@ export function createMessageCreateHandler(
     };
     const prepareInput = async (): Promise<PreparedInput | (() => Promise<void>) | undefined> => {
       // 添付ファイルをパース（画像はそのまま、PDF と動画は data URL 化）
-      const attachmentResult = await parseAttachments(
-        // History can be turned off during the wait, and then no tool opens the earlier ones'.
-        settings.historyEnabled
-          ? message.attachments
-          : [...fragments.map((fragment) => fragment.message), message].flatMap(
-              ({ attachments }) => [...attachments.values()],
-            ),
-        audioUse,
-      );
+      const attachmentResult = await parseAttachments(attachments, audioUse);
 
       if (attachmentResult.rejected.length > 0) {
         return () => replyRejected(attachmentResult.rejected);
@@ -784,7 +816,7 @@ export function createMessageCreateHandler(
     // when the first one ends and deletes its record, and that can also land while this awaits, after
     // createPending saw the record and before findByTrigger looks for it.
     if (answeredWithReaction.has(message.id)) return;
-    if (options.replyRecordService && !recovered && !regeneration) {
+    if (options.replyRecordService && !recovered && !regeneration && !mcpSteps) {
       replyRecordCreated = await options.replyRecordService.createPending({
         triggerMsgId: message.id,
         channelId: message.channel.id,
@@ -836,7 +868,8 @@ export function createMessageCreateHandler(
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
     const transcripts = new Map<string, string>();
     let rejectedAudio: readonly RejectedAttachment[] = [];
-    if (transcription) {
+    // The request to go on with holds the transcripts already.
+    if (transcription && !continuation) {
       for (const [id, audio] of recordings) {
         const { texts, rejected } = await transcription.transcribeAll(
           id,
@@ -962,6 +995,7 @@ export function createMessageCreateHandler(
     if (needsRestart()) return endDeleted();
     if (
       !regeneration &&
+      !mcpSteps &&
       options.reactionGate &&
       judgedConversation &&
       (!rawMessage.message_reference?.message_id || judgedConversation.replyTarget) &&
@@ -1096,7 +1130,7 @@ export function createMessageCreateHandler(
     );
     const isLatestReply = (): boolean => {
       const records = options.replyRecordService;
-      if (!replyRecordCreated || hasUnrecordedPage || !records) return false;
+      if (!(replyRecordCreated || continued) || hasUnrecordedPage || !records) return false;
       try {
         return records.strict.findLatestReply(message.channelId)?.triggerMsgId === message.id;
       } catch (error) {
@@ -1110,6 +1144,8 @@ export function createMessageCreateHandler(
     // so the record cannot be left pending over an answer that is still shown.
     if (regeneration) {
       if (!(await regeneration.begin())) return;
+      // The reply can be going on after a card.
+      chatService.cancelRequest(message.id);
       // They show what the old answer ran. Not awaited, because it never rejects and the pages come first.
       if (options.replyResults)
         void deleteShellResults(message.id, options.replyResults, () => message.channel.messages);
@@ -1117,7 +1153,7 @@ export function createMessageCreateHandler(
       void mcp?.approvals.cancel(message.id, "regenerated");
     }
     let generations: ReplyGeneration[] | undefined;
-    let mcpTools: UsedTools | undefined;
+    let mcpNote: string | undefined;
     const settleRecord = async (
       status: Exclude<ReplyRecordStatus, "pending">,
       pageCount: number,
@@ -1128,12 +1164,56 @@ export function createMessageCreateHandler(
       if (generations?.length)
         await options.replyRecordService?.saveGenerations(message.id, generations);
       // A reply that started while this one was drawing its last page found it pending and left the button.
+      clearButtonIfOvertaken();
+    };
+    const clearButtonIfOvertaken = (): void => {
       const settled = options.replyRecordService?.findByTrigger(message.id);
       const latest = options.replyRecordService?.findLatestReply(message.channelId);
       if (options.replyRecordService && settled && latest && latest.triggerMsgId !== message.id)
         void clearRegenerateButton(message.channel, options.replyRecordService, settled);
     };
+    /** Adds the pages that go on with the reply to it, or takes them back when it was answered anew. */
+    const settleContinuation = async (
+      pages: readonly Message[],
+      model: string,
+    ): Promise<boolean> => {
+      if (!mcp || !continued || !options.replyRecordService) return false;
+      const earlierLast = options.replyRecordService.listPages(message.id).at(-1);
+      const added = mcp.records.appendToCompleted(
+        message.id,
+        continued.settledAt,
+        pages.map(({ id }) => id),
+      );
+      if (!added) {
+        await Promise.all(pages.map(deleteMessage));
+        return false;
+      }
+      if (generations?.length)
+        await options.replyRecordService.saveGenerations(message.id, generations);
+      logger.info("Went on with a reply after an MCP confirmation card", {
+        guildId,
+        messageId: message.id,
+        model,
+      });
+      if (earlierLast)
+        void clearPage(
+          message.channel,
+          options.replyRecordService,
+          message.id,
+          earlierLast.pageMsgId,
+        );
+      clearButtonIfOvertaken();
+      return true;
+    };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
+    const request: McpRequest = { text: requestText, message: rawMessage, attachments, otherIds };
+    let said: McpReplySaid | undefined;
+    const recordNow = (): string => {
+      const record = options.replyRecordService?.findByTrigger(message.id);
+      return `${record?.status} ${record?.settledAt}`;
+    };
+    let recordWhenSaid = "";
+    const stopTyping = mcpSteps ? keepTyping(message.channel) : undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
       const initialContainer = buildStreamingContainer({
@@ -1144,11 +1224,15 @@ export function createMessageCreateHandler(
         isLast: true,
         triggerMessageId: message.id,
       });
-      const initialPages = regeneration?.pages ?? [
-        recovered
-          ? await message.reply(toComponentsV2ReplyPayload(initialContainer))
-          : await message.channel.send(toComponentsV2Payload(initialContainer)),
-      ];
+      const initialPages =
+        regeneration?.pages ??
+        (mcpSteps
+          ? []
+          : [
+              recovered
+                ? await message.reply(toComponentsV2ReplyPayload(initialContainer))
+                : await message.channel.send(toComponentsV2Payload(initialContainer)),
+            ]);
       destination = new ChannelReplyDestination(
         message,
         initialPages,
@@ -1159,6 +1243,9 @@ export function createMessageCreateHandler(
       updater = new DiscordStreamingUpdater(destination, modelName, color, transformWithPositions);
       if (regeneration) {
         await showRegenerating(destination, initialContainer, modelName, color);
+      } else if (mcpSteps) {
+        // From here on it only collects the text.
+        updater.markFinalized();
       } else {
         const previous = replyRecordCreated
           ? options.replyRecordService?.findLatestReply(message.channelId)
@@ -1193,6 +1280,8 @@ export function createMessageCreateHandler(
         return false;
       };
       pruneDeleted(conversation, options.replyDeletion && deleted);
+      // Until the request below is under way, a regeneration has nothing to cancel.
+      if (wasAnsweredAnew()) return;
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
@@ -1255,6 +1344,7 @@ export function createMessageCreateHandler(
                   mcp.approvals.propose({ trigger: message, grant, args, signal }),
               ),
             }),
+          ...(mcpSteps && { mcpSteps }),
           rendersArtifacts: true,
         },
         message.id,
@@ -1279,13 +1369,17 @@ export function createMessageCreateHandler(
         return endDeleted();
       }
       generations = result.generations;
-      mcpTools = describeUsedMcpTools(result.mcp?.usedTools ?? []);
+      mcpNote = describeUsedMcpTools(result.mcp?.usedTools ?? []);
       if (result.shellRuns && result.status !== "cancelled")
         shell = {
           runs: result.shellRuns,
           completed: result.status === "final" && result.finishReason === "stop",
         };
 
+      if (result.status === "cancelled" && mcpSteps) {
+        if (!wasAnsweredAnew()) await mcp?.approvals.cancel(message.id, "stopped");
+        return;
+      }
       if (result.status === "cancelled") {
         const cancelling = mcp?.approvals.cancel(message.id, "stopped");
         const reason = chatService.isClosing ? "shutdown" : "user";
@@ -1307,7 +1401,7 @@ export function createMessageCreateHandler(
               elapsedSeconds,
               receivedChars,
               reason,
-              mcpTools?.line,
+              mcpNote,
             );
         await settleRecord("stopped", renderedPageCount, selectedModel);
         await cancelling;
@@ -1352,7 +1446,6 @@ export function createMessageCreateHandler(
           ]
             .filter((part): part is string => part !== undefined)
             .join(" / ") || undefined,
-        usedTools: mcpTools,
       };
       if (result.webSearch) {
         logger.info("Web search", {
@@ -1360,7 +1453,7 @@ export function createMessageCreateHandler(
           messageId: message.id,
           engine: options.webSearchEngine,
           // The model can copy what it read from an MCP server into a query.
-          searches: result.mcp ? result.webSearch.calls.length : result.webSearch.calls,
+          searches: result.mcp || mcpSteps ? result.webSearch.calls.length : result.webSearch.calls,
         });
       }
       // 表示には updater が保持する全表示テキスト（commit 済み過去ターンの preamble + 最終ターンの
@@ -1369,7 +1462,20 @@ export function createMessageCreateHandler(
       // updater.text === result.text になるため挙動は変わらない）。
       // OpenRouter が空文字列で完了した場合、setContent("") の同期 throw を避けるためフォールバックする
       // （画像などを返した回答は本文が空でも応答なしではないため、空のまま渡す）
-      const finalText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
+      let finalText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
+      if (mcpSteps) {
+        // An earlier turn can have announced what the last one found not worth telling.
+        const { silent } = classifyCronResponse(true, updater.text, undefined);
+        // What a server was asked without a confirmation is always shown.
+        if (silent && !result.artifacts?.length && !result.mcp?.usedTools.length) {
+          if (wasAnsweredAnew()) return;
+          // They also keep what the model was given from being shown to whoever asks for it.
+          await options.replyRecordService?.saveGenerations(message.id, result.generations);
+          mcp?.approvals.replyEnded(message.id, { request, answer: "", earlier: mcpSteps });
+          return;
+        }
+        if (silent) finalText = result.artifacts?.length ? "" : "（伝えることはありません）";
+      }
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
           ? resolveRef
@@ -1380,6 +1486,7 @@ export function createMessageCreateHandler(
       // これから送る確定表示を停止ボタン付きの stale な内容で上書きさせない。
       updater.markFinalized();
 
+      if (wasAnsweredAnew()) return;
       const renderedPageCount = await updateFinalMessages(
         destination,
         transformText(finalText),
@@ -1392,9 +1499,18 @@ export function createMessageCreateHandler(
           searchLinks: result.webSearch && formatSearchResultLinks(result.webSearch),
           artifacts: result.artifacts,
           warnings: result.warnings,
+          usedTools: result.mcp?.usedTools,
+          // The history reads the line as the answer on any page but the first of the reply.
+          omitBadge: mcpSteps !== undefined,
         },
       );
-      await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
+      if (mcpSteps) {
+        if (!(await settleContinuation(destination.messages, result.model ?? selectedModel))) {
+          return;
+        }
+      } else await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
+      said = { request, answer: finalText, earlier: mcpSteps ?? [] };
+      recordWhenSaid = recordNow();
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）
       const errorId = crypto.randomUUID().slice(0, 8);
@@ -1408,21 +1524,31 @@ export function createMessageCreateHandler(
         model: selectedModel,
       });
 
+      const answeredAnew = wasAnsweredAnew();
+      if (!answeredAnew) mcp?.approvals.replyEnded(message.id);
+
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、
       // これから行うクリーンアップ表示を停止ボタン付きの stale な内容で上書きさせない。
       updater?.markFinalized();
 
+      // Part of what was to follow is not recorded, and would stay when the reply is deleted.
+      if (mcpSteps && destination)
+        for (const page of [...destination.messages]) await destination.delete(page);
+      if (answeredAnew) {
+        return;
+      }
+
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
       const partialText = updater ? transformText(updater.text) : "";
       const renderedPageCount =
-        destination && updater && !isDeleted()
+        destination && updater && !mcpSteps && !isDeleted()
           ? await cleanupBotMessagesOnFatalError(
               destination,
               // The old answer is gone from the pages, so one has to stay and say what happened.
               regeneration ? appendReplyNotes(partialText, REGENERATION_FAILED_NOTE) : partialText,
               modelName,
               color,
-              mcpTools?.line,
+              mcpNote,
             )
           : 0;
       await settleRecord(isDeleted() ? "stopped" : "failed", renderedPageCount, selectedModel);
@@ -1437,12 +1563,12 @@ export function createMessageCreateHandler(
 
       try {
         // Also when a page shows it: the write of the last one, which holds the footer, can have failed.
-        const shownNote = mcpTools ? `\n\n${mcpTools.line}` : "";
+        const shownNote = mcpNote ? `\n\n${mcpNote}` : "";
         const errorContainer = buildErrorContainer(
           `${userMessage}${shownNote}\n\nエラーID: \`${errorId}\``,
         );
         // The failure of a late answer is not told, but that a server was asked is.
-        if (recovered && mcpTools) await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        if (recovered && mcpNote) await message.reply(toComponentsV2ReplyPayload(errorContainer));
         else await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {
@@ -1452,6 +1578,7 @@ export function createMessageCreateHandler(
         });
       }
     } finally {
+      stopTyping?.();
       // The deletion removed the pages it found, but some can have been sent since.
       if (isDeleted())
         await options.replyDeletion?.deleteReply(
@@ -1470,5 +1597,8 @@ export function createMessageCreateHandler(
         results: options.replyResults,
         closing: chatService.closingSignal,
       });
+    // After what the shell did is posted, because the reply that goes on can use the shell as well.
+    // The cards can be those of a regeneration by then.
+    if (said && recordNow() === recordWhenSaid) mcp?.approvals.replyEnded(message.id, said);
   };
 }

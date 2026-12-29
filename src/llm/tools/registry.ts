@@ -177,8 +177,6 @@ export interface IToolHandlerResult {
    * `FIXED_RESULT_TOKENS`.
    */
   terminal?: boolean;
-  /** What the reply names as used, in Markdown, after the reasoning that led to the call. */
-  used?: string;
 }
 
 export interface IClientTool<Args = unknown> {

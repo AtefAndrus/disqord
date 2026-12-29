@@ -46,8 +46,6 @@ export interface IToolDispatchOutcome {
   toolMessage: ToolChatMessage;
   /** Only present when `status === "ok"`. */
   render?: ToolRenderPayload;
-  /** `IToolHandlerResult.used`. Absent when the tool failed or timed out. */
-  used?: string;
   /**
    * The result exceeded `ctx.resultBudgetTokens` and was replaced with
    * `result_too_large`. The tool may already have committed state for the
@@ -529,7 +527,6 @@ export class ToolDispatcher {
             content: bounded,
           },
           ...(settlement.value.render !== undefined && { render: settlement.value.render }),
-          ...(settlement.value.used !== undefined && { used: settlement.value.used }),
         };
       }
 
@@ -544,7 +541,6 @@ export class ToolDispatcher {
           content: llmResult,
         },
         ...(settlement.value.render !== undefined && { render: settlement.value.render }),
-        ...(settlement.value.used !== undefined && { used: settlement.value.used }),
       };
     } finally {
       cleanup();

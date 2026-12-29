@@ -9,15 +9,15 @@ import type { McpCallResult, McpFailure } from "../llm/mcpClient";
 import type { McpGrant, McpRefusal } from "../services/mcpService";
 import { EmbedColors } from "../types/embed";
 import {
+  cutToBudget,
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
-  splitTextByCharsAndBytes,
   type TextBudget,
   toNoticePayload,
 } from "../utils/chatContainerBuilder";
+import { breakFences, codeBlock, codeSpan } from "../utils/codeBlock";
 import { revealInvisible } from "../utils/visibleText";
-import { breakFences, codeBlock } from "./shellResultPublisher";
 
 /** Not `mcp:`, which the panel of `/config` uses. */
 export const MCP_APPROVAL_PREFIX = "mcpw:";
@@ -107,11 +107,6 @@ function describe(state: McpCardState): { heading: string; note?: string; color:
   }
 }
 
-/** Names that an MCP server or a model chose, which could otherwise hold a mention or a link. */
-function codeSpan(name: string): string {
-  return `\`${revealInvisible(name).replaceAll("`", "\\u0060")}\``;
-}
-
 /** The arguments as they will be sent. An escape of JSON keeps a run of backticks from closing the block. */
 function showArguments(args: Record<string, unknown>): string {
   const json = JSON.stringify(args, null, 2).replace(/`{3,}/g, (ticks) =>
@@ -120,22 +115,10 @@ function showArguments(args: Record<string, unknown>): string {
   return revealInvisible(json, { keepNewlines: true });
 }
 
-function cut(text: string, { chars, bytes }: TextBudget): string {
-  const whole = measureTextBudget(text);
-  if (whole.chars <= chars && whole.bytes <= bytes) return text;
-  const ellipsis = measureTextBudget("…");
-  const [start = ""] = splitTextByCharsAndBytes(
-    text,
-    chars - ellipsis.chars,
-    bytes - ellipsis.bytes,
-  );
-  return `${start}…`;
-}
-
 function showResult({ text, omitted }: McpCallResult): { text: string; note: string } {
   return {
     // The breaks make the text longer, so they come before the cut.
-    text: cut(breakFences(revealInvisible(text, { keepNewlines: true })), {
+    text: cutToBudget(breakFences(revealInvisible(text, { keepNewlines: true })), {
       chars: MAX_RESULT_CHARS,
       bytes: Number.POSITIVE_INFINITY,
     }),
@@ -179,13 +162,13 @@ function cardTexts(
   };
   const wholeArgs = showArguments(args);
   const beside = left(wholeArgs);
-  const shownResult = cut(shown.text, {
+  const shownResult = cutToBudget(shown.text, {
     chars: Math.max(beside.chars, MIN_RESULT.chars),
     bytes: Math.max(beside.bytes, MIN_RESULT.bytes),
   });
   return {
     ...texts,
-    args: codeBlock(cut(wholeArgs, left(shownResult)), "json"),
+    args: codeBlock(cutToBudget(wholeArgs, left(shownResult)), "json"),
     result: codeBlock(shownResult),
   };
 }
@@ -280,6 +263,12 @@ function noticeContainer(text: string): ContainerBuilder {
   return new ContainerBuilder()
     .setAccentColor(EmbedColors.BLURPLE)
     .addTextDisplayComponents((display) => display.setContent(text));
+}
+
+/** For the model, which is told only of a card that is over. */
+export function describeMcpOutcome(state: McpCardState): string {
+  const { heading, note } = describe(state);
+  return note ? `${heading}。${note}` : heading;
 }
 
 export function describeMcpState(state: McpCardState): string {

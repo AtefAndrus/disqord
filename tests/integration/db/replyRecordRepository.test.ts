@@ -116,6 +116,30 @@ describe("ReplyRecordRepository", () => {
     });
   });
 
+  test("adds pages to a completed reply only while it is still the same answer", () => {
+    finishedReply("1", "1001");
+    finishedReply("2", "1002");
+    const before = repository.findByTrigger("1");
+    expect(repository.appendToCompleted("1", 99, ["2001"])).toBe(false);
+    expect(repository.appendToCompleted("missing", 100, ["2001"])).toBe(false);
+    expect(repository.findByTrigger("1")).toEqual(before);
+    expect(repository.appendToCompleted("1", 100, ["2001", "2002"])).toBe(true);
+    expect(repository.listPages("1").map(({ pageMsgId, seq }) => [pageMsgId, seq])).toEqual([
+      ["1001", 0],
+      ["2001", 1],
+      ["2002", 2],
+    ]);
+    const after = repository.findByTrigger("1");
+    expect(after).toMatchObject({ status: "completed", pageCount: 3, finalizedAt: 100 });
+    // Nothing that was read before the pages came may act on the reply.
+    expect(after?.settledAt).toBeGreaterThan(100);
+    expect(repository.findLatestReply("channel")?.triggerMsgId).toBe("2");
+
+    expect(repository.reopenLatest("2", 100)).toBe(true);
+    expect(repository.appendToCompleted("2", 100, ["2003"])).toBe(false);
+    expect(repository.listPages("2")).toHaveLength(1);
+  });
+
   test("a second start of a regeneration keeps what the first one has recorded", () => {
     finishedReply("1", "1001");
     const running = { id: "new", keySource: "default" as const, serverTools: false };

@@ -67,13 +67,20 @@ import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/bo
 import type { HiddenSwitches } from "../utils/configPanel";
 import { formatMessageForModel } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
+import type { UsedToolCall } from "../utils/usedToolItems";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
 import { classifyCronResponse } from "./cronService";
 import { ImageGenerationSession } from "./imageGenerationSession";
 import { MCP_DESCRIBE_TOOL } from "./mcpService";
-import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "./mcpToolSession";
+import {
+  buildMcpContinuationMessages,
+  type IMcpToolSession,
+  MCP_CONTINUATION_SYSTEM_MESSAGE,
+  MCP_SYSTEM_MESSAGE,
+  type McpReplyStep,
+} from "./mcpToolSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
 import type { TranscriptionSession } from "./transcriptionSession";
@@ -147,6 +154,8 @@ export interface ChatUserInput {
   autoReply?: boolean;
   /** Present only when the user of `ctx` asked for this reply. Closed here once the reply ends. */
   mcp?: IMcpToolSession;
+  /** Given to go on with a reply once the user decided on the calls it asked to confirm. */
+  mcpSteps?: readonly McpReplyStep[];
   /** Read once the answer ends, for what the transcripts in `text` and those of `view_attachment` cost. */
   transcription?: Pick<TranscriptionSession, "usage">;
   /** When the message was posted, if it arrived while the bot was down and is answered late. */
@@ -173,7 +182,7 @@ export type GeneratedReply = ToolLoopOutcome & {
   audioSeconds?: number;
   /** Set when MCP tools were offered: what the reply read must then stay out of the log. */
   mcp?: {
-    usedTools: readonly string[];
+    usedTools: readonly UsedToolCall[];
     /** The request was refused with them, so the answer was made without. */
     dropped: boolean;
   };
@@ -714,7 +723,7 @@ export class ChatService implements IChatService {
           signal,
           onGenerationId(request),
           onResponse(request),
-          !mcpOffered,
+          !mcpOffered && !input.mcpSteps,
         );
       },
     };
@@ -773,7 +782,7 @@ export class ChatService implements IChatService {
       // a failed or stopped one are recorded too.
       if (webFetches.length > 0) {
         // A host name can hold what the model read from an MCP server.
-        const fetches = mcpOffered ? webFetches.length : webFetches;
+        const fetches = mcpOffered || input.mcpSteps ? webFetches.length : webFetches;
         logger.info("Web fetch", { guildId, messageId: requestId, fetches });
       }
       // On a copy: the log keeps the two costs in separate columns, and the known part of a cost that
@@ -790,7 +799,7 @@ export class ChatService implements IChatService {
         ...(webFetches.length > 0 && { webFetches }),
         ...(transcription?.seconds !== undefined && { audioSeconds: transcription.seconds }),
         generations:
-          usedMcpTools.length > 0
+          usedMcpTools.length > 0 || input.mcpSteps
             ? generations.map((generation) => ({ ...generation, mcp: true }))
             : generations,
         ...(mcpOffered && { mcp: { usedTools: usedMcpTools, dropped: dropMcp } }),
@@ -987,7 +996,7 @@ export class ChatService implements IChatService {
         ? buildShellSystemMessage(shellNetwork.enabled, shellNetwork.allowedDomains)
         : undefined;
       if (shellInstruction) commonSystemMessages.push(shellInstruction);
-      if (mcpOffered) commonSystemMessages.push(MCP_SYSTEM_MESSAGE);
+      if (mcpOffered || input.mcpSteps) commonSystemMessages.push(MCP_SYSTEM_MESSAGE);
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),
@@ -1010,12 +1019,15 @@ export class ChatService implements IChatService {
         dateTimeInstruction,
         ...(input.autoReply ? [buildAutoReplySystemMessage()] : []),
         ...(input.missedAt !== undefined ? [buildMissedMessageSystemMessage(input.missedAt)] : []),
+        ...(input.mcpSteps ? [MCP_CONTINUATION_SYSTEM_MESSAGE] : []),
       ];
+      const continuation = input.mcpSteps ? buildMcpContinuationMessages(input.mcpSteps) : [];
       const buildWithoutHistory = (): ChatCompletionRequest =>
         buildChatRequest(selectedModel, input, tweetParts, [
           ...commonSystemMessages,
           ...volatileSystemMessages,
           ...buildUserMessages(shownInput, tweetParts),
+          ...continuation,
         ]);
 
       const request = conversation
@@ -1023,13 +1035,16 @@ export class ChatService implements IChatService {
             selectedModel,
             input,
             tweetParts,
-            buildHistoryMessages(
-              input,
-              tweetParts,
-              leadingSystemMessages,
-              volatileSystemMessages,
-              takesCacheBreakpoint(details),
-            ),
+            [
+              ...buildHistoryMessages(
+                input,
+                tweetParts,
+                leadingSystemMessages,
+                volatileSystemMessages,
+                takesCacheBreakpoint(details),
+              ),
+              ...continuation,
+            ],
             supportsTools,
           )
         : buildWithoutHistory();
@@ -1138,7 +1153,9 @@ export class ChatService implements IChatService {
         const cronContext: CronToolContext | undefined = cron
           ? {
               channelType: cron.channelType,
-              propose: noteCall((args, signal) => cron.propose(args, signal, !mcpOffered)),
+              propose: noteCall((args, signal) =>
+                cron.propose(args, signal, !mcpOffered && !input.mcpSteps),
+              ),
             }
           : undefined;
         const imageContext: ImageToolContext | undefined = imageSession
@@ -1188,7 +1205,7 @@ export class ChatService implements IChatService {
           mcpTools: dropMcp
             ? []
             : mcpTools.map((tool) => ({ ...tool, handler: noteCall(tool.handler) })),
-          logDetails: !mcpOffered,
+          logDetails: !mcpOffered && !input.mcpSteps,
         });
         serverToolCallsLeft = attemptCallsLeft;
         usage = addUsage(usage, result.usage);
@@ -1255,7 +1272,8 @@ export class ChatService implements IChatService {
       // Returned rather than rethrown so the generations already started still reach the reply record.
       return finish({ status: "error", error, history: initialMessages });
     } finally {
-      this.activeRequests.delete(requestId);
+      // A regeneration can have taken the place of a reply that was going on.
+      if (this.activeRequests.get(requestId) === controller) this.activeRequests.delete(requestId);
       input.mcp?.close();
     }
   }

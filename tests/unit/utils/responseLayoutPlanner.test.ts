@@ -7,6 +7,7 @@ import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
+  REASONING_COMPONENT_ID,
   SEARCH_LINKS_COMPONENT_ID,
   WARNING_COMPONENT_ID,
 } from "../../../src/utils/chatContainerBuilder";
@@ -24,7 +25,7 @@ import {
   type ResponseLayoutInput,
   splitFinalPages,
 } from "../../../src/utils/responseLayoutPlanner";
-import { usedToolsLine } from "../../../src/utils/usedToolsLine";
+import type { UsedToolCall } from "../../../src/utils/usedToolItems";
 
 const metadata = { showDetails: false };
 
@@ -211,54 +212,87 @@ describe("planFinalMessages", () => {
     expect(textsOf(messages[1]).join("")).not.toContain("p0");
   });
 
-  test("the footer names the used tools unless the shown reasoning names every one of them", () => {
-    const line = "使った MCP ツール: `docs/a`, `docs/b`";
-    const usedTools = { names: ["`docs/a`", "`docs/b`"], line };
-    const shown = (reasoning?: string): boolean => {
-      const [first] = plan("答え", {
-        metadata: { showDetails: false, usedTools },
-        ...(reasoning && { reasoning: { text: reasoning, model: "demo" } }),
-      });
-      return JSON.stringify(first?.container.toJSON()).includes(line);
-    };
-    expect(shown("**使ったツール:** `docs/a`, `docs/b`")).toBe(false);
-    expect(shown("**使ったツール:** `docs/a`")).toBe(true);
-    expect(shown()).toBe(true);
-    // The model weighed both, and neither call gave a result.
-    expect(shown("`docs/a` と `docs/b` のどちらかで調べる")).toBe(true);
-  });
+  describe("the calls of MCP tools", () => {
+    const calls = (count: number, size: number, character = "あ"): UsedToolCall[] =>
+      Array.from({ length: count }, (_, i) => ({
+        name: `docs/${i}`,
+        args: { q: `ARG${character.repeat(size)}` },
+        result: `RES${character.repeat(size)}`,
+      }));
+    const itemsOf = (message: PlannedMessage | undefined) =>
+      componentsOf(message).flatMap((c) =>
+        c.type === ComponentType.Collapsible && c.id === REASONING_COMPONENT_ID
+          ? c.items.map(({ label, components }) => ({
+              label,
+              text: components
+                .flatMap((each) => (each.type === ComponentType.TextDisplay ? [each.content] : []))
+                .join(""),
+            }))
+          : [],
+      );
 
-  test("the used tools are whole in the reasoning or in the footer, wherever a long reasoning is cut", () => {
-    // Long enough that the text is cut inside the line, and not at the line break before it.
-    const names = Array.from({ length: 10 }, (_, i) => `\`docs/${i}${"n".repeat(90)}\``);
-    const line = `使った MCP ツール: ${names.join(", ")}`;
-    const seen = new Set<string>();
-    let split = 0;
-    for (let length = 1_500; length <= 3_200; length += 7) {
-      const text = `${"x".repeat(length)}\n${usedToolsLine(names)}\n${"y".repeat(500)}`;
-      const [first] = plan("答え", {
-        metadata: { showDetails: false, usedTools: { names, line } },
-        reasoning: { text, model: "demo" },
+    test("open one by one below the reasoning, on the first page only", () => {
+      const [first, second] = plan("長い答え。".repeat(1_000), {
+        usedTools: [{ name: "docs/search", args: { q: "会議" }, result: "1 件" }],
+        reasoning: { text: "調べる", model: "demo" },
       });
-      const footers = [first, first?.withoutFiles?.()].map((page) => {
-        if (!page) throw new Error("no page");
-        const texts = allComponentsOf(page).flatMap((each) =>
-          each.type === ComponentType.TextDisplay ? [each.content] : [],
-        );
-        const reasoning = texts.find((each) => each.startsWith("xxx")) ?? "";
-        // A name that is cut leaves nothing of itself outside of a code span.
-        expect(reasoning.split("`").length % 2).toBe(1);
-        if (/, …$/.test(reasoning)) split += 1;
-        const inFooter = texts.some((each) => each.includes(line));
-        expect(inFooter || names.every((name) => reasoning.includes(name))).toBe(true);
-        return inFooter;
-      });
-      // Both pages have the same footer, because the second replaces the first.
-      expect(footers[1]).toBe(footers[0]);
-      seen.add(`${footers[0]}`);
-    }
-    expect([...seen].sort()).toEqual(["false", "true"]);
-    expect(split).toBeGreaterThan(0);
+      expect(itemsOf(first)).toEqual([
+        { label: "推論", text: "調べる" },
+        {
+          label: "docs/search",
+          text: '引数\n```json\n{\n  "q": "会議"\n}\n```\n結果\n```\n1 件\n```',
+        },
+      ]);
+      expect(second).toBeDefined();
+      expect(itemsOf(second)).toEqual([]);
+    });
+
+    test("are there without a reasoning too", () => {
+      const [first] = plan("答え", { usedTools: calls(2, 1) });
+      expect(itemsOf(first).map(({ label }) => label)).toEqual(["docs/0", "docs/1"]);
+    });
+
+    test.each(["a", "あ", "`"])(
+      "leave a page of %j that Discord accepts, whatever is beside them",
+      (character) => {
+        for (const count of [1, 9, 10])
+          for (const answer of ["答え", "答え。\n\n---\n\n".repeat(20), "長い答え。".repeat(1_000)])
+            for (const reasoning of [undefined, "短い", "考えた。".repeat(3_000)]) {
+              const messages = plan(answer, {
+                usedTools: calls(count, 5_000, character),
+                searchLinks: ["- [a](<https://example.com/a>)"],
+                ...(reasoning && { reasoning: { text: reasoning, model: "demo" } }),
+              });
+              messages.forEach(expectAccepted);
+              const [first] = messages;
+              if (!first) throw new Error("no page");
+              const fallback = first.withoutFiles?.();
+              // A long reasoning goes with a file, which may be refused.
+              expect(fallback !== undefined).toBe((reasoning?.length ?? 0) > 1_000);
+              for (const page of fallback ? [first, fallback] : [first]) {
+                const items = itemsOf(page).filter(({ label }) => label !== "推論");
+                expect(items).toHaveLength(Math.min(count, 9));
+                // Every call shows some of both, and none leaves its code block open.
+                for (const { label, text } of items) {
+                  expect(text.match(/```/g)).toHaveLength(label.startsWith("ほか") ? 2 : 4);
+                  if (label.startsWith("ほか")) expect(text).toContain("docs/9");
+                  else expect(text).toMatch(/ARG[^R]*…[\s\S]*RES[^A]*…/);
+                }
+              }
+            }
+      },
+    );
+
+    test("leave a short reasoning whole, and a long one the rest of the page", () => {
+      const reasoningOf = (text: string): string =>
+        itemsOf(
+          plan("答え", { usedTools: calls(9, 5_000, "a"), reasoning: { text, model: "demo" } })[0],
+        )[0]?.text ?? "";
+      expect(reasoningOf("x".repeat(2_000))).toBe("x".repeat(2_000));
+      const cut = reasoningOf("x".repeat(9_000));
+      expect(cut).toEndWith("…");
+      expect(cut.length).toBeGreaterThan(2_500);
+    });
   });
 
   test("reasoning.md takes one of the ten attachments of the page it is on", () => {

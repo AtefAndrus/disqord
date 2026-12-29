@@ -19,7 +19,7 @@ import {
   type TextReplacement,
   transformOutsideCodeFences,
 } from "./messageRefLinks";
-import { dropSplitTool } from "./usedToolsLine";
+import type { UsedToolItem } from "./usedToolItems";
 
 /**
  * 1 message の全 TextDisplay 合計文字数上限。
@@ -73,6 +73,19 @@ export function measureTextBudget(text: string): TextBudget {
   return { chars: text.length, bytes: byteLength(text) };
 }
 
+/** `text`, or its start with an ellipsis that together fit. */
+export function cutToBudget(text: string, { chars, bytes }: TextBudget): string {
+  const whole = measureTextBudget(text);
+  if (whole.chars <= chars && whole.bytes <= bytes) return text;
+  const ellipsis = measureTextBudget("…");
+  const [start = ""] = splitTextByCharsAndBytes(
+    text,
+    chars - ellipsis.chars,
+    bytes - ellipsis.bytes,
+  );
+  return `${start}…`;
+}
+
 export type UsageMetadata = NonNullable<ChatCompletionResponse["usage"]>;
 
 export interface FinalMetadata {
@@ -99,15 +112,6 @@ export interface FinalMetadata {
    * rather than optional LLM diagnostics.
    */
   note?: string;
-  /** The MCP tools that ran. Shown regardless of `showDetails`. */
-  usedTools?: UsedTools;
-}
-
-export interface UsedTools {
-  /** As the reasoning of the reply names them. */
-  names: readonly string[];
-  /** For the footer, on a line of its own. */
-  line: string;
 }
 
 interface ChatContainerBaseParams {
@@ -524,7 +528,7 @@ export function buildFinalFooterText(
   const parts = [metadata.note, pageText, details].filter(
     (part): part is string => part !== undefined && part.length > 0,
   );
-  return [metadata.usedTools?.line, parts.join(" | ")].filter(Boolean).join("\n") || undefined;
+  return parts.join(" | ") || undefined;
 }
 
 export function appendReplyNotes(text: string, ...notes: Array<string | undefined>): string {
@@ -576,12 +580,9 @@ export function estimateFinalFooterBudget(metadata: FinalMetadata): TextBudget {
   // harmless (the split just reserves a few extra bytes/chars), but an
   // under-estimate could let the note push a message over Discord's limits.
   const noteBudget = metadata.note ? measureTextBudget(`${metadata.note} | `) : ZERO_TEXT_BUDGET;
-  const toolsBudget = metadata.usedTools
-    ? measureTextBudget(`${metadata.usedTools.line}\n`)
-    : ZERO_TEXT_BUDGET;
   return {
-    chars: PAGE_PREFIX_RESERVE_CHARS + detailsBudget.chars + noteBudget.chars + toolsBudget.chars,
-    bytes: PAGE_PREFIX_RESERVE_BYTES + detailsBudget.bytes + noteBudget.bytes + toolsBudget.bytes,
+    chars: PAGE_PREFIX_RESERVE_CHARS + detailsBudget.chars + noteBudget.chars,
+    bytes: PAGE_PREFIX_RESERVE_BYTES + detailsBudget.bytes + noteBudget.bytes,
   };
 }
 
@@ -740,25 +741,37 @@ function addBadgeAndBody(
   params: ChatContainerBaseParams,
   {
     reasoning,
+    toolItems = [],
     omitEmptyBody = false,
     body = [],
-  }: Pick<FinalContainerParams, "reasoning" | "omitEmptyBody" | "body"> = {},
+    omitBadge = false,
+  }: Pick<
+    FinalContainerParams,
+    "reasoning" | "toolItems" | "omitEmptyBody" | "body" | "omitBadge"
+  > = {},
 ): void {
-  if (params.isFirst) {
+  if (params.isFirst && !omitBadge) {
     container.addTextDisplayComponents((td) => td.setContent(badgeText(params.modelName)));
   }
-  if (reasoning) {
-    const { text, description, needsFile } = reasoning;
-    container.addCollapsibleComponents((collapsible) =>
-      collapsible.setId(REASONING_COMPONENT_ID).addItems((item) => {
-        item.setLabel(REASONING_LABEL);
-        if (description) item.setDescription(description);
-        if (text) item.addTextDisplayComponents((td) => td.setContent(text));
-        if (needsFile) item.addFileComponents((file) => file.setURL("attachment://reasoning.md"));
-        return item;
-      }),
-    );
-  }
+  if (reasoning || toolItems.length > 0)
+    container.addCollapsibleComponents((collapsible) => {
+      collapsible.setId(REASONING_COMPONENT_ID);
+      if (reasoning) {
+        const { text, description, needsFile } = reasoning;
+        collapsible.addItems((item) => {
+          item.setLabel(REASONING_LABEL);
+          if (description) item.setDescription(description);
+          if (text) item.addTextDisplayComponents((td) => td.setContent(text));
+          if (needsFile) item.addFileComponents((file) => file.setURL("attachment://reasoning.md"));
+          return item;
+        });
+      }
+      for (const { label, text } of toolItems)
+        collapsible.addItems((item) =>
+          item.setLabel(label).addTextDisplayComponents((td) => td.setContent(text)),
+        );
+      return collapsible;
+    });
   // Paging leaves the first page empty when a link at the start of the answer
   // only fits a page without the reasoning; the answer starts on the next page.
   // `reasoning` can be absent here: nothing of it may fit once its file is refused.
@@ -850,6 +863,8 @@ export function buildStreamingContainer(params: StreamingContainerParams): Conta
 }
 
 export interface FinalContainerParams extends ChatContainerBaseParams {
+  /** For a page that goes on with a reply whose first page names the model. */
+  omitBadge?: boolean;
   metadata: FinalMetadata;
   /** 全 message 数（footer のページ番号表示に使用）。isLast の message でのみ参照される */
   pageInfo?: { page: number; total: number };
@@ -857,6 +872,8 @@ export interface FinalContainerParams extends ChatContainerBaseParams {
   body?: readonly MathPagePart[];
   /** Reasoning shown between the badge and the answer on the first page. */
   reasoning?: FittedReasoning;
+  /** The calls of MCP tools, foldable one by one below the reasoning. */
+  toolItems?: readonly UsedToolItem[];
   /** `formatSearchResultLinks()` output, shown closed right after the answer. */
   searchLinks?: readonly string[];
   /** Shown between the answer and the warning. */
@@ -948,7 +965,7 @@ export function remainingPageBudget(
 }
 
 /**
- * Component id of the reasoning Collapsible, and of the spoiler TextDisplay in replies sent before
+ * Component id of the Collapsible with the reasoning and the calls of MCP tools, and of the spoiler TextDisplay in replies sent before
  * it. Readers of the conversation (discordMessageNormalizer) and the e2e reader tell the reasoning
  * from the answer by this id, never by its text, which the model could imitate.
  */
@@ -1009,7 +1026,7 @@ export function fitReasoning(
   const cut =
     maxChars < REASONING_MIN_INLINE_CHARS || maxBytes < REASONING_MIN_INLINE_CHARS
       ? ""
-      : dropSplitTool(cutBeforeSplitLink(reasoning, maxChars, maxBytes));
+      : cutBeforeSplitLink(reasoning, maxChars, maxBytes);
   if (!cut.trim()) {
     return canAttach ? { description: REASONING_FILE_ONLY_NOTE, needsFile: true } : undefined;
   }

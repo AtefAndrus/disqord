@@ -253,6 +253,8 @@ async function bootstrap(): Promise<void> {
       replyResults,
       (triggerId) => replyDeletion.isDeleted(triggerId),
       tracker.track,
+      (trigger, continuation) =>
+        messageCreateHandler(trigger, undefined, undefined, undefined, undefined, continuation),
     );
   const replyDeletion: ReplyDeletion = new ReplyDeletion(
     replyRecordService,
@@ -278,7 +280,10 @@ async function bootstrap(): Promise<void> {
       reactionGate: new ReactionGateService(),
       batcher,
       mediaModels,
-      ...(mcpService && mcpApprovals && { mcp: { service: mcpService, approvals: mcpApprovals } }),
+      ...(mcpService &&
+        mcpApprovals && {
+          mcp: { service: mcpService, approvals: mcpApprovals, records: replyRecordRepository },
+        }),
     },
   );
   const interactionCreateHandler = createInteractionCreateHandler(

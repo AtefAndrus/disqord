@@ -77,6 +77,18 @@ export interface IReplyRecordRepository {
   deleteGuildsNotIn(guildIds: readonly string[]): number;
 }
 
+export interface IContinuedRecords {
+  /**
+   * Adds pages to a completed reply that is still the answer finished at `settledAt`; false
+   * otherwise. The status stays, so that the reply remains readable while its next pages are made.
+   */
+  appendToCompleted(
+    triggerMsgId: string,
+    settledAt: number | null,
+    pageMsgIds: readonly string[],
+  ): boolean;
+}
+
 interface RawReplyRecord {
   triggerMsgId: string;
   channelId: string;
@@ -114,7 +126,9 @@ function toReplyRecord(row: RawReplyRecord): ReplyRecord {
   return row;
 }
 
-export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryRecords {
+export class ReplyRecordRepository
+  implements IReplyRecordRepository, IRecoveryRecords, IContinuedRecords
+{
   private readonly createPendingInTransaction: {
     immediate: (input: CreateReplyRecordInput) => boolean;
   };
@@ -269,6 +283,32 @@ export class ReplyRecordRepository implements IReplyRecordRepository, IRecoveryR
         return reopened;
       })
       .immediate(triggerMsgId, settledAt);
+  }
+
+  appendToCompleted(
+    triggerMsgId: string,
+    settledAt: number | null,
+    pageMsgIds: readonly string[],
+  ): boolean {
+    return this.db
+      .transaction((): boolean => {
+        // finalized_at stays, as in `reopenLatest`.
+        const updated = this.db
+          .query(
+            `UPDATE reply_records
+             SET page_count = page_count + ?, settled_at = MAX(?, COALESCE(settled_at, 0) + 1)
+             WHERE trigger_msg_id = ? AND status = 'completed' AND settled_at IS ?`,
+          )
+          .run(pageMsgIds.length, Date.now(), triggerMsgId, settledAt);
+        if (updated.changes === 0) return false;
+        const insert = this.db.query(
+          `INSERT INTO reply_pages (page_msg_id, trigger_msg_id, seq)
+           SELECT ?, ?, COALESCE(MAX(seq) + 1, 0) FROM reply_pages WHERE trigger_msg_id = ?`,
+        );
+        for (const id of pageMsgIds) insert.run(id, triggerMsgId, triggerMsgId);
+        return true;
+      })
+      .immediate();
   }
 
   // Not the newest page: a regeneration can add a page after a newer reply has started. Records
