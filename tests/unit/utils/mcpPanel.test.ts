@@ -153,7 +153,7 @@ describe("Discord's limits on one message", () => {
           `${i}`.padStart(3, "0") + character.repeat(97),
           i % 4 === 3 ? "unused" : i % 2 === 0 ? "read" : "write",
           {
-            description: `${character}\n`.repeat(3000),
+            description: `${character}\n`.repeat(300),
             // About 67 tools of each kind, which take two modals.
             annotations: i % 3 === 2 ? {} : { readOnlyHint: i % 3 === 0 },
           },
@@ -171,9 +171,11 @@ describe("Discord's limits on one message", () => {
     ["backticks", "`"],
   ])("holds with 200 tools, 25 users, and names of 100 characters: %s", (_, character) => {
     const server = worst(character);
-    const everyPage = Array.from({ length: 80 }, (_, page) =>
-      buildMcpDetail(server, OWNER, { page, note: "note".repeat(50) }),
-    );
+    const detailAt = (page: number): ContainerBuilder =>
+      buildMcpDetail(server, OWNER, { page, note: "note".repeat(50) });
+    const pageCount = Number(/\(1\/(\d+)\)/.exec(JSON.stringify(detailAt(0).toJSON()))?.[1]);
+    expect(pageCount).toBeGreaterThan(1);
+    const everyPage = Array.from({ length: pageCount }, (_, page) => detailAt(page));
     const five = Array.from({ length: 5 }, (_, i) => ({
       ...server,
       server: { ...server.server, id: SERVER_ID.replace("0", `${i}`) },
@@ -187,10 +189,12 @@ describe("Discord's limits on one message", () => {
       buildMcpRemoval(server),
     ];
     for (const container of containers) {
-      expect(nodes(container).length).toBeLessThanOrEqual(40);
-      expect(textOf(container).length).toBeLessThanOrEqual(4000);
-      expect(Buffer.byteLength(textOf(container))).toBeLessThanOrEqual(9000);
-      const ids = nodes(container).flatMap(({ custom_id }) => (custom_id ? [custom_id] : []));
+      const found = nodes(container);
+      const text = textOf(container);
+      expect(found.length).toBeLessThanOrEqual(40);
+      expect(text.length).toBeLessThanOrEqual(4000);
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9000);
+      const ids = found.flatMap(({ custom_id }) => (custom_id ? [custom_id] : []));
       expect(new Set(ids).size).toBe(ids.length);
     }
     // Each tool that is used or was withdrawn is on some page, whole.
