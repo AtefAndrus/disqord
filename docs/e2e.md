@@ -39,8 +39,8 @@ How a run works, the model it uses, and the rule for choosing scenarios before a
 - `bun run e2e mcp mcp-card` runs only when named and needs `MCP_ENABLED=true` in `.env` and the tester bot permissions required by `cron`; it stops with the reason when either is missing.
   Both register the public MCP server of DeepWiki for the tester alone, in the bot's `DATABASE_PATH` and through the code that `/config` uses, and remove it afterwards.
   A killed run leaves the registration, which the next run of either removes; until then every reply to the tester is offered the tool, so run `mcp` once before other scenarios.
-  `mcp` asks for two headings of a table of contents that only the server's tool returns, and checks them in the reply, the tool's name in the footer, and the call in the bot's log.
-  `mcp-card` registers the same tool as one that writes, and checks that a card with a 実行 button and the argument replies to the request, and that neither the reply nor its footer shows that the tool ran.
+  `mcp` asks for two headings of a table of contents that only the server's tool returns, and checks them in the reply, the tool's name in the reasoning or the footer, and the call in the bot's log.
+  `mcp-card` registers the same tool as one that writes, and checks that a card with a 実行 button and the argument replies to the request, and that neither the reply, its reasoning, nor its footer shows that the tool ran.
   Both read the bot's log, so `--no-spawn` cannot run them, and both turn 会話履歴 off, because an earlier reply would hold the answer, so a scenario that needs it on goes into another run.
   Neither covers the settings screen, a sign-in in a browser, or what happens after a press, because a bot cannot press a button. Nor do they cover definitions that are too large to go into every request, because one tool of this server is not.
   The server belongs to someone else: when it is down or no longer offers the tool, both stop before posting anything.

@@ -340,6 +340,14 @@ function lastPageFooter(reply: Reply): string | undefined {
   return lastMessage ? footerOf(lastMessage) : undefined;
 }
 
+/** Where a reply names the MCP tools it used: the reasoning, or the footer when that cannot. */
+function usedToolsText(reply: Reply): string {
+  const reasoning = reply.messages
+    .flatMap((message) => childrenOf(containerOf(message)))
+    .filter(({ id }) => id === REASONING_COMPONENT_ID);
+  return `${lastPageFooter(reply) ?? ""}\n${JSON.stringify(reasoning)}`;
+}
+
 /**
  * A reply is finished only when it shows a terminal state: the usage footer
  * of a final reply, the stopped footer, or an error container. "No stop
@@ -844,9 +852,9 @@ export const SCENARIOS: Scenario[] = [
     check: (reply) => [
       ...(reply.isError ? ["the reply ended in an error"] : []),
       ...hasUsageFooter(reply),
-      ...((lastPageFooter(reply) ?? "").includes(MCP_TOOL_LABEL)
+      ...(usedToolsText(reply).includes(MCP_TOOL_LABEL)
         ? []
-        : [`the last page does not name ${MCP_TOOL_LABEL}`]),
+        : [`neither the reasoning nor the footer names ${MCP_TOOL_LABEL}`]),
       ...missingEntries(reply.body),
     ],
     cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
@@ -862,7 +870,7 @@ export const SCENARIOS: Scenario[] = [
     check: (reply) => [
       ...(reply.isError ? ["the reply ended in an error"] : []),
       ...hasUsageFooter(reply),
-      ...resultsShown({ body: reply.body, footer: lastPageFooter(reply) ?? "" }),
+      ...resultsShown({ body: reply.body, footer: usedToolsText(reply) }),
     ],
     verify: verifyMcpCard,
     cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
