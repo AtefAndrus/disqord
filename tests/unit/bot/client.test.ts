@@ -31,6 +31,7 @@ describe("createBotClient", () => {
     const [first, again, next] = sent;
     expect(first).toMatchObject({ enforce_nonce: true, nonce: expect.any(String) });
     expect(again).toEqual(first);
+    expect(next).toMatchObject({ enforce_nonce: true, nonce: expect.any(String) });
     expect(next?.nonce).not.toBe(first?.nonce);
     await client.destroy();
   });
