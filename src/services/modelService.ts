@@ -113,7 +113,10 @@ export class ModelService implements IModelService {
         ? this.llmClient.listModelsWithPricing({ throwOnFailure: true })
         : this.llmClient.listModelsWithPricing());
     } catch (error) {
-      if (!strict) this.failure = { at: this.now(), error };
+      if (!strict) {
+        logger.warn("Failed to fetch the models list", { error });
+        this.failure = { at: this.now(), error };
+      }
       throw error;
     }
     if (models.length === 0) {
