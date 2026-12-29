@@ -264,8 +264,12 @@ describe("planFinalMessages", () => {
                 ...(reasoning && { reasoning: { text: reasoning, model: "demo" } }),
               });
               messages.forEach(expectAccepted);
-              for (const page of [messages[0], messages[0]?.withoutFiles?.()]) {
-                if (!page) continue;
+              const [first] = messages;
+              if (!first) throw new Error("no page");
+              const fallback = first.withoutFiles?.();
+              // A long reasoning goes with a file, which may be refused.
+              expect(fallback !== undefined).toBe((reasoning?.length ?? 0) > 1_000);
+              for (const page of fallback ? [first, fallback] : [first]) {
                 const items = itemsOf(page).filter(({ label }) => label !== "推論");
                 expect(items).toHaveLength(Math.min(count, 9));
                 // Every call shows some of both, and none leaves its code block open.

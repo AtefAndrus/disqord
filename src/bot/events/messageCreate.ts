@@ -1180,22 +1180,11 @@ export function createMessageCreateHandler(
     ): Promise<boolean> => {
       if (!mcp || !continued || !options.replyRecordService) return false;
       const earlierLast = options.replyRecordService.listPages(message.id).at(-1);
-      let added: boolean;
-      try {
-        added = mcp.records.appendToCompleted(
-          message.id,
-          continued.settledAt,
-          pages.map(({ id }) => id),
-        );
-      } catch (error) {
-        logger.error("Failed to record the pages that go on with a reply", {
-          error: errorName(error),
-          messageId: message.id,
-        });
-        const last = pages.at(-1);
-        if (last) await removeRegenerateButton(last);
-        return true;
-      }
+      const added = mcp.records.appendToCompleted(
+        message.id,
+        continued.settledAt,
+        pages.map(({ id }) => id),
+      );
       if (!added) {
         await Promise.all(pages.map(deleteMessage));
         return false;
@@ -1285,6 +1274,8 @@ export function createMessageCreateHandler(
         return false;
       };
       pruneDeleted(conversation, options.replyDeletion && deleted);
+      // Until the request below is under way, a regeneration has nothing to cancel.
+      if (wasAnsweredAnew()) return;
       const result = await chatService.generateChatResponse(
         message.guild.id,
         {
@@ -1467,14 +1458,15 @@ export function createMessageCreateHandler(
       // （画像などを返した回答は本文が空でも応答なしではないため、空のまま渡す）
       let finalText = updater.text || (result.artifacts?.length ? "" : "（応答なし）");
       if (mcpSteps) {
-        const { text, silent } = classifyCronResponse(true, updater.text, undefined);
+        // An earlier turn can have announced what the last one found not worth telling.
+        const { silent } = classifyCronResponse(true, updater.text, undefined);
         // What a server was asked without a confirmation is always shown.
         if (silent && !result.artifacts?.length && !result.mcp?.usedTools.length) {
           if (!wasAnsweredAnew())
             mcp?.approvals.replyEnded(message.id, { answer: "", earlier: mcpSteps });
           return;
         }
-        finalText = text || (result.artifacts?.length ? "" : "（伝えることはありません）");
+        if (silent) finalText = result.artifacts?.length ? "" : "（伝えることはありません）";
       }
       const reasoningText =
         settings.reasoningDisplayEnabled && result.reasoningText
@@ -1519,7 +1511,8 @@ export function createMessageCreateHandler(
         model: selectedModel,
       });
 
-      if (!wasAnsweredAnew()) mcp?.approvals.replyEnded(message.id);
+      const answeredAnew = wasAnsweredAnew();
+      if (!answeredAnew) mcp?.approvals.replyEnded(message.id);
 
       // 最終描画の直前に必ず finalize する: 放棄された updater 呼び出しがこの後に遅れて解決しても、
       // これから行うクリーンアップ表示を停止ボタン付きの stale な内容で上書きさせない。
@@ -1528,6 +1521,7 @@ export function createMessageCreateHandler(
       // Part of what was to follow is not recorded, and would stay when the reply is deleted.
       if (mcpSteps && destination)
         for (const page of [...destination.messages]) await destination.delete(page);
+      if (answeredAnew) return;
 
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
       const partialText = updater ? transformText(updater.text) : "";

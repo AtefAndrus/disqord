@@ -12,6 +12,7 @@ import {
   type IMcpToolSession,
   MCP_CONTINUATION_SYSTEM_MESSAGE,
   MCP_SYSTEM_MESSAGE,
+  type McpDecidedCall,
   type McpReplyStep,
 } from "../../../src/services/mcpToolSession";
 import { ModelService } from "../../../src/services/modelService";
@@ -362,12 +363,22 @@ describe("ChatService with MCP tools", () => {
     const told = String(messages.at(-2)?.content);
     const [first, second] = JSON.parse(told.slice(told.indexOf("\n") + 1));
     expect(first).toMatchObject({ tool: "docs/post", arguments: { title: "a" } });
-    // Three calls share what a reply may read.
+    // Each may take what one result takes.
     expect(first.result.length).toBeLessThan(50_000);
     expect(first.result.length).toBeGreaterThan(5_000);
     expect(second).toEqual({ tool: "docs/post", arguments: {}, outcome: "取り消しました" });
     expect(logDetails).toEqual([false]);
     expect(result.generations).toEqual([expect.objectContaining({ mcp: true })]);
+    // More of them share what a reply may read.
+    const many = Array.from({ length: 6 }, () => steps[0]?.calls[0] as McpDecidedCall);
+    const crowded = await run({
+      turns: ["answer"],
+      mcp: false,
+      steps: [{ answer: "", calls: many }],
+    });
+    const shared = String(crowded.requests[0]?.messages.at(-1)?.content);
+    const [oneOfMany] = JSON.parse(shared.slice(shared.indexOf("\n") + 1));
+    expect(oneOfMany.result.length).toBeLessThan(first.result.length * 0.6);
     const ordinary = await run({ turns: ["answer"], mcp: false });
     expect(ordinary.requests[0]?.messages).not.toContain(MCP_CONTINUATION_SYSTEM_MESSAGE);
     expect(ordinary.logDetails).toEqual([true]);

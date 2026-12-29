@@ -1192,6 +1192,7 @@ describe("regenerate button", () => {
         };
         await goOn(trigger);
         error.mockRestore();
+        expect(trigger.reply).not.toHaveBeenCalled();
         expect(cancel).not.toHaveBeenCalled();
         expect(replyEnded).not.toHaveBeenCalled();
       },
@@ -1258,7 +1259,52 @@ describe("regenerate button", () => {
       }
     });
 
-    test("the pages stay without a button when they cannot be recorded", async () => {
+    test("runs nothing when the reply is made anew before the model is asked", async () => {
+      const trigger = await reply();
+      generate = answer("作り直した回答");
+      const generated = chatService.generateChatResponse as ReturnType<typeof mock>;
+      generated.mockClear();
+      let regenerated = false;
+      const sendTyping = mock(async () => {
+        if (regenerated) return;
+        regenerated = true;
+        const { settledAt } = records.findByTrigger(trigger.id) ?? { settledAt: null };
+        repository.reopenLatest(trigger.id, settledAt);
+        repository.finalize(trigger.id, "completed", 1, Date.now());
+      });
+      Object.assign(channel, { sendTyping });
+      await goOn(trigger);
+      Reflect.deleteProperty(channel, "sendTyping");
+      expect(sendTyping).toHaveBeenCalled();
+      expect(generated).not.toHaveBeenCalled();
+    });
+
+    test("does not tell what an earlier turn announced when the last one is silent", async () => {
+      const trigger = await reply();
+      const used = [{ name: "docs/search", args: {}, result: "1 件" }];
+      const silentAfter =
+        (usedTools: typeof used): Generate =>
+        async (updater, ...rest) => {
+          updater.beginTurn();
+          await updater.stageContent("調べます。");
+          await updater.commitTurn("tool_calls");
+          expect(shown()).toHaveLength(1);
+          return {
+            ...(await answer("[SILENT]")(updater, ...rest)),
+            mcp: { usedTools, dropped: false },
+          };
+        };
+      generate = silentAfter([]);
+      await goOn(trigger);
+      expect(shown()).toHaveLength(1);
+      generate = silentAfter(used);
+      await goOn(trigger);
+      expect(shown()[1]).toContain("docs/search");
+      expect(shown()[1]).toContain("（伝えることはありません）");
+      expect(shown()[1]).not.toContain("調べます");
+    });
+
+    test("the pages go when they cannot be recorded, and the asker hears of it", async () => {
       const error = spyOn(logger, "error").mockImplementation(() => {});
       try {
         const trigger = await reply();
@@ -1267,8 +1313,9 @@ describe("regenerate button", () => {
           throw new Error("database is locked");
         });
         await goOn(trigger);
-        expect(shown()[1]).toContain("続きの回答");
-        expect(shown()[1]).not.toContain("regenerate_response_");
+        expect(shown()).toHaveLength(1);
+        expect(withButton()).toBe(1);
+        expect(trigger.reply).toHaveBeenCalledTimes(1);
       } finally {
         error.mockRestore();
       }

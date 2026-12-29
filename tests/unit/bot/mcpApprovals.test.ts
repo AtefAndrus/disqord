@@ -815,6 +815,50 @@ describe("McpApprovals", () => {
       ]);
     });
 
+    test("waits for a call that still runs beside a declined one", async () => {
+      const calling = Promise.withResolvers<McpCallResult>();
+      callTool.mockImplementationOnce(() => calling.promise);
+      await propose();
+      const running = press("run").done;
+      await propose();
+      approvals.replyEnded(TRIGGER, said);
+      await press("stop").done;
+      expect(goOn).not.toHaveBeenCalled();
+      calling.resolve({ isError: false, text: "", omitted: 0 });
+      await running;
+      expect(goOn).toHaveBeenCalledTimes(1);
+    });
+
+    test("leaves out a card that the model was told of as cancelled", async () => {
+      const stopping = new AbortController();
+      await propose();
+      const payload = sentPayload;
+      whileSending = () => stopping.abort();
+      expect(await propose(ARGS, { signal: stopping.signal })).toBe("cancelled");
+      sentPayload = payload;
+      approvals.replyEnded(TRIGGER, said);
+      await press("run").done;
+      expect(outcomesOf()).toEqual([["実行しました"]]);
+    });
+
+    test("still happens when one card expires before another is pressed", async () => {
+      approvals = new McpApprovals(
+        service,
+        { append, list: () => [] },
+        () => false,
+        track,
+        goOn,
+        300,
+      );
+      await propose();
+      await Bun.sleep(200);
+      await propose();
+      approvals.replyEnded(TRIGGER, said);
+      await Bun.sleep(150);
+      await press("run").done;
+      expect(outcomesOf()).toEqual([[expect.stringContaining("取り消しました"), "実行しました"]]);
+    });
+
     test("puts what the reply said before in front", async () => {
       await propose();
       const earlier = [{ answer: "先の返答", calls: [] }];
