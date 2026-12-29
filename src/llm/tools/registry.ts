@@ -151,6 +151,11 @@ export interface IToolContext {
    * rest of the response.
    */
   resultBudgetTokens?: number;
+  /**
+   * Which response of the model the call is part of, set by the tool loop. The
+   * calls of one response were all written before any of their results.
+   */
+  turn?: number;
 }
 
 /** Identifiers for a single tool invocation, used for idempotency/reconciliation. */

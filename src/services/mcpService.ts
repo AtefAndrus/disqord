@@ -823,15 +823,18 @@ export class McpService {
 
   private exceedsLimit(guildId: string): boolean {
     let definitions = 0;
-    let index = 0;
+    const index: string[] = [];
     for (const { server, tools } of this.list(guildId))
       for (const { access, definition } of tools) {
         if (access === "unused") continue;
         const tool = parseDefinition(definition);
         definitions += mcpDefinitionTokens(server.name, tool, access);
-        index += estimateTextTokens(describeMcpIndexEntry(server.name, tool, access));
+        index.push(describeMcpIndexEntry(server.name, tool, access));
       }
-    return definitions > MAX_MCP_DEFINITION_TOKENS && index > MAX_MCP_INDEX_TOKENS;
+    return (
+      definitions > MAX_MCP_DEFINITION_TOKENS &&
+      estimateTextTokens(index.join("\n")) > MAX_MCP_INDEX_TOKENS
+    );
   }
 
   /** False also when Discord does not confirm it in time. */

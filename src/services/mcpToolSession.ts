@@ -1,6 +1,6 @@
 import { estimateToolResultTokens, FIXED_RESULT_TOKENS } from "../llm/contextBudget";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
-import type { IClientTool, IToolHandlerResult } from "../llm/tools/registry";
+import type { IClientTool, IToolContext, IToolHandlerResult } from "../llm/tools/registry";
 import { clipToolResultBytes } from "../llm/tools/toolHandler";
 import type { ChatMessage } from "../types";
 import { logger } from "../utils/logger";
@@ -150,10 +150,13 @@ export class McpToolSession implements IMcpToolSession {
         return [definition.name, { grant, definition }] as const;
       }),
     );
-    const described = new Set<string>();
+    /** The turn that a definition was given in. The model can use it from the next one on. */
+    const describedIn = new Map<string, number>();
+    const isKnown = (name: string, turn: number): boolean =>
+      (describedIn.get(name) ?? Number.POSITIVE_INFINITY) < turn;
     const describe = (
       names: readonly string[],
-      budgetTokens = Number.POSITIVE_INFINITY,
+      { turn = 0, resultBudgetTokens: budgetTokens = Number.POSITIVE_INFINITY }: IToolContext,
       error?: string,
     ): string => {
       const given: unknown[] = [];
@@ -180,7 +183,7 @@ export class McpToolSession implements IMcpToolSession {
           continue;
         }
         given.push(known.definition);
-        described.add(name);
+        if (!isKnown(name, turn)) describedIn.set(name, turn);
         hasDefinition = true;
       }
       return render(given, omitted);
@@ -215,7 +218,7 @@ export class McpToolSession implements IMcpToolSession {
           ? { ok: true, value: { names: [...new Set(args.names as string[])] } }
           : { ok: false, error: `names must be 1 to ${MAX_DESCRIBED_AT_ONCE} tool names` },
       handler: async ({ names }, ctx) => ({
-        llmResult: describe(names, ctx.resultBudgetTokens),
+        llmResult: describe(names, ctx),
       }),
     };
     const callTool: IClientTool<{ name: string; arguments: Record<string, unknown> }> = {
@@ -248,13 +251,9 @@ export class McpToolSession implements IMcpToolSession {
         const known = byName.get(name);
         if (!known) return { llmResult: JSON.stringify({ error: "unknown_tool" }) };
         // Arguments that the model guessed could write something else than the user asked for.
-        if (!described.has(name))
+        if (!isKnown(name, ctx.turn ?? 0))
           return {
-            llmResult: describe(
-              [name],
-              ctx.resultBudgetTokens,
-              "not_run_read_the_definition_first",
-            ),
+            llmResult: describe([name], ctx, "not_run_read_the_definition_first"),
           };
         return this.call(known.grant, args, signal, ctx.resultBudgetTokens);
       },

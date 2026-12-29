@@ -364,6 +364,22 @@ describe("McpService", () => {
     });
   });
 
+  test("the size of the index is that of the whole list", async () => {
+    const policy = { read: "read", write: "write" } as const;
+    // Each line alone rounds down, so that the lines together are 40 tokens larger.
+    tools = Array.from({ length: 160 }, (_, index) =>
+      tool(`t${`${index}`.padStart(3, "0")}`, {
+        description: "x".repeat(183),
+        annotations: { readOnlyHint: true },
+      }),
+    );
+    const input = { guildId: GUILD, userId: OWNER, name: "docs", url: "https://docs.example/mcp" };
+    expect(await service.register({ ...input, policy })).toMatchObject({ policyDropped: true });
+    tools = tools.slice(0, 150);
+    const smaller = { ...input, name: "less", policy };
+    expect(await service.register(smaller)).toMatchObject({ policyDropped: false });
+  });
+
   describe("a policy", () => {
     test("counts a tool that does not say that it only reads as one that writes", async () => {
       tools = [

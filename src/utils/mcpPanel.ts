@@ -786,10 +786,11 @@ function nameLines(names: readonly string[]): string[] {
 function listPages({ server, tools }: McpServerView, budget: TextBudget): string[] {
   // The heading of the panel already says the name of the server.
   const prefix = new RegExp(`^${server.name}[._-]+(?=[A-Za-z0-9])`, "i");
+  const names = new Set(tools.map(({ name }) => name));
   const byShortName = Map.groupBy(tools, ({ name }) => name.replace(prefix, ""));
   const shorten = (name: string): string => {
     const short = name.replace(prefix, "");
-    return byShortName.get(short)?.length === 1 ? short : name;
+    return !names.has(short) && byShortName.get(short)?.length === 1 ? short : name;
   };
   const entries = LIST_GROUPS.flatMap(({ title, holds }) =>
     tools.filter(holds).map(({ name }) => ({

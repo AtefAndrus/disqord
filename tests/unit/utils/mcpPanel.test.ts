@@ -295,6 +295,10 @@ describe("the tools of a server", () => {
       ),
     );
     expect(text).toContain("確認なしで使う\n- docs-a、b\n### 実行の前に確認する\n- a\n");
+    // The short name of the second is the whole name that the first keeps.
+    const nested = [tool("docs-a", "read"), tool("docs-docs-a", "write"), tool("a", "read")];
+    const shown = textOf(buildMcpDetail(view(nested), OWNER));
+    expect(shown).toContain("確認なしで使う\n- docs-a、a\n### 実行の前に確認する\n- docs-docs-a\n");
   });
 
   test("keep a name whole that the first word would leave empty", () => {

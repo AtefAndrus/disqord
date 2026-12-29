@@ -1826,7 +1826,7 @@ async function runTurns(
         budget,
         normalizedCalls,
         dispatcher,
-        ctx,
+        ctx: { ...ctx, turn },
         requestSignal,
         frozenToolNames,
         requestId,

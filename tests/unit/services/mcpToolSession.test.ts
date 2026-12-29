@@ -5,7 +5,13 @@ import {
   McpClientError,
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
-import type { IClientTool, IToolHandlerResult } from "../../../src/llm/tools/registry";
+import type { ILLMClient } from "../../../src/llm/openrouter";
+import { runToolLoop } from "../../../src/llm/toolLoop";
+import {
+  type IClientTool,
+  type IToolHandlerResult,
+  ToolRegistry,
+} from "../../../src/llm/tools/registry";
 import type { McpGrant } from "../../../src/services/mcpService";
 import {
   formatUsedMcpTools,
@@ -14,9 +20,12 @@ import {
   McpToolSession,
   type McpWriteProposer,
 } from "../../../src/services/mcpToolSession";
+import type { StreamChunk, StreamFinalResult, StreamToolCallChunk } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
 
 const CTX = { guildId: "1", channelId: "2", userId: "3" };
+type Streamed = StreamChunk | StreamToolCallChunk | StreamFinalResult;
+
 const META = { requestId: "4", toolCallId: "call", invocationId: "i" };
 
 function grant(name: string, extra: Partial<McpGrant> = {}): McpGrant {
@@ -61,14 +70,15 @@ describe("McpToolSession", () => {
 
   async function call(
     tool: IClientTool | undefined,
-    { args = {}, budget, signal = new AbortController().signal }: CallOptions = {},
+    { args = {}, budget, turn, signal = new AbortController().signal }: CallOptions = {},
   ): Promise<IToolHandlerResult> {
     if (!tool) throw new Error("no tool");
-    return tool.handler(args, { ...CTX, resultBudgetTokens: budget }, signal, META);
+    return tool.handler(args, { ...CTX, resultBudgetTokens: budget, turn }, signal, META);
   }
   interface CallOptions {
     args?: Record<string, unknown>;
     budget?: number;
+    turn?: number;
     signal?: AbortSignal;
   }
 
@@ -334,6 +344,8 @@ describe("McpToolSession", () => {
       };
       return grant(name, { tool, ...extra });
     };
+    /** Each call is in a response of its own unless a test says otherwise. */
+    let turn = 0;
     const load = async (): Promise<{ describeTools: IClientTool; callTools: IClientTool }> => {
       grants = [big("a"), big("b"), big("c"), big("post", { access: "write" })];
       const [describeTools, callTools, ...rest] = await session.load();
@@ -347,7 +359,8 @@ describe("McpToolSession", () => {
     ): Promise<IToolHandlerResult> => {
       const checked = tool.validate(args);
       if (!checked.ok) throw new Error(checked.error);
-      return call(tool, { ...options, args: checked.value as Record<string, unknown> });
+      turn += 1;
+      return call(tool, { turn, ...options, args: checked.value as Record<string, unknown> });
     };
 
     test("are replaced by an index and two tools", async () => {
@@ -407,6 +420,65 @@ describe("McpToolSession", () => {
       expect(estimateToolResultTokens(llmResult)).toBeLessThanOrEqual(3_500);
       const early = await use(callTools, { name: "mcp_docs_b", arguments: {} });
       expect(early.llmResult).toContain("not_run");
+    });
+
+    test("do not count for calls of the same response, which were written before them", async () => {
+      const calls = (...given: [string, object][]): AsyncGenerator<Streamed> =>
+        (async function* () {
+          for (const [index, [name, args]] of given.entries())
+            yield {
+              toolCall: { index, id: `c${index}`, name, argumentsDelta: JSON.stringify(args) },
+              done: false as const,
+            };
+          yield { done: true as const, fullText: "", finishReason: "tool_calls" as const };
+        })();
+      const run = async (first: [string, object]): Promise<void> => {
+        grants = [big("a"), big("b"), big("c"), big("post")];
+        session = new McpToolSession(service, "1", "3", "4", propose);
+        const registry = new ToolRegistry().with(await session.load());
+        const post = (guess: string): [string, object] => [
+          MCP_CALL_TOOL,
+          { name: "mcp_docs_post", arguments: { guess } },
+        ];
+        const turns = [
+          () => calls(first, post("early")),
+          () => calls(post("informed")),
+          async function* (): AsyncGenerator<Streamed> {
+            yield { content: "done", done: false };
+            yield { done: true, fullText: "done", finishReason: "stop" };
+          },
+        ];
+        const nothing = (): void => {};
+        const result = await runToolLoop({
+          llmClient: {
+            chatStream: () => (turns.shift() as () => AsyncGenerator<Streamed>)(),
+          } as unknown as ILLMClient,
+          model: "m",
+          messages: [{ role: "user", content: "q" }],
+          registry,
+          ctx: CTX,
+          requestId: "4",
+          updater: {
+            beginTurn: nothing,
+            stageContent: nothing,
+            commitTurn: nothing,
+            abortTurn: nothing,
+            beginToolBlock: nothing,
+            endToolBlock: nothing,
+            beginServerToolBlock: nothing,
+            endServerToolBlock: nothing,
+          },
+        });
+        expect(result.status).toBe("final");
+      };
+      for (const first of [
+        [MCP_DESCRIBE_TOOL, { names: ["mcp_docs_post"] }],
+        [MCP_CALL_TOOL, { name: "mcp_docs_post", arguments: { guess: "earlier" } }],
+      ] as [string, object][]) {
+        callTool.mockClear();
+        await run(first);
+        expect(callTool.mock.calls.map(([, args]) => args)).toEqual([{ guess: "informed" }]);
+      }
     });
 
     test("count as read only when the whole answer fits", async () => {
