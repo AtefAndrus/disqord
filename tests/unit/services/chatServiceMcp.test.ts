@@ -361,6 +361,7 @@ describe("ChatService with MCP tools", () => {
       "user",
     ]);
     expect(messages).toContain(MCP_CONTINUATION_SYSTEM_MESSAGE);
+    expect(messages).toContain(MCP_SYSTEM_MESSAGE);
     const told = String(messages.at(-2)?.content);
     const [first, second] = JSON.parse(told.slice(told.indexOf("\n") + 1));
     expect(first).toMatchObject({ tool: "docs/post", arguments: { title: "a" } });
@@ -403,6 +404,7 @@ describe("ChatService with MCP tools", () => {
     expect(oneOfMany.result.length).toBeLessThan(first.result.length * 0.6);
     const ordinary = await run({ turns: ["answer"], mcp: false });
     expect(ordinary.requests[0]?.messages).not.toContain(MCP_CONTINUATION_SYSTEM_MESSAGE);
+    expect(ordinary.requests[0]?.messages).not.toContain(MCP_SYSTEM_MESSAGE);
     expect(ordinary.logDetails).toEqual([true]);
   });
 });

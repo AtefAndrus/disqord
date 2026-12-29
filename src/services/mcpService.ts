@@ -50,7 +50,7 @@ const RESERVED_NAMES: readonly string[] = [MCP_DESCRIBE_TOOL, MCP_CALL_TOOL];
 const SIGN_IN_TIMEOUT_MS = 15 * 60_000;
 
 const WRITE_NOTICE =
-  "This tool does not run now. It sends the user a card that shows the arguments, and runs only if the user approves it there. The result never returns to you. Tell the user to check the card, and do not say that the action was done.";
+  "This tool does not run now. It sends the user a card that shows the arguments, and runs only if the user approves it there. The result does not come back while you write this reply. Once the user has decided on every card of the reply, you are given the results and can go on with it. Tell the user to check the card, and do not say that the action was done.";
 
 /** One tool of one server, as offered to one user in one response. */
 export interface McpGrant {

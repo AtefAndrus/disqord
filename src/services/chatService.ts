@@ -996,7 +996,7 @@ export class ChatService implements IChatService {
         ? buildShellSystemMessage(shellNetwork.enabled, shellNetwork.allowedDomains)
         : undefined;
       if (shellInstruction) commonSystemMessages.push(shellInstruction);
-      if (mcpOffered) commonSystemMessages.push(MCP_SYSTEM_MESSAGE);
+      if (mcpOffered || input.mcpSteps) commonSystemMessages.push(MCP_SYSTEM_MESSAGE);
       const leadingSystemMessages: ChatMessage[] = [
         ...commonSystemMessages,
         ...(input.conversation ? [buildConversationSafetyMessage()] : []),

@@ -4,6 +4,7 @@ import type { IClientTool, IToolContext, IToolHandlerResult } from "../llm/tools
 import { clipToolResultBytes } from "../llm/tools/toolHandler";
 import type { ChatMessage } from "../types";
 import { codeSpan } from "../utils/codeBlock";
+import type { RawDiscordMessage } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import type { UsedToolCall } from "../utils/usedToolItems";
@@ -61,14 +62,21 @@ export interface McpReplyStep {
   calls: readonly McpDecidedCall[];
 }
 
-/** What it takes for a reply to go on after its cards were decided. */
-export interface McpContinuation {
-  /** As the model was given it. The message can have been edited since, but the cards belong to this. */
-  request: string;
-  /** Those of the request. An edit changes them on the message itself. */
+/**
+ * What the reply was asked, as it was then. The message can have been edited since, but the cards
+ * belong to this, so nothing of the request is read from the message again.
+ */
+export interface McpRequest {
+  text: string;
+  message: RawDiscordMessage;
   attachments: readonly IAttachmentInput[];
   /** The other messages that the request was made of. Once one is deleted, no model is given it. */
-  requestedIn: readonly string[];
+  otherIds: readonly string[];
+}
+
+/** What it takes for a reply to go on after its cards were decided. */
+export interface McpContinuation {
+  request: McpRequest;
   steps: readonly McpReplyStep[];
 }
 

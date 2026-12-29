@@ -36,6 +36,7 @@ import type { McpService } from "../../services/mcpService";
 import {
   describeUsedMcpTools,
   type McpContinuation,
+  type McpRequest,
   McpToolSession,
 } from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
@@ -545,7 +546,7 @@ export function createMessageCreateHandler(
         await onMessageCreate(last.message, undefined, undefined, remaining.slice(0, -1), batch);
     };
 
-    const rawMessage = toRawDiscordMessage(message);
+    const rawMessage = continuation?.request.message ?? toRawDiscordMessage(message);
     let fragments = earlier ?? [];
     // Not after the GIF wait below, during which the batch could settle and get a reply of its own.
     // A mention with nothing else is only refused, so the batch keeps waiting for its own judgment.
@@ -566,7 +567,7 @@ export function createMessageCreateHandler(
       if (!taken) return;
       fragments = taken;
     }
-    if (isMention) await refreshGifEmbeds(message, rawMessage);
+    if (isMention && !continuation) await refreshGifEmbeds(message, rawMessage);
     const expressions = normalizeExpressions([rawMessage]);
     const content = isMention
       ? nameOtherMentions(expressions.text, message, botId)
@@ -578,7 +579,7 @@ export function createMessageCreateHandler(
       ? formatPoll(toRawDiscordPoll(message.poll), Date.now(), false)
       : "";
     const inputText =
-      continuation?.request ??
+      continuation?.request.text ??
       [content, pollText, ...embeddedExpressions.map((attachment) => formatExpression(attachment))]
         .filter(Boolean)
         .join("\n");
@@ -613,20 +614,19 @@ export function createMessageCreateHandler(
     }
 
     const fragmentIds = new Set(fragments.map((fragment) => fragment.message.id));
+    const otherIds = continuation?.request.otherIds ?? [...fragmentIds];
     const replying = rawMessage.message_reference?.message_id
       ? undefined
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
-    if (continuation?.requestedIn.some(deleted)) return;
     // History can have been turned off during the wait, and then no tool opens the earlier ones'.
     const attachments =
-      continuation?.attachments ??
+      continuation?.request.attachments ??
       [...(settings.historyEnabled ? [] : fragments.map((item) => item.message)), message].flatMap(
         (source) => [...source.attachments.values()],
       );
-    const needsRestart = (): boolean =>
-      isDeleted() || fragments.some((item) => deleted(item.message.id));
+    const needsRestart = (): boolean => isDeleted() || otherIds.some(deleted);
     batch.cancelled = needsRestart;
     const audioUse = audioAvailability(settings);
     let transcription: TranscriptionSession | undefined;
@@ -1206,11 +1206,7 @@ export function createMessageCreateHandler(
       return true;
     };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
-    const asked = {
-      request: requestText,
-      attachments,
-      requestedIn: continuation?.requestedIn ?? [...fragmentIds],
-    };
+    const request: McpRequest = { text: requestText, message: rawMessage, attachments, otherIds };
     let said: McpReplySaid | undefined;
     const recordNow = (): string => {
       const record = options.replyRecordService?.findByTrigger(message.id);
@@ -1475,7 +1471,7 @@ export function createMessageCreateHandler(
           if (wasAnsweredAnew()) return;
           // They also keep what the model was given from being shown to whoever asks for it.
           await options.replyRecordService?.saveGenerations(message.id, result.generations);
-          mcp?.approvals.replyEnded(message.id, { ...asked, answer: "", earlier: mcpSteps });
+          mcp?.approvals.replyEnded(message.id, { request, answer: "", earlier: mcpSteps });
           return;
         }
         if (silent) finalText = result.artifacts?.length ? "" : "（伝えることはありません）";
@@ -1513,7 +1509,7 @@ export function createMessageCreateHandler(
           return;
         }
       } else await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
-      said = { ...asked, answer: finalText, earlier: mcpSteps ?? [] };
+      said = { request, answer: finalText, earlier: mcpSteps ?? [] };
       recordWhenSaid = recordNow();
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）

@@ -17,6 +17,7 @@ import {
 import {
   createMessageCreateHandler,
   type ReplyRegeneration,
+  toRawDiscordMessage,
 } from "../../../../src/bot/events/messageCreate";
 import {
   clearRegenerateButton,
@@ -37,7 +38,7 @@ import type {
   IChatService,
 } from "../../../../src/services/chatService";
 import type { McpService } from "../../../../src/services/mcpService";
-import type { McpReplyStep } from "../../../../src/services/mcpToolSession";
+import type { McpReplyStep, McpRequest } from "../../../../src/services/mcpToolSession";
 import type { IModelService } from "../../../../src/services/modelService";
 import type { IReplyGateService } from "../../../../src/services/replyGateService";
 import { ReplyRecordService } from "../../../../src/services/replyRecordService";
@@ -1068,11 +1069,15 @@ describe("regenerate button", () => {
 
   describe("going on after an MCP card", () => {
     const steps: McpReplyStep[] = [{ answer: "最初の回答", calls: [] }];
+    const asked = (trigger: Message, text: string): McpRequest => ({
+      text,
+      message: toRawDiscordMessage(trigger),
+      attachments: [],
+      otherIds: [],
+    });
     const goOn = async (trigger: Message): Promise<void> => {
       await onMessage(trigger, undefined, undefined, undefined, undefined, {
-        request: "元の頼み",
-        attachments: [],
-        requestedIn: [],
+        request: asked(trigger, "元の頼み"),
         steps,
       });
       // The button of the earlier last page goes without holding up the reply.
@@ -1088,10 +1093,7 @@ describe("regenerate button", () => {
     test("adds pages to the reply, and moves the button to the new last one", async () => {
       const trigger = await reply();
       expect(replyEnded.mock.calls).toEqual([
-        [
-          trigger.id,
-          { request: "質問", attachments: [], requestedIn: [], answer: "最初の回答", earlier: [] },
-        ],
+        [trigger.id, { request: asked(trigger, "質問"), answer: "最初の回答", earlier: [] }],
       ]);
       const before = records.findByTrigger(trigger.id);
       let given: ChatUserInput | undefined;
@@ -1130,9 +1132,7 @@ describe("regenerate button", () => {
         "gen-続きの回答",
       ]);
       expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
-        request: "元の頼み",
-        attachments: [],
-        requestedIn: [],
+        request: asked(trigger, "元の頼み"),
         answer: "続きの回答",
         earlier: steps,
       });
@@ -1160,9 +1160,7 @@ describe("regenerate button", () => {
         expect(records.findByTrigger(trigger.id)).toEqual(before);
         expect(records.listGenerations(trigger.id)).toHaveLength(2);
         expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
-          request: "元の頼み",
-          attachments: [],
-          requestedIn: [],
+          request: asked(trigger, "元の頼み"),
           answer: "",
           earlier: steps,
         });
@@ -1197,17 +1195,9 @@ describe("regenerate button", () => {
         await onMessage(trigger, undefined, undefined, [
           { message: first, text: "前の発言", plain: false },
         ]);
-        const {
-          answer: _answer,
-          earlier: _earlier,
-          ...asked
-        } = replyEnded.mock.lastCall?.[1] ?? {
-          request: "",
-          attachments: [],
-          requestedIn: [],
-        };
+        const request = replyEnded.mock.lastCall?.[1]?.request ?? asked(trigger, "");
         return () =>
-          onMessage(trigger, undefined, undefined, undefined, undefined, { ...asked, steps });
+          onMessage(trigger, undefined, undefined, undefined, undefined, { request, steps });
       };
       beforeEach(() => {
         settings = createMockGuildSettings({ historyEnabled: false });
@@ -1217,13 +1207,23 @@ describe("regenerate button", () => {
       });
 
       test("is given what the messages answered together held before an edit", async () => {
+        const png = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+          "base64",
+        );
+        const fetched = spyOn(globalThis, "fetch").mockImplementation(
+          (async () => new Response(png, { headers: { "content-type": "image/png" } })) as never,
+        );
+        trigger.content = "<@30> 頼み <:old:111111111111111112>";
         const goOnWith = await answerTogether();
         trigger.attachments = new Collection();
-        trigger.content = "<@30> 別の頼み";
+        trigger.content = "<@30> 別の頼み <:new:111111111111111111>";
         await goOnWith();
+        fetched.mockRestore();
         expect(inputs).toHaveLength(2);
         expect(inputs[0]?.text).toContain("前の発言");
         expect(JSON.stringify(inputs[0]?.parts)).toMatch(/501\.png.*502\.png/);
+        expect(JSON.stringify(inputs[0]?.parts)).toContain("[絵文字 :old: の画像]");
         expect(inputs[1]?.text).toBe(inputs[0]?.text ?? "");
         expect(inputs[1]?.parts).toEqual(inputs[0]?.parts ?? []);
       });
@@ -1233,6 +1233,19 @@ describe("regenerate button", () => {
         spyOn(deletion, "isDeleted").mockImplementation((id) => id === first.id);
         await goOnWith();
         expect(inputs).toHaveLength(1);
+      });
+
+      test("asks no model when one of them is deleted right before the request", async () => {
+        const goOnWith = await answerTogether();
+        let refused: boolean | undefined;
+        generate = async (_updater, input) => {
+          spyOn(deletion, "isDeleted").mockImplementation((id) => id === first.id);
+          refused = input.cancelBeforeFirstRequest?.();
+          return { status: "cancelled", stoppedByUser: false } as never;
+        };
+        await goOnWith();
+        expect(refused).toBe(true);
+        expect(shown()).toHaveLength(1);
       });
     });
 
@@ -1308,9 +1321,7 @@ describe("regenerate button", () => {
         [
           trigger.id,
           {
-            request: "質問",
-            attachments: [],
-            requestedIn: [],
+            request: asked(trigger, "質問"),
             answer: "作り直した回答",
             earlier: [],
           },

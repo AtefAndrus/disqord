@@ -29,14 +29,21 @@ import {
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
 import type { McpGrant, McpRefusal } from "../../../src/services/mcpService";
-import type { McpContinuation } from "../../../src/services/mcpToolSession";
+import type { McpContinuation, McpRequest } from "../../../src/services/mcpToolSession";
 import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
 } from "../../../src/utils/chatContainerBuilder";
+import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 import { logger } from "../../../src/utils/logger";
 
+const REQUEST: McpRequest = {
+  text: "頼み",
+  message: {} as RawDiscordMessage,
+  attachments: [],
+  otherIds: [],
+};
 const TRIGGER = "100";
 const CARD = "200";
 const TOOL: McpToolDefinition = { name: "post", inputSchema: { type: "object" } };
@@ -523,9 +530,7 @@ describe("McpApprovals", () => {
     await propose();
     expect(kept()).toBe(true);
     approvals.replyEnded(TRIGGER, {
-      request: "",
-      attachments: [],
-      requestedIn: [],
+      request: REQUEST,
       answer: "",
       earlier: [],
     });
@@ -760,9 +765,7 @@ describe("McpApprovals", () => {
 
   describe("going on with the reply", () => {
     const said = {
-      request: "頼み",
-      attachments: [],
-      requestedIn: [],
+      request: REQUEST,
       answer: "カードを確認してください。",
       earlier: [],
     };
@@ -786,9 +789,7 @@ describe("McpApprovals", () => {
           [
             trigger,
             {
-              request: "頼み",
-              attachments: [],
-              requestedIn: [],
+              request: REQUEST,
               steps: [
                 {
                   answer: said.answer,
@@ -880,9 +881,7 @@ describe("McpApprovals", () => {
       await propose();
       const earlier = [{ answer: "先の返答", calls: [] }];
       approvals.replyEnded(TRIGGER, {
-        request: "",
-        attachments: [],
-        requestedIn: [],
+        request: REQUEST,
         answer: "",
         earlier,
       });
