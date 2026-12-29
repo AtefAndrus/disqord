@@ -12,11 +12,9 @@ import {
   type IToolHandlerResult,
   ToolRegistry,
 } from "../../../src/llm/tools/registry";
-import type { McpGrant } from "../../../src/services/mcpService";
+import { MCP_CALL_TOOL, MCP_DESCRIBE_TOOL, type McpGrant } from "../../../src/services/mcpService";
 import {
   formatUsedMcpTools,
-  MCP_CALL_TOOL,
-  MCP_DESCRIBE_TOOL,
   McpToolSession,
   type McpWriteProposer,
 } from "../../../src/services/mcpToolSession";
@@ -277,7 +275,7 @@ describe("McpToolSession", () => {
     await call(tool);
     expect(session.usedTools).toHaveLength(1);
     expect(formatUsedMcpTools(session.usedTools)).toBe(
-      "MCP: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
+      "使った MCP ツール: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
     );
     expect(formatUsedMcpTools([])).toBeUndefined();
   });
@@ -494,6 +492,17 @@ describe("McpToolSession", () => {
       expect(callTool).not.toHaveBeenCalled();
     });
 
+    test("never come in an answer over the budget, whatever else was asked for", async () => {
+      const { describeTools } = await load();
+      const names = ["mcp_docs_a", "x", "mcp_docs_b", "y"];
+      for (let budget = 2_500; budget < 2_700; budget += 1) {
+        const { llmResult } = await use(describeTools, { names }, { budget });
+        if (String(llmResult).includes('"arg_a"'))
+          expect(estimateToolResultTokens(llmResult)).toBeLessThanOrEqual(budget);
+        else expect(budget).toBeLessThan(2_650);
+      }
+    });
+
     test("are given one at a time when they are larger than usual", async () => {
       const huge = (name: string): McpGrant => {
         const tool = {
@@ -520,6 +529,10 @@ describe("McpToolSession", () => {
       for (const args of ["[]", "{", [], 1, null])
         expect(callTools.validate({ name: "a", arguments: args })).toMatchObject({ ok: false });
       expect(callTools.validate({ arguments: {} })).toMatchObject({ ok: false });
+      // Dropping what is beside `arguments` would run the tool with its defaults.
+      for (const misplaced of [{}, { q: "1" }, { arguments: {}, q: "1" }])
+        expect(callTools.validate({ name: "a", ...misplaced })).toMatchObject({ ok: false });
+      expect(callTools.validate({ name: "a", arguments: {} })).toMatchObject({ ok: true });
       expect(callTools.validate({ name: "a", arguments: '{"q":1}' })).toEqual({
         ok: true,
         value: { name: "a", arguments: { q: 1 } },

@@ -4,7 +4,6 @@ import {
   ButtonStyle,
   ContainerBuilder,
   type InteractionReplyOptions,
-  MessageFlags,
 } from "discord.js";
 import type { McpCallResult, McpFailure } from "../llm/mcpClient";
 import type { McpGrant, McpRefusal } from "../services/mcpService";
@@ -118,17 +117,39 @@ function showArguments(args: Record<string, unknown>): string {
   return codeBlock(revealInvisible(json, { keepNewlines: true }), "json");
 }
 
-function cardTexts({ grant, args, expiresAt }: McpCard, state: McpCardState): string[] {
+interface CardTexts {
+  head: string;
+  folded: string;
+  /** Only while the card waits for an answer. */
+  footnote: string;
+}
+
+function cardTexts({ grant, args, expiresAt }: McpCard, state: McpCardState): CardTexts {
   const { heading, note } = describe(state);
-  return [
-    `### ${heading}${note ? `\n${note}` : ""}`,
-    `**接続先:** ${codeSpan(grant.serverName)}（${codeSpan(grant.serverHost)}）\n**ツール:** ${codeSpan(grant.tool.name)}\n**引数:**\n${showArguments(args)}`,
-    ...(state.kind === "waiting"
-      ? [
-          `-# <@${grant.userId}> だけが操作できます。<t:${Math.floor(expiresAt / 1000)}:R> に期限が切れます。`,
-        ]
-      : []),
-  ];
+  return {
+    head: `### ${heading}\n${note ? `${note}\n` : ""}**接続先:** ${codeSpan(grant.serverName)}（${codeSpan(grant.serverHost)}）\n**ツール:** ${codeSpan(grant.tool.name)}`,
+    folded: showArguments(args),
+    footnote:
+      state.kind === "waiting"
+        ? `-# <@${grant.userId}> だけが操作できます。<t:${Math.floor(expiresAt / 1000)}:R> に期限が切れます。`
+        : "",
+  };
+}
+
+function addFolded(
+  container: ContainerBuilder,
+  label: string,
+  text: string,
+  expanded: boolean,
+): void {
+  container.addCollapsibleComponents((collapsible) =>
+    collapsible.addItems((item) =>
+      item
+        .setLabel(label)
+        .setExpanded(expanded)
+        .addTextDisplayComponents((display) => display.setContent(text)),
+    ),
+  );
 }
 
 const ALL_STATES: readonly McpCardState[] = [
@@ -150,15 +171,19 @@ export function fitsInCard(card: McpCard): boolean {
   for (const indent of [0, 2])
     if (JSON.stringify(card.args, null, indent).length > MAX_TOTAL_CHARS_PER_MESSAGE) return false;
   return ALL_STATES.every((state) => {
-    const { chars, bytes } = measureTextBudget(cardTexts(card, state).join(""));
+    const { chars, bytes } = measureTextBudget(Object.values(cardTexts(card, state)).join(""));
     return chars <= MAX_TOTAL_CHARS_PER_MESSAGE && bytes <= MAX_TOTAL_BYTES_PER_MESSAGE;
   });
 }
 
 export function buildMcpApprovalCard(card: McpCard, state: McpCardState): ContainerBuilder {
-  const container = new ContainerBuilder().setAccentColor(describe(state).color);
-  for (const text of cardTexts(card, state))
-    container.addTextDisplayComponents((display) => display.setContent(text));
+  const { head, folded, footnote } = cardTexts(card, state);
+  const container = new ContainerBuilder()
+    .setAccentColor(describe(state).color)
+    .addTextDisplayComponents((display) => display.setContent(head));
+  // Open while it waits: the arguments are what the person agrees to.
+  addFolded(container, "引数", folded, state.kind === "waiting");
+  if (footnote) container.addTextDisplayComponents((display) => display.setContent(footnote));
   if (state.kind === "waiting")
     container.addActionRowComponents(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -184,12 +209,13 @@ export function parseMcpApprovalId(
 
 /** What the person who pressed is told, and nobody else. */
 export function buildMcpNotice(text: string): InteractionReplyOptions {
-  return toNoticePayload(
-    new ContainerBuilder()
-      .setAccentColor(EmbedColors.BLURPLE)
-      .addTextDisplayComponents((display) => display.setContent(text)),
-    true,
-  );
+  return toNoticePayload(noticeContainer(text), true);
+}
+
+function noticeContainer(text: string): ContainerBuilder {
+  return new ContainerBuilder()
+    .setAccentColor(EmbedColors.BLURPLE)
+    .addTextDisplayComponents((display) => display.setContent(text));
 }
 
 export function describeMcpState(state: McpCardState): string {
@@ -213,21 +239,13 @@ export function buildMcpOutcome(
         ),
       )
     : "";
-  return {
-    ...buildMcpNotice(
-      [
-        `### ${heading}`,
-        note,
-        shown,
-        result && result.omitted > 0
-          ? `-# 画像など、文字列でない内容を ${result.omitted} 件省きました。`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    ),
-    flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
-  };
+  const omitted = result?.omitted
+    ? `-# 画像など、文字列でない内容を ${result.omitted} 件省きました。`
+    : "";
+  const container = noticeContainer([`### ${heading}`, note, omitted].filter(Boolean).join("\n"));
+  // An error is what the person has to read, so it is not hidden.
+  if (shown) addFolded(container, "結果", shown, state.kind !== "succeeded");
+  return toNoticePayload(container, true);
 }
 
 /** For a card whose approval this process does not hold: it cannot tell why. */

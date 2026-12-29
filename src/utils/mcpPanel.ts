@@ -455,6 +455,8 @@ function describeUsers({ server, users }: McpServerView): string {
     : `${registrant} だけ`;
 }
 
+/** What the longest note of `mcpPanelHandler.ts` takes. */
+const NOTE_SPACE: TextBudget = { chars: 200, bytes: 600 };
 const REGISTRANT_ONLY = "-# 使うツールと使える人を変えられるのは、登録した人だけです。";
 
 /** Only the registrant gets the controls that change the registration. */
@@ -466,23 +468,27 @@ export function buildMcpDetail(
   const { server } = view;
   const to = serverActions(view);
   const head = [
-    ...(note ? [note] : []),
-    [
-      `## ${server.name}`,
-      `**接続先** ${hostOf(view)}`,
-      `**登録した人** <@${server.registeredBy}>`,
-      `**使える人** ${describeUsers(view)}`,
-      describeTools(view),
-      ...(view.signedOut ? [SIGNED_OUT] : []),
-    ].join("\n"),
-  ];
-  const budget = [...head, RISKS, REGISTRANT_ONLY].reduce(subtract, {
-    chars: MAX_TOTAL_CHARS_PER_MESSAGE,
-    bytes: MAX_TOTAL_BYTES_PER_MESSAGE,
+    `## ${server.name}`,
+    `**接続先** ${hostOf(view)}`,
+    `**登録した人** <@${server.registeredBy}>`,
+    `**使える人** ${describeUsers(view)}`,
+    describeTools(view),
+    ...(view.signedOut ? [SIGNED_OUT] : []),
+  ].join("\n");
+  // The pages after the first come without the note, and have to begin where it ended.
+  const noted = measureTextBudget(note ?? "");
+  const budget = [head, RISKS, REGISTRANT_ONLY].reduce(subtract, {
+    chars: MAX_TOTAL_CHARS_PER_MESSAGE - Math.max(noted.chars, NOTE_SPACE.chars),
+    bytes: MAX_TOTAL_BYTES_PER_MESSAGE - Math.max(noted.bytes, NOTE_SPACE.bytes),
   });
   const pages = listPages(view, budget);
   const page = Math.max(0, Math.min(requested, pages.length - 1));
-  const container = panel(...head, ...(pages[page] ? [pages[page]] : []), RISKS);
+  const container = panel(
+    ...(note ? [note] : []),
+    head,
+    ...(pages[page] ? [pages[page]] : []),
+    RISKS,
+  );
   if (pages.length > 1)
     container.addActionRowComponents(
       row(

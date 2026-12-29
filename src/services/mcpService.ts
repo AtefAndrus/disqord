@@ -43,6 +43,10 @@ const MAX_TOOL_LABEL_CHARS = 100;
 const MAX_DEFINITION_CHARS = 32_000;
 const PERMISSION_TIMEOUT_MS = 5_000;
 const MAX_FUNCTION_NAME_CHARS = 64;
+/** The tools that `McpToolSession` offers in place of too many definitions. */
+export const MCP_DESCRIBE_TOOL = "mcp_describe_tools";
+export const MCP_CALL_TOOL = "mcp_call_tool";
+const RESERVED_NAMES: readonly string[] = [MCP_DESCRIBE_TOOL, MCP_CALL_TOOL];
 const SIGN_IN_TIMEOUT_MS = 15 * 60_000;
 
 const WRITE_NOTICE =
@@ -185,7 +189,7 @@ export function describeMcpTool(
   const full = `mcp_${serverName}_${tool.name}`;
   const safe = full.replace(/[^a-zA-Z0-9_-]/g, "_");
   const name =
-    safe === full && safe.length <= MAX_FUNCTION_NAME_CHARS
+    safe === full && safe.length <= MAX_FUNCTION_NAME_CHARS && !RESERVED_NAMES.includes(safe)
       ? safe
       : `${safe.slice(0, MAX_FUNCTION_NAME_CHARS - 7)}_${createHash("sha256").update(full).digest("hex").slice(0, 6)}`;
   const description =

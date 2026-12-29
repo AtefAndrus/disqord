@@ -287,6 +287,17 @@ describe("the tools of a server", () => {
     }
   });
 
+  test("are all shown when the page after a note comes without it", () => {
+    const names = Array.from(
+      { length: 60 },
+      (_, i) => `t${`${i}`.padStart(2, "0")}${"a".repeat(95)}`,
+    );
+    const server = view(names.map((name) => tool(name, "read")));
+    const first = textOf(buildMcpDetail(server, OWNER, { note: "あ".repeat(150) }));
+    const next = [1, 2, 3].map((page) => textOf(buildMcpDetail(server, OWNER, { page })));
+    for (const name of names) expect([first, ...next].join("\n")).toContain(name);
+  });
+
   test("keep the name of the server where two tools would look the same", () => {
     const text = textOf(
       buildMcpDetail(

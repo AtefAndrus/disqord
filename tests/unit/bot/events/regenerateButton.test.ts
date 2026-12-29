@@ -920,7 +920,7 @@ describe("regenerate button", () => {
     });
 
     const usedTools = ["docs/search"];
-    const NOTE = "MCP: `docs/search`";
+    const NOTE = "使った MCP ツール: `docs/search`";
     const partly =
       (text: string, result: Partial<GeneratedReply>): Generate =>
       async (updater) => {

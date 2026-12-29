@@ -19,7 +19,7 @@ import {
   layoutFinalMessages,
   SHELL_RUNNING,
 } from "../../src/bot/events/streamingUpdater";
-import { buildMcpApprovalCard, type McpCard } from "../../src/bot/mcpApprovalCard";
+import { buildMcpApprovalCard, buildMcpOutcome, type McpCard } from "../../src/bot/mcpApprovalCard";
 import {
   buildAttachmentMessages,
   buildShellRunContainer,
@@ -35,6 +35,7 @@ import {
   type McpSignInView,
   serializeDefinition,
 } from "../../src/services/mcpService";
+import { formatUsedMcpTools } from "../../src/services/mcpToolSession";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings, ResponseArtifact } from "../../src/types";
@@ -42,6 +43,7 @@ import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings"
 import {
   badgeText,
   buildErrorContainer,
+  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
@@ -737,6 +739,40 @@ export async function buildFixtures(): Promise<IFixture[]> {
       note: "buildMcpApprovalCard: 接続先、ツール、引数の全体",
       messages: packContainers([buildMcpApprovalCard(mcpCard, state)]),
     });
+  for (const [id, title, state, text] of [
+    ["succeeded", "成功", { kind: "succeeded" }, '{"pages":[{"id":"4450e9ed","title":"議事録"}]}'],
+    ["failed", "失敗", { kind: "failed" }, "parent page was not found"],
+  ] as const)
+    fixtures.push({
+      id: `mcp-outcome-${id}`,
+      title: `MCP: 実行の結果（${title}）`,
+      note: "buildMcpOutcome: 押した人だけに見える",
+      messages: packContainers(
+        buildMcpOutcome(state, { isError: id === "failed", text, omitted: 0 })
+          .components as ContainerBuilder[],
+      ),
+    });
+  fixtures.push({
+    id: "chat-mcp-tools",
+    title: "チャット返信（MCP のツールを使ったとき）",
+    note: "buildFinalContainer: 使ったツールの行と、LLM 詳細情報の行",
+    messages: packContainers([
+      buildFinalContainer({
+        text: "「忘年会」で検索したところ、1 件見つかりました。",
+        modelName: DEMO_MODEL,
+        color: DEMO_COLOR,
+        isFirst: true,
+        isLast: true,
+        metadata: {
+          showDetails: true,
+          model: DEMO_MODEL,
+          latency: 11_300,
+          usage: { prompt_tokens: 31_385, completion_tokens: 841, total_tokens: 32_226 },
+          usedTools: formatUsedMcpTools(["notion/notion-search", "notion/notion-fetch"]),
+        },
+      }),
+    ]),
+  });
   const previewCronJob = cronJobs[0];
   if (!previewCronJob) throw new Error("cron preview job is missing");
   fixtures.push({

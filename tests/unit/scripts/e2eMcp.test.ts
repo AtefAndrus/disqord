@@ -76,7 +76,10 @@ describe("e2e: MCP fixture", () => {
     expect(resultsShown({ body: "press the button", footer }, entries)).toEqual([]);
     expect(resultsShown({ body: "Lexer", footer }, entries)).toHaveLength(1);
     expect(
-      resultsShown({ body: "", footer: "MCP: `e2ewiki/read_wiki_structure`" }, entries),
+      resultsShown(
+        { body: "", footer: "使った MCP ツール: `e2ewiki/read_wiki_structure`" },
+        entries,
+      ),
     ).toHaveLength(1);
   });
 

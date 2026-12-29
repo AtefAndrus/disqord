@@ -8,12 +8,19 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { type ButtonInteraction, type Message, MessageFlags } from "discord.js";
+import {
+  type APIContainerComponent,
+  type ButtonInteraction,
+  ComponentType,
+  type Message,
+  MessageFlags,
+} from "discord.js";
 import {
   buildMcpApprovalCard,
   buildMcpOutcome,
   fitsInCard,
   type McpCard,
+  type McpCardState,
 } from "../../../src/bot/mcpApprovalCard";
 import { McpApprovals, type McpProposalOutcome } from "../../../src/bot/mcpApprovals";
 import {
@@ -49,6 +56,18 @@ interface Payload {
   components: { toJSON(): unknown }[];
   flags?: number;
 }
+/** The TextDisplays, those inside a Collapsible included. */
+const textsIn = (node: unknown): string[] => {
+  if (typeof node !== "object" || node === null) return [];
+  const { content } = node as { content?: unknown };
+  return typeof content === "string" ? [content] : Object.values(node).flatMap(textsIn);
+};
+const foldedIn = (container: { toJSON(): unknown }): unknown[] =>
+  (container.toJSON() as APIContainerComponent).components.flatMap((part) =>
+    part.type === ComponentType.Collapsible
+      ? part.items.map(({ label, expanded }) => [label, expanded ?? false])
+      : [],
+  );
 const textOf = (payload: Payload): string =>
   JSON.stringify(payload.components.map((component) => component.toJSON()));
 
@@ -621,6 +640,22 @@ describe("McpApprovals", () => {
     expect(bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
   });
 
+  test("the arguments are open until the person has decided, and a result only when it failed", () => {
+    const card: McpCard = { id: "0", grant: GRANT, args: ARGS, expiresAt: 0 };
+    const folded = (state: McpCardState): unknown[] => foldedIn(buildMcpApprovalCard(card, state));
+    expect(folded({ kind: "waiting" })).toEqual([["引数", true]]);
+    for (const kind of ["running", "succeeded", "failed", "unknown"] as const)
+      expect(folded({ kind })).toEqual([["引数", false]]);
+    const outcome = (kind: "succeeded" | "failed", text: string): unknown[] =>
+      (
+        buildMcpOutcome({ kind }, { isError: kind === "failed", text, omitted: 0 })
+          .components as unknown as Payload["components"]
+      ).flatMap(foldedIn);
+    expect(outcome("succeeded", "id: 1")).toEqual([["結果", false]]);
+    expect(outcome("failed", "bad title")).toEqual([["結果", true]]);
+    expect(outcome("succeeded", "")).toEqual([]);
+  });
+
   test("the largest card that is sent still fits when it says how it ended", () => {
     const cardOf = (chars: number): McpCard => ({
       id: "0",
@@ -631,8 +666,7 @@ describe("McpApprovals", () => {
     let chars = 2_700;
     while (fitsInCard(cardOf(chars + 1))) chars += 1;
     for (const state of [{ kind: "waiting" }, { kind: "unknown" }] as const) {
-      const { components } = buildMcpApprovalCard(cardOf(chars), state).toJSON();
-      const text = components.map((part) => ("content" in part ? part.content : "")).join("");
+      const text = textsIn(buildMcpApprovalCard(cardOf(chars), state).toJSON()).join("");
       expect(measureTextBudget(text).bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
       expect(measureTextBudget(text).bytes).toBeGreaterThan(MAX_TOTAL_BYTES_PER_MESSAGE - 100);
     }

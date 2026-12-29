@@ -10,6 +10,8 @@ import {
   describeMcpIndexEntry,
   describeMcpTool,
   MAX_MCP_DEFINITION_TOKENS,
+  MCP_CALL_TOOL,
+  MCP_DESCRIBE_TOOL,
   type McpGrant,
   type McpService,
   mcpDefinitionTokens,
@@ -26,8 +28,6 @@ const READ_TIMEOUT_MS = 50_000;
 const PROPOSE_TIMEOUT_MS = 30_000;
 const MAX_CARDS = 3;
 const MAX_DESCRIBED_AT_ONCE = 5;
-export const MCP_DESCRIBE_TOOL = "mcp_describe_tools";
-export const MCP_CALL_TOOL = "mcp_call_tool";
 
 /** Asks the user to approve a write. Resolves to `awaiting_approval`, or to why there is no card. It never rejects. */
 export type McpWriteProposer = (
@@ -62,7 +62,6 @@ function fixed(error: string): IToolHandlerResult {
 
 /** Some models write a nested object as JSON text. */
 function parseArguments(value: unknown): Record<string, unknown> | null {
-  if (value === undefined) return {};
   if (typeof value !== "string") return isPlainObject(value) ? value : null;
   try {
     const parsed: unknown = JSON.parse(value);
@@ -159,30 +158,27 @@ export class McpToolSession implements IMcpToolSession {
       { turn = 0, resultBudgetTokens: budgetTokens = Number.POSITIVE_INFINITY }: IToolContext,
       error?: string,
     ): string => {
-      const given: unknown[] = [];
+      const known = names.flatMap((name) => byName.get(name) ?? []);
+      const given: unknown[] = names
+        .filter((name) => !byName.has(name))
+        .map((name) => ({ name, error: "unknown_tool" }));
       const omitted: string[] = [];
       const render = (tools: readonly unknown[], left: readonly string[]): string =>
         JSON.stringify({ error, tools, ...(left.length > 0 && { omitted: left }) });
       let hasDefinition = false;
-      for (const [index, name] of names.entries()) {
-        const known = byName.get(name);
-        if (!known) {
-          given.push({ name, error: "unknown_tool" });
-          continue;
-        }
+      for (const [index, { definition }] of known.entries()) {
+        const { name } = definition;
         // Measured as if all the names after it were left out, so that the answer never grows
         // over the budget: the loop would replace it, and the model would not have the definition.
-        const answer = render(
-          [...given, known.definition],
-          [...omitted, ...names.slice(index + 1)],
-        );
+        const later = known.slice(index + 1).map((next) => next.definition.name);
+        const answer = render([...given, definition], [...omitted, ...later]);
         // A definition alone may be larger than the usual limit, or its tool could never be called.
         const limit = hasDefinition ? Math.min(MAX_RESULT_TOKENS, budgetTokens) : budgetTokens;
         if (estimateToolResultTokens(answer) > limit) {
           omitted.push(name);
           continue;
         }
-        given.push(known.definition);
+        given.push(definition);
         if (!isKnown(name, turn)) describedIn.set(name, turn);
         hasDefinition = true;
       }
@@ -242,10 +238,12 @@ export class McpToolSession implements IMcpToolSession {
       validate: (args) => {
         if (!isPlainObject(args) || typeof args.name !== "string")
           return { ok: false, error: "name must be the name of a tool" };
-        const given = parseArguments(args.arguments);
+        // Arguments beside `arguments` would be lost, and the tool would run with its defaults.
+        const isMisplaced = Object.keys(args).some((key) => key !== "name" && key !== "arguments");
+        const given = isMisplaced ? null : parseArguments(args.arguments);
         return given
           ? { ok: true, value: { name: args.name, arguments: given } }
-          : { ok: false, error: "arguments must be an object" };
+          : { ok: false, error: "arguments must be an object that holds all the arguments, or {}" };
       },
       handler: async ({ name, arguments: args }, ctx, signal) => {
         const known = byName.get(name);
@@ -354,8 +352,8 @@ export class McpToolSession implements IMcpToolSession {
   }
 }
 
-/** For a footer or a notice. In code spans, because the server chooses the names and could write a link. */
+/** For a line of a footer or a notice. In code spans, because the server chooses the names and could write a link. */
 export function formatUsedMcpTools(usedTools: readonly string[]): string | undefined {
   if (usedTools.length === 0) return undefined;
-  return `MCP: ${usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``).join(", ")}`;
+  return `使った MCP ツール: ${usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``).join(", ")}`;
 }

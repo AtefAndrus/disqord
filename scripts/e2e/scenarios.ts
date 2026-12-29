@@ -331,7 +331,7 @@ export function snapshotKey(reply: Reply): string {
 
 const USAGE_FOOTER = /Tokens: \d+\+\d+=\d+/;
 /** The bot leaves `Tokens:` out when only generated images reported a usage. */
-const DETAILS_FOOTER = /(?:^|\| )(?:Tokens: \d+\+\d+=\d+|Cost: \$\d+\.\d+)(?= \||$)/u;
+const DETAILS_FOOTER = /(?:^|\| )(?:Tokens: \d+\+\d+=\d+|Cost: \$\d+\.\d+)(?= \||$)/mu;
 const STOPPED_FOOTER = /^🛑 Stopped \| \d+(\.\d+)?s/u;
 const RESTART_STOPPED_FOOTER = /^🛑 Stopped by restart \| \d+(\.\d+)?s/u;
 

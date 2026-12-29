@@ -1341,10 +1341,10 @@ export function createMessageCreateHandler(
               ? "MCP のツールを使えなかったため、使わずに回答しました"
               : undefined,
             buildFinishReasonNote(result.finishReason),
-            mcpNote,
           ]
             .filter((part): part is string => part !== undefined)
             .join(" / ") || undefined,
+        usedTools: mcpNote,
       };
       if (result.webSearch) {
         logger.info("Web search", {

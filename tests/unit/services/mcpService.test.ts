@@ -364,6 +364,17 @@ describe("McpService", () => {
     });
   });
 
+  test("no tool takes the name of those that stand for all", () => {
+    for (const [server, name] of [
+      ["describe", "tools"],
+      ["call", "tool"],
+    ] as const) {
+      const described = describeMcpTool(server, tool(name), "read");
+      expect(described.name).toMatch(new RegExp(`^mcp_${server}_${name}_[0-9a-f]{6}$`));
+    }
+    expect(describeMcpTool("call", tool("tools"), "read").name).toBe("mcp_call_tools");
+  });
+
   test("the size of the index is that of the whole list", async () => {
     const policy = { read: "read", write: "write" } as const;
     // Each line alone rounds down, so that the lines together are 40 tokens larger.

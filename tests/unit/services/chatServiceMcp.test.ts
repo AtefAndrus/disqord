@@ -7,11 +7,8 @@ import {
   ToolRegistry,
 } from "../../../src/llm/tools/registry";
 import { ChatService, type GeneratedReply } from "../../../src/services/chatService";
-import {
-  type IMcpToolSession,
-  MCP_DESCRIBE_TOOL,
-  MCP_SYSTEM_MESSAGE,
-} from "../../../src/services/mcpToolSession";
+import { MCP_DESCRIBE_TOOL } from "../../../src/services/mcpService";
+import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "../../../src/services/mcpToolSession";
 import { ModelService } from "../../../src/services/modelService";
 import type { ChatCompletionRequest, FunctionTool } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
