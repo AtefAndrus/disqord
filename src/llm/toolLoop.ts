@@ -29,6 +29,7 @@ import type {
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import { estimateTextTokens } from "../utils/tokenEstimate";
+import { usedToolsLine } from "../utils/usedToolsLine";
 import {
   CONTEXT_BUDGET_SAFETY_FACTOR,
   DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -392,7 +393,7 @@ function buildReasoningDisplayText(
       .filter((part) => part.length > 0)
       .join("\n");
     hasReasoning ||= text.length > 0;
-    const parts = [text, used.length > 0 ? `**使ったツール:** ${used.join(", ")}` : ""];
+    const parts = [text, used.length > 0 ? usedToolsLine(used) : ""];
     const block = parts.filter((part) => part.length > 0).join("\n\n");
     return block.length > 0 ? [{ turn: index + 1, text: block }] : [];
   });

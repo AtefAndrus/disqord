@@ -12,15 +12,18 @@ import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
   measureTextBudget,
+  splitTextByCharsAndBytes,
+  type TextBudget,
   toNoticePayload,
 } from "../utils/chatContainerBuilder";
-import { ellipsizeUtf16 } from "../utils/message";
 import { revealInvisible } from "../utils/visibleText";
 import { breakFences, codeBlock } from "./shellResultPublisher";
 
 /** Not `mcp:`, which the panel of `/config` uses. */
 export const MCP_APPROVAL_PREFIX = "mcpw:";
 const MAX_RESULT_CHARS = 2_500;
+/** What a result gets in a card that its arguments fill: they were shown whole before the press. */
+const MIN_RESULT: TextBudget = { chars: 1_000, bytes: 3_000 };
 
 const CANCEL_REASONS = {
   declined: "「やめる」が押されました。",
@@ -114,25 +117,76 @@ function showArguments(args: Record<string, unknown>): string {
   const json = JSON.stringify(args, null, 2).replace(/`{3,}/g, (ticks) =>
     "\\u0060".repeat(ticks.length),
   );
-  return codeBlock(revealInvisible(json, { keepNewlines: true }), "json");
+  return revealInvisible(json, { keepNewlines: true });
+}
+
+function cut(text: string, { chars, bytes }: TextBudget): string {
+  const whole = measureTextBudget(text);
+  if (whole.chars <= chars && whole.bytes <= bytes) return text;
+  const ellipsis = measureTextBudget("…");
+  const [start = ""] = splitTextByCharsAndBytes(
+    text,
+    chars - ellipsis.chars,
+    bytes - ellipsis.bytes,
+  );
+  return `${start}…`;
+}
+
+function showResult({ text, omitted }: McpCallResult): { text: string; note: string } {
+  return {
+    // The breaks make the text longer, so they come before the cut.
+    text: cut(breakFences(revealInvisible(text, { keepNewlines: true })), {
+      chars: MAX_RESULT_CHARS,
+      bytes: Number.POSITIVE_INFINITY,
+    }),
+    note: omitted > 0 ? `-# 画像など、文字列でない内容を ${omitted} 件省きました。` : "",
+  };
 }
 
 interface CardTexts {
   head: string;
-  folded: string;
+  args: string;
+  /** What the tool gave back, which everybody who reads the channel can open. */
+  result: string;
   /** Only while the card waits for an answer. */
   footnote: string;
 }
 
-function cardTexts({ grant, args, expiresAt }: McpCard, state: McpCardState): CardTexts {
+function cardTexts(
+  { grant, args, expiresAt }: McpCard,
+  state: McpCardState,
+  result?: McpCallResult,
+): CardTexts {
   const { heading, note } = describe(state);
-  return {
-    head: `### ${heading}\n${note ? `${note}\n` : ""}**接続先:** ${codeSpan(grant.serverName)}（${codeSpan(grant.serverHost)}）\n**ツール:** ${codeSpan(grant.tool.name)}`,
-    folded: showArguments(args),
+  const shown = result && showResult(result);
+  const texts = {
+    head: `### ${heading}\n${note ? `${note}\n` : ""}**接続先:** ${codeSpan(grant.serverName)}（${codeSpan(grant.serverHost)}）\n**ツール:** ${codeSpan(grant.tool.name)}${shown?.note ? `\n${shown.note}` : ""}`,
+    args: codeBlock(showArguments(args), "json"),
+    result: "",
     footnote:
       state.kind === "waiting"
-        ? `-# <@${grant.userId}> だけが操作できます。<t:${Math.floor(expiresAt / 1000)}:R> に期限が切れます。`
+        ? `-# <@${grant.userId}> だけが操作できます。結果はこのカードに出て、チャンネルを読める人が見られます。<t:${Math.floor(expiresAt / 1000)}:R> に期限が切れます。`
         : "",
+  };
+  if (!shown?.text) return texts;
+  const frame = measureTextBudget(texts.head + codeBlock("", "json") + codeBlock(""));
+  const left = (text: string): TextBudget => {
+    const { chars, bytes } = measureTextBudget(text);
+    return {
+      chars: MAX_TOTAL_CHARS_PER_MESSAGE - frame.chars - chars,
+      bytes: MAX_TOTAL_BYTES_PER_MESSAGE - frame.bytes - bytes,
+    };
+  };
+  const wholeArgs = showArguments(args);
+  const beside = left(wholeArgs);
+  const shownResult = cut(shown.text, {
+    chars: Math.max(beside.chars, MIN_RESULT.chars),
+    bytes: Math.max(beside.bytes, MIN_RESULT.bytes),
+  });
+  return {
+    ...texts,
+    args: codeBlock(cut(wholeArgs, left(shownResult)), "json"),
+    result: codeBlock(shownResult),
   };
 }
 
@@ -150,6 +204,11 @@ function addFolded(
         .addTextDisplayComponents((display) => display.setContent(text)),
     ),
   );
+}
+
+/** An error is what the person has to read, so it is not hidden. */
+function addResult(container: ContainerBuilder, text: string, state: McpCardState): void {
+  addFolded(container, "結果", text, state.kind !== "succeeded");
 }
 
 const ALL_STATES: readonly McpCardState[] = [
@@ -176,13 +235,18 @@ export function fitsInCard(card: McpCard): boolean {
   });
 }
 
-export function buildMcpApprovalCard(card: McpCard, state: McpCardState): ContainerBuilder {
-  const { head, folded, footnote } = cardTexts(card, state);
+export function buildMcpApprovalCard(
+  card: McpCard,
+  state: McpCardState,
+  returned?: McpCallResult,
+): ContainerBuilder {
+  const { head, args, result, footnote } = cardTexts(card, state, returned);
   const container = new ContainerBuilder()
     .setAccentColor(describe(state).color)
     .addTextDisplayComponents((display) => display.setContent(head));
   // Open while it waits: the arguments are what the person agrees to.
-  addFolded(container, "引数", folded, state.kind === "waiting");
+  addFolded(container, "引数", args, state.kind === "waiting");
+  if (result) addResult(container, result, state);
   if (footnote) container.addTextDisplayComponents((display) => display.setContent(footnote));
   if (state.kind === "waiting")
     container.addActionRowComponents(
@@ -225,26 +289,17 @@ export function describeMcpState(state: McpCardState): string {
   return `このカードはもう操作できません。${heading}。${note ?? ""}`;
 }
 
+/** How it ended, for the person who pressed when the card cannot show it. */
 export function buildMcpOutcome(
   state: McpCardState,
   result: McpCallResult | undefined,
 ): InteractionReplyOptions {
   const { heading, note } = describe(state);
-  const shown = result?.text
-    ? codeBlock(
-        // The breaks make the text longer, so they come before the cut.
-        ellipsizeUtf16(
-          breakFences(revealInvisible(result.text, { keepNewlines: true })),
-          MAX_RESULT_CHARS,
-        ),
-      )
-    : "";
-  const omitted = result?.omitted
-    ? `-# 画像など、文字列でない内容を ${result.omitted} 件省きました。`
-    : "";
-  const container = noticeContainer([`### ${heading}`, note, omitted].filter(Boolean).join("\n"));
-  // An error is what the person has to read, so it is not hidden.
-  if (shown) addFolded(container, "結果", shown, state.kind !== "succeeded");
+  const shown = result && showResult(result);
+  const container = noticeContainer(
+    [`### ${heading}`, note, shown?.note].filter(Boolean).join("\n"),
+  );
+  if (shown?.text) addResult(container, codeBlock(shown.text), state);
   return toNoticePayload(container, true);
 }
 

@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
   type ButtonInteraction,
-  type InteractionReplyOptions,
   type Message,
   type MessageCreateOptions,
   SnowflakeUtil,
@@ -62,6 +61,10 @@ interface Approval {
   readonly expiresAt: number;
   /** Gone once the card shows how it ended. */
   args?: Record<string, unknown>;
+  /** Gone with `args`. */
+  result?: McpCallResult;
+  /** Whether the card shows how it ended. */
+  endShown: boolean;
   state: McpCardState;
   /** Whether the deletion of the trigger will find the card. */
   recorded: boolean;
@@ -113,6 +116,7 @@ export class McpApprovals implements IMcpApprovals {
       triggerId: trigger.id,
       state: { kind: "waiting" },
       recorded: false,
+      endShown: false,
       drawing: Promise.resolve(),
       timer: setTimeout(() => void this.cancelOne(approval, "expired"), this.expiryMs),
     };
@@ -240,14 +244,11 @@ export class McpApprovals implements IMcpApprovals {
     }
     approval.edit = (payload) => interaction.editReply(payload);
     const { state, result } = await this.run(grant, args, approval.triggerId);
+    approval.result = result;
     this.setState(approval, state);
-    const outcome: InteractionReplyOptions = buildMcpOutcome(state, result);
-    const drawn = this.draw(approval);
-    try {
-      await interaction.followUp(outcome);
-    } finally {
-      await drawn;
-    }
+    await this.draw(approval);
+    // The card can be gone by now, and what was written still has to be told.
+    if (!approval.endShown) await interaction.followUp(buildMcpOutcome(state, result));
   }
 
   private async run(
@@ -343,7 +344,9 @@ export class McpApprovals implements IMcpApprovals {
     const { state } = approval;
     const shown: McpCardState =
       state.kind === "running" && this.closing.signal.aborted ? { kind: "unknown" } : state;
-    return toComponentsV2EditPayload(buildMcpApprovalCard({ ...approval, args }, shown));
+    return toComponentsV2EditPayload(
+      buildMcpApprovalCard({ ...approval, args }, shown, approval.result),
+    );
   }
 
   /** Shows the state that the card has when its turn comes. */
@@ -351,16 +354,23 @@ export class McpApprovals implements IMcpApprovals {
     approval.drawing = approval.drawing.then(async () => {
       const { args, edit, state } = approval;
       if (!args || !edit) return;
+      const over = state.kind !== "waiting" && state.kind !== "running";
       try {
         // A deleted card needs no change, and its arguments no longer have to be kept for one.
-        if (!this.isDeleted(approval.triggerId)) await edit(this.render(approval, args));
+        if (!this.isDeleted(approval.triggerId)) {
+          await edit(this.render(approval, args));
+          approval.endShown = over;
+        }
       } catch (error) {
         logger.warn("Failed to update an MCP confirmation card", {
           messageId: approval.triggerId,
           error: errorName(error),
         });
       }
-      if (state.kind !== "waiting" && state.kind !== "running") approval.args = undefined;
+      if (over) {
+        approval.args = undefined;
+        approval.result = undefined;
+      }
     });
     return approval.drawing;
   }

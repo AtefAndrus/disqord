@@ -21,6 +21,7 @@ import {
   placeMathImages,
   splitMathIntoPages,
 } from "./mathPaging";
+import { listsUsedTools } from "./usedToolsLine";
 
 /** Discord counts nested components and the Container itself (measured 2026-12-22). */
 export const MAX_COMPONENTS_PER_MESSAGE = 40;
@@ -196,9 +197,10 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
   const surelyShown =
     input.reasoning && fitReasoning(input.reasoning.text, reasoningRoomBesideWarning, false)?.text;
   const { usedTools, ...withoutTools } = metadata;
-  const shownMetadata: FinalMetadata = usedTools?.names.every((name) => surelyShown?.includes(name))
-    ? withoutTools
-    : metadata;
+  const shownMetadata: FinalMetadata =
+    usedTools && surelyShown && listsUsedTools(surelyShown, usedTools.names)
+      ? withoutTools
+      : metadata;
 
   // A Collapsible with what is inside it; Discord does not count the item between them
   // (measured 2026-12-24).

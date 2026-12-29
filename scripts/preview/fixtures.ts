@@ -19,7 +19,7 @@ import {
   layoutFinalMessages,
   SHELL_RUNNING,
 } from "../../src/bot/events/streamingUpdater";
-import { buildMcpApprovalCard, buildMcpOutcome, type McpCard } from "../../src/bot/mcpApprovalCard";
+import { buildMcpApprovalCard, type McpCard } from "../../src/bot/mcpApprovalCard";
 import {
   buildAttachmentMessages,
   buildShellRunContainer,
@@ -727,30 +727,25 @@ export async function buildFixtures(): Promise<IFixture[]> {
     args: { title: "12 月の定例の議事録", tags: ["会議"], body: "決めたこと\n- 次回は 1/8" },
     expiresAt: now + 900_000,
   };
-  for (const [id, title, state] of [
-    ["waiting", "確認待ち", { kind: "waiting" }],
-    ["succeeded", "実行した後", { kind: "succeeded" }],
-    ["not-run", "実行しなかったとき", { kind: "not_run", reason: "tool_changed" }],
-    ["unknown", "結果が分からないとき", { kind: "unknown" }],
+  for (const [id, title, state, text] of [
+    ["waiting", "確認待ち", { kind: "waiting" }, ""],
+    [
+      "succeeded",
+      "実行した後",
+      { kind: "succeeded" },
+      '{"pages":[{"id":"4450e9ed","title":"議事録"}]}',
+    ],
+    ["failed", "失敗したとき", { kind: "failed" }, "parent page was not found"],
+    ["not-run", "実行しなかったとき", { kind: "not_run", reason: "tool_changed" }, ""],
+    ["unknown", "結果が分からないとき", { kind: "unknown" }, ""],
   ] as const)
     fixtures.push({
       id: `mcp-card-${id}`,
       title: `MCP: 書き込みの確認カード（${title}）`,
-      note: "buildMcpApprovalCard: 接続先、ツール、引数の全体",
-      messages: packContainers([buildMcpApprovalCard(mcpCard, state)]),
-    });
-  for (const [id, title, state, text] of [
-    ["succeeded", "成功", { kind: "succeeded" }, '{"pages":[{"id":"4450e9ed","title":"議事録"}]}'],
-    ["failed", "失敗", { kind: "failed" }, "parent page was not found"],
-  ] as const)
-    fixtures.push({
-      id: `mcp-outcome-${id}`,
-      title: `MCP: 実行の結果（${title}）`,
-      note: "buildMcpOutcome: 押した人だけに見える",
-      messages: packContainers(
-        buildMcpOutcome(state, { isError: id === "failed", text, omitted: 0 })
-          .components as ContainerBuilder[],
-      ),
+      note: "buildMcpApprovalCard: 接続先、ツール、引数の全体、返ってきた結果",
+      messages: packContainers([
+        buildMcpApprovalCard(mcpCard, state, { isError: id === "failed", text, omitted: 0 }),
+      ]),
     });
   fixtures.push({
     id: "chat-mcp-tools",

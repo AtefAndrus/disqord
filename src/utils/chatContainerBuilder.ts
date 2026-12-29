@@ -19,6 +19,7 @@ import {
   type TextReplacement,
   transformOutsideCodeFences,
 } from "./messageRefLinks";
+import { dropSplitTool } from "./usedToolsLine";
 
 /**
  * 1 message の全 TextDisplay 合計文字数上限。
@@ -1008,7 +1009,7 @@ export function fitReasoning(
   const cut =
     maxChars < REASONING_MIN_INLINE_CHARS || maxBytes < REASONING_MIN_INLINE_CHARS
       ? ""
-      : cutBeforeSplitLink(reasoning, maxChars, maxBytes);
+      : dropSplitTool(cutBeforeSplitLink(reasoning, maxChars, maxBytes));
   if (!cut.trim()) {
     return canAttach ? { description: REASONING_FILE_ONLY_NOTE, needsFile: true } : undefined;
   }
