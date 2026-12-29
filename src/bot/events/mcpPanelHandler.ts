@@ -321,9 +321,10 @@ export function createMcpPanelHandler(
         await interaction.deferUpdate();
         const policy = readMcpPolicy((field) => interaction.fields.getRadioGroup(field));
         const access = new Map<string, McpAccess>();
-        for (const { name, definition } of view.tools) {
+        for (const { name, definition, access: now } of view.tools) {
           const next = policy && accessByPolicy(parseDefinition(definition), policy);
-          if (next) access.set(name, next);
+          // A tool that stays unused keeps the mark that its definition changed.
+          if (next && next !== now) access.set(name, next);
         }
         error = policy ? mcp.setAccess(change, access) : "stale";
         const current = mcp.get(guildId, serverId);

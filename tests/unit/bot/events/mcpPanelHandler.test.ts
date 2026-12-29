@@ -479,6 +479,8 @@ describe("MCP panel", () => {
     const changed = (): string[] =>
       viewOf(id).tools.flatMap((tool) => (tool.changed ? [tool.name] : []));
     expect(changed()).toEqual(["alpha", "beta"]);
+    await act("save-policy", id, { kind: "modal", fields: { read: "read", write: "unused" } });
+    expect(changed()).toEqual(["alpha", "beta"]);
     await save("unknown", id, ["alpha"]);
     expect(changed()).toEqual(["beta"]);
   });

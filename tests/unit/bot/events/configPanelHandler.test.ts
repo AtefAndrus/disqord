@@ -20,6 +20,7 @@ import { applyMigrations } from "../../../../src/db/schema";
 import { describeSearchBilling } from "../../../../src/llm/tools/webSearch";
 import type { IChatService } from "../../../../src/services/chatService";
 import type { ICronService } from "../../../../src/services/cronService";
+import type { McpServerView } from "../../../../src/services/mcpService";
 import type { IModelService } from "../../../../src/services/modelService";
 import { settingsPermissionDeniedMessage } from "../../../../src/services/settingsAuthorization";
 import { SettingsService } from "../../../../src/services/settingsService";
@@ -173,6 +174,23 @@ describe("config panel interactions", () => {
     db.close();
   });
   describe("the MCP page", () => {
+    const registration: McpServerView = {
+      server: {
+        id: "00000000-0000-0000-0000-000000000000",
+        guildId: "g",
+        name: "docs",
+        url: "https://private.example/mcp",
+        registeredBy: "777",
+        everyone: false,
+        token: null,
+        signInId: null,
+        version: 1,
+        createdAt: 0,
+      },
+      users: [],
+      tools: [],
+      signedOut: false,
+    };
     const withMcp = (): typeof handler =>
       createConfigPanelHandler(
         service,
@@ -183,7 +201,7 @@ describe("config panel interactions", () => {
         undefined,
         undefined,
         undefined,
-        { list: () => [], acceptsTokens: true },
+        { list: () => [registration], acceptsTokens: true },
       ) as typeof handler;
     const choose = async (
       handle: typeof handler,
@@ -202,12 +220,14 @@ describe("config panel interactions", () => {
 
     test("lists the registrations only on a panel that others cannot see, and needs the permission", async () => {
       const shown = JSON.stringify((await choose(withMcp(), "mcp")).update.mock.calls[0][0]);
-      expect(shown).toContain("**登録** 0 / 5 件");
+      expect(shown).toContain("**登録** 1 / 5 件");
       expect(shown).toContain('"custom_id":"mcp:add"');
+      for (const detail of ["private.example", "777"]) expect(shown).toContain(detail);
       const posted = await choose(withMcp(), "mcp", { ephemeral: false });
       const visible = JSON.stringify(posted.update.mock.calls[0][0]);
       expect(visible).toContain('"custom_id":"mcp:open"');
-      expect(visible).not.toContain("**登録**");
+      for (const detail of ["**登録**", "private.example", "777", "docs"])
+        expect(visible).not.toContain(detail);
       const refused = await choose(withMcp(), "mcp", { manage: false });
       expect(refused.update).not.toHaveBeenCalled();
       expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("サーバーの管理");

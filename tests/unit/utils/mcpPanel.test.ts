@@ -368,6 +368,14 @@ describe("the tools of a server", () => {
       "write",
     ]);
     // 「確認なし」 is not offered for all tools that write at once.
+    expect(
+      fieldsOf(buildMcpPolicyModal(view(tools))).map(({ component }) =>
+        component.options.map(({ value }) => value).sort(),
+      ),
+    ).toEqual([
+      ["read", "unused", "write"],
+      ["unused", "write"],
+    ]);
     expect(selected(view([tool("a", "unused", reads), tool("b", "read", writes)]))).toEqual([
       "unused",
       undefined,
