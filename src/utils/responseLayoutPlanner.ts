@@ -192,6 +192,14 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
     bytes: reasoningRoom.bytes - fileWarning.bytes,
   };
 
+  // The footer names the used tools unless the reasoning does, also after a refusal of its file.
+  const surelyShown =
+    input.reasoning && fitReasoning(input.reasoning.text, reasoningRoomBesideWarning, false)?.text;
+  const { usedTools, ...withoutTools } = metadata;
+  const shownMetadata: FinalMetadata = usedTools?.names.every((name) => surelyShown?.includes(name))
+    ? withoutTools
+    : metadata;
+
   // A Collapsible with what is inside it; Discord does not count the item between them
   // (measured 2026-12-24).
   const reasoningComponents = reasoning
@@ -251,7 +259,7 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
       color,
       isFirst: index === 0,
       isLast: index === total - 1,
-      metadata,
+      metadata: shownMetadata,
       pageInfo: { page: index + 1, total },
       artifacts: withFiles ? own : [],
       warning: buildWarningText(ownWarnings),

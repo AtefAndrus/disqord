@@ -628,17 +628,16 @@ describe("chatContainerBuilder", () => {
   });
 
   describe("the MCP tools that ran", () => {
-    const usedTools = "使った MCP ツール: `docs/search`";
+    const line = "使った MCP ツール: `docs/search`";
+    const usedTools = { names: ["`docs/search`"], line };
 
     test("have a line of their own above the rest, also when there is no rest", () => {
       const page = { page: 2, total: 2 };
-      expect(buildFinalFooterText({ showDetails: false, usedTools })).toBe(usedTools);
+      expect(buildFinalFooterText({ showDetails: false, usedTools })).toBe(line);
       expect(buildFinalFooterText({ showDetails: false, note: "注記", usedTools }, page)).toBe(
-        `${usedTools}\n注記 | ページ 2/2`,
+        `${line}\n注記 | ページ 2/2`,
       );
-      expect(buildStoppedFooterText(1, 5, "user", usedTools)).toBe(
-        `🛑 Stopped | 1.0s | 5字\n${usedTools}`,
-      );
+      expect(buildStoppedFooterText(1, 5, "user", line)).toBe(`🛑 Stopped | 1.0s | 5字\n${line}`);
     });
 
     test("have room on the page", () => {

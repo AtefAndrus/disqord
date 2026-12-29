@@ -14,7 +14,7 @@ import {
 } from "../../../src/llm/tools/registry";
 import { MCP_CALL_TOOL, MCP_DESCRIBE_TOOL, type McpGrant } from "../../../src/services/mcpService";
 import {
-  formatUsedMcpTools,
+  describeUsedMcpTools,
   McpToolSession,
   type McpWriteProposer,
 } from "../../../src/services/mcpToolSession";
@@ -129,7 +129,10 @@ describe("McpToolSession", () => {
     callTool.mockImplementationOnce(async () => step("call", text("found")));
     const [tool] = await session.load();
     const { signal } = new AbortController();
-    expect(await call(tool, { args: { q: "a" }, signal })).toEqual({ llmResult: "found" });
+    expect(await call(tool, { args: { q: "a" }, signal })).toEqual({
+      llmResult: "found",
+      used: "`docs/search`",
+    });
     expect(order).toEqual(["check", "connect", "compare", "checkStored", "call"]);
     expect(service.connect.mock.calls[0]?.[1]).toBe(signal);
     expect(callTool.mock.calls[0]).toEqual([
@@ -274,14 +277,14 @@ describe("McpToolSession", () => {
     await call(tool);
     await call(tool);
     expect(session.usedTools).toHaveLength(1);
-    expect(formatUsedMcpTools(session.usedTools)).toBe(
+    expect(describeUsedMcpTools(session.usedTools)?.line).toBe(
       "使った MCP ツール: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
     );
-    expect(formatUsedMcpTools([])).toBeUndefined();
+    expect(describeUsedMcpTools([])).toBeUndefined();
     const ordinary = Array.from({ length: 10 }, (_, index) => `${index}${"a".repeat(99)}`);
-    expect(formatUsedMcpTools(ordinary)).toContain(`${ordinary[9]}\``);
+    expect(describeUsedMcpTools(ordinary)?.line).toContain(`${ordinary[9]}\``);
     // Six characters for each backtick, which would leave no room for the answer.
-    const long = formatUsedMcpTools(ordinary.map((name) => name.replaceAll("a", "`")));
+    const long = describeUsedMcpTools(ordinary.map((name) => name.replaceAll("a", "`")))?.line;
     expect(long?.length).toBeLessThanOrEqual(1_300);
     expect(long).toMatch(/^使った MCP ツール: `0(\\u0060){99}`, `1(\\u0060){99}` ほか 8 件$/);
   });
@@ -393,6 +396,7 @@ describe("McpToolSession", () => {
       expect(llmResult).toContain('{"name":"mcp_docs_x","error":"unknown_tool"}');
       expect(await use(callTools, { name: "mcp_docs_a", arguments: { q: "1" } })).toEqual({
         llmResult: "found",
+        used: "`docs/a`",
       });
       expect(callTool.mock.calls[0]?.slice(0, 2)).toEqual([grants[0]?.tool, { q: "1" }]);
       expect(session.usedTools).toEqual(["docs/a"]);

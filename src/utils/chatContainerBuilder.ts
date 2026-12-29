@@ -98,8 +98,15 @@ export interface FinalMetadata {
    * rather than optional LLM diagnostics.
    */
   note?: string;
-  /** The MCP tools that ran, on a line of its own above the rest. Shown regardless of `showDetails`. */
-  usedTools?: string;
+  /** The MCP tools that ran. Shown regardless of `showDetails`. */
+  usedTools?: UsedTools;
+}
+
+export interface UsedTools {
+  /** As the reasoning of the reply names them. */
+  names: readonly string[];
+  /** For the footer, on a line of its own. */
+  line: string;
 }
 
 interface ChatContainerBaseParams {
@@ -516,7 +523,7 @@ export function buildFinalFooterText(
   const parts = [metadata.note, pageText, details].filter(
     (part): part is string => part !== undefined && part.length > 0,
   );
-  return [metadata.usedTools, parts.join(" | ")].filter(Boolean).join("\n") || undefined;
+  return [metadata.usedTools?.line, parts.join(" | ")].filter(Boolean).join("\n") || undefined;
 }
 
 export function appendReplyNotes(text: string, ...notes: Array<string | undefined>): string {
@@ -569,7 +576,7 @@ export function estimateFinalFooterBudget(metadata: FinalMetadata): TextBudget {
   // under-estimate could let the note push a message over Discord's limits.
   const noteBudget = metadata.note ? measureTextBudget(`${metadata.note} | `) : ZERO_TEXT_BUDGET;
   const toolsBudget = metadata.usedTools
-    ? measureTextBudget(`${metadata.usedTools}\n`)
+    ? measureTextBudget(`${metadata.usedTools.line}\n`)
     : ZERO_TEXT_BUDGET;
   return {
     chars: PAGE_PREFIX_RESERVE_CHARS + detailsBudget.chars + noteBudget.chars + toolsBudget.chars,

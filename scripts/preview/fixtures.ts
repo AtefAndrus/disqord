@@ -35,7 +35,7 @@ import {
   type McpSignInView,
   serializeDefinition,
 } from "../../src/services/mcpService";
-import { formatUsedMcpTools } from "../../src/services/mcpToolSession";
+import { describeUsedMcpTools } from "../../src/services/mcpToolSession";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings, ResponseArtifact } from "../../src/types";
@@ -768,7 +768,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
           model: DEMO_MODEL,
           latency: 11_300,
           usage: { prompt_tokens: 31_385, completion_tokens: 841, total_tokens: 32_226 },
-          usedTools: formatUsedMcpTools(["notion/notion-search", "notion/notion-fetch"]),
+          usedTools: describeUsedMcpTools(["notion/notion-search", "notion/notion-fetch"]),
         },
       }),
     ]),

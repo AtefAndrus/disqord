@@ -3,6 +3,7 @@ import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/
 import type { IClientTool, IToolContext, IToolHandlerResult } from "../llm/tools/registry";
 import { clipToolResultBytes } from "../llm/tools/toolHandler";
 import type { ChatMessage } from "../types";
+import type { UsedTools } from "../utils/chatContainerBuilder";
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import { revealInvisible } from "../utils/visibleText";
@@ -313,6 +314,7 @@ export class McpToolSession implements IMcpToolSession {
     // Decided before the call, so that no data is read that the model could not be given.
     if (budgetTokens < FIXED_RESULT_TOKENS) return fixed("result_budget_exhausted");
     this.callsLeft -= 1;
+    const name = revealInvisible(`${grant.serverName}/${grant.tool.name}`);
     let result: McpCallResult;
     try {
       const refusal = await this.service.check(grant);
@@ -328,7 +330,7 @@ export class McpToolSession implements IMcpToolSession {
         this.service.checkStored(grant);
       if (changed) return fixed(changed);
       if (signal.aborted) return fixed("cancelled");
-      this.used.add(revealInvisible(`${grant.serverName}/${grant.tool.name}`));
+      this.used.add(name);
       result = await connection.callTool(grant.tool, args, { signal, timeoutMs: CALL_TIMEOUT_MS });
     } catch (error) {
       // A failed call leaves its connection unusable.
@@ -348,20 +350,25 @@ export class McpToolSession implements IMcpToolSession {
       Math.min(MAX_RESULT_TOKENS, this.tokensLeft, budgetTokens),
     );
     this.tokensLeft -= estimateToolResultTokens(llmResult);
-    return { llmResult };
+    return { llmResult, used: codeSpan(name) };
   }
 }
 
 /** What the names in a footer may take of a page: ten of 100 characters fit. */
 const MAX_USED_TOOLS_CHARS = 1_200;
 
-/** For a line of a footer or a notice. In code spans, because the server chooses the names and could write a link. */
-export function formatUsedMcpTools(usedTools: readonly string[]): string | undefined {
+/** The server chooses the name, and could write a link outside of a code span. */
+function codeSpan(name: string): string {
+  return `\`${name.replaceAll("`", "\\u0060")}\``;
+}
+
+export function describeUsedMcpTools(usedTools: readonly string[]): UsedTools | undefined {
   if (usedTools.length === 0) return undefined;
-  const names = usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``);
+  const names = usedTools.map(codeSpan);
   let shown = names.length;
   // One name always fits: written out in full it takes about 700 characters.
   while (shown > 1 && names.slice(0, shown).join(", ").length > MAX_USED_TOOLS_CHARS) shown -= 1;
   const rest = names.length - shown;
-  return `使った MCP ツール: ${names.slice(0, shown).join(", ")}${rest > 0 ? ` ほか ${rest} 件` : ""}`;
+  const line = `使った MCP ツール: ${names.slice(0, shown).join(", ")}${rest > 0 ? ` ほか ${rest} 件` : ""}`;
+  return { names, line };
 }

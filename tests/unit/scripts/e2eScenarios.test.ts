@@ -373,7 +373,7 @@ describe("e2e scenarios: レンダラの実出力との整合", () => {
             provider: "P",
             latency: 10,
             usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-            usedTools: "使った MCP ツール: `docs/search`",
+            usedTools: { names: ["`docs/search`"], line: "使った MCP ツール: `docs/search`" },
           },
         }),
       ),

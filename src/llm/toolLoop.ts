@@ -374,18 +374,29 @@ function reasoningItemDisplayText(item: ResponsesReasoningItem): string {
     .join("\n");
 }
 
+interface ReasoningTurn {
+  items: readonly ResponsesReasoningItem[];
+  /** What the tools called in the turn gave as `IToolHandlerResult.used`. */
+  used: string[];
+}
+
+/** Undefined when no turn has reasoning to show, whatever tools were used. */
 function buildReasoningDisplayText(
-  turns: readonly ResponsesReasoningItem[][],
+  turns: readonly ReasoningTurn[],
 ): ReasoningDisplayText | undefined {
-  const turnsWithItems = turns.filter((items) => items.length > 0).length;
-  const blocks = turns.flatMap((items, index) => {
+  const turnsWithItems = turns.filter(({ items }) => items.length > 0).length;
+  let hasReasoning = false;
+  const blocks = turns.flatMap(({ items, used }, index) => {
     const text = items
       .map(reasoningItemDisplayText)
       .filter((part) => part.length > 0)
       .join("\n");
-    return text.length > 0 ? [{ turn: index + 1, text }] : [];
+    hasReasoning ||= text.length > 0;
+    const parts = [text, used.length > 0 ? `**使ったツール:** ${used.join(", ")}` : ""];
+    const block = parts.filter((part) => part.length > 0).join("\n\n");
+    return block.length > 0 ? [{ turn: index + 1, text: block }] : [];
   });
-  if (blocks.length === 0) return undefined;
+  if (!hasReasoning) return undefined;
   if (turnsWithItems > 1) {
     return blocks.map(({ turn, text }) => `## ターン ${turn}\n\n${text}`).join("\n\n");
   }
@@ -1147,7 +1158,7 @@ interface DispatchCallsParams {
  */
 async function dispatchCalls(
   params: DispatchCallsParams,
-): Promise<{ cancelled: boolean; stopped: boolean }> {
+): Promise<{ cancelled: boolean; stopped: boolean; used: string[] }> {
   const {
     budget,
     normalizedCalls,
@@ -1161,6 +1172,7 @@ async function dispatchCalls(
     updaterCallMs,
   } = params;
   let stopped = false;
+  const used: string[] = [];
   const fillCancelledFrom = (start: number): void => {
     for (const call of normalizedCalls.slice(start)) {
       const cancelled = dispatcher.buildCancelledOutcome(call);
@@ -1175,7 +1187,7 @@ async function dispatchCalls(
 
     if (requestSignal?.aborted) {
       fillCancelledFrom(i);
-      return { cancelled: true, stopped };
+      return { cancelled: true, stopped, used };
     }
 
     if (stopped) {
@@ -1198,6 +1210,7 @@ async function dispatchCalls(
     });
     history.push(outcome.toolMessage);
     budget.charge(outcome.toolMessage);
+    if (outcome.used !== undefined) used.push(outcome.used);
     if (outcome.resultTooLarge) stopped = true;
     await invokeUpdater(
       () => updater.endToolBlock(call.name, outcome.render),
@@ -1207,11 +1220,11 @@ async function dispatchCalls(
 
     if (outcome.status === "cancelled") {
       fillCancelledFrom(i + 1);
-      return { cancelled: true, stopped };
+      return { cancelled: true, stopped, used };
     }
   }
 
-  return { cancelled: false, stopped };
+  return { cancelled: false, stopped, used };
 }
 
 /**
@@ -1365,7 +1378,7 @@ async function runTurns(
   // Every turn's server-side searches, in order, for the final result only:
   // a cancelled or failed reply shows no search results.
   let webSearch: WebSearchTrace | undefined;
-  const reasoningTurns: ResponsesReasoningItem[][] = [];
+  const reasoningTurns: ReasoningTurn[] = [];
   let clientToolsStopped = false;
   // Where the tool results of the previous turn start in `history`, while
   // they are the last thing appended; the context-overflow recovery
@@ -1730,7 +1743,8 @@ async function runTurns(
     }
 
     const { final, content, calls, reasoningItems } = turnResult;
-    reasoningTurns.push(reasoningItems);
+    const reasoningTurn: ReasoningTurn = { items: reasoningItems, used: [] };
+    reasoningTurns.push(reasoningTurn);
     if (final.webSearch) {
       webSearch = {
         calls: [...(webSearch?.calls ?? []), ...final.webSearch.calls],
@@ -1835,6 +1849,7 @@ async function runTurns(
         updaterCallMs,
       });
 
+      reasoningTurn.used.push(...dispatchOutcome.used);
       if (dispatchOutcome.cancelled) {
         return cancelledOutcome();
       }

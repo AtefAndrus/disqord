@@ -32,7 +32,7 @@ import { DiscordActionService } from "../../services/discordActionService";
 import { DiscordInfoService } from "../../services/discordInfoService";
 import type { IGuildMessageSearcher } from "../../services/discordMessageReader";
 import type { McpService } from "../../services/mcpService";
-import { formatUsedMcpTools, McpToolSession } from "../../services/mcpToolSession";
+import { describeUsedMcpTools, McpToolSession } from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
 import {
   type AuthorizationChannelLike,
@@ -69,6 +69,7 @@ import {
   toComponentsV2EditPayload,
   toComponentsV2Payload,
   toComponentsV2ReplyPayload,
+  type UsedTools,
 } from "../../utils/chatContainerBuilder";
 import { createGuildEmojiCache, readEmojiShortcode } from "../../utils/customEmoji";
 import {
@@ -1116,7 +1117,7 @@ export function createMessageCreateHandler(
       void mcp?.approvals.cancel(message.id, "regenerated");
     }
     let generations: ReplyGeneration[] | undefined;
-    let mcpNote: string | undefined;
+    let mcpTools: UsedTools | undefined;
     const settleRecord = async (
       status: Exclude<ReplyRecordStatus, "pending">,
       pageCount: number,
@@ -1278,7 +1279,7 @@ export function createMessageCreateHandler(
         return endDeleted();
       }
       generations = result.generations;
-      mcpNote = formatUsedMcpTools(result.mcp?.usedTools ?? []);
+      mcpTools = describeUsedMcpTools(result.mcp?.usedTools ?? []);
       if (result.shellRuns && result.status !== "cancelled")
         shell = {
           runs: result.shellRuns,
@@ -1306,7 +1307,7 @@ export function createMessageCreateHandler(
               elapsedSeconds,
               receivedChars,
               reason,
-              mcpNote,
+              mcpTools?.line,
             );
         await settleRecord("stopped", renderedPageCount, selectedModel);
         await cancelling;
@@ -1351,7 +1352,7 @@ export function createMessageCreateHandler(
           ]
             .filter((part): part is string => part !== undefined)
             .join(" / ") || undefined,
-        usedTools: mcpNote,
+        usedTools: mcpTools,
       };
       if (result.webSearch) {
         logger.info("Web search", {
@@ -1421,7 +1422,7 @@ export function createMessageCreateHandler(
               regeneration ? appendReplyNotes(partialText, REGENERATION_FAILED_NOTE) : partialText,
               modelName,
               color,
-              mcpNote,
+              mcpTools?.line,
             )
           : 0;
       await settleRecord(isDeleted() ? "stopped" : "failed", renderedPageCount, selectedModel);
@@ -1436,12 +1437,12 @@ export function createMessageCreateHandler(
 
       try {
         // Also when a page shows it: the write of the last one, which holds the footer, can have failed.
-        const shownNote = mcpNote ? `\n\n${mcpNote}` : "";
+        const shownNote = mcpTools ? `\n\n${mcpTools.line}` : "";
         const errorContainer = buildErrorContainer(
           `${userMessage}${shownNote}\n\nエラーID: \`${errorId}\``,
         );
         // The failure of a late answer is not told, but that a server was asked is.
-        if (recovered && mcpNote) await message.reply(toComponentsV2ReplyPayload(errorContainer));
+        if (recovered && mcpTools) await message.reply(toComponentsV2ReplyPayload(errorContainer));
         else await refuse(errorContainer);
       } catch (replyError) {
         logger.error("Failed to send error message", {

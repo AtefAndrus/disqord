@@ -210,6 +210,23 @@ describe("planFinalMessages", () => {
     expect(textsOf(messages[1]).join("")).not.toContain("p0");
   });
 
+  test("the footer names the used tools unless the shown reasoning names every one of them", () => {
+    const line = "使った MCP ツール: `docs/a`, `docs/b`";
+    const usedTools = { names: ["`docs/a`", "`docs/b`"], line };
+    const shown = (reasoning?: string): boolean => {
+      const [first] = plan("答え", {
+        metadata: { showDetails: false, usedTools },
+        ...(reasoning && { reasoning: { text: reasoning, model: "demo" } }),
+      });
+      return JSON.stringify(first?.container.toJSON()).includes(line);
+    };
+    expect(shown("**使ったツール:** `docs/a`, `docs/b`")).toBe(false);
+    expect(shown("**使ったツール:** `docs/a`")).toBe(true);
+    expect(shown()).toBe(true);
+    // The part that names them is only in the attached file.
+    expect(shown(`${"考えた。".repeat(3000)}\`docs/a\`, \`docs/b\``)).toBe(true);
+  });
+
   test("reasoning.md takes one of the ten attachments of the page it is on", () => {
     const messages = plan("answer", {
       artifacts: Array.from({ length: 10 }, (_, i) => image(i)),
