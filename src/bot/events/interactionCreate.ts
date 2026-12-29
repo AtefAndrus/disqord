@@ -91,7 +91,7 @@ export function createInteractionCreateHandler(
     hiddenSwitches,
     codeExecutionAllowedDomains,
     mediaModels,
-    mcpService !== undefined,
+    mcpService,
   );
   const handleMcp = mcpService && createMcpPanelHandler(mcpService, settingsService);
   return async function onInteractionCreate(interaction: Interaction): Promise<void> {

@@ -27,7 +27,11 @@ import { CryptoService } from "../../../../src/services/cryptoService";
 import { type McpServerView, McpService } from "../../../../src/services/mcpService";
 import type { IModelService } from "../../../../src/services/modelService";
 import { logger } from "../../../../src/utils/logger";
-import { type McpServerAction, mcpCustomId } from "../../../../src/utils/mcpPanel";
+import {
+  type McpServerAction,
+  type McpToolChoice,
+  mcpCustomId,
+} from "../../../../src/utils/mcpPanel";
 import { createMockSettingsService } from "../../../helpers/mockFactories";
 
 const GUILD = "1";
@@ -41,12 +45,15 @@ interface Options {
   user?: string;
   manage?: boolean;
   fields?: Record<string, string>;
+  /** The checked tools of each group of a modal. */
+  checks?: Record<string, string[]>;
   sizeLimit?: number;
 }
 
 function press(customId: string, options: Options = {}) {
   const kind = options.kind ?? "button";
   const fields = options.fields ?? {};
+  const checks = options.checks ?? {};
   const order: string[] = [];
   const answer = (name: string) =>
     mock(async (_payload?: unknown): Promise<void> => {
@@ -69,7 +76,12 @@ function press(customId: string, options: Options = {}) {
     ),
     attachmentSizeLimit: options.sizeLimit ?? 10 * 1024 * 1024,
     fields: {
-      fields: new Collection(Object.entries(fields)),
+      fields: new Collection(Object.entries({ ...fields, ...checks })),
+      getRadioGroup: (id: string): string | null => fields[id] ?? null,
+      getCheckboxGroup: (id: string): string[] => {
+        if (!(id in checks)) throw new Error(`no group ${id}`);
+        return checks[id];
+      },
       getTextInputValue: (id: string): string => {
         if (!(id in fields)) throw new Error(`no field ${id}`);
         return fields[id];
@@ -195,6 +207,14 @@ describe("MCP panel", () => {
       }),
       options,
     );
+  /** Submits the modal that chooses tools, with only its first group filled in. */
+  const save = (
+    choice: McpToolChoice,
+    serverId: string,
+    values: string[],
+    options: Options & { version?: number } = {},
+  ): Promise<Fixture> =>
+    act(`save-${choice}`, serverId, { kind: "modal", checks: { "0": values }, ...options });
   const submit = (fields: Record<string, string>): Promise<Fixture> =>
     send("mcp:register", { kind: "modal", fields });
 
@@ -203,14 +223,25 @@ describe("MCP panel", () => {
     const before = viewOf(id);
     const kinds: Record<McpServerAction["action"], Options> = {
       view: {},
-      tools: {},
       users: {},
       definitions: {},
       remove: {},
       refresh: {},
       delete: {},
-      use: { kind: "string", values: ["alpha"] },
-      read: { kind: "string", values: [] },
+      read: {},
+      write: {},
+      unknown: {},
+      policy: {},
+      "trust-read": {},
+      "trust-write": {},
+      "trust-unknown": {},
+      "save-policy": { kind: "modal", fields: { write: "write" } },
+      "save-read": { kind: "modal" },
+      "save-write": { kind: "modal", checks: { "0": ["writer"] } },
+      "save-unknown": { kind: "modal", checks: { "0": ["alpha"] } },
+      "save-trust-read": { kind: "modal" },
+      "save-trust-write": { kind: "modal" },
+      "save-trust-unknown": { kind: "modal" },
       self: {},
       everyone: {},
       people: { kind: "user", values: ["3"] },
@@ -307,59 +338,120 @@ describe("MCP panel", () => {
 
   test("a newly used tool asks first, a tool in use keeps its access, and a deselected one is off", async () => {
     const id = await registered();
-    const use = (...values: string[]): Promise<Fixture> =>
-      act("use", id, { kind: "string", values });
-    await use("alpha", "beta");
-    expect(accessOf(id)).toEqual({
-      alpha: "write",
-      beta: "write",
-      gamma: "unused",
-      writer: "unused",
-    });
-    await act("read", id, { kind: "string", values: ["alpha"] });
-    expect(accessOf(id)).toEqual({
-      alpha: "read",
-      beta: "write",
-      gamma: "unused",
-      writer: "unused",
-    });
-    const shown = await use("alpha", "gamma");
-    expect(accessOf(id)).toEqual({
-      alpha: "read",
-      beta: "unused",
-      gamma: "write",
-      writer: "unused",
-    });
-    expect(panelOf(shown)).toContain("docs のツール");
-    await act("read", id, { kind: "string", values: ["gamma"] });
-    expect(accessOf(id)).toEqual({
-      alpha: "write",
-      beta: "unused",
-      gamma: "read",
-      writer: "unused",
-    });
+    await save("unknown", id, ["alpha", "beta"]);
+    const off = { alpha: "unused", beta: "unused", gamma: "unused", writer: "unused" };
+    expect(accessOf(id)).toEqual({ ...off, alpha: "write", beta: "write" });
+    await save("trust-unknown", id, ["alpha"]);
+    expect(accessOf(id)).toEqual({ ...off, alpha: "read", beta: "write" });
+    const shown = await save("unknown", id, ["alpha", "gamma"]);
+    expect(accessOf(id)).toEqual({ ...off, alpha: "read", gamma: "write" });
+    expect(shown.order).toEqual(["deferUpdate", "editReply"]);
+    expect(panelOf(shown)).toContain("## docs");
+    await save("trust-unknown", id, ["gamma"]);
+    expect(accessOf(id)).toEqual({ ...off, alpha: "write", gamma: "read" });
   });
 
-  test("a menu changes the tools of its own page only", async () => {
-    tools = Array.from({ length: 30 }, (_, i) => ({
+  test("a tool that writes can be used without a card, and only that kind changes", async () => {
+    const id = await registered();
+    await save("unknown", id, ["alpha"]);
+    await save("write", id, ["writer"]);
+    expect(accessOf(id)).toMatchObject({ alpha: "write", writer: "write" });
+    await save("trust-write", id, ["writer"]);
+    expect(accessOf(id)).toMatchObject({ alpha: "write", writer: "read" });
+    await save("trust-write", id, []);
+    expect(accessOf(id)).toMatchObject({ alpha: "write", writer: "write" });
+  });
+
+  test("a modal changes the tools of its own page only", async () => {
+    tools = Array.from({ length: 60 }, (_, i) => ({
       name: `t${String(i).padStart(2, "0")}`,
       inputSchema: { type: "object" as const },
     }));
     const id = await registered();
-    await act("use", id, { kind: "string", values: ["t00", "t01"] });
-    await act("use", id, { kind: "string", values: ["t29"], page: 1 });
-    await act("read", id, { kind: "string", values: ["t29"], page: 1 });
+    const kind = "modal";
+    await act("save-unknown", id, { kind, checks: { "0": ["t00"], "4": ["t49"] } });
+    await act("save-unknown", id, { kind, checks: { "0": ["t59"] }, page: 1 });
+    await act("save-trust-unknown", id, { kind, checks: { "0": ["t59"] } });
     const used = Object.entries(accessOf(id)).filter(([, access]) => access !== "unused");
     expect(used).toEqual([
       ["t00", "write"],
-      ["t01", "write"],
-      ["t29", "read"],
+      ["t49", "write"],
+      ["t59", "read"],
     ]);
+  });
+
+  test("each button opens its modal for the registrant, and an outdated one opens none", async () => {
+    const id = await registered();
+    await save("unknown", id, ["alpha"]);
+    await save("write", id, ["writer"]);
+    for (const action of ["unknown", "write", "trust-unknown", "trust-write", "policy"] as const) {
+      expect(payloads([(await act(action, id)).showModal])).toContain(`mcp:save-${action}:${id}:`);
+      const other = await act(action, id, { user: "other" });
+      expect(noticeOf(other)).toContain(MCP_ERROR_MESSAGES.not_registrant);
+      const old = await act(action, id, { version: 1 });
+      expect(noticeOf(old)).toContain(MCP_ERROR_MESSAGES.stale);
+      for (const refused of [other, old]) expect(refused.showModal).not.toHaveBeenCalled();
+    }
+    // No tool says that it only reads.
+    expect(noticeOf(await act("read", id))).toContain(MCP_ERROR_MESSAGES.stale);
+  });
+
+  describe("the policy for all tools", () => {
+    beforeEach(() => {
+      tools.push({
+        name: "reader",
+        inputSchema: { type: "object" },
+        annotations: { readOnlyHint: true },
+      });
+    });
+    const policy = (id: string, fields: Record<string, string>): Promise<Fixture> =>
+      act("save-policy", id, { kind: "modal", fields });
+
+    test("goes by what the server says of each tool, and keeps the kind that was left open", async () => {
+      const id = await registered();
+      const off = { alpha: "unused", beta: "unused", gamma: "unused", writer: "unused" };
+      await policy(id, { read: "read" });
+      expect(accessOf(id)).toEqual({ ...off, reader: "read" });
+      const shown = await policy(id, { write: "write" });
+      expect(accessOf(id)).toEqual({
+        alpha: "write",
+        beta: "write",
+        gamma: "write",
+        writer: "write",
+        reader: "read",
+      });
+      expect(panelOf(shown)).toContain("## docs");
+      await policy(id, { read: "unused", write: "unused" });
+      expect(accessOf(id)).toEqual({ ...off, reader: "unused" });
+    });
+
+    test("never runs a tool that writes without a card", async () => {
+      const id = await registered();
+      const before = viewOf(id);
+      const refused = await policy(id, { read: "read", write: "read" });
+      expect(noticeOf(refused)).toContain(MCP_ERROR_MESSAGES.stale);
+      expect(viewOf(id)).toEqual(before);
+    });
+
+    test("is taken with the registration", async () => {
+      await submit({
+        name: "docs",
+        url: "https://docs.example/mcp",
+        token: SECRET,
+        read: "read",
+        write: "write",
+      });
+      expect(accessOf(service.list(GUILD)[0]?.server.id ?? "")).toMatchObject({
+        reader: "read",
+        writer: "write",
+        alpha: "write",
+      });
+    });
   });
 
   test("a changed definition stays marked until that tool is chosen again", async () => {
     const id = await registered();
-    await act("use", id, { kind: "string", values: ["alpha", "beta"] });
+    await save("unknown", id, ["alpha", "beta"]);
     tools = tools.map((tool) => ({ ...tool, description: "changed" }));
     const refreshed = await act("refresh", id);
     expect(refreshed.order[0]).toBe("deferUpdate");
@@ -367,34 +459,35 @@ describe("MCP panel", () => {
     const changed = (): string[] =>
       viewOf(id).tools.flatMap((tool) => (tool.changed ? [tool.name] : []));
     expect(changed()).toEqual(["alpha", "beta"]);
-    await act("use", id, { kind: "string", values: ["alpha"] });
+    await save("unknown", id, ["alpha"]);
     expect(changed()).toEqual(["beta"]);
   });
 
   test.each([
-    ["use", "missing"],
-    ["read", "gamma"],
-    ["read", "writer"],
-  ] as const)("%s refuses %s, which the menu does not offer", async (action, value) => {
+    ["unknown", "missing"],
+    ["unknown", "writer"],
+    ["trust-unknown", "gamma"],
+  ] as const)("%s refuses %s, which the modal does not offer", async (choice, value) => {
     const id = await registered();
-    await act("use", id, { kind: "string", values: ["alpha", "writer"] });
+    await save("unknown", id, ["alpha"]);
     const before = viewOf(id);
-    const fixture = await act(action, id, { kind: "string", values: [value] });
+    const fixture = await save(choice, id, [value]);
     expect(viewOf(id)).toEqual(before);
     expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.stale);
-    expect(panelOf(fixture)).toContain("docs のツール");
+    expect(panelOf(fixture)).toContain("## docs");
   });
 
   test("a panel drawn before the last change saves nothing and is drawn again", async () => {
     const id = await registered();
-    await act("use", id, { kind: "string", values: ["alpha"] });
+    await save("unknown", id, ["alpha"]);
     const before = viewOf(id);
     const opened = mock();
     open = opened;
     const old = { version: before.server.version - 1 };
     for (const fixture of [
-      await act("use", id, { kind: "string", values: ["beta"], ...old }),
-      await act("read", id, { kind: "string", values: ["alpha"], ...old }),
+      await save("unknown", id, ["beta"], old),
+      await save("trust-unknown", id, ["alpha"], old),
+      await act("save-policy", id, { kind: "modal", fields: { write: "write" }, ...old }),
       await act("people", id, { kind: "user", values: ["3"], ...old }),
       await act("everyone", id, old),
       await act("self", id, old),
@@ -410,12 +503,13 @@ describe("MCP panel", () => {
 
   test("another manager can look and remove, and nothing else", async () => {
     const id = await registered();
-    await act("use", id, { kind: "string", values: ["alpha"] });
+    await save("unknown", id, ["alpha"]);
     const before = viewOf(id);
     const other = { user: "other" };
     for (const fixture of [
-      await act("use", id, { kind: "string", values: ["beta"], ...other }),
-      await act("read", id, { kind: "string", values: ["alpha"], ...other }),
+      await save("unknown", id, ["beta"], other),
+      await save("trust-unknown", id, ["alpha"], other),
+      await act("save-policy", id, { kind: "modal", fields: { write: "write" }, ...other }),
       await act("people", id, { kind: "user", values: ["other"], ...other }),
       await act("everyone", id, other),
       await act("self", id, other),
@@ -427,7 +521,7 @@ describe("MCP panel", () => {
     const users = panelOf(await act("users", id, other));
     expect(users).toContain("mcp:remove:");
     expect(users).not.toContain("mcp:people:");
-    expect(panelOf(await act("tools", id, other))).toContain("alpha");
+    expect(panelOf(await act("view", id, other))).toContain("alpha");
     await act("delete", id, other);
     expect(service.list(GUILD)).toEqual([]);
   });
@@ -458,19 +552,19 @@ describe("MCP panel", () => {
     const asked = await act("remove", id);
     expect(panelOf(asked)).toContain("docs を削除しますか");
     expect(service.list(GUILD)).toHaveLength(1);
-    expect(panelOf(await act("delete", id))).toContain("登録はありません。");
+    expect(panelOf(await act("delete", id))).toContain("**登録** 0 / 5 件");
     expect(service.list(GUILD)).toEqual([]);
   });
 
   test("a control of a removed server leads back to the list", async () => {
     const id = await registered();
     service.remove(GUILD, id);
-    const fixture = await act("tools", id, { version: 1 });
-    expect(panelOf(fixture)).toContain("登録はありません。");
+    const fixture = await act("view", id, { version: 1 });
+    expect(panelOf(fixture)).toContain("**登録** 0 / 5 件");
     expect(noticeOf(fixture)).toContain(MCP_ERROR_MESSAGES.stale);
   });
 
-  test("the definitions go to the presser alone as a JSON file of the stored rows", async () => {
+  test("the definitions go to the presser alone as files of the stored rows", async () => {
     const id = await registered();
     tools = [];
     const fixture = await act("definitions", id);
@@ -478,8 +572,9 @@ describe("MCP panel", () => {
     const { files } = fixture.editReply.mock.calls[0][0] as {
       files: { attachment: Buffer; name: string }[];
     };
-    expect(files[0]?.name).toBe("mcp-docs-tools.json");
-    const names = (JSON.parse(String(files[0]?.attachment)) as McpToolDefinition[]).map(
+    expect(files.map(({ name }) => name)).toEqual(["mcp-docs-tools.txt", "mcp-docs-tools.json"]);
+    expect(String(files[0]?.attachment)).toContain("■ alpha\n使わない / 注釈なし");
+    const names = (JSON.parse(String(files[1]?.attachment)) as McpToolDefinition[]).map(
       ({ name }) => name,
     );
     expect(names).toEqual(["alpha", "beta", "gamma", "writer"]);
@@ -698,7 +793,7 @@ describe("MCP panel", () => {
       const failed = await submit({ name: "NOPE", url: "https://other.example/mcp", token: "" });
       expect(noticeOf(failed)).toContain(MCP_ERROR_MESSAGES.invalid_name);
       expect(panelOf(failed)).not.toContain("mcp:paste:");
-      expect(panelOf(failed)).toContain("登録はありません。");
+      expect(panelOf(failed)).toContain("**登録** 0 / 5 件");
       expect(service.findSignIn(GUILD, OWNER, id)).not.toBeNull();
     });
 

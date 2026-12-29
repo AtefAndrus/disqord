@@ -33,11 +33,13 @@ export const MAX_MCP_SERVERS_PER_GUILD = 5;
 export const MAX_MCP_TOOLS_PER_SERVER = 200;
 /** The most that Discord's user select menu returns. */
 export const MAX_MCP_USERS = 25;
-/** The chosen definitions of every server of a guild together. */
+/** Up to this, the definitions of the tools go into every request; above it, only an index of them. */
 export const MAX_MCP_DEFINITION_TOKENS = 8_000;
+/** The index of the tools of every server of a guild together. */
+export const MAX_MCP_INDEX_TOKENS = 8_000;
 /** Discord's limit on the label of a select option. */
 const MAX_TOOL_LABEL_CHARS = 100;
-/** Bounds what a guild can store. A larger definition would hardly fit `MAX_MCP_DEFINITION_TOKENS` either. */
+/** Bounds what a guild can store. */
 const MAX_DEFINITION_CHARS = 32_000;
 const PERMISSION_TIMEOUT_MS = 5_000;
 const MAX_FUNCTION_NAME_CHARS = 64;
@@ -83,8 +85,7 @@ export type McpRegistrationError =
   | McpOAuthFailure;
 
 /** `stale` when the panel was built before the last change, or the server is gone. */
-export type McpChangeError =
-  "stale" | "not_registrant" | "too_many_users" | "declared_write" | "too_many_tokens";
+export type McpChangeError = "stale" | "not_registrant" | "too_many_users" | "too_many_tokens";
 
 export type McpSignInError =
   | McpRegistrationError
@@ -123,6 +124,14 @@ export interface McpRegistration {
   name: string;
   url: string;
   token?: string;
+  /** Without one, no tool is used until the registrant chooses it. */
+  policy?: McpPolicy;
+}
+
+/** What a registrant decides for all tools of a server at once. */
+export interface McpPolicy {
+  read: McpAccess;
+  write: Exclude<McpAccess, "read">;
 }
 
 interface PendingSignIn {
@@ -133,6 +142,7 @@ interface PendingSignIn {
   readonly url: string;
   /** The registration to sign in to again, as the last panel showed it. */
   readonly existing?: { serverId: string; version: number };
+  readonly policy?: McpPolicy;
   readonly grant: McpOAuthGrant;
   readonly expiresAt: number;
   /** Missing while its code is exchanged, because a code is used only once. */
@@ -287,7 +297,10 @@ export class McpService {
     if ("error" in listed) {
       if (listed.error !== "unauthorized" || token) return { error: listed.error };
       if (!this.crypto) return { error: "token_unsupported" };
-      return this.startSignIn({ guildId, userId, name, url, order }, listed.challenge);
+      return this.startSignIn(
+        { guildId, userId, name, url, policy: input.policy, order },
+        listed.challenge,
+      );
     }
     if (!(await this.mayManage(guildId, userId))) return { error: "not_permitted" };
 
@@ -303,6 +316,7 @@ export class McpService {
         signInId: null,
       },
       listed,
+      input.policy,
     );
   }
 
@@ -436,14 +450,10 @@ export class McpService {
       for (const [name, next] of access) {
         const tool = tools.find((row) => row.name === name);
         if (!tool) return "stale";
-        if (next === "read" && isDeclaredWrite(parseDefinition(tool.definition)))
-          return "declared_write";
         chosen.push({ ...tool, access: next, changed: false });
       }
       for (const tool of chosen) this.repository.putTool(change.serverId, tool);
-      return this.definitionTokens(change.guildId) > MAX_MCP_DEFINITION_TOKENS
-        ? "too_many_tokens"
-        : null;
+      return this.exceedsLimit(change.guildId) ? "too_many_tokens" : null;
     });
   }
 
@@ -630,7 +640,7 @@ export class McpService {
   }
 
   private async startSignIn(
-    target: Pick<PendingSignIn, "guildId" | "userId" | "name" | "url" | "existing"> & {
+    target: Pick<PendingSignIn, "guildId" | "userId" | "name" | "url" | "existing" | "policy"> & {
       order: number;
     },
     challenge: McpChallenge = {},
@@ -698,7 +708,7 @@ export class McpService {
   }
 
   private saveSignIn(
-    { guildId, userId, name, url, existing, grant }: PendingSignIn,
+    { guildId, userId, name, url, existing, policy, grant }: PendingSignIn,
     tokens: McpTokens,
     receivedAt: number,
     listed: ListedTools,
@@ -707,7 +717,11 @@ export class McpService {
     if (!existing) {
       const id = crypto.randomUUID();
       const token = this.tokens.sealSignIn(guildId, id, grant, tokens, receivedAt);
-      return this.insert({ id, guildId, name, url, registeredBy: userId, token, signInId }, listed);
+      return this.insert(
+        { id, guildId, name, url, registeredBy: userId, token, signInId },
+        listed,
+        policy,
+      );
     }
     const { serverId, version } = existing;
     return this.repository.transaction(() => {
@@ -724,6 +738,7 @@ export class McpService {
   private insert(
     registration: Omit<McpServerRecord, "everyone" | "version" | "createdAt">,
     { tools, excluded }: ListedTools,
+    policy?: McpPolicy,
   ): { server: McpServerRecord; excluded: number } | { error: McpRegistrationError } {
     const server = { ...registration, everyone: false, version: 1, createdAt: this.now() };
     return this.repository.transaction(() => {
@@ -734,9 +749,12 @@ export class McpService {
         this.repository.putTool(server.id, {
           name: tool.name,
           definition: serializeDefinition(tool),
-          access: "unused",
+          access: policy ? accessByPolicy(tool, policy) : "unused",
           changed: false,
         });
+      if (this.exceedsLimit(server.guildId))
+        for (const tool of this.repository.listTools(server.id))
+          this.repository.putTool(server.id, { ...tool, access: "unused" });
       return { server, excluded };
     });
   }
@@ -801,15 +819,17 @@ export class McpService {
     return error;
   }
 
-  private definitionTokens(guildId: string): number {
-    let tokens = 0;
+  private exceedsLimit(guildId: string): boolean {
+    let definitions = 0;
+    let index = 0;
     for (const { server, tools } of this.list(guildId))
-      for (const { access, definition } of tools)
-        if (access !== "unused")
-          tokens += estimateTextTokens(
-            JSON.stringify(describeMcpTool(server.name, parseDefinition(definition), access)),
-          );
-    return tokens;
+      for (const { access, definition } of tools) {
+        if (access === "unused") continue;
+        const tool = parseDefinition(definition);
+        definitions += mcpDefinitionTokens(server.name, tool, access);
+        index += estimateTextTokens(describeMcpIndexEntry(server.name, tool, access));
+      }
+    return definitions > MAX_MCP_DEFINITION_TOKENS && index > MAX_MCP_INDEX_TOKENS;
   }
 
   /** False also when Discord does not confirm it in time. */
@@ -863,7 +883,42 @@ function logSignInFailure(stage: "start" | "exchange", error: unknown): McpOAuth
   return failure;
 }
 
-/** The server itself says that the tool writes, so the registrant cannot say that it only reads. */
-export function isDeclaredWrite(tool: McpToolDefinition): boolean {
-  return tool.annotations?.readOnlyHint === false;
+/** A tool without the annotation counts as one that writes. */
+export function accessByPolicy<Policy extends Partial<McpPolicy>>(
+  tool: McpToolDefinition,
+  policy: Policy,
+): Policy["read"] | Policy["write"] {
+  return tool.annotations?.readOnlyHint === true ? policy.read : policy.write;
+}
+
+export function mcpDefinitionTokens(
+  serverName: string,
+  tool: McpToolDefinition,
+  access: McpAccess,
+): number {
+  return estimateTextTokens(JSON.stringify(describeMcpTool(serverName, tool, access)));
+}
+
+const MAX_SUMMARY_CHARS = 200;
+
+/** The first sentence, because a description can be as long as a page. */
+export function summarizeMcpTool({ description }: McpToolDefinition): string | undefined {
+  const [paragraph = ""] = (description ?? "")
+    .trim()
+    .slice(0, 1000)
+    .split(/\n\s*\n/);
+  const text = paragraph.replace(/[ \t\r\n]+/g, " ").trim();
+  // A small letter after the period means an abbreviation such as "e.g.".
+  return /^.*?(?:[。！？]|[.!?](?= [^a-z])|$)/u.exec(text)?.[0] || undefined;
+}
+
+/** What the model sees of a tool before it asks for the definition. */
+export function describeMcpIndexEntry(
+  serverName: string,
+  tool: McpToolDefinition,
+  access: McpAccess,
+): string {
+  const { name } = describeMcpTool(serverName, tool, access);
+  const summary = (summarizeMcpTool(tool) ?? "").slice(0, MAX_SUMMARY_CHARS).toWellFormed();
+  return `- ${name}${access === "write" ? " [asks the user]" : ""}: ${summary}`;
 }

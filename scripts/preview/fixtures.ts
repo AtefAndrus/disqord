@@ -63,10 +63,8 @@ import { buildCronDetail, buildCronList, buildCronProposalCard } from "../../src
 import { getColorForModel } from "../../src/utils/embedBuilder";
 import {
   buildMcpDetail,
-  buildMcpList,
   buildMcpRemoval,
   buildMcpSignIn,
-  buildMcpTools,
   buildMcpUsers,
 } from "../../src/utils/mcpPanel";
 import {
@@ -494,30 +492,30 @@ export async function buildFixtures(): Promise<IFixture[]> {
     url: "https://auth.notion.example/authorize?state=1",
     expiresAt: Date.now() + 15 * 60_000,
   };
+  const mcpList = (servers: McpServerView[], acceptsTokens = true): ContainerBuilder =>
+    buildConfigPanel("mcp", settings, { mcpEnabled: true, mcpList: { servers, acceptsTokens } })
+      .components[0];
   fixtures.push(
     {
       id: "config-mcp-list",
       title: "/config · MCP · 登録の一覧",
-      note: "押した人にだけ見える一覧。登録があるとき、上限の 5 件のとき、登録が無く token を保存できないとき",
+      note: "登録があるとき、上限の 5 件のとき、登録が無く token を保存できないとき",
       messages: packContainers([
-        buildMcpList([mcpDocs, mcpLarge], true),
-        buildMcpList(
-          [
-            mcpDocs,
-            mcpLarge,
-            ...["wiki", "calendar", "search"].map((name) =>
-              mcpServer(name, ["lookup"], { everyone: true }),
-            ),
-          ],
-          true,
-        ),
-        buildMcpList([], false),
+        mcpList([mcpDocs, mcpLarge]),
+        mcpList([
+          mcpDocs,
+          mcpLarge,
+          ...["wiki", "calendar", "search"].map((name) =>
+            mcpServer(name, ["lookup"], { everyone: true }),
+          ),
+        ]),
+        mcpList([], false),
       ]),
     },
     {
       id: "config-mcp-detail",
       title: "/config · MCP · 登録の詳細",
-      note: "登録した人の画面とほかの管理者の画面、削除の確認",
+      note: "登録した人の画面、使うツールが多いときのほかの管理者の画面、削除の確認",
       messages: packContainers([
         buildMcpDetail(mcpDocs, registrant),
         buildMcpDetail(mcpLarge, "200000000000000009"),
@@ -542,25 +540,10 @@ export async function buildFixtures(): Promise<IFixture[]> {
       title: "/config · MCP · サインインが切れたとき",
       note: "一覧、登録した人の詳細、使える人",
       messages: packContainers([
-        buildMcpList([mcpSignedOut], true),
+        mcpList([mcpSignedOut]),
         buildMcpDetail(mcpSignedOut, registrant),
         buildMcpUsers(mcpSignedOut),
       ]),
-    },
-    {
-      id: "config-mcp-tools",
-      title: "/config · MCP · 使うツール",
-      note: "登録した人の画面とほかの管理者の画面",
-      messages: packContainers([
-        buildMcpTools(mcpDocs, registrant, 0),
-        buildMcpTools(mcpDocs, "200000000000000009", 0),
-      ]),
-    },
-    {
-      id: "config-mcp-tools-paged",
-      title: "/config · MCP · 使うツール（ページに分かれるとき）",
-      note: "1 ページに 25 個。説明は 1 通の上限に収まる長さで切る",
-      messages: packContainers([buildMcpTools(mcpLarge, registrant, 1)]),
     },
     {
       id: "config-mcp-users",

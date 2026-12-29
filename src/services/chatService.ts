@@ -72,7 +72,7 @@ import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
 import { classifyCronResponse } from "./cronService";
 import { ImageGenerationSession } from "./imageGenerationSession";
-import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "./mcpToolSession";
+import { type IMcpToolSession, MCP_DESCRIBE_TOOL, MCP_SYSTEM_MESSAGE } from "./mcpToolSession";
 import type { IModelService, ModelDetails } from "./modelService";
 import type { ISettingsService } from "./settingsService";
 import type { TranscriptionSession } from "./transcriptionSession";
@@ -1402,6 +1402,7 @@ export class ChatService implements IChatService {
       registry,
       dispatcher: new ToolDispatcher(registry, logDetails),
       ...(serverTools.length > 0 && { serverTools }),
+      ...(mcpTools.some(({ name }) => name === MCP_DESCRIBE_TOOL) && { extraTurns: 2 }),
       ...(shellContainerId && { shellContainerId }),
       serverToolCallBudget,
       ctx: {

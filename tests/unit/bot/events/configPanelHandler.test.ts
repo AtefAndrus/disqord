@@ -5,6 +5,7 @@ import {
   ComponentType,
   type Interaction,
   MessageFlags,
+  MessageFlagsBitField,
   type ModalBuilder,
   PermissionFlagsBits,
   PermissionsBitField,
@@ -182,18 +183,32 @@ describe("config panel interactions", () => {
         undefined,
         undefined,
         undefined,
-        true,
+        { list: () => [], acceptsTokens: true },
       ) as typeof handler;
-    const choose = async (handle: typeof handler, page: string, manage = true) => {
-      const fixture = interaction("cfg:page", "string", [page], manage);
+    const choose = async (
+      handle: typeof handler,
+      page: string,
+      { manage = true, ephemeral = true } = {},
+    ) => {
+      const fixture = Object.assign(interaction("cfg:page", "string", [page], manage), {
+        isMessageComponent: () => true,
+      });
+      fixture.message = {
+        flags: new MessageFlagsBitField(ephemeral ? MessageFlags.Ephemeral : []),
+      };
       await handle(fixture as unknown as Interaction);
       return fixture;
     };
 
-    test("names no registration on the page itself and needs the permission", async () => {
-      const shown = await choose(withMcp(), "mcp");
-      expect(JSON.stringify(shown.update.mock.calls[0][0])).toContain('"custom_id":"mcp:open"');
-      const refused = await choose(withMcp(), "mcp", false);
+    test("lists the registrations only on a panel that others cannot see, and needs the permission", async () => {
+      const shown = JSON.stringify((await choose(withMcp(), "mcp")).update.mock.calls[0][0]);
+      expect(shown).toContain("**登録** 0 / 5 件");
+      expect(shown).toContain('"custom_id":"mcp:add"');
+      const posted = await choose(withMcp(), "mcp", { ephemeral: false });
+      const visible = JSON.stringify(posted.update.mock.calls[0][0]);
+      expect(visible).toContain('"custom_id":"mcp:open"');
+      expect(visible).not.toContain("**登録**");
+      const refused = await choose(withMcp(), "mcp", { manage: false });
       expect(refused.update).not.toHaveBeenCalled();
       expect(JSON.stringify(refused.reply.mock.calls[0][0])).toContain("サーバーの管理");
     });

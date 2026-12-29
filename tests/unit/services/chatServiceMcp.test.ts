@@ -7,7 +7,11 @@ import {
   ToolRegistry,
 } from "../../../src/llm/tools/registry";
 import { ChatService, type GeneratedReply } from "../../../src/services/chatService";
-import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "../../../src/services/mcpToolSession";
+import {
+  type IMcpToolSession,
+  MCP_DESCRIBE_TOOL,
+  MCP_SYSTEM_MESSAGE,
+} from "../../../src/services/mcpToolSession";
 import { ModelService } from "../../../src/services/modelService";
 import type { ChatCompletionRequest, FunctionTool } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
@@ -218,6 +222,14 @@ describe("ChatService with MCP tools", () => {
     ]);
     expect(logDetails).toEqual([false, false]);
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  test("gives two more turns when the definitions have to be asked for", async () => {
+    const search = { ...COMMON, name: "mcp_docs_search" };
+    const turns = async (tools: IClientTool[]): Promise<number> =>
+      (await run({ turns: ["call"], tools })).requests.length;
+    const usual = await turns([search]);
+    expect(await turns([search, { ...COMMON, name: MCP_DESCRIBE_TOOL }])).toBe(usual + 2);
   });
 
   test("keeps what the model writes to a tool, and the pages it reads, out of the log", async () => {

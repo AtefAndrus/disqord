@@ -190,6 +190,8 @@ export interface IToolLoopParams {
   /** Defaults to `new ToolDispatcher(registry)`. */
   dispatcher?: ToolDispatcher;
   serverTools?: ServerTool[];
+  /** Turns on top of `MAX_TURNS`, for tools whose definitions the model has to ask for first. */
+  extraTurns?: number;
   /** The container the shell tool in `serverTools` runs in; its items are checked against it. */
   shellContainerId?: string;
   /**
@@ -1453,10 +1455,11 @@ async function runTurns(
 
   // None of the recovery turn after a context overflow, the resend of a
   // rejected final turn, and the resend without reasoning items counts
-  // toward MAX_TURNS.
+  // toward maxTurns.
+  const maxTurns = MAX_TURNS + (params.extraTurns ?? 0);
   for (
     let turn = 1;
-    turn <= MAX_TURNS + (recovering ? 1 : 0) + (noneRejected ? 1 : 0) + (reasoningDropped ? 1 : 0);
+    turn <= maxTurns + (recovering ? 1 : 0) + (noneRejected ? 1 : 0) + (reasoningDropped ? 1 : 0);
     turn++
   ) {
     // Covers both "before the first request" and "before the next model
@@ -1465,7 +1468,7 @@ async function runTurns(
     if (requestSignal?.aborted) return cancelledOutcome();
 
     const finalTurn =
-      turn >= MAX_TURNS + (reasoningDropped ? 1 : 0) ||
+      turn >= maxTurns + (reasoningDropped ? 1 : 0) ||
       recovering ||
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);

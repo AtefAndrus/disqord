@@ -35,6 +35,7 @@ import {
 } from "../../llm/parameters";
 import { describeSearchBilling, type WebSearchEngine } from "../../llm/tools/webSearch";
 import type { IApiKeyService } from "../../services/apiKeyService";
+import type { McpService } from "../../services/mcpService";
 import type { IMediaModelService } from "../../services/mediaModelService";
 import type { IModelService } from "../../services/modelService";
 import { resolveReleaseChannel } from "../../services/releaseAnnouncer";
@@ -130,6 +131,8 @@ const DRAFT_ID_PREFIX = "cfg:draft:";
 const STALE_PANEL_MESSAGE =
   "パネルを表示した後に設定が変わったため、保存しませんでした。最新の一覧でもう一度選んでください。";
 
+type McpListSource = Pick<McpService, "list" | "acceptsTokens">;
+
 export function createConfigPanelHandler(
   settingsService: ISettingsService,
   modelService: IModelService,
@@ -139,7 +142,7 @@ export function createConfigPanelHandler(
   hiddenSwitches?: HiddenSwitches,
   codeExecutionAllowedDomains: readonly string[] = [],
   mediaModels?: IMediaModelService,
-  mcpEnabled = false,
+  mcp?: McpListSource,
 ): (interaction: ConfigInteraction) => Promise<void> {
   const drafts = new Map<string, SettingsDraft>();
   const confirmations = new Map<string, ButtonInteraction>();
@@ -161,7 +164,7 @@ export function createConfigPanelHandler(
         apiKeys,
         hiddenSwitches,
         mediaModels,
-        mcpEnabled,
+        mcp,
       );
       return;
     }
@@ -194,7 +197,7 @@ export function createConfigPanelHandler(
       target: ScopedSettingsTarget | null,
     ): Promise<ReturnType<typeof buildConfigPanel>> => {
       const guild = await settingsService.getGuildSettings(serverId);
-      if (!target) return buildConfigPanel("prompts", guild, { mcpEnabled });
+      if (!target) return buildConfigPanel("prompts", guild, { mcpEnabled: mcp !== undefined });
       const channelId =
         target.scope === "channel"
           ? target.channelId
@@ -256,7 +259,10 @@ export function createConfigPanelHandler(
       };
       return target.scope === "user"
         ? buildPersonalSettingsPanel({ target, ...view })
-        : buildConfigPanel("prompts", guild, { mcpEnabled, scopedSettings: { target, ...view } });
+        : buildConfigPanel("prompts", guild, {
+            mcpEnabled: mcp !== undefined,
+            scopedSettings: { target, ...view },
+          });
     };
 
     try {
@@ -594,7 +600,7 @@ async function handleConfigPanelInteraction(
   apiKeys?: IApiKeyService,
   hiddenSwitches?: HiddenSwitches,
   mediaModels?: IMediaModelService,
-  mcpEnabled = false,
+  mcp?: McpListSource,
 ): Promise<void> {
   const notice = async (message: string): Promise<void> => {
     const payload = toNoticePayload(buildErrorContainer(message, "設定エラー"), true);
@@ -628,7 +634,7 @@ async function handleConfigPanelInteraction(
       const options: IConfigPanelOptions = {
         ...pageOptions,
         hiddenSwitches,
-        mcpEnabled,
+        mcpEnabled: mcp !== undefined,
         channel: (id) => {
           const channel = source.guild?.channels.cache.get(id);
           if (!channel) return undefined;
@@ -648,6 +654,14 @@ async function handleConfigPanelInteraction(
         options.guildConnection = apiKeys.getConnection({ scope: "guild", guildId });
       }
       const shown = knownSettings ?? (await settingsService.getGuildSettings(guildId));
+      // A panel from before they became ephemeral is still visible to others.
+      if (
+        targetPage === "mcp" &&
+        mcp &&
+        source.isMessageComponent() &&
+        source.message.flags.has(MessageFlags.Ephemeral)
+      )
+        options.mcpList = { servers: mcp.list(guildId), acceptsTokens: mcp.acceptsTokens };
       if (targetPage === "features" && mediaModels) {
         options.usedTranscriptionModel = await mediaModels.resolveTranscriptionModel(
           shown.transcriptionModel,
@@ -673,7 +687,7 @@ async function handleConfigPanelInteraction(
       interaction.isStringSelectMenu() &&
       isConfigPage(interaction.values[0]) &&
       // A panel opened before a restart can still offer a page that is hidden now.
-      (interaction.values[0] !== "mcp" || mcpEnabled)
+      (interaction.values[0] !== "mcp" || mcp)
     ) {
       page = interaction.values[0];
       if (

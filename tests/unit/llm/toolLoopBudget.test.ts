@@ -480,6 +480,22 @@ describe("runToolLoop final turn rejected by a provider that takes only tool_cho
     expect(loopUpdater.turns).toHaveLength(2 * (MAX_TURNS + 1));
   });
 
+  test("extra turns move the final turn", async () => {
+    const { client, requests } = makeClient([
+      ...toolTurns(),
+      callTurn("a"),
+      callTurn("a"),
+      answer("done"),
+    ]);
+    const tools = [tool("a", async () => ({ llmResult: "r" }))];
+    const result = await runToolLoop(params(client, tools, { extraTurns: 2 }));
+    expect(result.status).toBe("final");
+    expect(requests.map((request) => request.tool_choice)).toEqual([
+      ...Array.from({ length: MAX_TURNS + 1 }, () => "auto" as const),
+      "none",
+    ]);
+  });
+
   test("does not resend when the 400 comes after text", async () => {
     const { client, requests } = makeClient([
       ...toolTurns(),

@@ -6,7 +6,14 @@ import type { ChatMessage } from "../types";
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import { revealInvisible } from "../utils/visibleText";
-import { describeMcpTool, type McpGrant, type McpService } from "./mcpService";
+import {
+  describeMcpIndexEntry,
+  describeMcpTool,
+  MAX_MCP_DEFINITION_TOKENS,
+  type McpGrant,
+  type McpService,
+  mcpDefinitionTokens,
+} from "./mcpService";
 
 /** Calls of MCP tools in one reply, also those that were refused. */
 const MAX_CALLS = 10;
@@ -18,6 +25,9 @@ const READ_TIMEOUT_MS = 50_000;
 /** The permission check and the sending of the card. */
 const PROPOSE_TIMEOUT_MS = 30_000;
 const MAX_CARDS = 3;
+const MAX_DESCRIBED_AT_ONCE = 5;
+export const MCP_DESCRIBE_TOOL = "mcp_describe_tools";
+export const MCP_CALL_TOOL = "mcp_call_tool";
 
 /** Asks the user to approve a write. Resolves to `awaiting_approval`, or to why there is no card. It never rejects. */
 export type McpWriteProposer = (
@@ -48,6 +58,18 @@ type McpAccessService = Pick<
 
 function fixed(error: string): IToolHandlerResult {
   return { llmResult: JSON.stringify({ error }), terminal: true };
+}
+
+/** Some models write a nested object as JSON text. */
+function parseArguments(value: unknown): Record<string, unknown> | null {
+  if (value === undefined) return {};
+  if (typeof value !== "string") return isPlainObject(value) ? value : null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function describeResult({ isError, text, omitted }: McpCallResult): string {
@@ -95,7 +117,13 @@ export class McpToolSession implements IMcpToolSession {
   async load(): Promise<IClientTool[]> {
     try {
       const grants = await this.service.grantsFor(this.guildId, this.userId);
-      return grants.map((grant) => this.toTool(grant));
+      const tokens = grants.reduce(
+        (sum, { serverName, tool, access }) => sum + mcpDefinitionTokens(serverName, tool, access),
+        0,
+      );
+      return tokens > MAX_MCP_DEFINITION_TOKENS
+        ? this.toIndexedTools(grants)
+        : grants.map((grant) => this.toTool(grant));
     } catch (error) {
       logger.error("Failed to read the MCP tools of a user", {
         messageId: this.requestId,
@@ -110,6 +138,127 @@ export class McpToolSession implements IMcpToolSession {
     this.connections.clear();
   }
 
+  /**
+   * Two tools that stand for all: one gives definitions, the other calls a tool.
+   * Adding the definitions to `tools` instead would change the start of the
+   * request, and with it lose the prompt cache.
+   */
+  private toIndexedTools(grants: readonly McpGrant[]): IClientTool[] {
+    const byName = new Map(
+      grants.map((grant) => {
+        const definition = describeMcpTool(grant.serverName, grant.tool, grant.access);
+        return [definition.name, { grant, definition }] as const;
+      }),
+    );
+    const described = new Set<string>();
+    const describe = (names: readonly string[], budgetTokens: number): string => {
+      const given: unknown[] = [];
+      const omitted: string[] = [];
+      for (const name of names) {
+        const known = byName.get(name);
+        if (!known) {
+          given.push({ name, error: "unknown_tool" });
+          continue;
+        }
+        if (estimateToolResultTokens(JSON.stringify([...given, known.definition])) > budgetTokens) {
+          omitted.push(name);
+          continue;
+        }
+        given.push(known.definition);
+        described.add(name);
+      }
+      return JSON.stringify({ tools: given, ...(omitted.length > 0 && { omitted }) });
+    };
+    const isEnabled: IClientTool["isEnabled"] = (ctx) => ctx.toolsAllowed !== false;
+    const describeTool: IClientTool<{ names: string[] }> = {
+      name: MCP_DESCRIBE_TOOL,
+      description: `Returns the full description and the argument schema of tools of external MCP servers. Call it before ${MCP_CALL_TOOL}, with every tool you expect to need at once. The tools:\n${grants
+        .map(({ serverName, tool, access }) => describeMcpIndexEntry(serverName, tool, access))
+        .join("\n")}`,
+      parameters: {
+        type: "object",
+        properties: {
+          names: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            maxItems: MAX_DESCRIBED_AT_ONCE,
+            description: "Names from the list, as written there.",
+          },
+        },
+        required: ["names"],
+        additionalProperties: false,
+      },
+      isEnabled,
+      validate: (args) =>
+        isPlainObject(args) &&
+        Array.isArray(args.names) &&
+        args.names.length > 0 &&
+        args.names.length <= MAX_DESCRIBED_AT_ONCE &&
+        args.names.every((name) => typeof name === "string")
+          ? { ok: true, value: { names: [...new Set(args.names as string[])] } }
+          : { ok: false, error: `names must be 1 to ${MAX_DESCRIBED_AT_ONCE} tool names` },
+      handler: async ({ names }, ctx) => ({
+        llmResult: describe(
+          names,
+          Math.min(MAX_RESULT_TOKENS, ctx.resultBudgetTokens ?? Number.POSITIVE_INFINITY),
+        ),
+      }),
+    };
+    const callTool: IClientTool<{ name: string; arguments: Record<string, unknown> }> = {
+      name: MCP_CALL_TOOL,
+      description: `Calls a tool of an external MCP server by the name that ${MCP_DESCRIBE_TOOL} lists. A tool marked [asks the user] does not run now: it sends the user a card, and runs only if the user approves it there.`,
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          arguments: {
+            type: "object",
+            description: "The arguments of that tool, by the schema in its definition.",
+            additionalProperties: true,
+          },
+        },
+        required: ["name", "arguments"],
+        additionalProperties: false,
+      },
+      timeoutMs: READ_TIMEOUT_MS,
+      isEnabled,
+      validate: (args) => {
+        if (!isPlainObject(args) || typeof args.name !== "string")
+          return { ok: false, error: "name must be the name of a tool" };
+        const given = parseArguments(args.arguments);
+        return given
+          ? { ok: true, value: { name: args.name, arguments: given } }
+          : { ok: false, error: "arguments must be an object" };
+      },
+      handler: async ({ name, arguments: args }, ctx, signal) => {
+        const known = byName.get(name);
+        if (!known) return { llmResult: JSON.stringify({ error: "unknown_tool" }) };
+        // Arguments that the model guessed could write something else than the user asked for.
+        if (!described.has(name))
+          return {
+            llmResult: `${JSON.stringify({ error: "not_run_read_the_definition_first" })}\n${describe(
+              [name],
+              Math.min(MAX_RESULT_TOKENS, ctx.resultBudgetTokens ?? Number.POSITIVE_INFINITY),
+            )}`,
+          };
+        return this.call(known.grant, args, signal, ctx.resultBudgetTokens);
+      },
+    };
+    return [describeTool as IClientTool, callTool as IClientTool];
+  }
+
+  private call(
+    grant: McpGrant,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    budgetTokens?: number,
+  ): Promise<IToolHandlerResult> {
+    return grant.access === "write"
+      ? this.requestApproval(grant, args, signal)
+      : this.read(grant, args, signal, budgetTokens);
+  }
+
   private toTool(grant: McpGrant): IClientTool {
     const tool: IClientTool<Record<string, unknown>> = {
       ...describeMcpTool(grant.serverName, grant.tool, grant.access),
@@ -119,10 +268,7 @@ export class McpToolSession implements IMcpToolSession {
         isPlainObject(args)
           ? { ok: true, value: args }
           : { ok: false, error: "arguments must be an object" },
-      handler: (args, ctx, signal) =>
-        grant.access === "write"
-          ? this.requestApproval(grant, args, signal)
-          : this.read(grant, args, signal, ctx.resultBudgetTokens),
+      handler: (args, ctx, signal) => this.call(grant, args, signal, ctx.resultBudgetTokens),
     };
     return tool as IClientTool;
   }

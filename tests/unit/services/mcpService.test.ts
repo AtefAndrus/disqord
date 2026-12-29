@@ -9,7 +9,12 @@ import {
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
 import { CryptoService } from "../../../src/services/cryptoService";
-import { describeMcpTool, type McpChange, McpService } from "../../../src/services/mcpService";
+import {
+  describeMcpTool,
+  type McpChange,
+  McpService,
+  summarizeMcpTool,
+} from "../../../src/services/mcpService";
 import { logger } from "../../../src/utils/logger";
 
 const GUILD = "1";
@@ -315,50 +320,77 @@ describe("McpService", () => {
       ).toBeNull();
     });
 
-    test("cannot call a tool read-only against the server's own word", async () => {
-      tools = [
-        tool("declared", { annotations: { readOnlyHint: false } }),
-        tool("silent"),
-        tool("reads", { annotations: { readOnlyHint: true } }),
-      ];
+    test("can use a tool without a card that the server declares as writing", async () => {
+      tools = [tool("declared", { annotations: { readOnlyHint: false } })];
       const id = await register();
-      expect(
-        service.setAccess(
-          change(id),
-          new Map([
-            ["silent", "read" as const],
-            ["declared", "read" as const],
-          ]),
-        ),
-      ).toBe("declared_write");
-      expect(service.get(GUILD, id)?.tools.every(({ access }) => access === "unused")).toBe(true);
-      expect(
-        service.setAccess(
-          change(id),
-          new Map([
-            ["silent", "read" as const],
-            ["reads", "read" as const],
-            ["declared", "write" as const],
-          ]),
-        ),
-      ).toBeNull();
+      expect(service.setAccess(change(id), new Map([["declared", "read"]]))).toBeNull();
+      expect(await service.grantsFor(GUILD, OWNER)).toMatchObject([{ access: "read" }]);
     });
 
-    test("hold the size of the chosen definitions over every server of the guild", async () => {
-      // About 5,000 tokens each: two do not fit, on one server or on two.
-      tools = [tool("big1", { description: "x".repeat(20_000) }), tool("small")];
+    test("take more definitions than go into a request, as long as their index fits", async () => {
+      // About 5,000 tokens each, and a line in the index.
+      const big = (name: string) => tool(name, { description: `Reads. ${"x".repeat(20_000)}` });
+      tools = [big("a"), big("b")];
       const first = await register("a");
-      tools = [tool("big2", { description: "x".repeat(20_000) })];
+      tools = [big("c")];
       const second = await register("b");
-      expect(service.setAccess(change(first), new Map([["big1", "read"]]))).toBeNull();
-      expect(service.setAccess(change(second), new Map([["big2", "read"]]))).toBe(
-        "too_many_tokens",
-      );
-      expect(service.get(GUILD, second)?.tools[0].access).toBe("unused");
-      expect(service.setAccess(change(first), new Map([["small", "write"]]))).toBeNull();
-      expect(service.setAccess(change(first), new Map([["big1", "unused"]]))).toBeNull();
-      expect(service.setAccess(change(second), new Map([["big2", "read"]]))).toBeNull();
+      const both = new Map([
+        ["a", "read" as const],
+        ["b", "write" as const],
+      ]);
+      expect(service.setAccess(change(first), both)).toBeNull();
+      expect(service.setAccess(change(second), new Map([["c", "read"]]))).toBeNull();
+      expect(await service.grantsFor(GUILD, OWNER)).toHaveLength(3);
     });
+
+    test("hold the size of the index over every server of the guild", async () => {
+      const policy = { read: "read", write: "write" } as const;
+      // About 60 tokens each in the index: 100 fit, and 200 do not, on one server or on two.
+      tools = Array.from({ length: 100 }, (_, index) =>
+        tool(`t${index}`, { description: "x".repeat(400) }),
+      );
+      const first = await register("a", { policy });
+      const second = await register("b", { policy });
+      const used = (id: string): number =>
+        service.get(GUILD, id)?.tools.filter(({ access }) => access !== "unused").length ?? 0;
+      expect([used(first), used(second)]).toEqual([100, 0]);
+      const all = new Map(tools.map(({ name }) => [name, "write" as const]));
+      expect(service.setAccess(change(second), all)).toBe("too_many_tokens");
+      expect(used(second)).toBe(0);
+      expect(service.setAccess(change(second), new Map([["t0", "write"]]))).toBeNull();
+      const off = new Map(tools.map(({ name }) => [name, "unused" as const]));
+      expect(service.setAccess(change(first), off)).toBeNull();
+      expect(service.setAccess(change(second), all)).toBeNull();
+    });
+  });
+
+  describe("a policy", () => {
+    test("counts a tool that does not say that it only reads as one that writes", async () => {
+      tools = [
+        tool("reads", { annotations: { readOnlyHint: true } }),
+        tool("silent"),
+        tool("writes", { annotations: { readOnlyHint: false } }),
+      ];
+      const id = await register("docs", { policy: { read: "read", write: "write" } });
+      expect(service.get(GUILD, id)?.tools.map(({ name, access }) => [name, access])).toEqual([
+        ["reads", "read"],
+        ["silent", "write"],
+        ["writes", "write"],
+      ]);
+      expect(await service.grantsFor(GUILD, "admin")).toEqual([]);
+    });
+  });
+
+  test.each([
+    ["Reads a page. Then more.", "Reads a page."],
+    ["Reads pages, e.g. a wiki page. More.", "Reads pages, e.g. a wiki page."],
+    ["Reads\n a\tpage\n\nMore.", "Reads a page"],
+    ["ページを読む。詳しくは次のとおり。", "ページを読む。"],
+    ["Version 1.2 of it", "Version 1.2 of it"],
+    ["  ", undefined],
+    [undefined, undefined],
+  ])("the summary of %j is %j", (description, expected) => {
+    expect(summarizeMcpTool(tool("a", { description }))).toBe(expected);
   });
 
   describe("refresh", () => {
