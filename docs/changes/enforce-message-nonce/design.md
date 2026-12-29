@@ -1,6 +1,6 @@
 ---
 title: "送信のやり直しで返信が重複しないようにする"
-status: in-progress
+status: implemented
 priority: high
 summary: "全投稿に nonce を付け、時間切れやサーバーエラーの後の送り直しで同じ返信が 2 件にならないようにする"
 ---
@@ -30,5 +30,5 @@ Discord の文書が nonce を定めているのはメッセージの投稿だ�
 ## Tasks
 
 - [x] `enforceNonce` を有効にし、送り直しが同じ nonce を持つことを単体テストで確認する
-- [ ] 手動確認: 開発用の Bot で `/config` を開き、パネルのボタンを 1 つ押して、どちらの操作にもエラーが出ないこと
+- [x] 手動確認: 開発用の Bot で `/config` を開き、パネルのボタンを 1 つ押して、どちらの操作にもエラーが出ないこと
 - [ ] `docs/changes/enforce-message-nonce/` 削除（リリース完了時、git 履歴がアーカイブ）

@@ -9,7 +9,7 @@
 <!-- AUTO:PROGRESS:START -->
 | 機能 | 優先度 | ステータス | 概要 |
 | ---- | ------ | ---------- | ---- |
-| [送信のやり直しで返信が重複しないようにする](changes/enforce-message-nonce/design.md) | 高 | in-progress | 全投稿に nonce を付け、時間切れやサーバーエラーの後の送り直しで同じ返信が 2 件にならないようにする |
+| [送信のやり直しで返信が重複しないようにする](changes/enforce-message-nonce/design.md) | 高 | implemented | 全投稿に nonce を付け、時間切れやサーバーエラーの後の送り直しで同じ返信が 2 件にならないようにする |
 | [判定とツール選択の評価を分割し、1 変更ずつ改善する](changes/eval-hillclimbing/design.md) | 中 | in-progress | 返答判定と反応判定の評価の例を train と test に分け、ツール選択の評価を足し、1 回に 1 つの変更を両方の集合で測って採否を決める手順を定める |
 | [MCP サーバへのサインイン（OAuth）](changes/mcp-oauth/design.md) | 中 | in-progress | /config から MCP サーバを登録するとき、固定の token の代わりにブラウザでサインインできるようにする。Notion MCP のように OAuth だけを受け付ける MCP サーバを使えるようになる |
 | [生成中に同じ人が送った追加の発言の扱い](changes/busy-followup-handling/design.md) | 低 | investigating | 返答の生成中に同じ人が訂正や追加を送ったとき、前の生成を止めて、両方の発言に 1 つの返答で答え直す |
