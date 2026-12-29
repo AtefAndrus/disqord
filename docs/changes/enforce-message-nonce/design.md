@@ -20,9 +20,10 @@ Discord が先の要求で投稿を保存していると、利用者には同じ
 
 ## Design
 
-`src/bot/client.ts` の `enforceNonce: true` により、discord.js は本文を持つ要求のすべてに nonce を付ける。
+`src/bot/client.ts` の `enforceNonce: true` により、discord.js はメッセージの内容を組み立てる要求 (投稿、編集、ボタンやコマンドへの応答) に nonce を付ける。
+応答を保留するだけの要求には付かない。
 Discord の文書が nonce を定めているのはメッセージの投稿だけである。
-編集とボタンやコマンドへの応答にも同じ項目が付くので、実際の Discord が受け付けることを確認する。
+編集とボタンやコマンドへの応答にも付くので、実際の Discord が受け付けることを確認する。
 編集は `bun run e2e` の返答の表示で通る。
 ボタンやコマンドは人が操作しないと通らない。
 
