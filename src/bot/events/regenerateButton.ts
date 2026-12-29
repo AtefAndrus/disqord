@@ -166,6 +166,7 @@ export function createRegenerateHandler(
   chatService: Pick<IChatService, "isClosing">,
   respond: (message: Message, regeneration: ReplyRegeneration) => Promise<void>,
 ): (interaction: ButtonInteraction) => Promise<void> {
+  const reads = records.strict;
   const regenerate = async (
     interaction: ButtonInteraction,
     triggerId: string,
@@ -185,18 +186,18 @@ export function createRegenerateHandler(
     const refuseForGood = async (reason: string): Promise<void> => {
       await Promise.all([
         refuse(reason),
-        clearPage(channel, records, triggerId, interaction.message.id),
+        clearPage(channel, reads, triggerId, interaction.message.id),
       ]);
     };
     /** Undefined when the reply can be answered again. */
     const refusal = (): (() => Promise<void>) | undefined => {
-      if (records.findLatestReply(interaction.channelId)?.triggerMsgId !== triggerId)
+      if (reads.findLatestReply(interaction.channelId)?.triggerMsgId !== triggerId)
         return () => refuseForGood(NOT_LATEST_MESSAGE);
-      const record = records.findByTrigger(triggerId);
+      const record = reads.findByTrigger(triggerId);
       if (record?.status === "pending") return () => refuse(PENDING_MESSAGE);
       if (record?.settledAt !== pressed?.settledAt) return () => refuse(REPLACED_MESSAGE);
       // A page that is not in the record is not rewritten, so it would keep the old answer.
-      if (records.listPages(triggerId).at(-1)?.pageMsgId !== interaction.message.id)
+      if (reads.listPages(triggerId).at(-1)?.pageMsgId !== interaction.message.id)
         return () => refuseForGood(NOT_LATEST_MESSAGE);
       return undefined;
     };
@@ -214,7 +215,7 @@ export function createRegenerateHandler(
         !interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)
       )
         return refuse("作り直せるのは、質問した本人と「メッセージの管理」権限を持つ人だけです。");
-      for (const page of records.listPages(triggerId)) pages.push(await fetch(page.pageMsgId));
+      for (const page of reads.listPages(triggerId)) pages.push(await fetch(page.pageMsgId));
     } catch (error) {
       if (!isUnknown(error, RESTJSONErrorCodes.UnknownMessage)) throw error;
       // Another press may be shortening the reply right now.
@@ -262,10 +263,14 @@ export function createRegenerateHandler(
 
   return async (interaction): Promise<void> => {
     const triggerId = interaction.customId.slice(REGENERATE_BUTTON_PREFIX.length);
-    // Before anything is awaited: this is the answer the person saw when they pressed.
-    const pressed = records.findByTrigger(triggerId);
     try {
-      await interaction.deferUpdate();
+      let pressed: ReplyRecord | null;
+      try {
+        // Before anything is awaited: this is the answer the person saw when they pressed.
+        pressed = reads.findByTrigger(triggerId);
+      } finally {
+        await interaction.deferUpdate();
+      }
       await regenerate(interaction, triggerId, pressed);
     } catch (error) {
       logger.error("Failed to regenerate a reply", {

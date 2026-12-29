@@ -14,7 +14,14 @@ export interface AppendReplyPageResult {
   finalized: boolean;
 }
 
+/** The reads without the fallback: they throw, for a caller that would act on "no record". */
+export type ReplyRecordReads = Pick<
+  IReplyRecordRepository,
+  "findLatestReply" | "findByTrigger" | "listPages"
+>;
+
 export interface IReplyRecordService {
+  readonly strict: ReplyRecordReads;
   deletePendingWithoutPages(triggerMsgId: string): Promise<boolean>;
   createPending(input: CreateReplyRecordInput): Promise<boolean>;
   appendPage(triggerMsgId: string, pageMsgId: string): Promise<AppendReplyPageResult>;
@@ -60,7 +67,11 @@ function isFinalized(record: ReplyRecord | null): boolean {
 }
 
 export class ReplyRecordService implements IReplyRecordService {
-  constructor(private readonly repository: IReplyRecordRepository) {}
+  readonly strict: ReplyRecordReads;
+
+  constructor(private readonly repository: IReplyRecordRepository) {
+    this.strict = repository;
+  }
 
   async deletePendingWithoutPages(triggerMsgId: string): Promise<boolean> {
     return guard("deletePendingWithoutPages", false, () =>
