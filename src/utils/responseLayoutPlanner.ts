@@ -60,6 +60,8 @@ export interface ResponseLayoutInput {
   artifacts?: readonly ResponseArtifact[];
   warnings?: readonly string[];
   regenerateMessageId?: MessageId;
+  /** As in `FinalContainerParams`. */
+  omitBadge?: boolean;
 }
 
 /** Text budget every page keeps free for the footer and the warnings, including the one a refusal adds. */
@@ -290,6 +292,7 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
       ...(shownReasoning && { reasoning: shownReasoning }),
       toolItems: index === 0 ? toolItems : [],
       regenerateMessageId: input.regenerateMessageId,
+      omitBadge: input.omitBadge,
     });
     const files = [
       ...(attachedReasoning

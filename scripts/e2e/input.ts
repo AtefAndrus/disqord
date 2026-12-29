@@ -1,3 +1,5 @@
+import { MCP_CONTINUATION_HEADING } from "../../src/services/mcpToolSession";
+
 /** Only message roles and text cross the child-process observation boundary. */
 export interface InputText {
   role: "system" | "developer" | "user" | "assistant";
@@ -31,6 +33,9 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function safeText(text: string): string {
+  // The results of tools are left out with their items, and these are told in a message.
+  if (text.startsWith(`${MCP_CONTINUATION_HEADING}\n`))
+    return `[redacted ${MCP_CONTINUATION_HEADING}]`;
   return text.replace(/data:[^\s;]+;base64,[A-Za-z0-9+/=]+/g, "[redacted data URL]");
 }
 

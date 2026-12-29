@@ -216,8 +216,8 @@ describe("planFinalMessages", () => {
     const calls = (count: number, size: number, character = "あ"): UsedToolCall[] =>
       Array.from({ length: count }, (_, i) => ({
         name: `docs/${i}`,
-        args: { q: character.repeat(size) },
-        result: character.repeat(size),
+        args: { q: `ARG${character.repeat(size)}` },
+        result: `RES${character.repeat(size)}`,
       }));
     const itemsOf = (message: PlannedMessage | undefined) =>
       componentsOf(message).flatMap((c) =>
@@ -275,7 +275,8 @@ describe("planFinalMessages", () => {
                 // Every call shows some of both, and none leaves its code block open.
                 for (const { label, text } of items) {
                   expect(text.match(/```/g)).toHaveLength(label.startsWith("ほか") ? 2 : 4);
-                  expect(text).toContain(label.startsWith("ほか") ? "docs/9" : "…");
+                  if (label.startsWith("ほか")) expect(text).toContain("docs/9");
+                  else expect(text).toMatch(/ARG[^R]*…[\s\S]*RES[^A]*…/);
                 }
               }
             }

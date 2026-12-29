@@ -658,7 +658,7 @@ export async function updateFinalMessages<Page>(
   reasoningText?: string,
   reasoningModel?: string,
   attached: Partial<
-    Pick<ResponseLayoutInput, "searchLinks" | "artifacts" | "warnings" | "usedTools">
+    Pick<ResponseLayoutInput, "searchLinks" | "artifacts" | "warnings" | "usedTools" | "omitBadge">
   > = {},
 ): Promise<number> {
   const messages = await layoutFinalMessages(destination.requestId, fullText, {

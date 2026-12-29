@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { BadRequestError } from "../../../src/errors";
+import { estimateToolResultTokens } from "../../../src/llm/contextBudget";
 import type { IToolLoopUpdater } from "../../../src/llm/toolLoop";
 import {
   type CronToolContext,
@@ -369,6 +370,27 @@ describe("ChatService with MCP tools", () => {
     expect(second).toEqual({ tool: "docs/post", arguments: {}, outcome: "取り消しました" });
     expect(logDetails).toEqual([false]);
     expect(result.generations).toEqual([expect.objectContaining({ mcp: true })]);
+    // Written out, line breaks take more than they do in the text.
+    const broken = await run({
+      turns: ["answer"],
+      mcp: false,
+      steps: [
+        {
+          answer: "",
+          calls: [
+            {
+              tool: "docs/post",
+              args: {},
+              outcome: "実行しました",
+              result: { isError: false, text: "a\n".repeat(50_000), omitted: 0 },
+            },
+          ],
+        },
+      ],
+    });
+    const written = String(broken.requests[0]?.messages.at(-1)?.content);
+    expect(estimateToolResultTokens(written)).toBeLessThan(8_100);
+    expect(estimateToolResultTokens(written)).toBeGreaterThan(4_000);
     // More of them share what a reply may read.
     const many = Array.from({ length: 6 }, () => steps[0]?.calls[0] as McpDecidedCall);
     const crowded = await run({

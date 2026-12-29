@@ -744,9 +744,13 @@ function addBadgeAndBody(
     toolItems = [],
     omitEmptyBody = false,
     body = [],
-  }: Pick<FinalContainerParams, "reasoning" | "toolItems" | "omitEmptyBody" | "body"> = {},
+    omitBadge = false,
+  }: Pick<
+    FinalContainerParams,
+    "reasoning" | "toolItems" | "omitEmptyBody" | "body" | "omitBadge"
+  > = {},
 ): void {
-  if (params.isFirst) {
+  if (params.isFirst && !omitBadge) {
     container.addTextDisplayComponents((td) => td.setContent(badgeText(params.modelName)));
   }
   if (reasoning || toolItems.length > 0)
@@ -859,6 +863,8 @@ export function buildStreamingContainer(params: StreamingContainerParams): Conta
 }
 
 export interface FinalContainerParams extends ChatContainerBaseParams {
+  /** For a page that goes on with a reply whose first page names the model. */
+  omitBadge?: boolean;
   metadata: FinalMetadata;
   /** 全 message 数（footer のページ番号表示に使用）。isLast の message でのみ参照される */
   pageInfo?: { page: number; total: number };

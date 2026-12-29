@@ -35,7 +35,7 @@ import type { IGuildMessageSearcher } from "../../services/discordMessageReader"
 import type { McpService } from "../../services/mcpService";
 import {
   describeUsedMcpTools,
-  type McpReplyStep,
+  type McpContinuation,
   McpToolSession,
 } from "../../services/mcpToolSession";
 import type { ITranscriptionModels } from "../../services/mediaModelService";
@@ -412,7 +412,7 @@ export function createMessageCreateHandler(
   /**
    * `claimRecovered` is given only for a message that arrived while the bot was down; it takes its reply record.
    * `earlier` is given only once the wait for the author's next message is over.
-   * `mcpSteps` is given to go on with a completed reply: what follows is added to it as further pages,
+   * `continuation` is given to go on with a completed reply: what follows is added to it as further pages,
    * once it is whole, because the model may have nothing to say.
    */
   return async function onMessageCreate(
@@ -421,8 +421,9 @@ export function createMessageCreateHandler(
     regeneration?: ReplyRegeneration,
     earlier?: readonly MessageFragment[],
     batch: { session?: TranscriptionSession; payerKey?: string; cancelled?: () => boolean } = {},
-    mcpSteps?: readonly McpReplyStep[],
+    continuation?: McpContinuation,
   ): Promise<void> {
+    const mcpSteps = continuation?.steps;
     const recovered = claimRecovered !== undefined;
     const deleted = (id: string): boolean => options.replyDeletion?.isDeleted(id) ?? false;
     const isDeleted = (): boolean => deleted(message.id);
@@ -576,13 +577,11 @@ export function createMessageCreateHandler(
     const pollText = message.poll
       ? formatPoll(toRawDiscordPoll(message.poll), Date.now(), false)
       : "";
-    const inputText = [
-      content,
-      pollText,
-      ...embeddedExpressions.map((attachment) => formatExpression(attachment)),
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const inputText =
+      continuation?.request ??
+      [content, pollText, ...embeddedExpressions.map((attachment) => formatExpression(attachment))]
+        .filter(Boolean)
+        .join("\n");
 
     // The tester bot must mention this bot and say something. Without this,
     // two development instances that name each other as tester in an
@@ -870,7 +869,8 @@ export function createMessageCreateHandler(
     // The gate reads the transcript, so on that path only the attachments' metadata is checked first.
     const transcripts = new Map<string, string>();
     let rejectedAudio: readonly RejectedAttachment[] = [];
-    if (transcription) {
+    // The request to go on with holds the transcripts already.
+    if (transcription && !continuation) {
       for (const [id, audio] of recordings) {
         const { texts, rejected } = await transcription.transcribeAll(
           id,
@@ -1463,7 +1463,11 @@ export function createMessageCreateHandler(
         // What a server was asked without a confirmation is always shown.
         if (silent && !result.artifacts?.length && !result.mcp?.usedTools.length) {
           if (!wasAnsweredAnew())
-            mcp?.approvals.replyEnded(message.id, { answer: "", earlier: mcpSteps });
+            mcp?.approvals.replyEnded(message.id, {
+              request: requestText,
+              answer: "",
+              earlier: mcpSteps,
+            });
           return;
         }
         if (silent) finalText = result.artifacts?.length ? "" : "（伝えることはありません）";
@@ -1478,6 +1482,7 @@ export function createMessageCreateHandler(
       // これから送る確定表示を停止ボタン付きの stale な内容で上書きさせない。
       updater.markFinalized();
 
+      if (wasAnsweredAnew()) return;
       const renderedPageCount = await updateFinalMessages(
         destination,
         transformText(finalText),
@@ -1491,13 +1496,20 @@ export function createMessageCreateHandler(
           artifacts: result.artifacts,
           warnings: result.warnings,
           usedTools: result.mcp?.usedTools,
+          // The history reads the line as the answer on any page but the first of the reply.
+          omitBadge: mcpSteps !== undefined,
         },
       );
       if (mcpSteps) {
-        if (!(await settleContinuation(destination.messages, result.model ?? selectedModel)))
+        if (!(await settleContinuation(destination.messages, result.model ?? selectedModel))) {
           return;
+        }
       } else await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
-      mcp?.approvals.replyEnded(message.id, { answer: finalText, earlier: mcpSteps ?? [] });
+      mcp?.approvals.replyEnded(message.id, {
+        request: requestText,
+        answer: finalText,
+        earlier: mcpSteps ?? [],
+      });
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）
       const errorId = crypto.randomUUID().slice(0, 8);
@@ -1521,7 +1533,9 @@ export function createMessageCreateHandler(
       // Part of what was to follow is not recorded, and would stay when the reply is deleted.
       if (mcpSteps && destination)
         for (const page of [...destination.messages]) await destination.delete(page);
-      if (answeredAnew) return;
+      if (answeredAnew) {
+        return;
+      }
 
       // 「生成中...」+ 停止ボタンが残置されないよう best-effort でクリーンアップする
       const partialText = updater ? transformText(updater.text) : "";

@@ -8,7 +8,7 @@ import {
 import type { IReplyResultRepository } from "../db/repositories/replyResult";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
 import type { McpGrant, McpService } from "../services/mcpService";
-import type { McpReplyStep } from "../services/mcpToolSession";
+import type { McpContinuation, McpReplyStep } from "../services/mcpToolSession";
 import { abortable } from "../utils/abortable";
 import { toComponentsV2EditPayload, toComponentsV2Payload } from "../utils/chatContainerBuilder";
 import { errorName } from "../utils/errorName";
@@ -47,14 +47,21 @@ export interface McpProposal {
 export type McpProposalOutcome =
   "awaiting_approval" | "arguments_too_long" | "cancelled" | "discord_failed";
 
+export interface McpReplySaid {
+  request: string;
+  answer: string;
+  /** The steps before the answer. */
+  earlier: readonly McpReplyStep[];
+}
+
 export interface IMcpApprovals {
   /** Never rejects. */
   propose(proposal: McpProposal): Promise<McpProposalOutcome>;
   /**
-   * Tells that a reply is over. With what it said (`answer`, after the steps before it), the reply
-   * goes on once each of its cards is decided and one of them ran.
+   * Tells that a reply is over. With what it said, the reply goes on once each of its cards is
+   * decided and one of them ran.
    */
-  replyEnded(triggerId: string, said?: { answer: string; earlier: readonly McpReplyStep[] }): void;
+  replyEnded(triggerId: string, said?: McpReplySaid): void;
   /** Cancels the cards of a reply that still wait, and does not go on with it. Never rejects. */
   cancel(triggerId: string, reason: McpCancelReason): Promise<void>;
   /** Never rejects. */
@@ -75,7 +82,7 @@ interface Approval {
     args: Record<string, unknown>;
     result?: McpCallResult;
     /** Set when the reply that asked for the call has ended. */
-    said?: { answer: string; earlier: readonly McpReplyStep[] };
+    said?: McpReplySaid;
   };
   /** Whether the card shows how it ended. */
   endShown: boolean;
@@ -103,7 +110,7 @@ export class McpApprovals implements IMcpApprovals {
     /** What a shutdown waits for. A stopped reply does not wait for its card. */
     private readonly track: (work: Promise<unknown>) => void,
     /** Lets the model go on with the reply to `trigger`. */
-    private readonly goOn: (trigger: Message, steps: readonly McpReplyStep[]) => Promise<void>,
+    private readonly goOn: (trigger: Message, continuation: McpContinuation) => Promise<void>,
     private readonly expiryMs = EXPIRY_MS,
   ) {}
 
@@ -189,7 +196,7 @@ export class McpApprovals implements IMcpApprovals {
     );
   }
 
-  replyEnded(triggerId: string, said?: { answer: string; earlier: readonly McpReplyStep[] }): void {
+  replyEnded(triggerId: string, said?: McpReplySaid): void {
     for (const approval of this.cardsOf(triggerId)) {
       if (!approval.next || approval.next.said) continue;
       if (said) approval.next.said = said;
@@ -217,15 +224,14 @@ export class McpApprovals implements IMcpApprovals {
       outcome: describeMcpOutcome(state),
       result,
     }));
+    const steps = [...said.earlier, { answer: said.answer, calls }];
     this.track(
-      this.goOn(first.trigger, [...said.earlier, { answer: said.answer, calls }]).catch(
-        (error: unknown) => {
-          logger.error("Failed to go on after an MCP confirmation card", {
-            messageId: triggerId,
-            error: errorName(error),
-          });
-        },
-      ),
+      this.goOn(first.trigger, { request: said.request, steps }).catch((error: unknown) => {
+        logger.error("Failed to go on after an MCP confirmation card", {
+          messageId: triggerId,
+          error: errorName(error),
+        });
+      }),
     );
   }
 

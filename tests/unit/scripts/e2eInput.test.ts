@@ -15,6 +15,7 @@ import {
   selectInput,
 } from "../../../scripts/e2e/input";
 import { SCENARIOS, toReply } from "../../../scripts/e2e/scenarios";
+import { buildMcpContinuationMessages } from "../../../src/services/mcpToolSession";
 import { logger } from "../../../src/utils/logger";
 
 const marker = "[e2e-bot-context:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee]";
@@ -65,6 +66,12 @@ test("wire parser keeps only roles and text, dropping credentials, tools, reason
       input: [{ role: "user", content: "data:application/pdf;base64,c2VjcmV0" }],
     }),
   ).toEqual([{ role: "user", text: "[redacted data URL]" }]);
+  const [told] = buildMcpContinuationMessages([
+    { answer: "", calls: [{ tool: "docs/post", args: { a: "SECRET" }, outcome: "実行しました" }] },
+  ]);
+  expect(observeResponsesBody({ input: [told] })).toEqual([
+    { role: "user", text: "[redacted 確認の要るツールの結果]" },
+  ]);
 });
 
 test("stdout parser rejects unrelated, malformed, and unexpected-role events", () => {

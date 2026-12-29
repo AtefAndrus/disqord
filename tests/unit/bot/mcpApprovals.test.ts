@@ -29,7 +29,7 @@ import {
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
 import type { McpGrant, McpRefusal } from "../../../src/services/mcpService";
-import type { McpReplyStep } from "../../../src/services/mcpToolSession";
+import type { McpContinuation } from "../../../src/services/mcpToolSession";
 import {
   MAX_TOTAL_BYTES_PER_MESSAGE,
   MAX_TOTAL_CHARS_PER_MESSAGE,
@@ -96,7 +96,7 @@ describe("McpApprovals", () => {
   const deleteMessage = mock(async (_id: string) => {});
   const warn = spyOn(logger, "warn");
   const track = mock((_work: Promise<unknown>) => {});
-  const goOn = mock(async (_trigger: Message, _steps: readonly McpReplyStep[]) => {});
+  const goOn = mock(async (_trigger: Message, _continuation: McpContinuation) => {});
   let card: string;
   /** Every heading the card had, in order. */
   let headings: (string | undefined)[];
@@ -522,7 +522,7 @@ describe("McpApprovals", () => {
       /SECRET-(ARGUMENT|RESULT)/.test(Bun.inspect(approvals, { depth: 9 }));
     await propose();
     expect(kept()).toBe(true);
-    approvals.replyEnded(TRIGGER, { answer: "", earlier: [] });
+    approvals.replyEnded(TRIGGER, { request: "", answer: "", earlier: [] });
     await press("stop").done;
     expect(kept()).toBe(false);
     await propose();
@@ -753,9 +753,9 @@ describe("McpApprovals", () => {
   );
 
   describe("going on with the reply", () => {
-    const said = { answer: "カードを確認してください。", earlier: [] };
+    const said = { request: "頼み", answer: "カードを確認してください。", earlier: [] };
     const outcomesOf = (call = 0): (string | undefined)[][] | undefined =>
-      goOn.mock.calls[call]?.[1].map(({ calls }) => calls.map(({ outcome }) => outcome));
+      goOn.mock.calls[call]?.[1].steps.map(({ calls }) => calls.map(({ outcome }) => outcome));
 
     test.each([["the reply ends"], ["the card is pressed"]])(
       "waits for both, when %s last",
@@ -773,19 +773,22 @@ describe("McpApprovals", () => {
         expect(goOn.mock.calls).toEqual([
           [
             trigger,
-            [
-              {
-                answer: said.answer,
-                calls: [
-                  {
-                    tool: "notes/post",
-                    args: ARGS,
-                    outcome: "実行しました",
-                    result: { isError: false, text: "SECRET-RESULT", omitted: 0 },
-                  },
-                ],
-              },
-            ],
+            {
+              request: "頼み",
+              steps: [
+                {
+                  answer: said.answer,
+                  calls: [
+                    {
+                      tool: "notes/post",
+                      args: ARGS,
+                      outcome: "実行しました",
+                      result: { isError: false, text: "SECRET-RESULT", omitted: 0 },
+                    },
+                  ],
+                },
+              ],
+            },
           ],
         ]);
         expect(track).toHaveBeenLastCalledWith(expect.any(Promise));
@@ -862,9 +865,9 @@ describe("McpApprovals", () => {
     test("puts what the reply said before in front", async () => {
       await propose();
       const earlier = [{ answer: "先の返答", calls: [] }];
-      approvals.replyEnded(TRIGGER, { answer: "", earlier });
+      approvals.replyEnded(TRIGGER, { request: "", answer: "", earlier });
       await press("run").done;
-      expect(goOn.mock.calls[0]?.[1].map(({ answer }) => answer)).toEqual(["先の返答", ""]);
+      expect(goOn.mock.calls[0]?.[1].steps.map(({ answer }) => answer)).toEqual(["先の返答", ""]);
     });
 
     test("tells an error that the server returned", async () => {

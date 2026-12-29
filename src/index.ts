@@ -253,8 +253,8 @@ async function bootstrap(): Promise<void> {
       replyResults,
       (triggerId) => replyDeletion.isDeleted(triggerId),
       tracker.track,
-      (trigger, steps) =>
-        messageCreateHandler(trigger, undefined, undefined, undefined, undefined, steps),
+      (trigger, continuation) =>
+        messageCreateHandler(trigger, undefined, undefined, undefined, undefined, continuation),
     );
   const replyDeletion: ReplyDeletion = new ReplyDeletion(
     replyRecordService,
