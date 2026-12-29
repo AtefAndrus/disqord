@@ -127,8 +127,6 @@ export interface McpRegistration {
 
 interface PendingSignIn {
   readonly id: string;
-  /** Rises with each start, because an earlier one can finish its preparation last. */
-  readonly order: number;
   readonly guildId: string;
   readonly userId: string;
   readonly name: string;
@@ -219,6 +217,11 @@ export class McpService {
   /** By guild and user, who have one at a time. A restart ends them. */
   private readonly signIns = new Map<string, PendingSignIn>();
   private startedSignIns = 0;
+  /**
+   * The order of the latest link offered for each user. Kept after a sign-in ends and never pruned,
+   * one number for every user since startup, because an earlier start can still be waiting.
+   */
+  private readonly lastSignInOrders = new Map<string, number>();
   private readonly tokens: McpTokenStore;
 
   constructor(
@@ -230,6 +233,7 @@ export class McpService {
     private readonly privateOrigins: ReadonlyMap<string, ReadonlySet<string>>,
     /** Whether the user is in the guild and may use `/config`, asked of Discord each time. */
     private readonly canManage: (guildId: string, userId: string) => Promise<boolean>,
+    track: (work: Promise<unknown>) => void,
     private readonly now: () => number = Date.now,
     private readonly oauth: IMcpOAuth = new McpOAuth(),
   ) {
@@ -240,6 +244,7 @@ export class McpService {
       oauth,
       (guildId, url) => this.isPrivateAllowed(guildId, url),
       now,
+      track,
     );
   }
 
@@ -273,6 +278,7 @@ export class McpService {
     const url = this.parseUrl(guildId, input.url);
     if (!url) return { error: "invalid_url" };
     if (token && !this.crypto) return { error: "token_unsupported" };
+    const order = this.nextSignInOrder();
     if (!(await this.mayManage(guildId, userId))) return { error: "not_permitted" };
     const conflict = this.findConflict(guildId, name);
     if (conflict) return { error: conflict };
@@ -281,7 +287,7 @@ export class McpService {
     if ("error" in listed) {
       if (listed.error !== "unauthorized" || token) return { error: listed.error };
       if (!this.crypto) return { error: "token_unsupported" };
-      return this.startSignIn({ guildId, userId, name, url }, listed.challenge);
+      return this.startSignIn({ guildId, userId, name, url, order }, listed.challenge);
     }
     if (!(await this.mayManage(guildId, userId))) return { error: "not_permitted" };
 
@@ -302,8 +308,19 @@ export class McpService {
 
   /** The sign-in with this id, while it waits for the user. */
   findSignIn(guildId: string, userId: string, id: string): McpSignInView | null {
-    const pending = this.pendingSignIn(guildId, userId, id);
-    return pending?.request ? this.viewSignIn(pending, pending.request) : null;
+    return this.waitingView(this.pendingSignIn(guildId, userId, id));
+  }
+
+  /**
+   * The sign-in of this user that waits for the user now, whatever its id. Null also after a change
+   * of its registration, because its link is not for the users and tools that a panel would show.
+   */
+  waitingSignIn(guildId: string, userId: string): McpSignInView | null {
+    const pending = this.pendingSignIn(guildId, userId);
+    const existing = pending?.existing;
+    if (existing && this.repository.find(existing.serverId)?.version !== existing.version)
+      return null;
+    return this.waitingView(pending);
   }
 
   /**
@@ -319,10 +336,11 @@ export class McpService {
     if (server.registeredBy !== userId) return { error: "not_registrant" };
     if (server.signInId === null) return { error: "stale" };
     const { name, url } = server;
+    const order = this.nextSignInOrder();
     // Only to be told where to sign in. A server can list its tools to anyone, and ask later.
     const listed = await this.fetchTools(() => this.openWith(guildId, url));
     return this.startSignIn(
-      { guildId, userId, name, url, existing: { serverId, version } },
+      { guildId, userId, name, url, existing: { serverId, version }, order },
       "error" in listed ? listed.challenge : undefined,
     );
   }
@@ -344,8 +362,15 @@ export class McpService {
     if (!pending?.request) return { error: "signin_expired" };
     const { request, grant } = pending;
     const answer = readAnswer(address);
-    if (answer?.state !== request.state)
-      return { error: "signin_wrong_address", signIn: this.offerSignIn(pending, request) };
+    if (answer?.state !== request.state) {
+      const existing = pending.existing && this.repository.find(pending.existing.serverId);
+      if (existing && existing.version !== pending.existing?.version) {
+        const using: PendingSignIn = { ...pending, request: undefined };
+        this.signIns.set(signInKey(using), using);
+        return this.renewSignIn(using, "signin_sharing_changed");
+      }
+      return { error: "signin_wrong_address", signIn: this.viewSignIn(pending, request) };
+    }
 
     // Before any wait, so that the code is sent once.
     const using: PendingSignIn = { ...pending, request: undefined };
@@ -583,21 +608,34 @@ export class McpService {
     return servers.length >= MAX_MCP_SERVERS_PER_GUILD ? "too_many_servers" : null;
   }
 
-  private pendingSignIn(guildId: string, userId: string, id: string): PendingSignIn | undefined {
+  private pendingSignIn(guildId: string, userId: string, id?: string): PendingSignIn | undefined {
     const pending = this.signIns.get(signInKey({ guildId, userId }));
-    return pending?.id === id && this.now() < pending.expiresAt ? pending : undefined;
+    if (!pending || this.now() >= pending.expiresAt) return undefined;
+    return id === undefined || pending.id === id ? pending : undefined;
+  }
+
+  /** The view of a pending sign-in, unless its code is being exchanged. */
+  private waitingView(pending: PendingSignIn | undefined): McpSignInView | null {
+    return pending?.request ? this.viewSignIn(pending, pending.request) : null;
   }
 
   private endSignIn(pending: PendingSignIn): void {
     if (this.signIns.get(signInKey(pending)) === pending) this.signIns.delete(signInKey(pending));
   }
 
+  /** Taken before the first wait, so the order follows the user's actions, not the servers' answers. */
+  private nextSignInOrder(): number {
+    this.startedSignIns += 1;
+    return this.startedSignIns;
+  }
+
   private async startSignIn(
-    target: Pick<PendingSignIn, "guildId" | "userId" | "name" | "url" | "existing">,
+    target: Pick<PendingSignIn, "guildId" | "userId" | "name" | "url" | "existing"> & {
+      order: number;
+    },
     challenge: McpChallenge = {},
   ): Promise<{ signIn: McpSignInView } | { error: McpOAuthFailure | "signin_expired" }> {
-    this.startedSignIns += 1;
-    const order = this.startedSignIns;
+    const { order, ...fields } = target;
     let grant: McpOAuthGrant;
     let request: McpAuthorizationRequest;
     try {
@@ -610,16 +648,17 @@ export class McpService {
     }
     const now = this.now();
     for (const [key, { expiresAt }] of this.signIns) if (expiresAt <= now) this.signIns.delete(key);
-    if ((this.signIns.get(signInKey(target))?.order ?? 0) > order)
-      return { error: "signin_expired" };
-    const pending = {
-      ...target,
+    const key = signInKey(target);
+    if ((this.lastSignInOrders.get(key) ?? 0) > order) return { error: "signin_expired" };
+    const pending: PendingSignIn = {
+      ...fields,
       id: crypto.randomUUID(),
-      order,
       grant,
       expiresAt: now + SIGN_IN_TIMEOUT_MS,
     };
-    return { signIn: this.offerSignIn(pending, request) };
+    const signIn = this.offerSignIn(pending, request);
+    this.lastSignInOrders.set(key, order);
+    return { signIn };
   }
 
   /** Reports `error` with a link for another try, unless the user has started another sign-in. */
@@ -633,7 +672,7 @@ export class McpService {
     return { error, signIn: this.offerSignIn(pending, request) };
   }
 
-  /** For a panel, which shows the present users and tools. A change after it refuses the sign-in. */
+  /** Takes only a new request: the users of a link must not change while it is shown. */
   private offerSignIn(pending: PendingSignIn, request: McpAuthorizationRequest): McpSignInView {
     const { existing } = pending;
     const version = existing && this.repository.find(existing.serverId)?.version;

@@ -45,6 +45,7 @@ describe("McpService", () => {
       crypto,
       new Map([[GUILD, new Set(["http://mcp.internal:8080"])]]),
       canManage,
+      () => {},
     );
   }
 

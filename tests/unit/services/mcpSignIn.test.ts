@@ -6,6 +6,7 @@ import { McpClient } from "../../../src/llm/mcpClient";
 import { McpOAuth } from "../../../src/llm/mcpOAuth";
 import { CryptoService } from "../../../src/services/cryptoService";
 import { type McpGrant, McpService, type McpSignInView } from "../../../src/services/mcpService";
+import { createInFlightTracker } from "../../../src/utils/inFlight";
 import { logger } from "../../../src/utils/logger";
 import {
   approvedAddress,
@@ -28,7 +29,10 @@ let clock: number;
 let beforeAnswer: ((method: string) => Promise<Response | undefined>) | undefined;
 let warn: ReturnType<typeof spyOn<typeof logger, "warn">>;
 
-function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))): McpService {
+function build(
+  crypto: CryptoService | null = new CryptoService("12".repeat(32)),
+  track: (work: Promise<unknown>) => void = () => {},
+): McpService {
   const origins = new Set([new URL(auth.url).origin, new URL(auth.mcp.url).origin]);
   return new McpService(
     repository,
@@ -36,6 +40,7 @@ function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))
     crypto,
     new Map([[GUILD, origins]]),
     async (_guildId, userId) => managers.has(userId),
+    track,
     () => clock,
   );
 }
@@ -113,6 +118,19 @@ function duringNextStart(step: () => unknown): void {
     spy.mockRestore();
     await step();
     return prepare.apply(this, args);
+  });
+}
+
+/** Runs `step` while the next connection to an MCP server waits for it. */
+function duringNextOpen(step: () => unknown): void {
+  const open = McpClient.prototype.open;
+  const spy = spyOn(McpClient.prototype, "open").mockImplementation(async function (
+    this: McpClient,
+    ...args
+  ) {
+    spy.mockRestore();
+    await step();
+    return open.apply(this, args);
   });
 }
 
@@ -234,6 +252,75 @@ describe("the pasted address", () => {
     expect(await register()).toEqual({ error: "signin_expired" });
     if (!second) throw new Error("not started");
     expect(await complete(second)).toMatchObject({ server: { name: "other" } });
+  });
+
+  test("keeps the later link when the first connection of an earlier start is slow", async () => {
+    let later: McpSignInView | undefined;
+    duringNextOpen(async () => {
+      later = await begin("other");
+    });
+    expect(await register()).toEqual({ error: "signin_expired" });
+    if (!later) throw new Error("not started");
+    expect(await complete(later)).toMatchObject({ server: { name: "other" } });
+  });
+
+  test("expires an earlier start after a later sign-in completed during its preparation", async () => {
+    duringNextStart(async () => {
+      const later = await begin("other");
+      expect(await complete(later)).toMatchObject({ server: { name: "other" } });
+    });
+    expect(await register()).toEqual({ error: "signin_expired" });
+  });
+
+  test("expires an earlier signInAgain when a later one completed during its tool list", async () => {
+    const firstId = await signedIn();
+    const secondStarted = await complete(await begin("other"));
+    if (!("server" in secondStarted)) throw new Error(JSON.stringify(secondStarted));
+    const secondId = secondStarted.server.id;
+    let completed: Awaited<ReturnType<typeof complete>> | undefined;
+    let laterError: string | undefined;
+    duringNextOpen(async () => {
+      const later = await again(secondId);
+      if ("signIn" in later) completed = await complete(later.signIn);
+      else laterError = later.error;
+    });
+    expect(await again(firstId)).toEqual({ error: "signin_expired" });
+    expect(laterError).toBeUndefined();
+    expect(completed).toMatchObject({ server: { id: secondId } });
+  });
+
+  test("leaves an earlier link usable when a later start fails before offering one", async () => {
+    const first = await begin();
+    auth.metadata = { registration_endpoint: undefined };
+    expect(await register("other")).toEqual({ error: "signin_unsupported" });
+    auth.metadata = {};
+    expect(await complete(first)).toMatchObject({ server: { name: "notes" } });
+  });
+
+  test("keeps the link of an earlier start when a later one fails while it prepares", async () => {
+    let later: Awaited<ReturnType<typeof register>> | undefined;
+    duringNextStart(async () => {
+      auth.metadata = { registration_endpoint: undefined };
+      later = await register("other");
+      auth.metadata = {};
+    });
+    const earlier = await register("notes");
+    expect(later).toEqual({ error: "signin_unsupported" });
+    if (!("signIn" in earlier)) throw new Error(JSON.stringify(earlier));
+    expect(await complete(earlier.signIn)).toMatchObject({ server: { name: "notes" } });
+  });
+
+  test("keeps the link of an earlier start when a later one fails in its first connection", async () => {
+    let later: Awaited<ReturnType<typeof register>> | undefined;
+    duringNextOpen(async () => {
+      auth.metadata = { registration_endpoint: undefined };
+      later = await register("other");
+      auth.metadata = {};
+    });
+    const earlier = await register("notes");
+    expect(later).toEqual({ error: "signin_unsupported" });
+    if (!("signIn" in earlier)) throw new Error(JSON.stringify(earlier));
+    expect(await complete(earlier.signIn)).toMatchObject({ server: { name: "notes" } });
   });
 
   test("works while other users sign in as well", async () => {
@@ -524,6 +611,82 @@ describe("a stored sign-in", () => {
     expect(refreshes()).toBe(1);
   });
 
+  test("logs a failure to save a refreshed token, and still connects with the old one", async () => {
+    const { id, grant } = await granted();
+    clock += 56 * MINUTE;
+    warn.mockClear();
+    db.run("PRAGMA query_only = ON");
+    try {
+      await service.connect(grant);
+      expect(lastToken()).toBe("Bearer access-1");
+      expect(warn.mock.calls).toEqual([
+        ["Saving the token of an MCP server failed", { serverId: id, errorType: "SQLiteError" }],
+      ]);
+    } finally {
+      db.run("PRAGMA query_only = OFF");
+    }
+  });
+
+  test("keeps a stopped connection's refresh alive until its tokens are saved at shutdown", async () => {
+    const { id, grant } = await granted();
+    clock += 56 * MINUTE;
+    const tracker = createInFlightTracker();
+    service = build(new CryptoService("12".repeat(32)), tracker.track);
+    const before = repository.find(id)?.token;
+    const stop = new AbortController();
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    auth.answer = async () => {
+      asked.resolve();
+      await answer.promise;
+      auth.accepted.add("access-late");
+      return Response.json({ access_token: "access-late", token_type: "Bearer" });
+    };
+    const connecting = service.connect(grant, stop.signal);
+    await asked.promise;
+    stop.abort();
+    await expect(connecting).rejects.toMatchObject({ failure: "cancelled" });
+    let drained: number | undefined;
+    const draining = tracker.drain(8_000).then((count) => {
+      drained = count;
+      return count;
+    });
+    await Bun.sleep(5);
+    expect(drained).toBeUndefined();
+    answer.resolve();
+    expect(await draining).toBe(0);
+    expect(repository.find(id)?.token).not.toEqual(before);
+    await service.connect(grant);
+    expect(lastToken()).toBe("Bearer access-late");
+    expect(refreshes()).toBe(1);
+  });
+
+  test("tracks one refresh shared by two connections", async () => {
+    const { grant } = await granted();
+    clock += 56 * MINUTE;
+    const tracker = createInFlightTracker();
+    let tracked = 0;
+    service = build(new CryptoService("12".repeat(32)), (work) => {
+      tracked += 1;
+      tracker.track(work);
+    });
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    auth.answer = async () => {
+      asked.resolve();
+      await answer.promise;
+      return Response.json({ access_token: "access-shared", token_type: "Bearer" });
+    };
+    auth.accepted.add("access-shared");
+    const connections = [service.connect(grant), service.connect(grant)];
+    await asked.promise;
+    answer.resolve();
+    await Promise.all(connections);
+    expect(refreshes()).toBe(1);
+    expect(tracked).toBe(1);
+    expect(await tracker.drain(8_000)).toBe(0);
+  });
+
   test("cannot be read as a fixed token, which an earlier version would send", async () => {
     const { grant } = await granted();
     db.run("UPDATE mcp_servers SET sign_in_id = NULL");
@@ -748,5 +911,64 @@ describe("signing in again", () => {
     answer.resolve();
     expect(await listing).toEqual({ error: "stale" });
     expect(service.get(GUILD, id)?.tools).toHaveLength(1);
+  });
+
+  test("keeps a link for the users that its panel showed, also after a wrong address", async () => {
+    const { id } = await granted();
+    const before = repository.find(id);
+    const started = await again(id);
+    if (!("signIn" in started)) throw new Error(started.error);
+    const first = started.signIn;
+    service.setUsers(
+      { guildId: GUILD, serverId: id, userId: OWNER, version: before?.version ?? 0 },
+      { everyone: true, userIds: [] },
+    );
+    const changed = await complete(first, approvedAddress(first.url, { state: "other" }));
+    if (!("signIn" in changed) || !changed.signIn) throw new Error(JSON.stringify(changed));
+    expect(changed).toMatchObject({
+      error: "signin_sharing_changed",
+      signIn: { current: { server: { everyone: true } } },
+    });
+    expect(changed.signIn.url).not.toBe(first.url);
+    expect(await complete(first)).toEqual({
+      error: "signin_wrong_address",
+      signIn: changed.signIn,
+    });
+    expect(repository.find(id)?.signInId).toBe(before?.signInId);
+    expect(await complete(changed.signIn)).toMatchObject({ server: { id } });
+
+    const second = await again(id);
+    if (!("signIn" in second)) throw new Error(second.error);
+    const wrong = await complete(
+      second.signIn,
+      approvedAddress(second.signIn.url, { state: "other" }),
+    );
+    expect(wrong).toEqual({ error: "signin_wrong_address", signIn: second.signIn });
+    expect(await complete(second.signIn)).toMatchObject({ server: { id } });
+  });
+
+  test("leaves one new link when two wrong addresses race after a change of users", async () => {
+    const { id } = await granted();
+    const before = repository.find(id);
+    const started = await again(id);
+    if (!("signIn" in started)) throw new Error(started.error);
+    const first = started.signIn;
+    service.setUsers(
+      { guildId: GUILD, serverId: id, userId: OWNER, version: before?.version ?? 0 },
+      { everyone: true, userIds: [] },
+    );
+    const wrong = approvedAddress(first.url, { state: "other" });
+    const results = await Promise.all([complete(first, wrong), complete(first, wrong)]);
+    const links = results.filter((result) => "signIn" in result && result.signIn !== undefined);
+    expect(links).toHaveLength(1);
+    expect(results).toContainEqual({ error: "signin_expired" });
+    expect(links[0]).toMatchObject({
+      error: "signin_sharing_changed",
+      signIn: { id: first.id },
+    });
+    const changed = results.find((result) => "signIn" in result && result.signIn !== undefined);
+    if (!changed || !("signIn" in changed) || !changed.signIn)
+      throw new Error(JSON.stringify(results));
+    expect(await complete(changed.signIn)).toMatchObject({ server: { id } });
   });
 });
