@@ -184,6 +184,7 @@ async function bootstrap(): Promise<void> {
   );
 
   const client = await createBotClient();
+  const tracker = createInFlightTracker();
   const mcpService = config.mcpEnabled
     ? new McpService(
         mcpServerRepository,
@@ -195,6 +196,7 @@ async function bootstrap(): Promise<void> {
             await fetchSettingsActor(client, guildId, userId),
             await settingsService.getGuildSettings(guildId),
           ),
+        tracker.track,
       )
     : undefined;
   const cronService = new CronService(cronRepository, settingsService, chatService, {
@@ -244,7 +246,6 @@ async function bootstrap(): Promise<void> {
   replyReportService.deleteExpired();
 
   const batcher = new MessageBatcher();
-  const tracker = createInFlightTracker();
   const mcpApprovals =
     mcpService &&
     new McpApprovals(

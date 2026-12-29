@@ -99,6 +99,7 @@ export async function registerMcpFixture(
       null,
       new Map(),
       async () => !env.interrupted?.aborted,
+      () => {},
     );
     const userId = env.testerBotId;
     const registered = await service.register({ guildId, userId, name: SERVER_NAME, url: URL });

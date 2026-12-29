@@ -117,7 +117,14 @@ describe("MCP panel", () => {
         return { tools, callTool: mock(), close: async () => {} };
       },
     };
-    service = new McpService(repository, client, crypto, new Map(), async () => true);
+    service = new McpService(
+      repository,
+      client,
+      crypto,
+      new Map(),
+      async () => true,
+      () => {},
+    );
     handler = handlerWith(service);
   }
   const handlerWith = (mcp?: McpService) =>
@@ -528,6 +535,7 @@ describe("MCP panel", () => {
         new CryptoService("12".repeat(32)),
         new Map(),
         async () => true,
+        () => {},
         Date.now,
         oauth,
       );
@@ -590,6 +598,28 @@ describe("MCP panel", () => {
       const done = await paste(idIn(again), address("state-2"));
       expect(panelOf(done)).toContain("サインインし直しました");
       expect(viewOf(server.id).server.signInId).not.toBe(server.signInId);
+    });
+
+    test("keeps the account when a wrong address cannot redraw the panel after a change", async () => {
+      const logged = spyOn(logger, "error").mockImplementation(() => {});
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      await paste(idIn(started), address("state-1"));
+      const [{ server }] = service.list(GUILD);
+      const again = await act("signin", server.id);
+      expect(panelOf(again)).toContain("state=state-2");
+      await act("everyone", server.id);
+      const id = idIn(again);
+      const wrong = press(`mcp:answer:${id}`, {
+        kind: "modal",
+        fields: { address: address("other") },
+      });
+      wrong.editReply.mockImplementationOnce(async () => {
+        throw new Error("Discord failed to redraw the panel");
+      });
+      await handler(wrong as unknown as Interaction);
+      expect(logged).toHaveBeenCalledWith("MCP panel interaction failed", { errorType: "Error" });
+      await paste(id, address("state-2"));
+      expect(viewOf(server.id).server.signInId).toBe(server.signInId);
     });
   });
 

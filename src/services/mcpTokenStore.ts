@@ -6,6 +6,7 @@ import type {
 import { type IMcpClient, type IMcpConnection, McpClientError } from "../llm/mcpClient";
 import { type IMcpOAuth, McpOAuthError, type McpOAuthGrant, type McpTokens } from "../llm/mcpOAuth";
 import { abortable } from "../utils/abortable";
+import { errorName } from "../utils/errorName";
 import { logger } from "../utils/logger";
 import type { ICryptoService } from "./cryptoService";
 
@@ -49,6 +50,7 @@ export class McpTokenStore {
     private readonly oauth: IMcpOAuth,
     private readonly allowsPrivate: (guildId: string, url: string) => boolean,
     private readonly now: () => number,
+    private readonly track: (work: Promise<unknown>) => void,
   ) {}
 
   sealFixed(guildId: string, serverId: string, token: string): EncryptedToken {
@@ -158,6 +160,7 @@ export class McpTokenStore {
     if (!running) {
       running = this.runRefresh(server, usedToken).finally(() => this.refreshes.delete(key));
       this.refreshes.set(key, running);
+      this.track(running);
     }
     try {
       return await abortable(running, signal);
@@ -207,11 +210,19 @@ export class McpTokenStore {
 
   /** False when the server was removed or signed in to again since `token` was read. */
   private replace(server: McpServerRecord, token: EncryptedToken, next: StoredSignIn): boolean {
-    return this.repository.replaceToken(
-      server.id,
-      token.iv,
-      this.seal(server.guildId, server.id, next),
-    );
+    try {
+      return this.repository.replaceToken(
+        server.id,
+        token.iv,
+        this.seal(server.guildId, server.id, next),
+      );
+    } catch (error) {
+      logger.warn("Saving the token of an MCP server failed", {
+        serverId: server.id,
+        errorType: errorName(error),
+      });
+      throw error;
+    }
   }
 
   private reread(serverId: string): SignedIn {
