@@ -407,11 +407,11 @@ async function bootstrap(): Promise<void> {
     chatService.cancelAll();
     mcpApprovals?.close();
     batcher.close();
-    const [unsettled] = await Promise.all([
-      tracker.drain(CHAT_SHUTDOWN_TIMEOUT_MS),
-      cronService.stop(),
-    ]);
-    if (unsettled > 0) logger.warn("Chat handlers still running at shutdown", { count: unsettled });
+    const deadline = Date.now() + CHAT_SHUTDOWN_TIMEOUT_MS;
+    await cronService.stop();
+    // Last, because a token refresh can still start while the scheduled runs stop.
+    const unsettled = await tracker.drain(Math.max(0, deadline - Date.now()));
+    if (unsettled > 0) logger.warn("Work still running at shutdown", { count: unsettled });
     client.destroy();
     db.close();
     logFileWriter.flush();

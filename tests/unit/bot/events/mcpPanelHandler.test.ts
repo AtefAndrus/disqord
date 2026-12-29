@@ -108,12 +108,12 @@ describe("MCP panel", () => {
   let service: McpService;
   let handler: (interaction: Interaction) => Promise<void>;
   let tools: McpToolDefinition[];
-  let open: (endpoint: McpEndpoint) => void;
+  let open: (endpoint: McpEndpoint) => void | Promise<void>;
 
   function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))): void {
     const client: IMcpClient = {
       open: async (endpoint) => {
-        open(endpoint);
+        await open(endpoint);
         return { tools, callTool: mock(), close: async () => {} };
       },
     };
@@ -517,6 +517,28 @@ describe("MCP panel", () => {
       send(`mcp:answer:${id}`, { kind: "modal", fields: { address: value }, ...options });
     const idIn = (fixture: Fixture): string =>
       /mcp:paste:([0-9a-f-]{36})/.exec(panelOf(fixture))?.[1] ?? "";
+    /** Holds the first connection of `slow` until `fast` offers a link, then fails it. */
+    async function race(
+      fail: () => Error,
+      slow: () => Promise<Fixture>,
+      fast: () => Promise<Fixture>,
+    ): Promise<{ slow: Fixture; fast: Fixture }> {
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      let first = true;
+      open = async () => {
+        if (!first) throw new McpClientError("unauthorized", 401);
+        first = false;
+        reached.resolve();
+        await gate.promise;
+        throw fail();
+      };
+      const slowRun = slow();
+      await reached.promise;
+      const fastRun = await fast();
+      gate.resolve();
+      return { slow: await slowRun, fast: fastRun };
+    }
 
     beforeEach(() => {
       requests = 0;
@@ -525,7 +547,7 @@ describe("MCP panel", () => {
       };
       const client: IMcpClient = {
         open: async (endpoint) => {
-          open(endpoint);
+          await open(endpoint);
           return { tools, callTool: mock(), close: async () => {} };
         },
       };
@@ -600,6 +622,68 @@ describe("MCP panel", () => {
       expect(viewOf(server.id).server.signInId).not.toBe(server.signInId);
     });
 
+    test("keeps a later sign-in on the panel when an earlier submit fails", async () => {
+      for (const [failure, notice] of [
+        [new McpClientError("unauthorized", 401), MCP_ERROR_MESSAGES.signin_expired],
+        [new McpClientError("timeout"), MCP_ERROR_MESSAGES.timeout],
+      ] as const) {
+        const { slow, fast } = await race(
+          () => failure,
+          () => submit({ name: "first", url: "https://first.example/mcp", token: "" }),
+          () => submit({ name: "second", url: "https://second.example/mcp", token: "" }),
+        );
+        const fastId = idIn(fast);
+        expect(fastId).not.toBe("");
+        expect(panelOf(slow)).toContain(`mcp:paste:${fastId}`);
+        expect(noticeOf(slow)).toContain(notice);
+      }
+    });
+
+    test("keeps a later sign-in on the panel when an earlier signInAgain fails", async () => {
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      await paste(idIn(started), address("state-1"));
+      const [{ server }] = service.list(GUILD);
+      for (const failure of [
+        new McpClientError("unauthorized", 401),
+        new McpClientError("timeout"),
+      ]) {
+        const { slow, fast } = await race(
+          () => failure,
+          () => act("signin", server.id),
+          () => act("signin", server.id),
+        );
+        const fastId = idIn(fast);
+        expect(fastId).not.toBe("");
+        expect(panelOf(slow)).toContain(`mcp:paste:${fastId}`);
+        expect(noticeOf(slow)).toContain(MCP_ERROR_MESSAGES.signin_expired);
+      }
+    });
+
+    test("keeps a sign-in on the panel that started while an earlier code was exchanged", async () => {
+      const first = await submit({ name: "first", url: "https://first.example/mcp", token: "" });
+      let second = "";
+      spyOn(oauth, "exchange").mockImplementationOnce(async () => {
+        const input = { name: "second", url: "https://second.example/mcp", token: "" };
+        second = idIn(await submit(input));
+        return { accessToken: SECRET };
+      });
+      const late = await paste(idIn(first), address("state-1"));
+      expect(second).not.toBe("");
+      expect(panelOf(late)).toContain(`mcp:paste:${second}`);
+      expect(noticeOf(late)).toContain(MCP_ERROR_MESSAGES.signin_expired);
+      expect(service.list(GUILD)).toEqual([]);
+    });
+
+    test("shows the list when a submit fails while the same sign-in still waits", async () => {
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      const id = idIn(started);
+      const failed = await submit({ name: "NOPE", url: "https://other.example/mcp", token: "" });
+      expect(noticeOf(failed)).toContain(MCP_ERROR_MESSAGES.invalid_name);
+      expect(panelOf(failed)).not.toContain("mcp:paste:");
+      expect(panelOf(failed)).toContain("登録はありません。");
+      expect(service.findSignIn(GUILD, OWNER, id)).not.toBeNull();
+    });
+
     test("keeps the account when a wrong address cannot redraw the panel after a change", async () => {
       const logged = spyOn(logger, "error").mockImplementation(() => {});
       const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
@@ -618,7 +702,9 @@ describe("MCP panel", () => {
       });
       await handler(wrong as unknown as Interaction);
       expect(logged).toHaveBeenCalledWith("MCP panel interaction failed", { errorType: "Error" });
-      await paste(id, address("state-2"));
+      const last = await paste(id, address("state-2"));
+      expect(noticeOf(last)).toContain(MCP_ERROR_MESSAGES.signin_wrong_address);
+      expect(panelOf(last)).toContain("state=state-3");
       expect(viewOf(server.id).server.signInId).toBe(server.signInId);
     });
   });

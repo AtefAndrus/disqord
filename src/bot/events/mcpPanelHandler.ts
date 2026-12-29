@@ -84,7 +84,7 @@ export const MCP_ERROR_MESSAGES: Record<McpError, string> = {
   signin_rejected: "サインインを続けられなくなりました。始めからやり直してください。",
   signin_failed: "サインインを終えられませんでした。時間をおいて、もう一度サインインしてください。",
   signin_expired:
-    "このサインインは、期限が切れたか、新しく始めたサインインに替わりました。始めからやり直してください。",
+    "このサインインは、期限が切れたか、新しく始めたサインインに替わりました。新しいサインインの画面が出ていなければ、始めからやり直してください。",
   signin_wrong_address:
     "貼り付けたアドレスでは、サインインを確認できませんでした。承認した後のページのアドレスを、最後までコピーして貼り付けてください。",
   signin_denied:
@@ -184,7 +184,12 @@ export function createMcpPanelHandler(
         return;
       }
       const userId = interaction.user.id;
+      const startSignInId = mcp.waitingSignIn(guildId, userId)?.id;
       const list = (): ContainerBuilder => buildMcpList(mcp.list(guildId), mcp.acceptsTokens);
+      const newerSignIn = (): ContainerBuilder | null => {
+        const waiting = mcp.waitingSignIn(guildId, userId);
+        return waiting && waiting.id !== startSignInId ? buildMcpSignIn(waiting) : null;
+      };
 
       const showRegistered = async (
         { server, excluded }: { server: { id: string }; excluded: number },
@@ -214,7 +219,7 @@ export function createMcpPanelHandler(
             interaction.fields.getTextInputValue(MCP_MODAL_FIELDS.address),
           );
           if ("error" in result) {
-            await show(result.signIn ? buildMcpSignIn(result.signIn) : list());
+            await show(result.signIn ? buildMcpSignIn(result.signIn) : (newerSignIn() ?? list()));
             await notice(MCP_ERROR_MESSAGES[result.error]);
           } else
             await showRegistered(
@@ -241,7 +246,7 @@ export function createMcpPanelHandler(
             }),
           });
           if ("error" in result) {
-            await show(list());
+            await show(newerSignIn() ?? list());
             await notice(MCP_ERROR_MESSAGES[result.error]);
             return;
           }
@@ -339,7 +344,7 @@ export function createMcpPanelHandler(
         } else error = "stale";
       }
       const current = mcp.get(guildId, serverId);
-      await show(current ? screenOf(current, action, userId) : list());
+      await show(newerSignIn() ?? (current ? screenOf(current, action, userId) : list()));
       if (error) await notice(MCP_ERROR_MESSAGES[error]);
     } catch (error) {
       // The message of an error can quote the token or what the MCP server wrote.

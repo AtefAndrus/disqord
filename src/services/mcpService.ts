@@ -308,8 +308,12 @@ export class McpService {
 
   /** The sign-in with this id, while it waits for the user. */
   findSignIn(guildId: string, userId: string, id: string): McpSignInView | null {
-    const pending = this.pendingSignIn(guildId, userId, id);
-    return pending?.request ? this.viewSignIn(pending, pending.request) : null;
+    return this.waitingView(this.pendingSignIn(guildId, userId, id));
+  }
+
+  /** The sign-in of this user that waits for the user now, whatever its id. */
+  waitingSignIn(guildId: string, userId: string): McpSignInView | null {
+    return this.waitingView(this.pendingSignIn(guildId, userId));
   }
 
   /**
@@ -597,9 +601,15 @@ export class McpService {
     return servers.length >= MAX_MCP_SERVERS_PER_GUILD ? "too_many_servers" : null;
   }
 
-  private pendingSignIn(guildId: string, userId: string, id: string): PendingSignIn | undefined {
+  private pendingSignIn(guildId: string, userId: string, id?: string): PendingSignIn | undefined {
     const pending = this.signIns.get(signInKey({ guildId, userId }));
-    return pending?.id === id && this.now() < pending.expiresAt ? pending : undefined;
+    if (!pending || this.now() >= pending.expiresAt) return undefined;
+    return id === undefined || pending.id === id ? pending : undefined;
+  }
+
+  /** The view of a pending sign-in, unless its code is being exchanged. */
+  private waitingView(pending: PendingSignIn | undefined): McpSignInView | null {
+    return pending?.request ? this.viewSignIn(pending, pending.request) : null;
   }
 
   private endSignIn(pending: PendingSignIn): void {

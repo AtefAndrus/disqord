@@ -277,12 +277,16 @@ describe("the pasted address", () => {
     const secondStarted = await complete(await begin("other"));
     if (!("server" in secondStarted)) throw new Error(JSON.stringify(secondStarted));
     const secondId = secondStarted.server.id;
+    let completed: Awaited<ReturnType<typeof complete>> | undefined;
+    let laterError: string | undefined;
     duringNextOpen(async () => {
       const later = await again(secondId);
-      if (!("signIn" in later)) throw new Error(later.error);
-      expect(await complete(later.signIn)).toMatchObject({ server: { id: secondId } });
+      if ("signIn" in later) completed = await complete(later.signIn);
+      else laterError = later.error;
     });
     expect(await again(firstId)).toEqual({ error: "signin_expired" });
+    expect(laterError).toBeUndefined();
+    expect(completed).toMatchObject({ server: { id: secondId } });
   });
 
   test("leaves an earlier link usable when a later start fails before offering one", async () => {
@@ -291,6 +295,32 @@ describe("the pasted address", () => {
     expect(await register("other")).toEqual({ error: "signin_unsupported" });
     auth.metadata = {};
     expect(await complete(first)).toMatchObject({ server: { name: "notes" } });
+  });
+
+  test("keeps the link of an earlier start when a later one fails while it prepares", async () => {
+    let later: Awaited<ReturnType<typeof register>> | undefined;
+    duringNextStart(async () => {
+      auth.metadata = { registration_endpoint: undefined };
+      later = await register("other");
+      auth.metadata = {};
+    });
+    const earlier = await register("notes");
+    expect(later).toEqual({ error: "signin_unsupported" });
+    if (!("signIn" in earlier)) throw new Error(JSON.stringify(earlier));
+    expect(await complete(earlier.signIn)).toMatchObject({ server: { name: "notes" } });
+  });
+
+  test("keeps the link of an earlier start when a later one fails in its first connection", async () => {
+    let later: Awaited<ReturnType<typeof register>> | undefined;
+    duringNextOpen(async () => {
+      auth.metadata = { registration_endpoint: undefined };
+      later = await register("other");
+      auth.metadata = {};
+    });
+    const earlier = await register("notes");
+    expect(later).toEqual({ error: "signin_unsupported" });
+    if (!("signIn" in earlier)) throw new Error(JSON.stringify(earlier));
+    expect(await complete(earlier.signIn)).toMatchObject({ server: { name: "notes" } });
   });
 
   test("works while other users sign in as well", async () => {
@@ -915,5 +945,30 @@ describe("signing in again", () => {
     );
     expect(wrong).toEqual({ error: "signin_wrong_address", signIn: second.signIn });
     expect(await complete(second.signIn)).toMatchObject({ server: { id } });
+  });
+
+  test("leaves one new link when two wrong addresses race after a change of users", async () => {
+    const { id } = await granted();
+    const before = repository.find(id);
+    const started = await again(id);
+    if (!("signIn" in started)) throw new Error(started.error);
+    const first = started.signIn;
+    service.setUsers(
+      { guildId: GUILD, serverId: id, userId: OWNER, version: before?.version ?? 0 },
+      { everyone: true, userIds: [] },
+    );
+    const wrong = approvedAddress(first.url, { state: "other" });
+    const results = await Promise.all([complete(first, wrong), complete(first, wrong)]);
+    const links = results.filter((result) => "signIn" in result && result.signIn !== undefined);
+    expect(links).toHaveLength(1);
+    expect(results).toContainEqual({ error: "signin_expired" });
+    expect(links[0]).toMatchObject({
+      error: "signin_sharing_changed",
+      signIn: { id: first.id },
+    });
+    const changed = results.find((result) => "signIn" in result && result.signIn !== undefined);
+    if (!changed || !("signIn" in changed) || !changed.signIn)
+      throw new Error(JSON.stringify(results));
+    expect(await complete(changed.signIn)).toMatchObject({ server: { id } });
   });
 });
