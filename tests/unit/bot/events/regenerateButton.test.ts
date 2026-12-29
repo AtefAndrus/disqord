@@ -267,7 +267,10 @@ describe("regenerate button", () => {
     onMessage = createMessageCreateHandler(
       chatService,
       { ...createMockSettingsService(), getGuildSettings: mock(async () => settings) },
-      { getModelName: mock(async () => "Model") } as unknown as IModelService,
+      {
+        getModelName: mock(async () => "Model"),
+        isMultimodalCapable: async () => true,
+      } as unknown as IModelService,
       apiKeys,
       {
         replyRecordService: records,
@@ -1068,6 +1071,7 @@ describe("regenerate button", () => {
     const goOn = async (trigger: Message): Promise<void> => {
       await onMessage(trigger, undefined, undefined, undefined, undefined, {
         request: "元の頼み",
+        answeredTogether: [],
         steps,
       });
       // The button of the earlier last page goes without holding up the reply.
@@ -1083,7 +1087,7 @@ describe("regenerate button", () => {
     test("adds pages to the reply, and moves the button to the new last one", async () => {
       const trigger = await reply();
       expect(replyEnded.mock.calls).toEqual([
-        [trigger.id, { request: "質問", answer: "最初の回答", earlier: [] }],
+        [trigger.id, { request: "質問", answeredTogether: [], answer: "最初の回答", earlier: [] }],
       ]);
       const before = records.findByTrigger(trigger.id);
       let given: ChatUserInput | undefined;
@@ -1123,6 +1127,7 @@ describe("regenerate button", () => {
       ]);
       expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
         request: "元の頼み",
+        answeredTogether: [],
         answer: "続きの回答",
         earlier: steps,
       });
@@ -1148,13 +1153,46 @@ describe("regenerate button", () => {
         expect(shown()).toHaveLength(1);
         expect(withButton()).toBe(1);
         expect(records.findByTrigger(trigger.id)).toEqual(before);
+        expect(records.listGenerations(trigger.id)).toHaveLength(2);
         expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
           request: "元の頼み",
+          answeredTogether: [],
           answer: "",
           earlier: steps,
         });
       },
     );
+
+    test("is given the attachments of what was answered together, when no history shows them", async () => {
+      settings = createMockGuildSettings({ historyEnabled: false });
+      const trigger = await reply();
+      const withImage = (id: string): Message =>
+        Object.assign(ask(), {
+          attachments: new Collection([
+            [
+              id,
+              {
+                id,
+                name: `${id}.png`,
+                contentType: "image/png",
+                size: 1,
+                url: `https://cdn.discordapp.com/attachments/1/${id}/${id}.png`,
+              },
+            ],
+          ]),
+        }) as Message;
+      let parts = "";
+      generate = async (updater, input, ctx) => {
+        parts = JSON.stringify(input.parts);
+        return answer("[SILENT]")(updater, input, ctx);
+      };
+      await onMessage(trigger, undefined, undefined, undefined, undefined, {
+        request: "元の頼み",
+        answeredTogether: [withImage("501")],
+        steps,
+      });
+      expect(parts).toContain("501.png");
+    });
 
     test("shows a call that ran without a confirmation, though there is nothing to say", async () => {
       const trigger = await reply();
@@ -1180,7 +1218,10 @@ describe("regenerate button", () => {
       await goOn(trigger);
       // The cards are those of the new answer by now.
       expect(replyEnded.mock.calls).toEqual([
-        [trigger.id, { request: "質問", answer: "作り直した回答", earlier: [] }],
+        [
+          trigger.id,
+          { request: "質問", answeredTogether: [], answer: "作り直した回答", earlier: [] },
+        ],
       ]);
       expect(cancelled).toHaveBeenCalledWith(trigger.id);
       expect(send).not.toHaveBeenCalled();

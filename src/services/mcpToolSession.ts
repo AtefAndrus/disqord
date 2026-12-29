@@ -1,3 +1,4 @@
+import type { Message } from "discord.js";
 import { estimateToolResultTokens, FIXED_RESULT_TOKENS } from "../llm/contextBudget";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
 import type { IClientTool, IToolContext, IToolHandlerResult } from "../llm/tools/registry";
@@ -64,6 +65,8 @@ export interface McpReplyStep {
 export interface McpContinuation {
   /** As the model was given it. The message can have been edited since, but the cards belong to this. */
   request: string;
+  /** The messages answered together with the one that the reply is to. */
+  answeredTogether: readonly Message[];
   steps: readonly McpReplyStep[];
 }
 

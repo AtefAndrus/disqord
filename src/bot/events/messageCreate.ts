@@ -618,6 +618,9 @@ export function createMessageCreateHandler(
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
+    const answeredTogether =
+      continuation?.answeredTogether.filter(({ id }) => !deleted(id)) ??
+      fragments.map((fragment) => fragment.message);
     const needsRestart = (): boolean =>
       isDeleted() || fragments.some((item) => deleted(item.message.id));
     batch.cancelled = needsRestart;
@@ -656,9 +659,7 @@ export function createMessageCreateHandler(
         // History can be turned off during the wait, and then no tool opens the earlier ones'.
         settings.historyEnabled
           ? message.attachments
-          : [...fragments.map((fragment) => fragment.message), message].flatMap(
-              ({ attachments }) => [...attachments.values()],
-            ),
+          : [...answeredTogether, message].flatMap(({ attachments }) => [...attachments.values()]),
         audioUse,
       );
 
@@ -1462,12 +1463,15 @@ export function createMessageCreateHandler(
         const { silent } = classifyCronResponse(true, updater.text, undefined);
         // What a server was asked without a confirmation is always shown.
         if (silent && !result.artifacts?.length && !result.mcp?.usedTools.length) {
-          if (!wasAnsweredAnew())
-            mcp?.approvals.replyEnded(message.id, {
-              request: requestText,
-              answer: "",
-              earlier: mcpSteps,
-            });
+          if (wasAnsweredAnew()) return;
+          // They also keep what the model was given from being shown to whoever asks for it.
+          await options.replyRecordService?.saveGenerations(message.id, result.generations);
+          mcp?.approvals.replyEnded(message.id, {
+            request: requestText,
+            answeredTogether,
+            answer: "",
+            earlier: mcpSteps,
+          });
           return;
         }
         if (silent) finalText = result.artifacts?.length ? "" : "（伝えることはありません）";
@@ -1507,6 +1511,7 @@ export function createMessageCreateHandler(
       } else await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
       mcp?.approvals.replyEnded(message.id, {
         request: requestText,
+        answeredTogether,
         answer: finalText,
         earlier: mcpSteps ?? [],
       });

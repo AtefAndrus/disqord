@@ -47,8 +47,7 @@ export interface McpProposal {
 export type McpProposalOutcome =
   "awaiting_approval" | "arguments_too_long" | "cancelled" | "discord_failed";
 
-export interface McpReplySaid {
-  request: string;
+export interface McpReplySaid extends Omit<McpContinuation, "steps"> {
   answer: string;
   /** The steps before the answer. */
   earlier: readonly McpReplyStep[];
@@ -224,9 +223,10 @@ export class McpApprovals implements IMcpApprovals {
       outcome: describeMcpOutcome(state),
       result,
     }));
-    const steps = [...said.earlier, { answer: said.answer, calls }];
+    const { request, answeredTogether, answer, earlier } = said;
+    const steps = [...earlier, { answer, calls }];
     this.track(
-      this.goOn(first.trigger, { request: said.request, steps }).catch((error: unknown) => {
+      this.goOn(first.trigger, { request, answeredTogether, steps }).catch((error: unknown) => {
         logger.error("Failed to go on after an MCP confirmation card", {
           messageId: triggerId,
           error: errorName(error),

@@ -522,7 +522,7 @@ describe("McpApprovals", () => {
       /SECRET-(ARGUMENT|RESULT)/.test(Bun.inspect(approvals, { depth: 9 }));
     await propose();
     expect(kept()).toBe(true);
-    approvals.replyEnded(TRIGGER, { request: "", answer: "", earlier: [] });
+    approvals.replyEnded(TRIGGER, { request: "", answeredTogether: [], answer: "", earlier: [] });
     await press("stop").done;
     expect(kept()).toBe(false);
     await propose();
@@ -753,7 +753,12 @@ describe("McpApprovals", () => {
   );
 
   describe("going on with the reply", () => {
-    const said = { request: "頼み", answer: "カードを確認してください。", earlier: [] };
+    const said = {
+      request: "頼み",
+      answeredTogether: [],
+      answer: "カードを確認してください。",
+      earlier: [],
+    };
     const outcomesOf = (call = 0): (string | undefined)[][] | undefined =>
       goOn.mock.calls[call]?.[1].steps.map(({ calls }) => calls.map(({ outcome }) => outcome));
 
@@ -775,6 +780,7 @@ describe("McpApprovals", () => {
             trigger,
             {
               request: "頼み",
+              answeredTogether: [],
               steps: [
                 {
                   answer: said.answer,
@@ -865,7 +871,7 @@ describe("McpApprovals", () => {
     test("puts what the reply said before in front", async () => {
       await propose();
       const earlier = [{ answer: "先の返答", calls: [] }];
-      approvals.replyEnded(TRIGGER, { request: "", answer: "", earlier });
+      approvals.replyEnded(TRIGGER, { request: "", answeredTogether: [], answer: "", earlier });
       await press("run").done;
       expect(goOn.mock.calls[0]?.[1].steps.map(({ answer }) => answer)).toEqual(["先の返答", ""]);
     });
