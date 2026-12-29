@@ -659,6 +659,24 @@ describe("MCP panel", () => {
       }
     });
 
+    test("does not show a later link for users that changed after it", async () => {
+      const started = await submit({ name: "notes", url: "https://notes.example/mcp", token: "" });
+      await paste(idIn(started), address("state-1"));
+      const [{ server }] = service.list(GUILD);
+      const { slow, fast } = await race(
+        () => new McpClientError("timeout"),
+        () => act("signin", server.id),
+        async () => {
+          const later = await act("signin", server.id);
+          await act("everyone", server.id);
+          return later;
+        },
+      );
+      expect(idIn(fast)).not.toBe("");
+      expect(panelOf(slow)).not.toContain("mcp:paste:");
+      expect(panelOf(slow)).toContain("サーバーの全員");
+    });
+
     test("keeps a sign-in on the panel that started while an earlier code was exchanged", async () => {
       const first = await submit({ name: "first", url: "https://first.example/mcp", token: "" });
       let second = "";

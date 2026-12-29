@@ -189,6 +189,7 @@ OAuth の登録では最後のサインインの UUID、それ以外では NULL 
 - 修正: `src/services/mcpService.ts` — サインインの状態、サインインし直し
 - 修正: `src/db/schema.ts`、`src/db/repositories/mcpServer.ts` — `sign_in_id` の列と token の置き換え
 - 修正: `src/utils/mcpPanel.ts`、`src/bot/events/mcpPanelHandler.ts` — サインインのパネル、貼り付けのフォーム、状態の表示
+- 修正: `src/index.ts` — 進行中の token の更新を待つ終了処理
 - 修正: `src/bot/mcpApprovalCard.ts` — サインインが切れたときと、し直されたときの表示
 - 修正: `scripts/e2e/interactions.ts`、`scripts/preview/fixtures.ts`、`README.md`、`docs/e2e.md`
 

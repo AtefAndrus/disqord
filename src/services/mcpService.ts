@@ -311,9 +311,16 @@ export class McpService {
     return this.waitingView(this.pendingSignIn(guildId, userId, id));
   }
 
-  /** The sign-in of this user that waits for the user now, whatever its id. */
+  /**
+   * The sign-in of this user that waits for the user now, whatever its id. Null also after a change
+   * of its registration, because its link is not for the users and tools that a panel would show.
+   */
   waitingSignIn(guildId: string, userId: string): McpSignInView | null {
-    return this.waitingView(this.pendingSignIn(guildId, userId));
+    const pending = this.pendingSignIn(guildId, userId);
+    const existing = pending?.existing;
+    if (existing && this.repository.find(existing.serverId)?.version !== existing.version)
+      return null;
+    return this.waitingView(pending);
   }
 
   /**
