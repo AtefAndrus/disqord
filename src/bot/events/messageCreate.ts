@@ -1093,10 +1093,17 @@ export function createMessageCreateHandler(
       }),
       lastText,
     );
-    const isLatestReply = (): boolean =>
-      replyRecordCreated &&
-      !hasUnrecordedPage &&
-      options.replyRecordService?.findLatestReply(message.channelId)?.triggerMsgId === message.id;
+    const isLatestReply = (): boolean => {
+      const records = options.replyRecordService;
+      if (!replyRecordCreated || hasUnrecordedPage || !records) return false;
+      try {
+        return records.strict.findLatestReply(message.channelId)?.triggerMsgId === message.id;
+      } catch (error) {
+        // A button on an older reply is refused when pressed; one left off the latest does not come back.
+        logger.error("Failed to check whether a reply is the latest", { error: errorName(error) });
+        return true;
+      }
+    };
     if (needsRestart()) return endDeleted();
     // Right before the first write to Discord: nothing that can end this run early comes after it,
     // so the record cannot be left pending over an answer that is still shown.

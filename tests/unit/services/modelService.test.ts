@@ -140,13 +140,50 @@ describe("ModelService", () => {
       expect(await modelService.getAllModels()).toEqual(mockModels);
     });
 
-    test("初回取得が空の場合はcacheせず次回に再取得する", async () => {
+    test("初回取得が空の場合はcacheせず、10秒後に再取得する", async () => {
       mockLLMClient.listModelsWithPricing = mock(() => Promise.resolve([]));
 
       expect(await modelService.getAllModels()).toEqual([]);
+      now += 9_999;
       expect(await modelService.getAllModels()).toEqual([]);
+      expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
 
+      now += 1;
+      expect(await modelService.getAllModels()).toEqual([]);
       expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("a models list that cannot be fetched", () => {
+    const timeout = new DOMException("The operation timed out.", "TimeoutError");
+
+    test("leaves the name and the inputs unknown, without fetching again for the next lookup", async () => {
+      mockLLMClient.listModelsWithPricing = mock(() => Promise.reject(timeout));
+
+      await expect(modelService.isFreeModelWithFreshData("free-model-1")).rejects.toBe(timeout);
+      await expect(modelService.isFreeModelWithFreshData("free-model-2")).rejects.toBe(timeout);
+      expect(await modelService.getModelName("free-model-1")).toBeNull();
+      expect(await modelService.isMultimodalCapable("free-model-1", "image")).toBeNull();
+      expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);
+    });
+
+    test("is fetched again after 10 seconds", async () => {
+      mockLLMClient.listModelsWithPricing = mock(() => Promise.reject(timeout));
+      expect(await modelService.getModelName("free-model-1")).toBeNull();
+
+      mockLLMClient.listModelsWithPricing = mock(() => Promise.resolve(mockModels));
+      now += 10_000;
+
+      expect(await modelService.getModelName("free-model-1")).toBe("Free Model 1");
+    });
+
+    test("does not delay a forced refresh", async () => {
+      mockLLMClient.listModelsWithPricing = mock(() => Promise.reject(timeout));
+      await expect(modelService.getAllModels()).rejects.toBe(timeout);
+
+      mockLLMClient.listModelsWithPricing = mock(() => Promise.resolve(mockModels));
+
+      expect(await modelService.getAllModels({ noCache: true })).toEqual(mockModels);
     });
   });
 

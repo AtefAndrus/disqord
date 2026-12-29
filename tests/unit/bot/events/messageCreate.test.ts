@@ -26,6 +26,7 @@ import type {
   ReplyGeneration,
 } from "../../../../src/db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError, RateLimitError } from "../../../../src/errors";
+import type { ILLMClient } from "../../../../src/llm/openrouter";
 import type { IToolLoopUpdater, ToolLoopOutcome } from "../../../../src/llm/toolLoop";
 import type {
   ChatRequestContext,
@@ -38,7 +39,7 @@ import {
   ConversationWindowService,
 } from "../../../../src/services/conversationWindow";
 import type { IDiscordMessageReader } from "../../../../src/services/discordMessageReader";
-import type { IModelService } from "../../../../src/services/modelService";
+import { type IModelService, ModelService } from "../../../../src/services/modelService";
 import { ReplyGateService } from "../../../../src/services/replyGateService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
 import type { ISettingsService } from "../../../../src/services/settingsService";
@@ -493,6 +494,7 @@ describe("createMessageCreateHandler", () => {
       findByPage: mock(() => null),
       reopenLatest: mock(async () => false),
       findLatestReply: mock(() => null),
+      strict: { findByTrigger: () => null, findLatestReply: () => null, listPages: () => [] },
       listPages: mock(() => []),
       saveGenerations: mock(async () => true),
       listGenerations: mock(() => []),
@@ -2540,6 +2542,7 @@ describe("createMessageCreateHandler", () => {
       findByPage: mock(() => null),
       reopenLatest: mock(async () => false),
       findLatestReply: mock(() => null),
+      strict: { findByTrigger: () => null, findLatestReply: () => null, listPages: () => [] },
       listPages: mock(() => []),
       saveGenerations: mock(async () => true),
       listGenerations: mock(() => []),
@@ -2914,6 +2917,28 @@ describe("createMessageCreateHandler", () => {
     );
     expect(texts[0]).toContain("Answered Model");
     expect(texts[0]).not.toContain("Router");
+  });
+
+  test("モデル一覧の取得が時間切れでも、ID を見出しに出して返答する", async () => {
+    const llmClient = {
+      listModelsWithPricing: mock(() =>
+        Promise.reject(new DOMException("The operation timed out.", "TimeoutError")),
+      ),
+    } as unknown as ILLMClient;
+
+    const handler = createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      new ModelService(llmClient),
+      createMockApiKeyService(),
+    );
+    await handler(mockMessage as never);
+
+    expect(mockChatService.generateChatResponse).toHaveBeenCalledTimes(1);
+    const texts = extractTextContents(
+      toContainerJSON(lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>)),
+    );
+    expect(texts[0]).toContain("test-model:fixture");
   });
 
   test("答えたモデルの名前が取れなくても、ID を見出しに出して返答を完了する", async () => {
