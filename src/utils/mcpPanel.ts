@@ -784,11 +784,17 @@ function nameLines(names: readonly string[]): string[] {
 
 /** The tools by what happens when the model calls them, over as many pages as they need. */
 function listPages({ server, tools }: McpServerView, budget: TextBudget): string[] {
+  // The heading of the panel already says the name of the server.
+  const prefix = new RegExp(`^${server.name}[._-]+(?=[A-Za-z0-9])`, "i");
+  const byShortName = Map.groupBy(tools, ({ name }) => name.replace(prefix, ""));
+  const shorten = (name: string): string => {
+    const short = name.replace(prefix, "");
+    return byShortName.get(short)?.length === 1 ? short : name;
+  };
   const entries = LIST_GROUPS.flatMap(({ title, holds }) =>
     tools.filter(holds).map(({ name }) => ({
       title,
-      // The heading of the panel already says the name of the server.
-      name: name.replace(new RegExp(`^${server.name}[._-]+(?=[A-Za-z0-9])`, "i"), ""),
+      name: shorten(name),
     })),
   );
   const render = (part: typeof entries): string =>

@@ -433,14 +433,34 @@ describe("MCP panel", () => {
       expect(viewOf(id)).toEqual(before);
     });
 
+    test("is dropped with a notice when it chooses more tools than fit", async () => {
+      tools = Array.from({ length: 200 }, (_, i) => ({
+        name: `t${i}`,
+        description: "x".repeat(400),
+        inputSchema: { type: "object" as const },
+      }));
+      const fields = {
+        name: "docs",
+        url: "https://docs.example/mcp",
+        read: "read",
+        write: "write",
+      };
+      const shown = await submit({ ...fields, token: SECRET });
+      expect(panelOf(shown)).toContain("まだどのツールも使いません");
+      expect(new Set(Object.values(accessOf(service.list(GUILD)[0]?.server.id ?? "")))).toEqual(
+        new Set(["unused"]),
+      );
+    });
+
     test("is taken with the registration", async () => {
-      await submit({
+      const shown = await submit({
         name: "docs",
         url: "https://docs.example/mcp",
         token: SECRET,
         read: "read",
         write: "write",
       });
+      expect(panelOf(shown)).not.toContain("まだどのツールも使いません");
       expect(accessOf(service.list(GUILD)[0]?.server.id ?? "")).toMatchObject({
         reader: "read",
         writer: "write",

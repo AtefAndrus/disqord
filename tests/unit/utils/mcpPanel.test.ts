@@ -196,8 +196,10 @@ describe("Discord's limits on one message", () => {
     // Each tool that is used or was withdrawn is on some page, whole.
     const shown = everyPage.map(textOf).join("\n");
     for (let i = 0; i < 200; i++) {
-      const tail = character === "`" ? "\\u0060" : character;
-      expect(shown).toContain(`${i}`.padStart(3, "0") + tail);
+      const tail = (character === "`" ? "\\u0060" : character).repeat(97);
+      // Backticks take six characters each when written out, so that name is cut.
+      const whole = character === "`" ? tail.slice(0, 80) : tail;
+      expect(shown).toContain(`${i}`.padStart(3, "0") + whole);
     }
     const choices = ["read", "write", "unknown", "trust-read", "trust-write", "trust-unknown"];
     for (const choice of choices as McpToolChoice[])
@@ -283,6 +285,16 @@ describe("the tools of a server", () => {
       expect(text).not.toContain("docs-");
       expect(text).not.toMatch(/\blist\b/);
     }
+  });
+
+  test("keep the name of the server where two tools would look the same", () => {
+    const text = textOf(
+      buildMcpDetail(
+        view([tool("docs-a", "read"), tool("a", "write"), tool("docs-b", "read")]),
+        OWNER,
+      ),
+    );
+    expect(text).toContain("確認なしで使う\n- docs-a、b\n### 実行の前に確認する\n- a\n");
   });
 
   test("keep a name whole that the first word would leave empty", () => {

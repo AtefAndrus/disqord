@@ -409,6 +409,38 @@ describe("McpToolSession", () => {
       expect(early.llmResult).toContain("not_run");
     });
 
+    test("count as read only when the whole answer fits", async () => {
+      const { describeTools } = await load();
+      const names = ["mcp_docs_a"];
+      const full = estimateToolResultTokens((await use(describeTools, { names })).llmResult);
+      session = new McpToolSession(service, "1", "3", "4", propose);
+      const fresh = await load();
+      const short = await use(fresh.describeTools, { names }, { budget: full - 1 });
+      expect(short.llmResult).toBe('{"tools":[],"omitted":["mcp_docs_a"]}');
+      const early = await use(fresh.callTools, { name: "mcp_docs_a", arguments: {} });
+      expect(early.llmResult).toContain('"arg_a"');
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    test("are given one at a time when they are larger than usual", async () => {
+      const huge = (name: string): McpGrant => {
+        const tool = {
+          name,
+          description: "あ".repeat(15_000),
+          inputSchema: { type: "object" as const },
+        };
+        return grant(name, { tool });
+      };
+      grants = [huge("a"), huge("b")];
+      const [describeTools] = await session.load();
+      if (!describeTools) throw new Error("no tool");
+      const { llmResult } = await use(describeTools, { names: ["mcp_docs_a", "mcp_docs_b"] });
+      expect(estimateToolResultTokens(llmResult)).toBeGreaterThan(8_000);
+      const answer = JSON.parse(String(llmResult));
+      expect(answer.tools.map(({ name }: { name: string }) => name)).toEqual(["mcp_docs_a"]);
+      expect(answer.omitted).toEqual(["mcp_docs_b"]);
+    });
+
     test("take only names and an object of arguments, also as JSON text", async () => {
       const { describeTools, callTools } = await load();
       for (const names of [undefined, [], [1], Array(6).fill("mcp_docs_a")])

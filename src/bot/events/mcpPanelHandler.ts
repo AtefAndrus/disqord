@@ -14,6 +14,7 @@ import {
   MAX_MCP_TOOLS_PER_SERVER,
   MAX_MCP_USERS,
   type McpChangeError,
+  type McpRegistered,
   type McpRegistrationError,
   type McpServerView,
   type McpService,
@@ -147,6 +148,9 @@ function readToolModal(
   return access;
 }
 
+const POLICY_DROPPED =
+  "\nこのサーバーで使うツールが多すぎるため、まだどのツールも使いません。使うツールを選んでください。";
+
 function describeExcluded(excluded: number): string {
   return excluded > 0
     ? `\n名前か定義が長すぎるツールと、名前を見分けられないツールは使えないため、${excluded} 個を一覧から除きました。`
@@ -213,13 +217,15 @@ export function createMcpPanelHandler(
       };
 
       const showRegistered = async (
-        { server, excluded }: { server: { id: string }; excluded: number },
+        { server, excluded, policyDropped }: McpRegistered,
         done: string,
       ): Promise<void> => {
         const view = mcp.get(guildId, server.id);
         await show(
           view
-            ? buildMcpDetail(view, userId, { note: `${done}${describeExcluded(excluded)}` })
+            ? buildMcpDetail(view, userId, {
+                note: `${done}${describeExcluded(excluded)}${policyDropped ? POLICY_DROPPED : ""}`,
+              })
             : list(),
         );
       };

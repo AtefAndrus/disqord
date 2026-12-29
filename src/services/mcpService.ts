@@ -149,6 +149,12 @@ interface PendingSignIn {
   readonly request?: McpAuthorizationRequest;
 }
 
+/** `policyDropped` when the tools it chose are more than `MAX_MCP_INDEX_TOKENS` holds. */
+export interface McpRegistered {
+  server: McpServerRecord;
+  excluded: number;
+  policyDropped?: boolean;
+}
 type ListedTools = { tools: McpToolDefinition[]; excluded: number };
 
 function sortKeys(value: unknown): unknown {
@@ -278,9 +284,7 @@ export class McpService {
   async register(
     input: McpRegistration,
   ): Promise<
-    | { server: McpServerRecord; excluded: number }
-    | { signIn: McpSignInView }
-    | { error: McpRegistrationError | "signin_expired" }
+    McpRegistered | { signIn: McpSignInView } | { error: McpRegistrationError | "signin_expired" }
   > {
     const { guildId, userId, name } = input;
     const token = input.token?.trim() || undefined;
@@ -368,10 +372,7 @@ export class McpService {
     userId: string,
     id: string,
     address: string,
-  ): Promise<
-    | { server: McpServerRecord; excluded: number }
-    | { error: McpSignInError; signIn?: McpSignInView }
-  > {
+  ): Promise<McpRegistered | { error: McpSignInError; signIn?: McpSignInView }> {
     const pending = this.pendingSignIn(guildId, userId, id);
     if (!pending?.request) return { error: "signin_expired" };
     const { request, grant } = pending;
@@ -712,7 +713,7 @@ export class McpService {
     tokens: McpTokens,
     receivedAt: number,
     listed: ListedTools,
-  ): { server: McpServerRecord; excluded: number } | { error: McpSignInError } {
+  ): McpRegistered | { error: McpSignInError } {
     const signInId = crypto.randomUUID();
     if (!existing) {
       const id = crypto.randomUUID();
@@ -739,7 +740,7 @@ export class McpService {
     registration: Omit<McpServerRecord, "everyone" | "version" | "createdAt">,
     { tools, excluded }: ListedTools,
     policy?: McpPolicy,
-  ): { server: McpServerRecord; excluded: number } | { error: McpRegistrationError } {
+  ): McpRegistered | { error: McpRegistrationError } {
     const server = { ...registration, everyone: false, version: 1, createdAt: this.now() };
     return this.repository.transaction(() => {
       const taken = this.findConflict(server.guildId, server.name);
@@ -752,10 +753,11 @@ export class McpService {
           access: policy ? accessByPolicy(tool, policy) : "unused",
           changed: false,
         });
-      if (this.exceedsLimit(server.guildId))
+      const policyDropped = this.exceedsLimit(server.guildId);
+      if (policyDropped)
         for (const tool of this.repository.listTools(server.id))
           this.repository.putTool(server.id, { ...tool, access: "unused" });
-      return { server, excluded };
+      return { server, excluded, policyDropped };
     });
   }
 

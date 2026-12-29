@@ -151,23 +151,39 @@ export class McpToolSession implements IMcpToolSession {
       }),
     );
     const described = new Set<string>();
-    const describe = (names: readonly string[], budgetTokens: number): string => {
+    const describe = (
+      names: readonly string[],
+      budgetTokens = Number.POSITIVE_INFINITY,
+      error?: string,
+    ): string => {
       const given: unknown[] = [];
       const omitted: string[] = [];
-      for (const name of names) {
+      const render = (tools: readonly unknown[], left: readonly string[]): string =>
+        JSON.stringify({ error, tools, ...(left.length > 0 && { omitted: left }) });
+      let hasDefinition = false;
+      for (const [index, name] of names.entries()) {
         const known = byName.get(name);
         if (!known) {
           given.push({ name, error: "unknown_tool" });
           continue;
         }
-        if (estimateToolResultTokens(JSON.stringify([...given, known.definition])) > budgetTokens) {
+        // Measured as if all the names after it were left out, so that the answer never grows
+        // over the budget: the loop would replace it, and the model would not have the definition.
+        const answer = render(
+          [...given, known.definition],
+          [...omitted, ...names.slice(index + 1)],
+        );
+        // A definition alone may be larger than the usual limit, or its tool could never be called.
+        const limit = hasDefinition ? Math.min(MAX_RESULT_TOKENS, budgetTokens) : budgetTokens;
+        if (estimateToolResultTokens(answer) > limit) {
           omitted.push(name);
           continue;
         }
         given.push(known.definition);
         described.add(name);
+        hasDefinition = true;
       }
-      return JSON.stringify({ tools: given, ...(omitted.length > 0 && { omitted }) });
+      return render(given, omitted);
     };
     const isEnabled: IClientTool["isEnabled"] = (ctx) => ctx.toolsAllowed !== false;
     const describeTool: IClientTool<{ names: string[] }> = {
@@ -199,10 +215,7 @@ export class McpToolSession implements IMcpToolSession {
           ? { ok: true, value: { names: [...new Set(args.names as string[])] } }
           : { ok: false, error: `names must be 1 to ${MAX_DESCRIBED_AT_ONCE} tool names` },
       handler: async ({ names }, ctx) => ({
-        llmResult: describe(
-          names,
-          Math.min(MAX_RESULT_TOKENS, ctx.resultBudgetTokens ?? Number.POSITIVE_INFINITY),
-        ),
+        llmResult: describe(names, ctx.resultBudgetTokens),
       }),
     };
     const callTool: IClientTool<{ name: string; arguments: Record<string, unknown> }> = {
@@ -237,10 +250,11 @@ export class McpToolSession implements IMcpToolSession {
         // Arguments that the model guessed could write something else than the user asked for.
         if (!described.has(name))
           return {
-            llmResult: `${JSON.stringify({ error: "not_run_read_the_definition_first" })}\n${describe(
+            llmResult: describe(
               [name],
-              Math.min(MAX_RESULT_TOKENS, ctx.resultBudgetTokens ?? Number.POSITIVE_INFINITY),
-            )}`,
+              ctx.resultBudgetTokens,
+              "not_run_read_the_definition_first",
+            ),
           };
         return this.call(known.grant, args, signal, ctx.resultBudgetTokens);
       },
