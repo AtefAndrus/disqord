@@ -27,6 +27,7 @@ function createReplyRecordService(events: string[]): IReplyRecordService {
     findByPage: mock(() => null),
     reopenLatest: mock(async () => false),
     findLatestReply: mock(() => null),
+    strict: { findByTrigger: () => null, findLatestReply: () => null, listPages: () => [] },
     listPages: mock(() => []),
     saveGenerations: mock(async () => true),
     listGenerations: mock(() => []),

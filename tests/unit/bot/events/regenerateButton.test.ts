@@ -305,6 +305,47 @@ describe("regenerate button", () => {
     expect(shown().join()).toContain("二度目の回答");
   });
 
+  describe("the record cannot be read", () => {
+    const failing = (): never => {
+      throw new Error("database is locked");
+    };
+    let error: ReturnType<typeof spyOn>;
+    beforeEach(() => {
+      error = spyOn(logger, "error").mockImplementation(() => {});
+    });
+    afterEach(() => error.mockRestore());
+
+    test.each(["findByTrigger", "findLatestReply", "listPages"] as const)(
+      "once by %s on a press, the button stays and the next press works",
+      async (read) => {
+        const trigger = await reply();
+        (chatService.generateChatResponse as ReturnType<typeof mock>).mockClear();
+        const { interaction, notices } = press(trigger.id);
+        const spy = spyOn(repository, read).mockImplementationOnce(failing);
+        await onPress(interaction);
+        spy.mockRestore();
+
+        expect(withButton()).toBe(1);
+        expect(chatService.generateChatResponse).not.toHaveBeenCalled();
+        expect(interaction.deferUpdate).toHaveBeenCalledTimes(1);
+        expect(notices).toHaveLength(1);
+        expect(notices[0]).toContain("操作中にエラーが発生しました。");
+
+        generate = answer("二度目の回答");
+        await onPress(press(trigger.id).interaction);
+        expect(shown().join()).toContain("二度目の回答");
+      },
+    );
+
+    test("while a reply is drawn, its last page still gets the button", async () => {
+      const spy = spyOn(repository, "findLatestReply").mockImplementation(failing);
+      await reply();
+      spy.mockRestore();
+
+      expect(withButton()).toBe(1);
+    });
+  });
+
   describe("the message a reply answered is deleted", () => {
     const remove = (trigger: Message, bulk = false): Promise<void> => {
       messages.delete(trigger.id);
