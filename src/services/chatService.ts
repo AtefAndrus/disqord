@@ -67,6 +67,7 @@ import { type AutoReplyAvailability, buildBotSelfDescription } from "../utils/bo
 import type { HiddenSwitches } from "../utils/configPanel";
 import { formatMessageForModel } from "../utils/discordMessageNormalizer";
 import { logger } from "../utils/logger";
+import type { UsedToolCall } from "../utils/usedToolItems";
 import type { IApiKeyService } from "./apiKeyService";
 import { PDF_PARSER_PLUGIN } from "./attachmentParser";
 import type { ConversationWindowContext } from "./conversationWindow";
@@ -173,7 +174,7 @@ export type GeneratedReply = ToolLoopOutcome & {
   audioSeconds?: number;
   /** Set when MCP tools were offered: what the reply read must then stay out of the log. */
   mcp?: {
-    usedTools: readonly string[];
+    usedTools: readonly UsedToolCall[];
     /** The request was refused with them, so the answer was made without. */
     dropped: boolean;
   };

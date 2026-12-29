@@ -721,6 +721,7 @@ describe("McpApprovals", () => {
       const [short, all] = shown(1_000, 200);
       expect(short).toContain("x".repeat(1_000));
       expect(all).not.toContain("…");
+      expect(all.split(character).length - 1).toBeGreaterThanOrEqual(200);
       // A long result leaves the arguments whole.
       const [whole, long] = shown(1_000, 20_000);
       expect(whole).toContain("x".repeat(1_000));

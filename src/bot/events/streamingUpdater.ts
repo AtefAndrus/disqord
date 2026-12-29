@@ -657,7 +657,9 @@ export async function updateFinalMessages<Page>(
   metadata: FinalMetadata,
   reasoningText?: string,
   reasoningModel?: string,
-  attached: Partial<Pick<ResponseLayoutInput, "searchLinks" | "artifacts" | "warnings">> = {},
+  attached: Partial<
+    Pick<ResponseLayoutInput, "searchLinks" | "artifacts" | "warnings" | "usedTools">
+  > = {},
 ): Promise<number> {
   const messages = await layoutFinalMessages(destination.requestId, fullText, {
     modelName,

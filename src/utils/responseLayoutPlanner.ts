@@ -21,7 +21,12 @@ import {
   placeMathImages,
   splitMathIntoPages,
 } from "./mathPaging";
-import { listsUsedTools } from "./usedToolsLine";
+import {
+  buildUsedToolItems,
+  type UsedToolCall,
+  usedToolsBudget,
+  usedToolsReserve,
+} from "./usedToolItems";
 
 /** Discord counts nested components and the Container itself (measured 2026-12-22). */
 export const MAX_COMPONENTS_PER_MESSAGE = 40;
@@ -48,6 +53,8 @@ export interface ResponseLayoutInput {
   color: number;
   metadata: FinalMetadata;
   reasoning?: { text: string; model: string };
+  /** Shown below the reasoning, also when there is none. */
+  usedTools?: readonly UsedToolCall[];
   /** Shown on the last page of the answer, before the artifacts. */
   searchLinks?: readonly string[];
   artifacts?: readonly ResponseArtifact[];
@@ -81,16 +88,16 @@ export function splitFinalPages(
   const { modelName, searchLinks = [] } = input;
   const reserve = finalPageReserve(input);
   const reasoning = input.reasoning ? reasoningReserve(input.reasoning.text) : ZERO_TEXT_BUDGET;
-  const pages = splitMathIntoPages(
-    text,
-    measureTextBudget(badgeText(modelName)),
-    reserve,
-    reasoning,
-  );
+  const tools = usedToolsReserve(input.usedTools ?? []);
+  const folded: TextBudget = {
+    chars: reasoning.chars + tools.chars,
+    bytes: reasoning.bytes + tools.bytes,
+  };
+  const pages = splitMathIntoPages(text, measureTextBudget(badgeText(modelName)), reserve, folded);
   if (searchLinks.length === 0) return pages;
   const room = remainingPageBudget(pageTextOf(pages.at(-1) ?? []), modelName, reserve);
   const links = searchLinksBudget(searchLinks);
-  const beside = pages.length === 1 ? reasoning : ZERO_TEXT_BUDGET;
+  const beside = pages.length === 1 ? folded : ZERO_TEXT_BUDGET;
   const fitsLastPage =
     links.chars + beside.chars <= room.chars && links.bytes + beside.bytes <= room.bytes;
   return fitsLastPage ? pages : [...pages, []];
@@ -175,10 +182,30 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
     remainingPageBudget(pageTextOf(page), modelName, finalPageReserve(input));
   const searchLinks = fitSearchLinks(input.searchLinks ?? [], roomOf(pages[lastPage]));
   const firstPageRoom = roomOf(pages[0]);
-  const linksBesideReasoning = lastPage === 0 ? searchLinksBudget(searchLinks) : ZERO_TEXT_BUDGET;
+  const linksBeside = lastPage === 0 ? searchLinksBudget(searchLinks) : ZERO_TEXT_BUDGET;
+  const foldedRoom: TextBudget = {
+    chars: firstPageRoom.chars - linksBeside.chars,
+    bytes: firstPageRoom.bytes - linksBeside.bytes,
+  };
+  // The calls get what a whole reasoning leaves, and at least the room kept for them: the rest of a
+  // cut reasoning is in reasoning.md, and that of a call is nowhere.
+  const usedTools = input.usedTools ?? [];
+  const wholeReasoning = measureTextBudget(input.reasoning?.text ?? "");
+  const toolsReserve = usedToolsReserve(usedTools);
+  const toolItems = buildUsedToolItems(usedTools, {
+    chars: Math.min(
+      foldedRoom.chars,
+      Math.max(foldedRoom.chars - wholeReasoning.chars, toolsReserve.chars),
+    ),
+    bytes: Math.min(
+      foldedRoom.bytes,
+      Math.max(foldedRoom.bytes - wholeReasoning.bytes, toolsReserve.bytes),
+    ),
+  });
+  const toolsShown = usedToolsBudget(toolItems);
   const reasoningRoom: TextBudget = {
-    chars: firstPageRoom.chars - linksBesideReasoning.chars,
-    bytes: firstPageRoom.bytes - linksBesideReasoning.bytes,
+    chars: foldedRoom.chars - toolsShown.chars,
+    bytes: foldedRoom.bytes - toolsShown.bytes,
   };
   const reasoning = input.reasoning && fitReasoning(input.reasoning.text, reasoningRoom);
   const reasoningFile =
@@ -193,20 +220,13 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
     bytes: reasoningRoom.bytes - fileWarning.bytes,
   };
 
-  // The footer names the used tools unless the reasoning does, also after a refusal of its file.
-  const surelyShown =
-    input.reasoning && fitReasoning(input.reasoning.text, reasoningRoomBesideWarning, false)?.text;
-  const { usedTools, ...withoutTools } = metadata;
-  const shownMetadata: FinalMetadata =
-    usedTools && surelyShown && listsUsedTools(surelyShown, usedTools.names)
-      ? withoutTools
-      : metadata;
-
   // A Collapsible with what is inside it; Discord does not count the item between them
   // (measured 2026-12-24).
-  const reasoningComponents = reasoning
-    ? 1 + (reasoning.text ? 1 : 0) + (reasoning.needsFile ? 1 : 0)
-    : 0;
+  const foldedComponents =
+    (reasoning || toolItems.length > 0 ? 1 : 0) +
+    (reasoning?.text ? 1 : 0) +
+    (reasoning?.needsFile ? 1 : 0) +
+    toolItems.length;
   const linksComponents = searchLinks.length > 0 ? 2 : 0;
 
   const bodies = pages.map((parts, index) => {
@@ -215,7 +235,7 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
     const room: Room = {
       components:
         EMPTY_MESSAGE_ROOM.components -
-        (isFirst ? 1 + reasoningComponents : 0) -
+        (isFirst ? 1 + foldedComponents : 0) -
         (index === lastPage ? linksComponents : 0),
       files: EMPTY_MESSAGE_ROOM.files - (file ? 1 : 0),
       bytes: EMPTY_MESSAGE_ROOM.bytes - (file?.byteLength ?? 0),
@@ -261,13 +281,14 @@ export function planFinalMessages(input: ResponseLayoutInput): PlannedMessage[] 
       color,
       isFirst: index === 0,
       isLast: index === total - 1,
-      metadata: shownMetadata,
+      metadata,
       pageInfo: { page: index + 1, total },
       artifacts: withFiles ? own : [],
       warning: buildWarningText(ownWarnings),
       omitEmptyBody: (artifacts.length > 0 || searchLinks.length > 0) && index >= lastPage,
       searchLinks: index === lastPage ? searchLinks : [],
       ...(shownReasoning && { reasoning: shownReasoning }),
+      toolItems: index === 0 ? toolItems : [],
       regenerateMessageId: input.regenerateMessageId,
     });
     const files = [

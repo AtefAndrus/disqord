@@ -960,7 +960,7 @@ describe("regenerate button", () => {
       expect(received()?.mcp).toBeUndefined();
     });
 
-    const usedTools = ["docs/search"];
+    const usedTools = [{ name: "docs/search", args: { q: "会議" }, result: "1 件" }];
     const NOTE = "使った MCP ツール: `docs/search`";
     const partly =
       (text: string, result: Partial<GeneratedReply>): Generate =>
@@ -976,13 +976,14 @@ describe("regenerate button", () => {
       };
     const failed = { status: "error", error: new AppError("boom", "失敗") } as const;
 
-    test("are named under the answer, though the details are off", async () => {
+    test("are shown with the answer, though the details are off", async () => {
       generate = async (...args) => ({
         ...(await answer("回答")(...args)),
         mcp: { usedTools, dropped: false },
       });
       await onMessage(ask());
-      expect(shown()[0]).toContain(NOTE);
+      expect(shown()[0]).toContain('"label":"docs/search"');
+      expect(shown()[0]).toContain("1 件");
     });
 
     test("are named on a stopped and on a failed reply", async () => {

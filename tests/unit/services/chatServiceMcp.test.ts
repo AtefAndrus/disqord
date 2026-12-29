@@ -12,6 +12,7 @@ import { type IMcpToolSession, MCP_SYSTEM_MESSAGE } from "../../../src/services/
 import { ModelService } from "../../../src/services/modelService";
 import type { ChatCompletionRequest, FunctionTool } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
+import type { UsedToolCall } from "../../../src/utils/usedToolItems";
 import {
   createMockApiKeyService,
   createMockGuildSettings,
@@ -19,6 +20,8 @@ import {
   createMockSettingsService,
   createMockTweetService,
 } from "../../helpers/mockFactories";
+
+const USED: UsedToolCall = { name: "docs/search", args: {}, result: "SECRET-RESULT" };
 
 const COMMON: IClientTool = {
   name: "common",
@@ -143,9 +146,9 @@ async function run(options: Options): Promise<{
     undefined,
     { allowedDomains: [] },
   );
-  const used: string[] = [];
+  const used: UsedToolCall[] = [];
   const read = mock(async () => {
-    used.push("docs/search");
+    used.push(USED);
     return { llmResult: "SECRET-RESULT" };
   });
   const close = mock(() => {});
@@ -211,7 +214,7 @@ describe("ChatService with MCP tools", () => {
     expect(requests.map(instructed)).toEqual([true, true]);
     expect(read).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(requests[1]?.messages)).toContain("SECRET-RESULT");
-    expect(result.mcp).toEqual({ usedTools: ["docs/search"], dropped: false });
+    expect(result.mcp).toEqual({ usedTools: [USED], dropped: false });
     // Also the first one, whose request held no result yet: the reply is refused as a whole.
     expect(result.generations).toEqual([
       expect.objectContaining({ id: "gen-1", mcp: true }),
@@ -302,7 +305,7 @@ describe("ChatService with MCP tools", () => {
     expect(late.result.status).toBe("error");
     expect(late.requests).toHaveLength(2);
     expect(late.read).toHaveBeenCalledTimes(1);
-    expect(late.result.mcp).toEqual({ usedTools: ["docs/search"], dropped: false });
+    expect(late.result.mcp).toEqual({ usedTools: [USED], dropped: false });
     expect(late.result.generations).toEqual([expect.objectContaining({ id: "gen-1", mcp: true })]);
   });
 

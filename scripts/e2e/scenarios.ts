@@ -340,7 +340,7 @@ function lastPageFooter(reply: Reply): string | undefined {
   return lastMessage ? footerOf(lastMessage) : undefined;
 }
 
-/** Where a reply names the MCP tools it used: the reasoning, or the footer when that cannot. */
+/** Where a reply names the MCP tools it used: below the reasoning, or in the footer when it was stopped. */
 function usedToolsText(reply: Reply): string {
   const reasoning = reply.messages
     .flatMap((message) => childrenOf(containerOf(message)))
@@ -854,7 +854,7 @@ export const SCENARIOS: Scenario[] = [
       ...hasUsageFooter(reply),
       ...(usedToolsText(reply).includes(MCP_TOOL_LABEL)
         ? []
-        : [`neither the reasoning nor the footer names ${MCP_TOOL_LABEL}`]),
+        : [`the reply does not show ${MCP_TOOL_LABEL}`]),
       ...missingEntries(reply.body),
     ],
     cleanup: async (_triggerId, _channelId, _request, env) => removeMcpFixture(env),
