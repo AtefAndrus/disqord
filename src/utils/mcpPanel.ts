@@ -1,11 +1,13 @@
 import {
   ActionRowBuilder,
+  type APICheckboxGroupOption,
   ButtonBuilder,
   ButtonStyle,
+  CheckboxGroupBuilder,
   ContainerBuilder,
   LabelBuilder,
   ModalBuilder,
-  StringSelectMenuBuilder,
+  RadioGroupBuilder,
   TextInputBuilder,
   TextInputStyle,
   UserSelectMenuBuilder,
@@ -13,12 +15,13 @@ import {
 import type { McpAccess, McpToolRecord } from "../db/repositories/mcpServer";
 import type { McpToolDefinition } from "../llm/mcpClient";
 import {
-  isDeclaredWrite,
   MAX_MCP_SERVERS_PER_GUILD,
   MAX_MCP_USERS,
+  type McpPolicy,
   type McpServerView,
   type McpSignInView,
   parseDefinition,
+  summarizeMcpTool,
 } from "../services/mcpService";
 import { EmbedColors } from "../types/embed";
 import {
@@ -30,14 +33,17 @@ import {
 } from "./chatContainerBuilder";
 import { revealInvisible } from "./visibleText";
 
-/** Discord's limit on the options of a select menu. */
-const TOOLS_PER_PAGE = 25;
-/** Without the menus, which show whole names, a page holds few enough tools not to cut a name. */
-const TOOLS_PER_PAGE_WITHOUT_MENUS = 10;
+/** Discord's limit on the checkboxes of a group. */
+const TOOLS_PER_GROUP = 10;
+/** Discord's limit on the inputs of a modal. */
+const GROUPS_PER_MODAL = 5;
 const MAX_NAME_CHARS = 100;
-const MAX_DESCRIPTION_CHARS = 150;
-/** What a long name leaves for the description of the same tool. */
-const DESCRIPTION_RESERVE: TextBudget = { chars: 24, bytes: 60 };
+/** A name of nothing but characters that are written out, as `\\u0060`, in its code span. */
+const WHOLE_NAME: TextBudget = { chars: MAX_NAME_CHARS * 6 + 2, bytes: MAX_NAME_CHARS * 6 + 2 };
+/** Discord's limit on the label of an input. */
+const MAX_LABEL_CHARS = 45;
+/** Discord's limit on the description of a select option. */
+const MAX_OPTION_DESCRIPTION_CHARS = 100;
 /** Discord's limit on the URL of a link button. */
 const MAX_BUTTON_URL_CHARS = 512;
 
@@ -45,20 +51,33 @@ export const MCP_MODAL_FIELDS = {
   name: "name",
   url: "url",
   token: "token",
+  readPolicy: "read",
+  writePolicy: "write",
   address: "address",
 } as const;
 
 const GUILD_ACTIONS = ["open", "list", "add", "register"] as const;
 const SERVER_ACTIONS = [
   "view",
-  "tools",
+  "read",
+  "write",
+  "unknown",
+  "trust-read",
+  "trust-write",
+  "trust-unknown",
+  "policy",
+  "save-policy",
+  "save-read",
+  "save-write",
+  "save-unknown",
+  "save-trust-read",
+  "save-trust-write",
+  "save-trust-unknown",
   "users",
   "definitions",
   "remove",
   "refresh",
   "delete",
-  "use",
-  "read",
   "self",
   "everyone",
   "people",
@@ -90,7 +109,7 @@ export function mcpCustomId(action: McpAction): string {
 
 export function parseMcpCustomId(value: string): McpAction | undefined {
   const [, name, id, version, page] =
-    /^mcp:([a-z]+)(?::([0-9a-f-]{36})(?::(\d{1,15}):(\d{1,3}))?)?$/.exec(value) ?? [];
+    /^mcp:([a-z-]+)(?::([0-9a-f-]{36})(?::(\d{1,15}):(\d{1,3}))?)?$/.exec(value) ?? [];
   if (id === undefined) {
     const action = GUILD_ACTIONS.find((known) => known === name);
     return action && { action };
@@ -179,19 +198,25 @@ export function isMcpRegistrant({ server }: McpServerView, userId: string): bool
   return server.registeredBy === userId;
 }
 
-export function buildMcpList(
-  views: readonly McpServerView[],
-  acceptsTokens: boolean,
-): ContainerBuilder {
-  const container = panel(
-    [
-      `## MCP サーバ（${views.length} / ${MAX_MCP_SERVERS_PER_GUILD} 件）`,
-      views.length > 0
-        ? "登録を開くと、使うツールと使える人を確認できます。"
-        : "登録はありません。",
-    ].join("\n"),
+export interface McpListView {
+  servers: readonly McpServerView[];
+  acceptsTokens: boolean;
+}
+
+/** Adds the registrations to the page of `/config`. */
+export function addMcpList(
+  container: ContainerBuilder,
+  { servers, acceptsTokens }: McpListView,
+): void {
+  container.addTextDisplayComponents((text) =>
+    text.setContent(
+      [
+        "外のサービスの MCP サーバを登録すると、Bot がそのサービスのツールを使って答えられるようになります。",
+        `**登録** ${servers.length} / ${MAX_MCP_SERVERS_PER_GUILD} 件`,
+      ].join("\n"),
+    ),
   );
-  for (const view of views) {
+  for (const view of servers) {
     const { server, users } = view;
     const scope = server.everyone
       ? "サーバーの全員"
@@ -215,7 +240,7 @@ export function buildMcpList(
         .setButtonAccessory(button(serverActions(view)("view"), "開く")),
     );
   }
-  if (views.length < MAX_MCP_SERVERS_PER_GUILD) {
+  if (servers.length < MAX_MCP_SERVERS_PER_GUILD) {
     if (!acceptsTokens)
       container.addTextDisplayComponents((text) =>
         text.setContent(
@@ -224,7 +249,81 @@ export function buildMcpList(
       );
     container.addActionRowComponents(row(button({ action: "add" }, "追加", ButtonStyle.Primary)));
   }
-  return container;
+}
+
+/** `chosen` holds what is selected when the modal opens. */
+function policyFields(
+  chosen: { read?: McpAccess; write?: McpAccess },
+  required: boolean,
+): LabelBuilder[] {
+  const field = (
+    name: string,
+    label: string,
+    description: string,
+    choices: readonly McpAccess[],
+    selected?: McpAccess,
+  ): LabelBuilder =>
+    new LabelBuilder()
+      .setLabel(label)
+      .setDescription(`${description}${required ? "" : "選ばなければ、今のまま変えません。"}`)
+      .setRadioGroupComponent(
+        new RadioGroupBuilder()
+          .setCustomId(name)
+          .setRequired(required)
+          .addOptions(
+            choices.map((access) => ({
+              label: ACCESS_LABELS[access],
+              value: access,
+              default: access === selected,
+            })),
+          ),
+      );
+  return [
+    field(
+      MCP_MODAL_FIELDS.readPolicy,
+      "読み取りだけのツール",
+      "読み取りだけかどうかは、MCP サーバの自己申告です。",
+      ["read", "write", "unused"],
+      chosen.read,
+    ),
+    field(
+      MCP_MODAL_FIELDS.writePolicy,
+      "そのほかのツール",
+      "書き込みをするツールと、読み取りだけだと申告していないツールです。",
+      ["write", "unused"],
+      chosen.write,
+    ),
+  ];
+}
+
+/** Null when a value is not one that the modal offers. What was left open is missing. */
+export function readMcpPolicy(
+  choiceOf: (field: string) => string | null,
+): Partial<McpPolicy> | null {
+  const given = {
+    read: choiceOf(MCP_MODAL_FIELDS.readPolicy),
+    write: choiceOf(MCP_MODAL_FIELDS.writePolicy),
+  };
+  const read = (["read", "write", "unused"] as const).find((access) => access === given.read);
+  const write = (["write", "unused"] as const).find((access) => access === given.write);
+  if ((given.read && !read) || (given.write && !write)) return null;
+  return { ...(read && { read }), ...(write && { write }) };
+}
+
+/** Selects what all tools of a kind have now, and nothing when they differ. */
+export function buildMcpPolicyModal(view: McpServerView): ModalBuilder {
+  const common = (isRead: boolean): McpAccess | undefined => {
+    const found = new Set(
+      view.tools
+        .filter(({ definition }) => (kindOf(parseDefinition(definition)) === "read") === isRead)
+        .map(({ access }) => access),
+    );
+    return found.size === 1 ? [...found][0] : undefined;
+  };
+  return new ModalBuilder()
+    .setCustomId(mcpCustomId(serverActions(view)("save-policy")))
+    .setTitle(`${view.server.name} · すべてのツールをまとめて設定`)
+    .addLabelComponents(policyFields({ read: common(true), write: common(false) }, false));
 }
 
 export function buildMcpRegistrationModal(acceptsTokens: boolean): ModalBuilder {
@@ -267,7 +366,7 @@ export function buildMcpRegistrationModal(acceptsTokens: boolean): ModalBuilder 
             .setRequired(false),
         ),
     );
-  return modal;
+  return modal.addLabelComponents(policyFields({ read: "read", write: "write" }, true));
 }
 
 /** The link itself is all that is needed to have another account registered, so only the presser sees it. */
@@ -358,82 +457,251 @@ function describeUsers({ server, users }: McpServerView): string {
     : `${registrant} だけ`;
 }
 
+/** What the longest note of `mcpPanelHandler.ts` takes. */
+const NOTE_SPACE: TextBudget = { chars: 200, bytes: 600 };
+const REGISTRANT_ONLY = "-# 使うツールと使える人を変えられるのは、登録した人だけです。";
+
 /** Only the registrant gets the controls that change the registration. */
 export function buildMcpDetail(
   view: McpServerView,
   userId: string,
-  note?: string,
+  { note, page: requested = 0 }: { note?: string; page?: number } = {},
 ): ContainerBuilder {
   const { server } = view;
   const to = serverActions(view);
+  const head = [
+    `## ${server.name}`,
+    `**接続先** ${hostOf(view)}`,
+    `**登録した人** <@${server.registeredBy}>`,
+    `**使える人** ${describeUsers(view)}`,
+    describeTools(view),
+    ...(view.signedOut ? [SIGNED_OUT] : []),
+  ].join("\n");
+  // The pages after the first come without the note, and have to begin where it ended.
+  const noted = measureTextBudget(note ?? "");
+  const budget = [head, RISKS, REGISTRANT_ONLY].reduce(subtract, {
+    chars: MAX_TOTAL_CHARS_PER_MESSAGE - Math.max(noted.chars, NOTE_SPACE.chars),
+    bytes: MAX_TOTAL_BYTES_PER_MESSAGE - Math.max(noted.bytes, NOTE_SPACE.bytes),
+  });
+  const pages = listPages(view, budget);
+  const page = Math.max(0, Math.min(requested, pages.length - 1));
   const container = panel(
     ...(note ? [note] : []),
-    [
-      `## ${server.name}`,
-      `**接続先** ${hostOf(view)}`,
-      `**登録した人** <@${server.registeredBy}>`,
-      `**使える人** ${describeUsers(view)}`,
-      describeTools(view),
-      ...(view.signedOut ? [SIGNED_OUT] : []),
-    ].join("\n"),
+    head,
+    ...(pages[page] ? [pages[page]] : []),
     RISKS,
   );
-  if (isMcpRegistrant(view, userId))
-    return container
-      .addActionRowComponents(
-        row(
-          button(to("tools"), "使うツールを選ぶ", ButtonStyle.Primary),
-          button(to("users"), "使える人を選ぶ", ButtonStyle.Primary),
-          button(to("refresh"), "ツールを更新"),
-          button(to("definitions"), "定義の全文"),
+  if (pages.length > 1)
+    container.addActionRowComponents(
+      row(
+        button(to("view", Math.max(0, page - 1)), "前のツール").setDisabled(page === 0),
+        button(to("view", page + 1), `次のツール (${page + 1}/${pages.length})`).setDisabled(
+          page === pages.length - 1,
         ),
-      )
+      ),
+    );
+  if (!isMcpRegistrant(view, userId))
+    return container
+      .addTextDisplayComponents((text) => text.setContent(REGISTRANT_ONLY))
       .addActionRowComponents(
         row(
-          ...(server.signInId !== null
-            ? [
-                button(
-                  to("signin"),
-                  "サインインし直す",
-                  view.signedOut ? ButtonStyle.Primary : ButtonStyle.Secondary,
-                ),
-              ]
-            : []),
           button(to("remove"), "削除", ButtonStyle.Danger),
           button({ action: "list" }, "一覧へ戻る"),
         ),
       );
+  const openers = (choices: readonly McpToolChoice[]): ActionRowBuilder<ButtonBuilder>[] => {
+    const buttons = choices.flatMap((choice) => {
+      const modals = Math.ceil(groupsOf(view.tools, choice).length / GROUPS_PER_MODAL);
+      return Array.from({ length: modals }, (_, index) =>
+        button(
+          to(choice, index),
+          `${CHOICES[choice].opener}${modals > 1 ? ` (${index + 1}/${modals})` : ""}`,
+        ),
+      );
+    });
+    return chunk(buttons, 5).map((part) => row(...part));
+  };
   return container
-    .addTextDisplayComponents((text) =>
-      text.setContent("-# 使うツールと使える人を変えられるのは、登録した人だけです。"),
+    .addActionRowComponents(
+      row(
+        ...(view.tools.length > 0
+          ? [button(to("policy"), "まとめて設定", ButtonStyle.Primary)]
+          : []),
+        button(to("users"), "使える人を選ぶ", ButtonStyle.Primary),
+      ),
+      ...openers(["read", "write", "unknown"]),
+      ...openers(["trust-read", "trust-write", "trust-unknown"]),
     )
     .addActionRowComponents(
       row(
-        button(to("tools"), "使うツールを見る"),
+        button(to("definitions"), "説明の全文"),
+        button(to("refresh"), "ツールを更新"),
+        ...(server.signInId !== null
+          ? [
+              button(
+                to("signin"),
+                "サインインし直す",
+                view.signedOut ? ButtonStyle.Primary : ButtonStyle.Secondary,
+              ),
+            ]
+          : []),
         button(to("remove"), "削除", ButtonStyle.Danger),
         button({ action: "list" }, "一覧へ戻る"),
       ),
     );
 }
 
-/** What each menu of a page of the tool list offers, for drawing the page and for reading a choice made on it. */
-export function mcpToolPage(
+type McpToolKind = "read" | "write" | "unknown";
+
+/** A modal chooses the used tools of one kind, or which of those need no card. */
+export type McpToolChoice = McpToolKind | `trust-${McpToolKind}`;
+
+const CHOICES: Record<McpToolChoice, { opener: string; title: string; warning?: string }> = {
+  read: { opener: "使うツール: 読み取り", title: "読み取りだけのツール" },
+  write: { opener: "使うツール: 書き込み", title: "書き込みもするツール" },
+  unknown: { opener: "使うツール: ほか", title: "読み取りだけか分からないツール" },
+  "trust-read": {
+    opener: "確認なし: 読み取り",
+    title: "確認なしで使う読み取り",
+    warning: "選ばないツールは、実行の前に、頼んだ人に確認のカードを出します。",
+  },
+  "trust-write": {
+    opener: "確認なし: 書き込み",
+    title: "確認なしで使う書き込み",
+    warning:
+      "選ぶと、カードを出さずに書き込みます。読んだ文章に紛れた指示に従うことや、「再生成」でもう一度書き込むことがあります。",
+  },
+  "trust-unknown": {
+    opener: "確認なし: ほか",
+    title: "確認なしで使うツール",
+    warning: "書き込みをしないと確認したツールだけを選んでください。",
+  },
+};
+
+export function isTrust(choice: McpToolChoice): boolean {
+  return choice.startsWith("trust-");
+}
+
+function kindOf({ annotations }: McpToolDefinition): McpToolKind {
+  if (annotations?.readOnlyHint === undefined) return "unknown";
+  return annotations.readOnlyHint ? "read" : "write";
+}
+
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(items.length / size) }, (_, index) =>
+    items.slice(index * size, (index + 1) * size),
+  );
+}
+
+/** The words of a name such as `notion-get-users`, `list_pages`, or `getPage`. */
+function wordsOf(tool: McpToolRecord): string[] {
+  return mcpToolOption(tool)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[\s._/:-]+/)
+    .filter((word) => word !== "");
+}
+
+interface McpToolGroup {
+  label: string;
+  tools: McpToolRecord[];
+}
+
+/**
+ * Splits tools into menus between two first words, so that a menu can be named
+ * after the words it holds. Words that every tool of the server begins with do not count.
+ */
+function groupTools(
+  offered: readonly McpToolRecord[],
+  all: readonly McpToolRecord[],
+): McpToolGroup[] {
+  const names = all.map(wordsOf);
+  let common = 0;
+  while (
+    names.length > 0 &&
+    names.every((words) => words.length > common + 1 && words[common] === names[0]?.[common])
+  )
+    common++;
+  const byWord = Map.groupBy(offered, (tool) => wordsOf(tool)[common] ?? mcpToolOption(tool));
+  const menus: { words: string[]; tools: McpToolRecord[] }[] = [];
+  for (const [word, tools] of byWord)
+    for (const [index, part] of chunk(tools, TOOLS_PER_GROUP).entries()) {
+      const last = menus.at(-1);
+      if (last && last.tools.length + part.length <= TOOLS_PER_GROUP) {
+        last.tools.push(...part);
+        last.words.push(word);
+      } else
+        menus.push({
+          words: [index > 0 ? `${word}（続き）` : word],
+          tools: [...part],
+        });
+    }
+  // Menus that are not full can take more modals, and so more buttons than a message holds.
+  const plain = chunk(offered, TOOLS_PER_GROUP);
+  if (Math.ceil(menus.length / GROUPS_PER_MODAL) > Math.ceil(plain.length / GROUPS_PER_MODAL))
+    return plain.map((tools) => ({
+      label: `${mcpToolOption(tools[0])} から`,
+      tools,
+    }));
+  return menus.map(({ words, tools }) => {
+    const label = words.join("、");
+    return {
+      label: label.length > MAX_LABEL_CHARS ? `${words[0]} から ${words.at(-1)} まで` : label,
+      tools,
+    };
+  });
+}
+
+function groupsOf(tools: readonly McpToolRecord[], choice: McpToolChoice): McpToolGroup[] {
+  const offered = tools.filter((tool) => {
+    const kind = kindOf(parseDefinition(tool.definition));
+    return kind === choice || (tool.access !== "unused" && `trust-${kind}` === choice);
+  });
+  return groupTools(offered, tools);
+}
+
+/** The tools that each menu of a modal offers now. Its field is named by its place. */
+export function mcpModalGroups(
   tools: readonly McpToolRecord[],
-  requested: number,
-  perPage = TOOLS_PER_PAGE,
-): { page: number; pages: number; tools: McpToolRecord[]; readable: McpToolRecord[] } {
-  const pages = Math.max(1, Math.ceil(tools.length / perPage));
-  const page = Math.min(requested, pages - 1);
-  const shown = tools.slice(page * perPage, (page + 1) * perPage);
-  return {
-    page,
-    pages,
-    tools: shown,
-    readable: shown.filter(
-      ({ access, definition }) =>
-        access !== "unused" && !isDeclaredWrite(parseDefinition(definition)),
-    ),
-  };
+  choice: McpToolChoice,
+  page: number,
+): McpToolGroup[] {
+  return groupsOf(tools, choice).slice(page * GROUPS_PER_MODAL, (page + 1) * GROUPS_PER_MODAL);
+}
+
+/** Null when nothing is left to choose from. */
+export function buildMcpToolModal(
+  view: McpServerView,
+  choice: McpToolChoice,
+  page: number,
+): ModalBuilder | null {
+  const menus = mcpModalGroups(view.tools, choice, page);
+  if (menus.length === 0) return null;
+  const { title, warning } = CHOICES[choice];
+  return new ModalBuilder()
+    .setCustomId(mcpCustomId(serverActions(view)(`save-${choice}`, page)))
+    .setTitle(`${view.server.name} · ${title}`)
+    .addLabelComponents(
+      menus.map(({ label, tools }, index) => {
+        const field = new LabelBuilder()
+          .setLabel(menus.length > 1 ? cutText(label, MAX_LABEL_CHARS) : title)
+          .setCheckboxGroupComponent(
+            new CheckboxGroupBuilder()
+              .setCustomId(`${index}`)
+              .setMinValues(0)
+              .setRequired(false)
+              .addOptions(
+                tools.map((tool) =>
+                  toolOption(
+                    tool,
+                    isTrust(choice) ? tool.access === "read" : tool.access !== "unused",
+                  ),
+                ),
+              ),
+          );
+        if (warning && index === 0) field.setDescription(warning);
+        return field;
+      }),
+    );
 }
 
 /**
@@ -447,7 +715,7 @@ export function mcpToolOption(tool: McpToolRecord): string {
 const ACCESS_LABELS: Record<McpAccess, string> = {
   unused: "使わない",
   read: "確認なしで使う",
-  write: "確認してから使う",
+  write: "実行の前に確認する",
 };
 
 function describeHints({ annotations }: McpToolDefinition): string {
@@ -459,126 +727,98 @@ function describeHints({ annotations }: McpToolDefinition): string {
       ? []
       : [annotations.destructiveHint ? "破壊的な変更あり" : "破壊的な変更なし"]),
   ];
-  return hints.length > 0 ? `注釈: ${hints.join("、")}` : "注釈なし";
+  return hints.length > 0 ? hints.join("、") : "注釈なし";
 }
 
-function toolLine(tool: McpToolRecord, share: TextBudget): string {
-  const definition = parseDefinition(tool.definition);
-  const state = `・${ACCESS_LABELS[tool.access]}${tool.changed ? "・**変更あり**" : ""}・${describeHints(definition)}\n-# `;
-  const rest = subtract(share, state);
-  const name = literal(tool.name, {
-    chars: Math.min(MAX_NAME_CHARS + 2, rest.chars - DESCRIPTION_RESERVE.chars),
-    bytes: rest.bytes - DESCRIPTION_RESERVE.bytes,
-  });
-  const left = subtract(rest, name);
-  const head = definition.description
-    ?.replace(/[ \t\r\n]+/g, " ")
-    .trim()
-    .slice(0, MAX_DESCRIPTION_CHARS * 2)
-    .replaceAll("`", "'");
-  const description = head
-    ? literal(head, { ...left, chars: Math.min(MAX_DESCRIPTION_CHARS, left.chars) })
-    : "説明なし";
-  return `${name}${state}${description}`;
+/** For text that Discord shows without reading Markdown. */
+function cutText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const [head = ""] = splitTextByCharsAndBytes(text, maxChars - 1, maxChars * 4);
+  return `${head.trimEnd()}…`;
 }
 
-function toolMenu(
-  action: McpServerAction,
-  placeholder: string,
-  tools: readonly McpToolRecord[],
-  isChosen: (tool: McpToolRecord) => boolean,
-): ActionRowBuilder<StringSelectMenuBuilder> {
-  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId(mcpCustomId(action))
-      .setPlaceholder(placeholder)
-      .setMinValues(0)
-      .setMaxValues(tools.length)
-      .addOptions(
-        tools.map((tool) => ({
-          label: mcpToolOption(tool),
-          value: mcpToolOption(tool),
-          default: isChosen(tool),
-        })),
-      ),
-  );
-}
-
-/** Others see only the tools in use, which is what they may check before removing the server. */
-export function buildMcpTools(
-  view: McpServerView,
-  userId: string,
-  requestedPage: number,
-): ContainerBuilder {
-  const editable = isMcpRegistrant(view, userId);
-  const { page, pages, tools, readable } = mcpToolPage(
-    editable ? view.tools : usedTools(view),
-    requestedPage,
-    editable ? TOOLS_PER_PAGE : TOOLS_PER_PAGE_WITHOUT_MENUS,
-  );
-  const to = serverActions(view, page);
-  const heading = [
-    `## ${view.server.name} のツール`,
-    describeTools(view),
-    "-# 注釈は MCP サーバの自己申告で、正しいとは限りません。",
-    ...(editable
-      ? [
-          "-# 説明に紛れた指示にモデルが従うことがあります。選ぶ前に「定義の全文」で確認してください。",
-        ]
-      : []),
-  ].join("\n");
-  const useHeading =
-    "### 使うツール\n新しく選んだツールは、実行の前に、頼んだ人に確認のカードを出します。";
-  const readHeading =
-    "### 確認なしで使う、読み取りだけのツール\n書き込みをしないと確認したツールだけを選んでください。";
-  const fixed = [heading, ...(editable ? [useHeading, readHeading] : [])].reduce(subtract, {
-    chars: MAX_TOTAL_CHARS_PER_MESSAGE,
-    bytes: MAX_TOTAL_BYTES_PER_MESSAGE,
-  });
-  const share: TextBudget = {
-    chars: Math.floor(fixed.chars / tools.length) - 1,
-    bytes: Math.floor(fixed.bytes / tools.length) - 1,
+function toolOption(tool: McpToolRecord, isChosen: boolean): APICheckboxGroupOption {
+  const summary = summarizeMcpTool(parseDefinition(tool.definition));
+  const text = [
+    ...(tool.changed ? ["変更あり"] : []),
+    ...(summary ? [revealInvisible(summary)] : []),
+  ]
+    .join(" · ")
+    .trim();
+  return {
+    label: mcpToolOption(tool),
+    value: mcpToolOption(tool),
+    default: isChosen,
+    ...(text && { description: cutText(text, MAX_OPTION_DESCRIPTION_CHARS) }),
   };
-  const container = panel(
-    heading,
-    tools.length > 0
-      ? tools.map((tool) => toolLine(tool, share)).join("\n")
-      : editable
-        ? "この MCP サーバに使えるツールはありません。"
-        : "使うツールは選ばれていません。",
-  );
-  if (editable && tools.length > 0) {
-    container
-      .addTextDisplayComponents((text) => text.setContent(useHeading))
-      .addActionRowComponents(
-        toolMenu(to("use"), "使うツールを選択", tools, ({ access }) => access !== "unused"),
+}
+
+const LIST_GROUPS = [
+  { title: ACCESS_LABELS.read, holds: ({ access }: McpToolRecord) => access === "read" },
+  { title: ACCESS_LABELS.write, holds: ({ access }: McpToolRecord) => access === "write" },
+  {
+    title: "定義が変わったため止めている",
+    holds: ({ access, changed }: McpToolRecord) => access === "unused" && changed,
+  },
+];
+
+/**
+ * The names on one line for each first word that several of them share, as
+ * 「**get-** users、teams」, and one line for the rest.
+ */
+function nameLines(names: readonly string[]): string[] {
+  // Only these can stand outside of inline code: nothing in them is a link or a mention.
+  const isPlain = (name: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name);
+  const headOf = (name: string): string =>
+    (isPlain(name) && /^(?:[A-Z]?[a-z0-9]+|[A-Z0-9]+)[._-]*/.exec(name)?.[0]) || name;
+  const escapeName = (text: string): string => text.replaceAll("_", "\\_");
+  const lines: string[] = [];
+  const rest: string[] = [];
+  for (const [head, group] of Map.groupBy(names, headOf)) {
+    const tails = group.map((name) => name.slice(head.length));
+    if (tails.length > 1 && !tails.includes(""))
+      lines.push(`- **${escapeName(head)}** ${tails.map(escapeName).join("、")}`);
+    else
+      rest.push(
+        ...group.map((name) => (isPlain(name) ? escapeName(name) : literal(name, WHOLE_NAME))),
       );
-    if (readable.length > 0)
-      container
-        .addTextDisplayComponents((text) => text.setContent(readHeading))
-        .addActionRowComponents(
-          toolMenu(
-            to("read"),
-            "確認なしで使うツールを選択",
-            readable,
-            ({ access }) => access === "read",
-          ),
-        );
   }
-  return container.addActionRowComponents(
-    row(
-      ...(pages > 1
-        ? [
-            button(to("tools", Math.max(0, page - 1)), "前へ").setDisabled(page === 0),
-            button(to("tools", page + 1), `次へ (${page + 1}/${pages})`).setDisabled(
-              page === pages - 1,
-            ),
-          ]
-        : []),
-      ...(editable ? [button(to("definitions"), "定義の全文")] : []),
-      button(to("view"), "戻る"),
-    ),
+  return rest.length > 0 ? [...lines, `- ${rest.join("、")}`] : lines;
+}
+
+/** The tools by what happens when the model calls them, over as many pages as they need. */
+function listPages({ server, tools }: McpServerView, budget: TextBudget): string[] {
+  // The heading of the panel already says the name of the server.
+  const prefix = new RegExp(`^${server.name}[._-]+(?=[A-Za-z0-9])`, "i");
+  const names = new Set(tools.map(({ name }) => name));
+  const byShortName = Map.groupBy(tools, ({ name }) => name.replace(prefix, ""));
+  const shorten = (name: string): string => {
+    const short = name.replace(prefix, "");
+    return !names.has(short) && byShortName.get(short)?.length === 1 ? short : name;
+  };
+  const entries = LIST_GROUPS.flatMap(({ title, holds }) =>
+    tools.filter(holds).map(({ name }) => ({
+      title,
+      name: shorten(name),
+    })),
   );
+  const render = (part: typeof entries): string =>
+    [...Map.groupBy(part, ({ title }) => title)]
+      .flatMap(([title, group]) => [`### ${title}`, ...nameLines(group.map(({ name }) => name))])
+      .join("\n");
+  const pages: string[] = [];
+  let start = 0;
+  let text = "";
+  for (let end = 1; end <= entries.length; end++) {
+    const longer = render(entries.slice(start, end));
+    const { chars, bytes } = subtract(budget, longer);
+    if (text !== "" && (chars < 0 || bytes < 0)) {
+      pages.push(text);
+      start = end - 1;
+      text = render(entries.slice(start, end));
+    } else text = longer;
+  }
+  return text === "" ? pages : [...pages, text];
 }
 
 export function buildMcpUsers(view: McpServerView): ContainerBuilder {
@@ -655,4 +895,21 @@ export function formatMcpDefinitions({ tools }: McpServerView): string {
           (_, index) => `\\u${character.charCodeAt(index).toString(16).padStart(4, "0")}`,
         ).join(""),
   );
+}
+
+/** The descriptions for reading, which the JSON file shows with escaped line breaks. */
+export function formatMcpDescriptions({ tools }: McpServerView): string {
+  return tools
+    .map((tool) => {
+      const definition = parseDefinition(tool.definition);
+      return [
+        `■ ${revealInvisible(tool.name)}`,
+        `${ACCESS_LABELS[tool.access]}${tool.changed ? "（定義が変わったため止めている）" : ""} / ${describeHints(definition)}`,
+        "",
+        revealInvisible((definition.description ?? "説明なし").replaceAll("\r\n", "\n").trim(), {
+          keepNewlines: true,
+        }),
+      ].join("\n");
+    })
+    .join("\n\n\n");
 }

@@ -5,16 +5,25 @@ import {
   McpClientError,
   type McpToolDefinition,
 } from "../../../src/llm/mcpClient";
-import type { IClientTool, IToolHandlerResult } from "../../../src/llm/tools/registry";
-import type { McpGrant } from "../../../src/services/mcpService";
+import type { ILLMClient } from "../../../src/llm/openrouter";
+import { runToolLoop } from "../../../src/llm/toolLoop";
 import {
-  formatUsedMcpTools,
+  type IClientTool,
+  type IToolHandlerResult,
+  ToolRegistry,
+} from "../../../src/llm/tools/registry";
+import { MCP_CALL_TOOL, MCP_DESCRIBE_TOOL, type McpGrant } from "../../../src/services/mcpService";
+import {
+  describeUsedMcpTools,
   McpToolSession,
   type McpWriteProposer,
 } from "../../../src/services/mcpToolSession";
+import type { StreamChunk, StreamFinalResult, StreamToolCallChunk } from "../../../src/types";
 import { logger } from "../../../src/utils/logger";
 
 const CTX = { guildId: "1", channelId: "2", userId: "3" };
+type Streamed = StreamChunk | StreamToolCallChunk | StreamFinalResult;
+
 const META = { requestId: "4", toolCallId: "call", invocationId: "i" };
 
 function grant(name: string, extra: Partial<McpGrant> = {}): McpGrant {
@@ -59,14 +68,15 @@ describe("McpToolSession", () => {
 
   async function call(
     tool: IClientTool | undefined,
-    { args = {}, budget, signal = new AbortController().signal }: CallOptions = {},
+    { args = {}, budget, turn, signal = new AbortController().signal }: CallOptions = {},
   ): Promise<IToolHandlerResult> {
     if (!tool) throw new Error("no tool");
-    return tool.handler(args, { ...CTX, resultBudgetTokens: budget }, signal, META);
+    return tool.handler(args, { ...CTX, resultBudgetTokens: budget, turn }, signal, META);
   }
   interface CallOptions {
     args?: Record<string, unknown>;
     budget?: number;
+    turn?: number;
     signal?: AbortSignal;
   }
 
@@ -119,7 +129,10 @@ describe("McpToolSession", () => {
     callTool.mockImplementationOnce(async () => step("call", text("found")));
     const [tool] = await session.load();
     const { signal } = new AbortController();
-    expect(await call(tool, { args: { q: "a" }, signal })).toEqual({ llmResult: "found" });
+    expect(await call(tool, { args: { q: "a" }, signal })).toEqual({
+      llmResult: "found",
+      used: "`docs/search`",
+    });
     expect(order).toEqual(["check", "connect", "compare", "checkStored", "call"]);
     expect(service.connect.mock.calls[0]?.[1]).toBe(signal);
     expect(callTool.mock.calls[0]).toEqual([
@@ -264,10 +277,16 @@ describe("McpToolSession", () => {
     await call(tool);
     await call(tool);
     expect(session.usedTools).toHaveLength(1);
-    expect(formatUsedMcpTools(session.usedTools)).toBe(
-      "MCP: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
+    expect(describeUsedMcpTools(session.usedTools)?.line).toBe(
+      "使った MCP ツール: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
     );
-    expect(formatUsedMcpTools([])).toBeUndefined();
+    expect(describeUsedMcpTools([])).toBeUndefined();
+    const ordinary = Array.from({ length: 10 }, (_, index) => `${index}${"a".repeat(99)}`);
+    expect(describeUsedMcpTools(ordinary)?.line).toContain(`${ordinary[9]}\``);
+    // Six characters for each backtick, which would leave no room for the answer.
+    const long = describeUsedMcpTools(ordinary.map((name) => name.replaceAll("a", "`")))?.line;
+    expect(long?.length).toBeLessThanOrEqual(1_300);
+    expect(long).toMatch(/^使った MCP ツール: `0(\\u0060){99}`, `1(\\u0060){99}` ほか 8 件$/);
   });
 
   describe("a tool that writes", () => {
@@ -319,6 +338,238 @@ describe("McpToolSession", () => {
       expect(await call(write)).toEqual(AWAITING);
       expect(await call(write)).toEqual(error("limit_reached"));
       expect(await call(read)).toEqual(error("limit_reached"));
+    });
+  });
+
+  describe("definitions that do not fit into every request", () => {
+    // About 2,500 tokens each: three fit, and four do not.
+    const big = (name: string, extra: Partial<McpGrant> = {}): McpGrant => {
+      const tool: McpToolDefinition = {
+        name,
+        description: `Uses ${name}. ${"Word ".repeat(2_000)}`,
+        inputSchema: { type: "object", properties: { [`arg_${name}`]: { type: "string" } } },
+      };
+      return grant(name, { tool, ...extra });
+    };
+    /** Each call is in a response of its own unless a test says otherwise. */
+    let turn = 0;
+    const load = async (): Promise<{ describeTools: IClientTool; callTools: IClientTool }> => {
+      grants = [big("a"), big("b"), big("c"), big("post", { access: "write" })];
+      const [describeTools, callTools, ...rest] = await session.load();
+      if (!describeTools || !callTools || rest.length > 0) throw new Error("not indexed");
+      return { describeTools, callTools };
+    };
+    const use = async (
+      tool: IClientTool,
+      args: unknown,
+      options: Omit<CallOptions, "args"> = {},
+    ): Promise<IToolHandlerResult> => {
+      const checked = tool.validate(args);
+      if (!checked.ok) throw new Error(checked.error);
+      turn += 1;
+      return call(tool, { turn, ...options, args: checked.value as Record<string, unknown> });
+    };
+
+    test("are replaced by an index and two tools", async () => {
+      grants = [big("a"), big("b"), big("c")];
+      expect((await session.load()).map(({ name }) => name)).toEqual([
+        "mcp_docs_a",
+        "mcp_docs_b",
+        "mcp_docs_c",
+      ]);
+      const { describeTools, callTools } = await load();
+      expect([describeTools.name, callTools.name]).toEqual([MCP_DESCRIBE_TOOL, MCP_CALL_TOOL]);
+      expect(describeTools.description).toContain(
+        "- mcp_docs_a: Uses a.\n- mcp_docs_b: Uses b.\n- mcp_docs_c: Uses c.\n- mcp_docs_post [asks the user]: Uses post.",
+      );
+      expect(describeTools.description).not.toContain("Word");
+      for (const tool of [describeTools, callTools]) {
+        expect(tool.isEnabled({ ...CTX, toolsAllowed: false })).toBe(false);
+        expect(tool.isEnabled(CTX)).toBe(true);
+      }
+    });
+
+    test("are read before a call, which then goes to the tool", async () => {
+      const { describeTools, callTools } = await load();
+      const { llmResult } = await use(describeTools, { names: ["mcp_docs_a", "mcp_docs_x"] });
+      expect(llmResult).toContain('"arg_a"');
+      expect(llmResult).toContain('{"name":"mcp_docs_x","error":"unknown_tool"}');
+      expect(await use(callTools, { name: "mcp_docs_a", arguments: { q: "1" } })).toEqual({
+        llmResult: "found",
+        used: "`docs/a`",
+      });
+      expect(callTool.mock.calls[0]?.slice(0, 2)).toEqual([grants[0]?.tool, { q: "1" }]);
+      expect(session.usedTools).toEqual(["docs/a"]);
+    });
+
+    test("come in place of a call that did not read them, for reading and writing tools", async () => {
+      const { callTools } = await load();
+      for (const name of ["a", "post"]) {
+        const input = { name: `mcp_docs_${name}`, arguments: {} };
+        const { llmResult, terminal } = await use(callTools, input);
+        expect(llmResult).toContain("not_run_read_the_definition_first");
+        expect(llmResult).toContain(`"arg_${name}"`);
+        expect(terminal).toBeUndefined();
+        expect(callTool).not.toHaveBeenCalled();
+        expect(propose).not.toHaveBeenCalled();
+      }
+      await use(callTools, { name: "mcp_docs_post", arguments: { title: "a" } });
+      expect(propose.mock.calls[0]?.slice(0, 2)).toEqual([grants[3], { title: "a" }]);
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    test("that do not fit are named, and stay unread", async () => {
+      const { describeTools, callTools } = await load();
+      const names = ["mcp_docs_a", "mcp_docs_b"];
+      const { llmResult } = await use(describeTools, { names }, { budget: 3_500 });
+      expect(llmResult).toContain('"arg_a"');
+      expect(llmResult).not.toContain('"arg_b"');
+      expect(JSON.parse(String(llmResult)).omitted).toEqual(["mcp_docs_b"]);
+      expect(estimateToolResultTokens(llmResult)).toBeLessThanOrEqual(3_500);
+      const early = await use(callTools, { name: "mcp_docs_b", arguments: {} });
+      expect(early.llmResult).toContain("not_run");
+    });
+
+    test("do not count for calls of the same response, which were written before them", async () => {
+      const calls = (...given: [string, object][]): AsyncGenerator<Streamed> =>
+        (async function* () {
+          for (const [index, [name, args]] of given.entries())
+            yield {
+              toolCall: { index, id: `c${index}`, name, argumentsDelta: JSON.stringify(args) },
+              done: false as const,
+            };
+          yield { done: true as const, fullText: "", finishReason: "tool_calls" as const };
+        })();
+      const run = async (first: [string, object]): Promise<void> => {
+        grants = [big("a"), big("b"), big("c"), big("post")];
+        session = new McpToolSession(service, "1", "3", "4", propose);
+        const registry = new ToolRegistry().with(await session.load());
+        const post = (guess: string): [string, object] => [
+          MCP_CALL_TOOL,
+          { name: "mcp_docs_post", arguments: { guess } },
+        ];
+        const turns = [
+          () => calls(first, post("early")),
+          () => calls(post("informed")),
+          async function* (): AsyncGenerator<Streamed> {
+            yield { content: "done", done: false };
+            yield { done: true, fullText: "done", finishReason: "stop" };
+          },
+        ];
+        const nothing = (): void => {};
+        const result = await runToolLoop({
+          llmClient: {
+            chatStream: () => (turns.shift() as () => AsyncGenerator<Streamed>)(),
+          } as unknown as ILLMClient,
+          model: "m",
+          messages: [{ role: "user", content: "q" }],
+          registry,
+          ctx: CTX,
+          requestId: "4",
+          updater: {
+            beginTurn: nothing,
+            stageContent: nothing,
+            commitTurn: nothing,
+            abortTurn: nothing,
+            beginToolBlock: nothing,
+            endToolBlock: nothing,
+            beginServerToolBlock: nothing,
+            endServerToolBlock: nothing,
+          },
+        });
+        expect(result.status).toBe("final");
+      };
+      for (const first of [
+        [MCP_DESCRIBE_TOOL, { names: ["mcp_docs_post"] }],
+        [MCP_CALL_TOOL, { name: "mcp_docs_post", arguments: { guess: "earlier" } }],
+      ] as [string, object][]) {
+        callTool.mockClear();
+        await run(first);
+        expect(callTool.mock.calls.map(([, args]) => args)).toEqual([{ guess: "informed" }]);
+      }
+    });
+
+    test("count as read only when the whole answer fits", async () => {
+      const { describeTools } = await load();
+      const names = ["mcp_docs_a"];
+      const full = estimateToolResultTokens((await use(describeTools, { names })).llmResult);
+      session = new McpToolSession(service, "1", "3", "4", propose);
+      const fresh = await load();
+      const short = await use(fresh.describeTools, { names }, { budget: full - 1 });
+      expect(short.llmResult).toBe('{"tools":[],"omitted":["mcp_docs_a"]}');
+      const early = await use(fresh.callTools, { name: "mcp_docs_a", arguments: {} });
+      expect(early.llmResult).toContain('"arg_a"');
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    test("do not free a call from the checks and limits of a direct one", async () => {
+      const { describeTools, callTools } = await load();
+      await use(describeTools, { names: ["mcp_docs_a"] });
+      const run = (): Promise<IToolHandlerResult> =>
+        use(callTools, { name: "mcp_docs_a", arguments: {} });
+      for (const [method, error] of [
+        ["check", "user_not_allowed"],
+        ["compareWithCurrent", "tool_changed"],
+        ["checkStored", "server_removed"],
+      ] as const) {
+        (service[method] as ReturnType<typeof mock>).mockReturnValueOnce(error);
+        expect(await run()).toEqual({ llmResult: JSON.stringify({ error }), terminal: true });
+      }
+      expect(callTool).not.toHaveBeenCalled();
+      for (let index = 3; index < 10; index++) await run();
+      expect(callTool).toHaveBeenCalledTimes(7);
+      expect((await run()).llmResult).toBe('{"error":"limit_reached"}');
+      expect(callTool).toHaveBeenCalledTimes(7);
+    });
+
+    test("never come in an answer over the budget, whatever else was asked for", async () => {
+      const { describeTools } = await load();
+      const names = ["mcp_docs_a", "x", "mcp_docs_b", "y"];
+      for (let budget = 2_500; budget < 2_700; budget += 1) {
+        const { llmResult } = await use(describeTools, { names }, { budget });
+        if (String(llmResult).includes('"arg_a"'))
+          expect(estimateToolResultTokens(llmResult)).toBeLessThanOrEqual(budget);
+        else expect(budget).toBeLessThan(2_650);
+      }
+    });
+
+    test("are given one at a time when they are larger than usual", async () => {
+      const huge = (name: string): McpGrant => {
+        const tool = {
+          name,
+          description: "あ".repeat(15_000),
+          inputSchema: { type: "object" as const },
+        };
+        return grant(name, { tool });
+      };
+      grants = [huge("a"), huge("b")];
+      const [describeTools] = await session.load();
+      if (!describeTools) throw new Error("no tool");
+      const { llmResult } = await use(describeTools, { names: ["mcp_docs_a", "mcp_docs_b"] });
+      expect(estimateToolResultTokens(llmResult)).toBeGreaterThan(8_000);
+      const answer = JSON.parse(String(llmResult));
+      expect(answer.tools.map(({ name }: { name: string }) => name)).toEqual(["mcp_docs_a"]);
+      expect(answer.omitted).toEqual(["mcp_docs_b"]);
+    });
+
+    test("take only names and an object of arguments, also as JSON text", async () => {
+      const { describeTools, callTools } = await load();
+      for (const names of [undefined, [], [1], Array(6).fill("mcp_docs_a")])
+        expect(describeTools.validate({ names })).toMatchObject({ ok: false });
+      for (const args of ["[]", "{", [], 1, null])
+        expect(callTools.validate({ name: "a", arguments: args })).toMatchObject({ ok: false });
+      expect(callTools.validate({ arguments: {} })).toMatchObject({ ok: false });
+      // Dropping what is beside `arguments` would run the tool with its defaults.
+      for (const misplaced of [{}, { q: "1" }, { arguments: {}, q: "1" }])
+        expect(callTools.validate({ name: "a", ...misplaced })).toMatchObject({ ok: false });
+      expect(callTools.validate({ name: "a", arguments: {} })).toMatchObject({ ok: true });
+      expect(callTools.validate({ name: "a", arguments: '{"q":1}' })).toEqual({
+        ok: true,
+        value: { name: "a", arguments: { q: 1 } },
+      });
+      expect((await use(callTools, { name: "mcp_docs_x", arguments: {} })).llmResult).toBe(
+        '{"error":"unknown_tool"}',
+      );
     });
   });
 });

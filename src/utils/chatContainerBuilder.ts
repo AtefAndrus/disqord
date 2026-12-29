@@ -19,6 +19,7 @@ import {
   type TextReplacement,
   transformOutsideCodeFences,
 } from "./messageRefLinks";
+import { dropSplitTool } from "./usedToolsLine";
 
 /**
  * 1 message の全 TextDisplay 合計文字数上限。
@@ -93,11 +94,20 @@ export interface FinalMetadata {
   audioSeconds?: number;
   /**
    * Short user-facing annotation, such as a non-`stop` completion
-   * (finishReason "length"/"content_filter") or the MCP tools that ran. Shown
+   * (finishReason "length"/"content_filter"). Shown
    * regardless of `showDetails`, since it describes the response itself
    * rather than optional LLM diagnostics.
    */
   note?: string;
+  /** The MCP tools that ran. Shown regardless of `showDetails`. */
+  usedTools?: UsedTools;
+}
+
+export interface UsedTools {
+  /** As the reasoning of the reply names them. */
+  names: readonly string[];
+  /** For the footer, on a line of its own. */
+  line: string;
 }
 
 interface ChatContainerBaseParams {
@@ -514,7 +524,7 @@ export function buildFinalFooterText(
   const parts = [metadata.note, pageText, details].filter(
     (part): part is string => part !== undefined && part.length > 0,
   );
-  return parts.length > 0 ? parts.join(" | ") : undefined;
+  return [metadata.usedTools?.line, parts.join(" | ")].filter(Boolean).join("\n") || undefined;
 }
 
 export function appendReplyNotes(text: string, ...notes: Array<string | undefined>): string {
@@ -537,21 +547,21 @@ export function buildStoppedFooterText(
   elapsedSeconds: number,
   receivedChars: number,
   reason: StopReason = "user",
-  note?: string,
+  usedTools?: string,
 ): string {
   const label = {
     user: "Stopped",
     shutdown: "Stopped by restart",
     deadline: "Stopped (time limit)",
   }[reason];
-  return [
+  const status = [
     `🛑 ${label}`,
     `${elapsedSeconds.toFixed(1)}s`,
     receivedChars > 0 ? `${receivedChars}字` : undefined,
-    note,
   ]
     .filter((part) => part !== undefined)
     .join(" | ");
+  return [status, usedTools].filter(Boolean).join("\n");
 }
 
 /**
@@ -566,9 +576,12 @@ export function estimateFinalFooterBudget(metadata: FinalMetadata): TextBudget {
   // harmless (the split just reserves a few extra bytes/chars), but an
   // under-estimate could let the note push a message over Discord's limits.
   const noteBudget = metadata.note ? measureTextBudget(`${metadata.note} | `) : ZERO_TEXT_BUDGET;
+  const toolsBudget = metadata.usedTools
+    ? measureTextBudget(`${metadata.usedTools.line}\n`)
+    : ZERO_TEXT_BUDGET;
   return {
-    chars: PAGE_PREFIX_RESERVE_CHARS + detailsBudget.chars + noteBudget.chars,
-    bytes: PAGE_PREFIX_RESERVE_BYTES + detailsBudget.bytes + noteBudget.bytes,
+    chars: PAGE_PREFIX_RESERVE_CHARS + detailsBudget.chars + noteBudget.chars + toolsBudget.chars,
+    bytes: PAGE_PREFIX_RESERVE_BYTES + detailsBudget.bytes + noteBudget.bytes + toolsBudget.bytes,
   };
 }
 
@@ -996,7 +1009,7 @@ export function fitReasoning(
   const cut =
     maxChars < REASONING_MIN_INLINE_CHARS || maxBytes < REASONING_MIN_INLINE_CHARS
       ? ""
-      : cutBeforeSplitLink(reasoning, maxChars, maxBytes);
+      : dropSplitTool(cutBeforeSplitLink(reasoning, maxChars, maxBytes));
   if (!cut.trim()) {
     return canAttach ? { description: REASONING_FILE_ONLY_NOTE, needsFile: true } : undefined;
   }

@@ -5,15 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   entryTitles,
+  MCP_TOOL_LABEL,
   missingEntries,
   registerMcpFixture,
   removeMcpFixture,
   resultsShown,
   verifyMcpCard,
 } from "../../../scripts/e2e/mcp";
-import { SCENARIOS } from "../../../scripts/e2e/scenarios";
+import { type DiscordMessage, SCENARIOS } from "../../../scripts/e2e/scenarios";
 import { McpServerRepository } from "../../../src/db/repositories/mcpServer";
 import { applyMigrations } from "../../../src/db/schema";
+import { buildFinalContainer } from "../../../src/utils/chatContainerBuilder";
 
 describe("e2e: MCP fixture", () => {
   test("reads the titles of the asked entries, and none of a deeper one", () => {
@@ -61,10 +63,39 @@ describe("e2e: MCP fixture", () => {
     ]);
   });
 
+  test("the tool's name counts in the reasoning, for the read and against the card", () => {
+    const container = buildFinalContainer({
+      text: "答え",
+      modelName: "m",
+      color: 1,
+      isFirst: true,
+      isLast: true,
+      metadata: { showDetails: false },
+      reasoning: { text: `**使ったツール:** \`${MCP_TOOL_LABEL}\``, needsFile: false },
+    }).toJSON();
+    const message = {
+      id: "1",
+      content: "",
+      author: { id: "2", username: "b" },
+      components: [container],
+    };
+    const problems = (name: string): string =>
+      (
+        SCENARIOS.find((scenario) => scenario.name === name)?.check({
+          messages: [message as unknown as DiscordMessage],
+          body: "答え",
+          footers: [],
+          isError: false,
+        }) ?? []
+      ).join();
+    expect(problems("mcp")).not.toContain("nor the footer names");
+    expect(problems("mcp-card")).toContain(MCP_TOOL_LABEL);
+  });
+
   test("a reply without the tool's name fails, and one whose entries are not known", () => {
     const scenario = SCENARIOS.find(({ name }) => name === "mcp");
     const problems = scenario?.check({ messages: [], body: "", footers: [], isError: false });
-    expect(problems).toContainEqual(expect.stringContaining("does not name"));
+    expect(problems).toContainEqual(expect.stringContaining("nor the footer names"));
     expect(problems).toContainEqual(expect.stringContaining("not known"));
   });
 
@@ -76,7 +107,10 @@ describe("e2e: MCP fixture", () => {
     expect(resultsShown({ body: "press the button", footer }, entries)).toEqual([]);
     expect(resultsShown({ body: "Lexer", footer }, entries)).toHaveLength(1);
     expect(
-      resultsShown({ body: "", footer: "MCP: `e2ewiki/read_wiki_structure`" }, entries),
+      resultsShown(
+        { body: "", footer: "使った MCP ツール: `e2ewiki/read_wiki_structure`" },
+        entries,
+      ),
     ).toHaveLength(1);
   });
 

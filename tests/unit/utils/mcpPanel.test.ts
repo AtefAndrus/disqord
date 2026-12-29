@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ContainerBuilder } from "discord.js";
+import { ContainerBuilder, type ModalBuilder } from "discord.js";
 import type { McpAccess, McpToolRecord } from "../../../src/db/repositories/mcpServer";
 import type { McpToolDefinition } from "../../../src/llm/mcpClient";
 import {
@@ -9,16 +9,19 @@ import {
   serializeDefinition,
 } from "../../../src/services/mcpService";
 import {
+  addMcpList,
   buildMcpAddressModal,
   buildMcpDetail,
-  buildMcpList,
+  buildMcpPolicyModal,
   buildMcpRegistrationModal,
   buildMcpRemoval,
   buildMcpSignIn,
-  buildMcpTools,
+  buildMcpToolModal,
   buildMcpUsers,
   formatMcpDefinitions,
+  formatMcpDescriptions,
   type McpAction,
+  type McpToolChoice,
   mcpCustomId,
   parseMcpCustomId,
 } from "../../../src/utils/mcpPanel";
@@ -83,6 +86,32 @@ function textOf(container: ContainerBuilder): string {
     .join("\n");
 }
 
+function list(servers: McpServerView[], acceptsTokens = true): ContainerBuilder {
+  const container = new ContainerBuilder();
+  addMcpList(container, { servers, acceptsTokens });
+  return container;
+}
+
+interface ModalField {
+  label: string;
+  description?: string;
+  component: {
+    custom_id: string;
+    options: { label: string; value: string; description?: string; default?: boolean }[];
+  };
+}
+
+function fieldsOf(modal: ModalBuilder | null): ModalField[] {
+  return (modal?.toJSON().components ?? []) as unknown as ModalField[];
+}
+
+/** The offered tools of a modal by group, with a `*` before those that are checked. */
+function offered(server: McpServerView, choice: McpToolChoice, page = 0): string[][] {
+  return fieldsOf(buildMcpToolModal(server, choice, page)).map(({ component }) =>
+    component.options.map(({ value, default: checked }) => (checked ? `*${value}` : value)),
+  );
+}
+
 function menu(container: ContainerBuilder, action: string): Record<string, unknown> | undefined {
   return nodes(container).find(({ custom_id }) => String(custom_id).startsWith(`mcp:${action}:`));
 }
@@ -93,6 +122,7 @@ describe("custom ids", () => {
     { action: "open" },
     { action: "register" },
     { action: "definitions", ...largest },
+    { action: "save-trust-unknown", ...largest },
     { action: "people", serverId: SERVER_ID, version: 3, page: 0 },
   ])("%o comes back as it was, within 100 characters", (action) => {
     const id = mcpCustomId(action);
@@ -105,7 +135,7 @@ describe("custom ids", () => {
     "mcp:unknown",
     "mcp:delete",
     `mcp:list:${SERVER_ID}:1:0`,
-    `mcp:unknown:${SERVER_ID}:1:0`,
+    `mcp:other:${SERVER_ID}:1:0`,
     `mcp:delete:${SERVER_ID}`,
     `mcp:delete:${SERVER_ID}:-1:0`,
     `mcp:delete:${SERVER_ID}:1:0:x`,
@@ -121,12 +151,13 @@ describe("Discord's limits on one message", () => {
       Array.from({ length: 200 }, (_, i) =>
         tool(
           `${i}`.padStart(3, "0") + character.repeat(97),
-          i % 2 === 0 ? "read" : "unused",
+          i % 4 === 3 ? "unused" : i % 2 === 0 ? "read" : "write",
           {
-            description: `${character}\n`.repeat(3000),
-            annotations: { readOnlyHint: true, destructiveHint: false },
+            description: `${character}\n`.repeat(300),
+            // About 67 tools of each kind, which take two modals.
+            annotations: i % 3 === 2 ? {} : { readOnlyHint: i % 3 === 0 },
           },
-          i % 2 === 1,
+          i % 4 === 3,
         ),
       ),
       { name: "n".repeat(16), url: `https://${host}/mcp` },
@@ -140,51 +171,78 @@ describe("Discord's limits on one message", () => {
     ["backticks", "`"],
   ])("holds with 200 tools, 25 users, and names of 100 characters: %s", (_, character) => {
     const server = worst(character);
-    const everyPage = Array.from({ length: 8 }, (_, page) => buildMcpTools(server, OWNER, page));
+    const detailAt = (page: number): ContainerBuilder =>
+      buildMcpDetail(server, OWNER, { page, note: "note".repeat(50) });
+    const pageCount = Number(/\(1\/(\d+)\)/.exec(JSON.stringify(detailAt(0).toJSON()))?.[1]);
+    expect(pageCount).toBeGreaterThan(1);
+    const everyPage = Array.from({ length: pageCount }, (_, page) => detailAt(page));
     const five = Array.from({ length: 5 }, (_, i) => ({
       ...server,
       server: { ...server.server, id: SERVER_ID.replace("0", `${i}`) },
     }));
     const containers = [
       ...everyPage,
-      buildMcpTools(server, "other", 0),
-      buildMcpList(five, true),
-      buildMcpList(five.slice(1), false),
-      buildMcpDetail(server, OWNER, "note".repeat(50)),
+      list(five),
+      list(five.slice(1), false),
       buildMcpDetail(server, "other"),
       buildMcpUsers(server),
       buildMcpRemoval(server),
     ];
     for (const container of containers) {
-      expect(nodes(container).length).toBeLessThanOrEqual(40);
-      expect(textOf(container).length).toBeLessThanOrEqual(4000);
-      expect(Buffer.byteLength(textOf(container))).toBeLessThanOrEqual(9000);
-      const ids = nodes(container).flatMap(({ custom_id }) => (custom_id ? [custom_id] : []));
+      const found = nodes(container);
+      const text = textOf(container);
+      expect(found.length).toBeLessThanOrEqual(40);
+      expect(text.length).toBeLessThanOrEqual(4000);
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9000);
+      const ids = found.flatMap(({ custom_id }) => (custom_id ? [custom_id] : []));
       expect(new Set(ids).size).toBe(ids.length);
     }
-    for (const container of everyPage) {
-      expect(menu(container, "use")?.options).toHaveLength(25);
-      // Every tool of the page has its two lines, however long its name is.
-      expect(textOf(container).match(/^-# `/gm)).toHaveLength(25);
+    // Each tool that is used or was withdrawn is on some page, whole.
+    const shown = everyPage.map(textOf).join("\n");
+    for (let i = 0; i < 200; i++) {
+      const tail = (character === "`" ? "\\u0060" : character).repeat(97);
+      expect(shown).toContain(`${i}`.padStart(3, "0") + tail);
     }
+    const choices = ["read", "write", "unknown", "trust-read", "trust-write", "trust-unknown"];
+    for (const choice of choices as McpToolChoice[])
+      for (const page of choice.startsWith("trust-") ? [0] : [0, 1]) {
+        const modal = buildMcpToolModal(server, choice, page);
+        const fields = fieldsOf(modal);
+        expect(fields.length).toBeGreaterThan(0);
+        expect(fields.length).toBeLessThanOrEqual(5);
+        expect(modal?.toJSON().title.length).toBeLessThanOrEqual(45);
+        for (const { label, description = "", component } of fields) {
+          expect(label.length).toBeLessThanOrEqual(45);
+          expect(description.length).toBeLessThanOrEqual(100);
+          expect(component.options.length).toBeLessThanOrEqual(10);
+          for (const option of component.options)
+            expect(option.description?.length ?? 0).toBeLessThanOrEqual(100);
+        }
+      }
   });
 });
 
 describe("text that the MCP server chose", () => {
   test("is shown as code, with invisible characters and backticks written out", () => {
-    const name = "a\u200b`**b**<@1>";
-    const text = textOf(
-      buildMcpTools(view([tool(name, "write", { description: "x `y`\n# <@&2>\u202e" })]), OWNER, 0),
-    );
-    expect(text).toContain("`a\\u200b\\u0060**b**<@1>`・確認してから使う");
-    expect(text).toContain("-# `x 'y' # <@&2>\\u202e`");
+    const text = textOf(buildMcpDetail(view([tool("a\u200b`**b**<@1>", "write")]), OWNER));
+    expect(text).toContain("### 実行の前に確認する\n- `a\\u200b\\u0060**b**<@1>`");
   });
 
-  test("menus offer the name with invisible characters written out", () => {
-    const container = buildMcpTools(view([tool(" a\u200b  b ", "write")]), OWNER, 0);
-    const option = { label: "a\\u200b b", value: "a\\u200b b", default: true };
-    expect(menu(container, "use")?.options).toEqual([option]);
-    expect(menu(container, "read")?.options).toEqual([{ ...option, default: false }]);
+  test("checkboxes offer the name with invisible characters written out", () => {
+    const server = view([tool(" a\u200b  b ", "write", { description: "x\u202e\ny. Z" })]);
+    expect(fieldsOf(buildMcpToolModal(server, "unknown", 0))[0]?.component.options).toEqual([
+      { label: "a\\u200b b", value: "a\\u200b b", default: true, description: "x\\u202e y." },
+    ]);
+  });
+
+  test("the description file keeps lines, and shows invisible characters", () => {
+    const server = view([
+      tool("a", "read", { description: "x\r\n\u200by", annotations: { readOnlyHint: true } }),
+      tool("b", "unused", {}, true),
+    ]);
+    expect(formatMcpDescriptions(server)).toBe(
+      "■ a\n確認なしで使う / 読み取りだけ\n\nx\n\\u200by\n\n\n■ b\n使わない（定義が変わったため止めている） / 注釈なし\n\n説明なし",
+    );
   });
 
   test("the definition file grows with what is stored, however deep a definition nests", () => {
@@ -206,68 +264,135 @@ describe("text that the MCP server chose", () => {
   });
 });
 
-describe("tool page", () => {
+describe("the tools of a server", () => {
+  const reads = { annotations: { readOnlyHint: true } };
+  const writes = { annotations: { readOnlyHint: false } };
   const tools = [
-    tool("asks", "write"),
-    tool("reads", "read", { annotations: { readOnlyHint: true } }),
-    tool("writes", "write", { annotations: { readOnlyHint: false, destructiveHint: true } }),
-    tool("off"),
-    tool("new", "unused", {}, true),
+    tool("docs-get-page", "read", reads),
+    tool("docs-get-user", "read", reads),
+    tool("docs-search", "read", reads),
+    tool("docs-list", "unused", reads),
+    tool("docs-create-page", "write", writes),
+    tool("docs-send_mail", "read", writes),
+    tool("docs-ask", "write"),
+    tool("docs-new", "unused", {}, true),
   ];
 
-  test("shows the state, the hints, and the mark of a changed definition", () => {
-    const text = textOf(buildMcpTools(view(tools), OWNER, 0));
-    expect(text).toContain("`asks`・確認してから使う・注釈なし\n-# 説明なし");
-    expect(text).toContain("`reads`・確認なしで使う・注釈: 読み取りだけ");
-    expect(text).toContain("`writes`・確認してから使う・注釈: 書き込みあり、破壊的な変更あり");
-    expect(text).toContain("`new`・使わない・**変更あり**");
-    expect(text).toContain("注釈は MCP サーバの自己申告");
+  test("are listed by what happens on a call, on one line for each shared first word", () => {
+    for (const user of [OWNER, "other"]) {
+      const text = textOf(buildMcpDetail(view(tools), user));
+      expect(text).toContain(
+        "### 確認なしで使う\n- **get-** page、user\n- search、send\\_mail\n### 実行の前に確認する\n- create-page、ask\n### 定義が変わったため止めている\n- new",
+      );
+      expect(text).not.toContain("docs-");
+      expect(text).not.toMatch(/\blist\b/);
+    }
   });
 
-  test("offers only the used tools not declared as writing for use without a card", () => {
-    const options = menu(buildMcpTools(view(tools), OWNER, 0), "read")?.options;
-    expect(options).toEqual([
-      { label: "asks", value: "asks", default: false },
-      { label: "reads", value: "reads", default: true },
+  test("are all shown when the page after a note comes without it", () => {
+    const names = Array.from(
+      { length: 60 },
+      (_, i) => `t${`${i}`.padStart(2, "0")}${"a".repeat(95)}`,
+    );
+    const server = view(names.map((name) => tool(name, "read")));
+    const first = textOf(buildMcpDetail(server, OWNER, { note: "あ".repeat(150) }));
+    const next = [1, 2, 3].map((page) => textOf(buildMcpDetail(server, OWNER, { page })));
+    for (const name of names) expect([first, ...next].join("\n")).toContain(name);
+  });
+
+  test("keep the name of the server where two tools would look the same", () => {
+    const text = textOf(
+      buildMcpDetail(
+        view([tool("docs-a", "read"), tool("a", "write"), tool("docs-b", "read")]),
+        OWNER,
+      ),
+    );
+    expect(text).toContain("確認なしで使う\n- docs-a、b\n### 実行の前に確認する\n- a\n");
+    // The short name of the second is the whole name that the first keeps.
+    const nested = [tool("docs-a", "read"), tool("docs-docs-a", "write"), tool("a", "read")];
+    const shown = textOf(buildMcpDetail(view(nested), OWNER));
+    expect(shown).toContain("確認なしで使う\n- docs-a、a\n### 実行の前に確認する\n- docs-docs-a\n");
+  });
+
+  test("keep a name whole that the first word would leave empty", () => {
+    const text = textOf(buildMcpDetail(view([tool("get", "read"), tool("get-a", "read")]), OWNER));
+    expect(text).toContain("- get、get-a");
+  });
+
+  test("are offered by what the server says of them, and without a card only when in use", () => {
+    const server = view(tools);
+    expect(offered(server, "read")).toEqual([
+      ["*docs-get-page", "*docs-get-user", "*docs-search", "docs-list"],
+    ]);
+    expect(offered(server, "write")).toEqual([["*docs-create-page", "*docs-send_mail"]]);
+    expect(offered(server, "unknown")).toEqual([["*docs-ask", "docs-new"]]);
+    expect(offered(server, "trust-read")).toEqual([
+      ["*docs-get-page", "*docs-get-user", "*docs-search"],
+    ]);
+    expect(offered(server, "trust-write")).toEqual([["docs-create-page", "*docs-send_mail"]]);
+    expect(offered(server, "trust-unknown")).toEqual([["docs-ask"]]);
+    expect(buildMcpToolModal(view(), "read", 0)).toBeNull();
+    const [write] = fieldsOf(buildMcpToolModal(server, "trust-write", 0));
+    expect(write?.description).toContain("カードを出さずに書き込みます");
+  });
+
+  test("are grouped by their first words, ten at most in a group", () => {
+    const names = (word: string, count: number): string[] =>
+      Array.from({ length: count }, (_, i) => `docs-${word}-${i}`);
+    const all = [...names("add", 4), ...names("get", 13), ...names("list", 5), ...names("set", 4)];
+    const server = view(all.map((name) => tool(name)));
+    const groups = fieldsOf(buildMcpToolModal(server, "unknown", 0)).map(({ label, component }) => [
+      label,
+      component.options.length,
+    ]);
+    expect(groups).toEqual([
+      ["add", 4],
+      ["get", 10],
+      ["get（続き）、list", 8],
+      ["set", 4],
     ]);
   });
 
-  test("leaves out a menu without options", () => {
-    const unused = buildMcpTools(view([tool("off")]), OWNER, 0);
-    expect(menu(unused, "use")).toBeDefined();
-    expect(menu(unused, "read")).toBeUndefined();
-    expect(menu(buildMcpTools(view(), OWNER, 0), "use")).toBeUndefined();
+  test("fill their groups when the first words would take another modal", () => {
+    const names = Array.from({ length: 48 }, (_, i) => `w${Math.floor(i / 8)}-${i}`);
+    const server = view(names.map((name) => tool(name)));
+    expect(offered(server, "unknown").map(({ length }) => length)).toEqual([10, 10, 10, 10, 8]);
+    expect(buildMcpToolModal(server, "unknown", 1)).toBeNull();
+    expect(offered(server, "unknown").flat()).toEqual(names);
   });
 
-  test("shows others the tools in use, without a control that changes them", () => {
-    const container = buildMcpTools(view(tools), "other", 0);
-    expect(textOf(container)).toContain("`asks`");
-    expect(textOf(container)).not.toContain("`off`");
-    for (const action of ["use", "read", "definitions"])
-      expect(menu(container, action)).toBeUndefined();
-  });
-
-  test("shows others whole names, which no menu shows them", () => {
-    const names = Array.from({ length: 25 }, (_, i) => `${"あ".repeat(98)}${i + 10}`);
-    const annotations = { readOnlyHint: false, destructiveHint: true };
-    const server = view(names.map((name) => tool(name, "write", { annotations })));
-    const pages = [0, 1, 2].map((page) => textOf(buildMcpTools(server, "other", page))).join("\n");
-    for (const name of names) expect(pages).toContain(`\`${name}\``);
-  });
-
-  test("a page past the end is the last one", () => {
-    const many = Array.from({ length: 26 }, (_, i) => tool(`t${i}`));
-    expect(textOf(buildMcpTools(view(many), OWNER, 9))).toContain("`t25`");
+  test("have one policy preselected only where all of a kind agree", () => {
+    const selected = (server: McpServerView): (string | undefined)[] =>
+      fieldsOf(buildMcpPolicyModal(server)).map(
+        ({ component }) => component.options.find((option) => option.default)?.value,
+      );
+    expect(selected(view(tools))).toEqual([undefined, undefined]);
+    expect(selected(view([tool("a", "read", reads), tool("b", "write", writes)]))).toEqual([
+      "read",
+      "write",
+    ]);
+    // 「確認なし」 is not offered for all tools that write at once.
+    expect(
+      fieldsOf(buildMcpPolicyModal(view(tools))).map(({ component }) =>
+        component.options.map(({ value }) => value).sort(),
+      ),
+    ).toEqual([
+      ["read", "unused", "write"],
+      ["unused", "write"],
+    ]);
+    expect(selected(view([tool("a", "unused", reads), tool("b", "read", writes)]))).toEqual([
+      "unused",
+      undefined,
+    ]);
   });
 });
 
 describe("registration screens", () => {
   test("the list names the host, the registrant, the users, the tools, and a changed tool", () => {
     const text = textOf(
-      buildMcpList(
-        [view([tool("a", "read"), tool("b", "write"), tool("c", "unused", {}, true)], {}, ["3"])],
-        true,
-      ),
+      list([
+        view([tool("a", "read"), tool("b", "write"), tool("c", "unused", {}, true)], {}, ["3"]),
+      ]),
     );
     expect(text).toContain("### docs");
     expect(text).toContain("`docs.example`");
@@ -279,9 +404,7 @@ describe("registration screens", () => {
 
   test("adding is offered up to the fifth server", () => {
     const offers = (count: number): boolean =>
-      nodes(buildMcpList(Array(count).fill(view()), true)).some(
-        ({ custom_id }) => custom_id === "mcp:add",
-      );
+      nodes(list(Array(count).fill(view()))).some(({ custom_id }) => custom_id === "mcp:add");
     expect([0, 4, 5].map(offers)).toEqual([true, true, false]);
   });
 
@@ -292,8 +415,8 @@ describe("registration screens", () => {
     const withoutKey = JSON.stringify(buildMcpRegistrationModal(false));
     expect(withoutKey).toContain('"custom_id":"url"');
     expect(withoutKey).not.toContain("token");
-    expect(textOf(buildMcpList([], false))).toContain("token の要る MCP サーバは登録できません");
-    expect(textOf(buildMcpList([], true))).not.toContain("token");
+    expect(textOf(list([], false))).toContain("token の要る MCP サーバは登録できません");
+    expect(textOf(list([]))).not.toContain("token");
   });
 
   test.each([OWNER, "other"])(
@@ -317,12 +440,20 @@ describe("registration screens", () => {
   );
 
   test("only the registrant is offered what changes the registration", () => {
-    const offered = (user: string): string[] =>
-      nodes(buildMcpDetail(view(), user)).flatMap(({ custom_id }) =>
+    const actions = (user: string, server = view()): string[] =>
+      nodes(buildMcpDetail(server, user)).flatMap(({ custom_id }) =>
         custom_id ? [String(custom_id).split(":")[1] ?? ""] : [],
       );
-    expect(offered(OWNER)).toEqual(["tools", "users", "refresh", "definitions", "remove", "list"]);
-    expect(offered("other")).toEqual(["tools", "remove", "list"]);
+    const always = ["users", "definitions", "refresh", "remove", "list"];
+    expect(actions(OWNER)).toEqual(always);
+    expect(actions(OWNER, view([tool("a", "write")]))).toEqual([
+      "policy",
+      "users",
+      "unknown",
+      "trust-unknown",
+      ...always.slice(1),
+    ]);
+    expect(actions("other", view([tool("a", "write")]))).toEqual(["remove", "list"]);
   });
 
   test("the user screen repeats who sees the replies and who receives what is read", () => {
@@ -392,7 +523,7 @@ describe("sign-in", () => {
   test("a registration says that it ended, and offers it to its registrant alone", () => {
     const ended = { ...view([], { signInId: "s" }), signedOut: true };
     const id = mcpCustomId({ action: "signin", serverId: SERVER_ID, version: 7, page: 0 });
-    expect(textOf(buildMcpList([ended], true))).toContain("サインインが切れています");
+    expect(textOf(list([ended]))).toContain("サインインが切れています");
     expect(textOf(buildMcpDetail(ended, OWNER))).toContain("サインインが切れています");
     expect(idsOf(buildMcpDetail(ended, OWNER))).toContain(id);
     expect(idsOf(buildMcpDetail(ended, "3"))).not.toContain(id);

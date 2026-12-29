@@ -8,12 +8,19 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { type ButtonInteraction, type Message, MessageFlags } from "discord.js";
+import {
+  type APIContainerComponent,
+  type ButtonInteraction,
+  ComponentType,
+  type Message,
+  MessageFlags,
+} from "discord.js";
 import {
   buildMcpApprovalCard,
   buildMcpOutcome,
   fitsInCard,
   type McpCard,
+  type McpCardState,
 } from "../../../src/bot/mcpApprovalCard";
 import { McpApprovals, type McpProposalOutcome } from "../../../src/bot/mcpApprovals";
 import {
@@ -49,6 +56,18 @@ interface Payload {
   components: { toJSON(): unknown }[];
   flags?: number;
 }
+/** The TextDisplays, those inside a Collapsible included. */
+const textsIn = (node: unknown): string[] => {
+  if (typeof node !== "object" || node === null) return [];
+  const { content } = node as { content?: unknown };
+  return typeof content === "string" ? [content] : Object.values(node).flatMap(textsIn);
+};
+const foldedIn = (container: { toJSON(): unknown }): unknown[] =>
+  (container.toJSON() as APIContainerComponent).components.flatMap((part) =>
+    part.type === ComponentType.Collapsible
+      ? part.items.map(({ label, expanded }) => [label, expanded ?? false])
+      : [],
+  );
 const textOf = (payload: Payload): string =>
   JSON.stringify(payload.components.map((component) => component.toJSON()));
 
@@ -204,9 +223,8 @@ describe("McpApprovals", () => {
     expect(close).toHaveBeenCalledTimes(1);
     expect(card).toContain("実行しました");
     expect(card).toContain("SECRET-ARGUMENT");
-    // Only the one who pressed sees what came back.
-    expect(card).not.toContain("SECRET-RESULT");
-    expect(first.notices.join()).toContain("SECRET-RESULT");
+    expect(card).toContain("SECRET-RESULT");
+    expect(first.notices).toEqual([]);
     const third = press("run");
     await third.done;
     expect(third.notices.join()).toContain("実行しました");
@@ -341,10 +359,9 @@ describe("McpApprovals", () => {
     await done;
     expect(callTool).not.toHaveBeenCalled();
     expect(closeUnused).not.toHaveBeenCalled();
-    for (const shown of [card, notices.join()]) {
-      expect(shown).toContain("実行していません");
-      expect(shown).toContain(reason);
-    }
+    expect(card).toContain("実行していません");
+    expect(card).toContain(reason);
+    expect(notices).toEqual([]);
   });
 
   test("does not run when Discord does not take the answer to the press", async () => {
@@ -368,8 +385,9 @@ describe("McpApprovals", () => {
     const refused = press("run");
     await refused.done;
     expect(card).toContain("失敗しました");
-    expect(refused.notices.join()).toContain("no such page");
-    expect(refused.notices.join()).toContain("2 件");
+    expect(card).toContain("no such page");
+    expect(card).toContain("2 件");
+    expect(refused.notices).toEqual([]);
     for (const error of [new McpClientError("timeout"), new Error("SECRET")]) {
       callTool.mockImplementationOnce(async () => {
         throw error;
@@ -377,8 +395,8 @@ describe("McpApprovals", () => {
       await propose();
       const { done, notices } = press("run");
       await done;
-      for (const shown of [card, notices.join()])
-        expect(shown).toContain("実行されたか分かりません");
+      expect(card).toContain("実行されたか分かりません");
+      expect(notices).toEqual([]);
     }
     expect(warn).toHaveBeenCalledTimes(2);
   });
@@ -391,6 +409,18 @@ describe("McpApprovals", () => {
       return { isError: false, text: "SECRET-RESULT", omitted: 0 };
     });
     const { done, notices } = press("run");
+    await done;
+    expect(notices.join()).toContain("SECRET-RESULT");
+    expect(card).not.toContain("SECRET-RESULT");
+  });
+
+  test("tells the result to the person who pressed when the card cannot be changed", async () => {
+    await propose();
+    const { done, notices } = press("run", {
+      editReply: async () => {
+        throw new Error("Unknown Message");
+      },
+    });
     await done;
     expect(notices.join()).toContain("SECRET-RESULT");
   });
@@ -475,7 +505,8 @@ describe("McpApprovals", () => {
   });
 
   test("keeps the arguments only while the card can still be changed", async () => {
-    const kept = (): boolean => Bun.inspect(approvals, { depth: 9 }).includes("SECRET-ARGUMENT");
+    const kept = (): boolean =>
+      /SECRET-(ARGUMENT|RESULT)/.test(Bun.inspect(approvals, { depth: 9 }));
     await propose();
     expect(kept()).toBe(true);
     await press("stop").done;
@@ -559,16 +590,13 @@ describe("McpApprovals", () => {
     expect(service.check).not.toHaveBeenCalled();
   });
 
-  test("a press ends only after the card shows the result, also when the reply to it fails", async () => {
+  test("a press ends only after the card shows the result", async () => {
     await propose();
-    const followUp = async (): Promise<void> => {
-      throw new Error("Unknown interaction");
-    };
     const editReply = async (payload: Payload): Promise<void> => {
       await Bun.sleep(1);
       await draw(payload);
     };
-    const { done } = press("run", { followUp, editReply });
+    const { done } = press("run", { editReply });
     await done;
     expect(card).toContain("実行しました");
   });
@@ -621,6 +649,35 @@ describe("McpApprovals", () => {
     expect(bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
   });
 
+  test("the arguments are open until the person has decided, and a result only when it failed", () => {
+    const card: McpCard = { id: "0", grant: GRANT, args: ARGS, expiresAt: 0 };
+    const folded = (state: McpCardState): unknown[] => foldedIn(buildMcpApprovalCard(card, state));
+    expect(folded({ kind: "waiting" })).toEqual([["引数", true]]);
+    const ended = (kind: "succeeded" | "failed", text: string): unknown[] =>
+      foldedIn(
+        buildMcpApprovalCard(card, { kind }, { isError: kind === "failed", text, omitted: 0 }),
+      );
+    expect(ended("succeeded", "id: 1")).toEqual([
+      ["引数", false],
+      ["結果", false],
+    ]);
+    expect(ended("failed", "bad title")).toEqual([
+      ["引数", false],
+      ["結果", true],
+    ]);
+    expect(ended("succeeded", "")).toEqual([["引数", false]]);
+    for (const kind of ["running", "succeeded", "failed", "unknown"] as const)
+      expect(folded({ kind })).toEqual([["引数", false]]);
+    const outcome = (kind: "succeeded" | "failed", text: string): unknown[] =>
+      (
+        buildMcpOutcome({ kind }, { isError: kind === "failed", text, omitted: 0 })
+          .components as unknown as Payload["components"]
+      ).flatMap(foldedIn);
+    expect(outcome("succeeded", "id: 1")).toEqual([["結果", false]]);
+    expect(outcome("failed", "bad title")).toEqual([["結果", true]]);
+    expect(outcome("succeeded", "")).toEqual([]);
+  });
+
   test("the largest card that is sent still fits when it says how it ended", () => {
     const cardOf = (chars: number): McpCard => ({
       id: "0",
@@ -631,10 +688,50 @@ describe("McpApprovals", () => {
     let chars = 2_700;
     while (fitsInCard(cardOf(chars + 1))) chars += 1;
     for (const state of [{ kind: "waiting" }, { kind: "unknown" }] as const) {
-      const { components } = buildMcpApprovalCard(cardOf(chars), state).toJSON();
-      const text = components.map((part) => ("content" in part ? part.content : "")).join("");
+      const text = textsIn(buildMcpApprovalCard(cardOf(chars), state).toJSON()).join("");
       expect(measureTextBudget(text).bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
       expect(measureTextBudget(text).bytes).toBeGreaterThan(MAX_TOTAL_BYTES_PER_MESSAGE - 100);
     }
   });
+
+  test.each(["a", "あ", "`", "\n"])(
+    "a result of %j shares the card with its arguments",
+    (character) => {
+      const shown = (args: number, result: number, of = "x"): [args: string, result: string] => {
+        const card: McpCard = {
+          id: "0",
+          grant: GRANT,
+          args: { text: of.repeat(args) },
+          expiresAt: 0,
+        };
+        expect(fitsInCard(card)).toBe(true);
+        const built = buildMcpApprovalCard(
+          card,
+          { kind: "failed" },
+          { isError: true, text: character.repeat(result), omitted: 1 },
+        );
+        const texts = textsIn(built.toJSON());
+        const { chars, bytes } = measureTextBudget(texts.join(""));
+        expect(chars).toBeLessThanOrEqual(MAX_TOTAL_CHARS_PER_MESSAGE);
+        expect(bytes).toBeLessThanOrEqual(MAX_TOTAL_BYTES_PER_MESSAGE);
+        expect(texts).toHaveLength(3);
+        return [texts[1] ?? "", texts[2] ?? ""];
+      };
+      // Both are whole when there is room for both.
+      const [short, all] = shown(1_000, 200);
+      expect(short).toContain("x".repeat(1_000));
+      expect(all).not.toContain("…");
+      // A long result leaves the arguments whole.
+      const [whole, long] = shown(1_000, 20_000);
+      expect(whole).toContain("x".repeat(1_000));
+      expect(long).toContain("…");
+      // Arguments that fill the card leave the result its share.
+      const [filled, share] = shown(3_600, 20_000);
+      expect(filled).toContain("…");
+      expect(share.length).toBeGreaterThan(900);
+      expect(shown(2_700, 20_000, "あ")[1].length).toBeGreaterThan(900);
+      // They stay whole beside a result that fits.
+      expect(shown(3_600, 1)[0]).toContain("x".repeat(3_600));
+    },
+  );
 });

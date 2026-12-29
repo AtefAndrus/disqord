@@ -24,6 +24,7 @@ import {
   type ResponseLayoutInput,
   splitFinalPages,
 } from "../../../src/utils/responseLayoutPlanner";
+import { usedToolsLine } from "../../../src/utils/usedToolsLine";
 
 const metadata = { showDetails: false };
 
@@ -208,6 +209,56 @@ describe("planFinalMessages", () => {
     messages.forEach(expectAccepted);
     expect(messages.map((m) => m.files.length)).toEqual([10, 1]);
     expect(textsOf(messages[1]).join("")).not.toContain("p0");
+  });
+
+  test("the footer names the used tools unless the shown reasoning names every one of them", () => {
+    const line = "使った MCP ツール: `docs/a`, `docs/b`";
+    const usedTools = { names: ["`docs/a`", "`docs/b`"], line };
+    const shown = (reasoning?: string): boolean => {
+      const [first] = plan("答え", {
+        metadata: { showDetails: false, usedTools },
+        ...(reasoning && { reasoning: { text: reasoning, model: "demo" } }),
+      });
+      return JSON.stringify(first?.container.toJSON()).includes(line);
+    };
+    expect(shown("**使ったツール:** `docs/a`, `docs/b`")).toBe(false);
+    expect(shown("**使ったツール:** `docs/a`")).toBe(true);
+    expect(shown()).toBe(true);
+    // The model weighed both, and neither call gave a result.
+    expect(shown("`docs/a` と `docs/b` のどちらかで調べる")).toBe(true);
+  });
+
+  test("the used tools are whole in the reasoning or in the footer, wherever a long reasoning is cut", () => {
+    // Long enough that the text is cut inside the line, and not at the line break before it.
+    const names = Array.from({ length: 10 }, (_, i) => `\`docs/${i}${"n".repeat(90)}\``);
+    const line = `使った MCP ツール: ${names.join(", ")}`;
+    const seen = new Set<string>();
+    let split = 0;
+    for (let length = 1_500; length <= 3_200; length += 7) {
+      const text = `${"x".repeat(length)}\n${usedToolsLine(names)}\n${"y".repeat(500)}`;
+      const [first] = plan("答え", {
+        metadata: { showDetails: false, usedTools: { names, line } },
+        reasoning: { text, model: "demo" },
+      });
+      const footers = [first, first?.withoutFiles?.()].map((page) => {
+        if (!page) throw new Error("no page");
+        const texts = allComponentsOf(page).flatMap((each) =>
+          each.type === ComponentType.TextDisplay ? [each.content] : [],
+        );
+        const reasoning = texts.find((each) => each.startsWith("xxx")) ?? "";
+        // A name that is cut leaves nothing of itself outside of a code span.
+        expect(reasoning.split("`").length % 2).toBe(1);
+        if (/, …$/.test(reasoning)) split += 1;
+        const inFooter = texts.some((each) => each.includes(line));
+        expect(inFooter || names.every((name) => reasoning.includes(name))).toBe(true);
+        return inFooter;
+      });
+      // Both pages have the same footer, because the second replaces the first.
+      expect(footers[1]).toBe(footers[0]);
+      seen.add(`${footers[0]}`);
+    }
+    expect([...seen].sort()).toEqual(["false", "true"]);
+    expect(split).toBeGreaterThan(0);
   });
 
   test("reasoning.md takes one of the ten attachments of the page it is on", () => {

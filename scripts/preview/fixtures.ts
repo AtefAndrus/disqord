@@ -35,6 +35,7 @@ import {
   type McpSignInView,
   serializeDefinition,
 } from "../../src/services/mcpService";
+import { describeUsedMcpTools } from "../../src/services/mcpToolSession";
 import type { ModelDetails } from "../../src/services/modelService";
 import { buildReleaseNotePages } from "../../src/services/releaseNotes";
 import type { GuildSettings, ResponseArtifact } from "../../src/types";
@@ -42,6 +43,7 @@ import type { ResolvedSettings, ScopedSettings } from "../../src/types/settings"
 import {
   badgeText,
   buildErrorContainer,
+  buildFinalContainer,
   buildStoppedContainer,
   buildStoppedFooterText,
   buildStreamingContainer,
@@ -63,10 +65,8 @@ import { buildCronDetail, buildCronList, buildCronProposalCard } from "../../src
 import { getColorForModel } from "../../src/utils/embedBuilder";
 import {
   buildMcpDetail,
-  buildMcpList,
   buildMcpRemoval,
   buildMcpSignIn,
-  buildMcpTools,
   buildMcpUsers,
 } from "../../src/utils/mcpPanel";
 import {
@@ -494,30 +494,30 @@ export async function buildFixtures(): Promise<IFixture[]> {
     url: "https://auth.notion.example/authorize?state=1",
     expiresAt: Date.now() + 15 * 60_000,
   };
+  const mcpList = (servers: McpServerView[], acceptsTokens = true): ContainerBuilder =>
+    buildConfigPanel("mcp", settings, { mcpEnabled: true, mcpList: { servers, acceptsTokens } })
+      .components[0];
   fixtures.push(
     {
       id: "config-mcp-list",
       title: "/config · MCP · 登録の一覧",
-      note: "押した人にだけ見える一覧。登録があるとき、上限の 5 件のとき、登録が無く token を保存できないとき",
+      note: "登録があるとき、上限の 5 件のとき、登録が無く token を保存できないとき",
       messages: packContainers([
-        buildMcpList([mcpDocs, mcpLarge], true),
-        buildMcpList(
-          [
-            mcpDocs,
-            mcpLarge,
-            ...["wiki", "calendar", "search"].map((name) =>
-              mcpServer(name, ["lookup"], { everyone: true }),
-            ),
-          ],
-          true,
-        ),
-        buildMcpList([], false),
+        mcpList([mcpDocs, mcpLarge]),
+        mcpList([
+          mcpDocs,
+          mcpLarge,
+          ...["wiki", "calendar", "search"].map((name) =>
+            mcpServer(name, ["lookup"], { everyone: true }),
+          ),
+        ]),
+        mcpList([], false),
       ]),
     },
     {
       id: "config-mcp-detail",
       title: "/config · MCP · 登録の詳細",
-      note: "登録した人の画面とほかの管理者の画面、削除の確認",
+      note: "登録した人の画面、使うツールが多いときのほかの管理者の画面、削除の確認",
       messages: packContainers([
         buildMcpDetail(mcpDocs, registrant),
         buildMcpDetail(mcpLarge, "200000000000000009"),
@@ -542,25 +542,10 @@ export async function buildFixtures(): Promise<IFixture[]> {
       title: "/config · MCP · サインインが切れたとき",
       note: "一覧、登録した人の詳細、使える人",
       messages: packContainers([
-        buildMcpList([mcpSignedOut], true),
+        mcpList([mcpSignedOut]),
         buildMcpDetail(mcpSignedOut, registrant),
         buildMcpUsers(mcpSignedOut),
       ]),
-    },
-    {
-      id: "config-mcp-tools",
-      title: "/config · MCP · 使うツール",
-      note: "登録した人の画面とほかの管理者の画面",
-      messages: packContainers([
-        buildMcpTools(mcpDocs, registrant, 0),
-        buildMcpTools(mcpDocs, "200000000000000009", 0),
-      ]),
-    },
-    {
-      id: "config-mcp-tools-paged",
-      title: "/config · MCP · 使うツール（ページに分かれるとき）",
-      note: "1 ページに 25 個。説明は 1 通の上限に収まる長さで切る",
-      messages: packContainers([buildMcpTools(mcpLarge, registrant, 1)]),
     },
     {
       id: "config-mcp-users",
@@ -742,18 +727,47 @@ export async function buildFixtures(): Promise<IFixture[]> {
     args: { title: "12 月の定例の議事録", tags: ["会議"], body: "決めたこと\n- 次回は 1/8" },
     expiresAt: now + 900_000,
   };
-  for (const [id, title, state] of [
-    ["waiting", "確認待ち", { kind: "waiting" }],
-    ["succeeded", "実行した後", { kind: "succeeded" }],
-    ["not-run", "実行しなかったとき", { kind: "not_run", reason: "tool_changed" }],
-    ["unknown", "結果が分からないとき", { kind: "unknown" }],
+  for (const [id, title, state, text] of [
+    ["waiting", "確認待ち", { kind: "waiting" }, ""],
+    [
+      "succeeded",
+      "実行した後",
+      { kind: "succeeded" },
+      '{"pages":[{"id":"4450e9ed","title":"議事録"}]}',
+    ],
+    ["failed", "失敗したとき", { kind: "failed" }, "parent page was not found"],
+    ["not-run", "実行しなかったとき", { kind: "not_run", reason: "tool_changed" }, ""],
+    ["unknown", "結果が分からないとき", { kind: "unknown" }, ""],
   ] as const)
     fixtures.push({
       id: `mcp-card-${id}`,
       title: `MCP: 書き込みの確認カード（${title}）`,
-      note: "buildMcpApprovalCard: 接続先、ツール、引数の全体",
-      messages: packContainers([buildMcpApprovalCard(mcpCard, state)]),
+      note: "buildMcpApprovalCard: 接続先、ツール、引数の全体、返ってきた結果",
+      messages: packContainers([
+        buildMcpApprovalCard(mcpCard, state, { isError: id === "failed", text, omitted: 0 }),
+      ]),
     });
+  fixtures.push({
+    id: "chat-mcp-tools",
+    title: "チャット返信（MCP のツールを使ったとき）",
+    note: "buildFinalContainer: 使ったツールの行と、LLM 詳細情報の行",
+    messages: packContainers([
+      buildFinalContainer({
+        text: "「忘年会」で検索したところ、1 件見つかりました。",
+        modelName: DEMO_MODEL,
+        color: DEMO_COLOR,
+        isFirst: true,
+        isLast: true,
+        metadata: {
+          showDetails: true,
+          model: DEMO_MODEL,
+          latency: 11_300,
+          usage: { prompt_tokens: 31_385, completion_tokens: 841, total_tokens: 32_226 },
+          usedTools: describeUsedMcpTools(["notion/notion-search", "notion/notion-fetch"]),
+        },
+      }),
+    ]),
+  });
   const previewCronJob = cronJobs[0];
   if (!previewCronJob) throw new Error("cron preview job is missing");
   fixtures.push({

@@ -1529,6 +1529,42 @@ describe("runToolLoop: 2-turn tool call", () => {
     expect(withoutReasoning.usage?.completion_tokens).toBe(6);
   });
 
+  test("names what a tool used after the reasoning of its turn, and only beside reasoning", async () => {
+    const run = async (thought: boolean): Promise<string | undefined> => {
+      const reasoning = (id: string, text: string): ResponsesReasoningItem => ({
+        type: "reasoning",
+        id,
+        summary: thought ? [{ type: "summary_text", text }] : [],
+        encrypted_content: "encrypted",
+      });
+      const registry = new ToolRegistry();
+      registry.register({
+        ...makeEchoTool(),
+        handler: async () => ({ llmResult: "found", used: "`docs/search`" }),
+      });
+      const { client } = makeClient([
+        scripted(
+          reasoningItem(reasoning("rs-1", "調べる")),
+          toolCall({ index: 0, id: "call_1", name: "echo_tool", argumentsDelta: "{}" }),
+          toolCall({ index: 1, id: "call_2", name: "echo_tool", argumentsDelta: "{}" }),
+          final({ fullText: "", finishReason: "tool_calls" }),
+        ),
+        scripted(
+          reasoningItem(reasoning("rs-2", "答える")),
+          content("done"),
+          final({ fullText: "done", finishReason: "stop" }),
+        ),
+      ]);
+      const result = await runToolLoop(baseParams({ llmClient: client, registry }));
+      expectFinal(result);
+      return result.reasoningText;
+    };
+    expect(await run(true)).toBe(
+      "## ターン 1\n\n調べる\n\n**使ったツール:** `docs/search`, `docs/search`\n\n## ターン 2\n\n答える",
+    );
+    expect(await run(false)).toBeUndefined();
+  });
+
   test("複数ターンの reasoning に見出しを付け、tool turn の item を次の request history に保持する", async () => {
     const first: ResponsesReasoningItem = {
       type: "reasoning",

@@ -34,7 +34,7 @@ import type {
   ScopedSettingsTarget,
   SettingsSource,
 } from "../types/settings";
-import { mcpCustomId } from "./mcpPanel";
+import { addMcpList, type McpListView, mcpCustomId } from "./mcpPanel";
 
 const USER_PAYER_DESCRIPTION =
   "Bot への直接のメンションと、Bot の発言への通知付きの返信（ロールへのメンションを添えていても）には、自分の接続が使われます。";
@@ -373,6 +373,8 @@ export interface IConfigPanelOptions {
   hiddenSwitches?: HiddenSwitches;
   /** Whether the operator turned MCP on; its page is not offered otherwise. */
   mcpEnabled?: boolean;
+  /** Absent for a panel that others can see: registrations name users and destinations. */
+  mcpList?: McpListView;
   /** What recordings are transcribed with now, null when no model may be used; not shown when absent. */
   usedTranscriptionModel?: string | null;
 }
@@ -537,7 +539,7 @@ export function buildConfigPanel(
   settings: GuildSettings,
   options: IConfigPanelOptions = {},
 ): {
-  components: ContainerBuilder[];
+  components: [ContainerBuilder];
   flags: MessageFlags.IsComponentsV2;
   allowedMentions: { parse: [] };
 } {
@@ -768,22 +770,22 @@ export function buildConfigPanel(
   }
   if (page === "prompts") addScopedSettings(container, options.scopedSettings);
   if (page === "mcp") {
-    // Not listed here: a panel that was posted publicly stays public, and registrations name users
-    // and destinations.
-    container
-      .addTextDisplayComponents((text) =>
-        text.setContent(
-          "外のサービスの MCP サーバを登録すると、Bot がそのサービスのツールを使って答えられるようになります。登録の一覧は、ボタンを押した人にだけ表示します。",
-        ),
-      )
-      .addActionRowComponents(
-        new ActionRowBuilder<ButtonBuilder>().addComponents(
-          new ButtonBuilder()
-            .setCustomId(mcpCustomId({ action: "open" }))
-            .setLabel("登録の一覧を開く")
-            .setStyle(ButtonStyle.Primary),
-        ),
-      );
+    if (options.mcpList) addMcpList(container, options.mcpList);
+    else
+      container
+        .addTextDisplayComponents((text) =>
+          text.setContent(
+            "このパネルはほかの人にも見えるため、MCP サーバの登録は、ボタンを押した人にだけ表示します。",
+          ),
+        )
+        .addActionRowComponents(
+          new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder()
+              .setCustomId(mcpCustomId({ action: "open" }))
+              .setLabel("登録の一覧を開く")
+              .setStyle(ButtonStyle.Primary),
+          ),
+        );
   }
   container.addActionRowComponents(
     new ActionRowBuilder<ButtonBuilder>().addComponents(

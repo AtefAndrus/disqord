@@ -1,12 +1,22 @@
 import { estimateToolResultTokens, FIXED_RESULT_TOKENS } from "../llm/contextBudget";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
-import type { IClientTool, IToolHandlerResult } from "../llm/tools/registry";
+import type { IClientTool, IToolContext, IToolHandlerResult } from "../llm/tools/registry";
 import { clipToolResultBytes } from "../llm/tools/toolHandler";
 import type { ChatMessage } from "../types";
+import type { UsedTools } from "../utils/chatContainerBuilder";
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import { revealInvisible } from "../utils/visibleText";
-import { describeMcpTool, type McpGrant, type McpService } from "./mcpService";
+import {
+  describeMcpIndexEntry,
+  describeMcpTool,
+  MAX_MCP_DEFINITION_TOKENS,
+  MCP_CALL_TOOL,
+  MCP_DESCRIBE_TOOL,
+  type McpGrant,
+  type McpService,
+  mcpDefinitionTokens,
+} from "./mcpService";
 
 /** Calls of MCP tools in one reply, also those that were refused. */
 const MAX_CALLS = 10;
@@ -18,6 +28,7 @@ const READ_TIMEOUT_MS = 50_000;
 /** The permission check and the sending of the card. */
 const PROPOSE_TIMEOUT_MS = 30_000;
 const MAX_CARDS = 3;
+const MAX_DESCRIBED_AT_ONCE = 5;
 
 /** Asks the user to approve a write. Resolves to `awaiting_approval`, or to why there is no card. It never rejects. */
 export type McpWriteProposer = (
@@ -48,6 +59,17 @@ type McpAccessService = Pick<
 
 function fixed(error: string): IToolHandlerResult {
   return { llmResult: JSON.stringify({ error }), terminal: true };
+}
+
+/** Some models write a nested object as JSON text. */
+function parseArguments(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "string") return isPlainObject(value) ? value : null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function describeResult({ isError, text, omitted }: McpCallResult): string {
@@ -95,7 +117,13 @@ export class McpToolSession implements IMcpToolSession {
   async load(): Promise<IClientTool[]> {
     try {
       const grants = await this.service.grantsFor(this.guildId, this.userId);
-      return grants.map((grant) => this.toTool(grant));
+      const tokens = grants.reduce(
+        (sum, { serverName, tool, access }) => sum + mcpDefinitionTokens(serverName, tool, access),
+        0,
+      );
+      return tokens > MAX_MCP_DEFINITION_TOKENS
+        ? this.toIndexedTools(grants)
+        : grants.map((grant) => this.toTool(grant));
     } catch (error) {
       logger.error("Failed to read the MCP tools of a user", {
         messageId: this.requestId,
@@ -110,6 +138,139 @@ export class McpToolSession implements IMcpToolSession {
     this.connections.clear();
   }
 
+  /**
+   * Two tools that stand for all: one gives definitions, the other calls a tool.
+   * Adding the definitions to `tools` instead would change the start of the
+   * request, and with it lose the prompt cache.
+   */
+  private toIndexedTools(grants: readonly McpGrant[]): IClientTool[] {
+    const byName = new Map(
+      grants.map((grant) => {
+        const definition = describeMcpTool(grant.serverName, grant.tool, grant.access);
+        return [definition.name, { grant, definition }] as const;
+      }),
+    );
+    /** The turn that a definition was given in. The model can use it from the next one on. */
+    const describedIn = new Map<string, number>();
+    const isKnown = (name: string, turn: number): boolean =>
+      (describedIn.get(name) ?? Number.POSITIVE_INFINITY) < turn;
+    const describe = (
+      names: readonly string[],
+      { turn = 0, resultBudgetTokens: budgetTokens = Number.POSITIVE_INFINITY }: IToolContext,
+      error?: string,
+    ): string => {
+      const known = names.flatMap((name) => byName.get(name) ?? []);
+      const given: unknown[] = names
+        .filter((name) => !byName.has(name))
+        .map((name) => ({ name, error: "unknown_tool" }));
+      const omitted: string[] = [];
+      const render = (tools: readonly unknown[], left: readonly string[]): string =>
+        JSON.stringify({ error, tools, ...(left.length > 0 && { omitted: left }) });
+      let hasDefinition = false;
+      for (const [index, { definition }] of known.entries()) {
+        const { name } = definition;
+        // Measured as if all the names after it were left out, so that the answer never grows
+        // over the budget: the loop would replace it, and the model would not have the definition.
+        const later = known.slice(index + 1).map((next) => next.definition.name);
+        const answer = render([...given, definition], [...omitted, ...later]);
+        // A definition alone may be larger than the usual limit, or its tool could never be called.
+        const limit = hasDefinition ? Math.min(MAX_RESULT_TOKENS, budgetTokens) : budgetTokens;
+        if (estimateToolResultTokens(answer) > limit) {
+          omitted.push(name);
+          continue;
+        }
+        given.push(definition);
+        if (!isKnown(name, turn)) describedIn.set(name, turn);
+        hasDefinition = true;
+      }
+      return render(given, omitted);
+    };
+    const isEnabled: IClientTool["isEnabled"] = (ctx) => ctx.toolsAllowed !== false;
+    const describeTool: IClientTool<{ names: string[] }> = {
+      name: MCP_DESCRIBE_TOOL,
+      description: `Returns the full description and the argument schema of tools of external MCP servers. Call it before ${MCP_CALL_TOOL}, with every tool you expect to need at once. The tools:\n${grants
+        .map(({ serverName, tool, access }) => describeMcpIndexEntry(serverName, tool, access))
+        .join("\n")}`,
+      parameters: {
+        type: "object",
+        properties: {
+          names: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            maxItems: MAX_DESCRIBED_AT_ONCE,
+            description: "Names from the list, as written there.",
+          },
+        },
+        required: ["names"],
+        additionalProperties: false,
+      },
+      isEnabled,
+      validate: (args) =>
+        isPlainObject(args) &&
+        Array.isArray(args.names) &&
+        args.names.length > 0 &&
+        args.names.length <= MAX_DESCRIBED_AT_ONCE &&
+        args.names.every((name) => typeof name === "string")
+          ? { ok: true, value: { names: [...new Set(args.names as string[])] } }
+          : { ok: false, error: `names must be 1 to ${MAX_DESCRIBED_AT_ONCE} tool names` },
+      handler: async ({ names }, ctx) => ({
+        llmResult: describe(names, ctx),
+      }),
+    };
+    const callTool: IClientTool<{ name: string; arguments: Record<string, unknown> }> = {
+      name: MCP_CALL_TOOL,
+      description: `Calls a tool of an external MCP server by the name that ${MCP_DESCRIBE_TOOL} lists. A tool marked [asks the user] does not run now: it sends the user a card, and runs only if the user approves it there.`,
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          arguments: {
+            type: "object",
+            description: "The arguments of that tool, by the schema in its definition.",
+            additionalProperties: true,
+          },
+        },
+        required: ["name", "arguments"],
+        additionalProperties: false,
+      },
+      timeoutMs: READ_TIMEOUT_MS,
+      isEnabled,
+      validate: (args) => {
+        if (!isPlainObject(args) || typeof args.name !== "string")
+          return { ok: false, error: "name must be the name of a tool" };
+        // Arguments beside `arguments` would be lost, and the tool would run with its defaults.
+        const isMisplaced = Object.keys(args).some((key) => key !== "name" && key !== "arguments");
+        const given = isMisplaced ? null : parseArguments(args.arguments);
+        return given
+          ? { ok: true, value: { name: args.name, arguments: given } }
+          : { ok: false, error: "arguments must be an object that holds all the arguments, or {}" };
+      },
+      handler: async ({ name, arguments: args }, ctx, signal) => {
+        const known = byName.get(name);
+        if (!known) return { llmResult: JSON.stringify({ error: "unknown_tool" }) };
+        // Arguments that the model guessed could write something else than the user asked for.
+        if (!isKnown(name, ctx.turn ?? 0))
+          return {
+            llmResult: describe([name], ctx, "not_run_read_the_definition_first"),
+          };
+        return this.call(known.grant, args, signal, ctx.resultBudgetTokens);
+      },
+    };
+    return [describeTool as IClientTool, callTool as IClientTool];
+  }
+
+  private call(
+    grant: McpGrant,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    budgetTokens?: number,
+  ): Promise<IToolHandlerResult> {
+    return grant.access === "write"
+      ? this.requestApproval(grant, args, signal)
+      : this.read(grant, args, signal, budgetTokens);
+  }
+
   private toTool(grant: McpGrant): IClientTool {
     const tool: IClientTool<Record<string, unknown>> = {
       ...describeMcpTool(grant.serverName, grant.tool, grant.access),
@@ -119,10 +280,7 @@ export class McpToolSession implements IMcpToolSession {
         isPlainObject(args)
           ? { ok: true, value: args }
           : { ok: false, error: "arguments must be an object" },
-      handler: (args, ctx, signal) =>
-        grant.access === "write"
-          ? this.requestApproval(grant, args, signal)
-          : this.read(grant, args, signal, ctx.resultBudgetTokens),
+      handler: (args, ctx, signal) => this.call(grant, args, signal, ctx.resultBudgetTokens),
     };
     return tool as IClientTool;
   }
@@ -156,6 +314,7 @@ export class McpToolSession implements IMcpToolSession {
     // Decided before the call, so that no data is read that the model could not be given.
     if (budgetTokens < FIXED_RESULT_TOKENS) return fixed("result_budget_exhausted");
     this.callsLeft -= 1;
+    const name = revealInvisible(`${grant.serverName}/${grant.tool.name}`);
     let result: McpCallResult;
     try {
       const refusal = await this.service.check(grant);
@@ -171,7 +330,7 @@ export class McpToolSession implements IMcpToolSession {
         this.service.checkStored(grant);
       if (changed) return fixed(changed);
       if (signal.aborted) return fixed("cancelled");
-      this.used.add(revealInvisible(`${grant.serverName}/${grant.tool.name}`));
+      this.used.add(name);
       result = await connection.callTool(grant.tool, args, { signal, timeoutMs: CALL_TIMEOUT_MS });
     } catch (error) {
       // A failed call leaves its connection unusable.
@@ -191,12 +350,25 @@ export class McpToolSession implements IMcpToolSession {
       Math.min(MAX_RESULT_TOKENS, this.tokensLeft, budgetTokens),
     );
     this.tokensLeft -= estimateToolResultTokens(llmResult);
-    return { llmResult };
+    return { llmResult, used: codeSpan(name) };
   }
 }
 
-/** For a footer or a notice. In code spans, because the server chooses the names and could write a link. */
-export function formatUsedMcpTools(usedTools: readonly string[]): string | undefined {
+/** What the names in a footer may take of a page: ten of 100 characters fit. */
+const MAX_USED_TOOLS_CHARS = 1_200;
+
+/** The server chooses the name, and could write a link outside of a code span. */
+function codeSpan(name: string): string {
+  return `\`${name.replaceAll("`", "\\u0060")}\``;
+}
+
+export function describeUsedMcpTools(usedTools: readonly string[]): UsedTools | undefined {
   if (usedTools.length === 0) return undefined;
-  return `MCP: ${usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``).join(", ")}`;
+  const names = usedTools.map(codeSpan);
+  let shown = names.length;
+  // One name always fits: written out in full it takes about 700 characters.
+  while (shown > 1 && names.slice(0, shown).join(", ").length > MAX_USED_TOOLS_CHARS) shown -= 1;
+  const rest = names.length - shown;
+  const line = `使った MCP ツール: ${names.slice(0, shown).join(", ")}${rest > 0 ? ` ほか ${rest} 件` : ""}`;
+  return { names, line };
 }

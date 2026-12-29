@@ -9,15 +9,17 @@ import {
 } from "discord.js";
 import type { McpAccess } from "../../db/repositories/mcpServer";
 import {
-  MAX_MCP_DEFINITION_TOKENS,
+  accessByPolicy,
   MAX_MCP_SERVERS_PER_GUILD,
   MAX_MCP_TOOLS_PER_SERVER,
   MAX_MCP_USERS,
   type McpChangeError,
+  type McpRegistered,
   type McpRegistrationError,
   type McpServerView,
   type McpService,
   type McpSignInError,
+  parseDefinition,
 } from "../../services/mcpService";
 import {
   canManageGuildSettings,
@@ -31,29 +33,43 @@ import {
   toNoticeEditPayload,
   toNoticePayload,
 } from "../../utils/chatContainerBuilder";
+import { buildConfigPanel } from "../../utils/configPanel";
 import { errorName } from "../../utils/errorName";
 import { logger } from "../../utils/logger";
 import {
   buildMcpAddressModal,
   buildMcpDetail,
-  buildMcpList,
+  buildMcpPolicyModal,
   buildMcpRegistrationModal,
   buildMcpRemoval,
   buildMcpSignIn,
-  buildMcpTools,
+  buildMcpToolModal,
   buildMcpUsers,
   formatMcpDefinitions,
+  formatMcpDescriptions,
   isMcpRegistrant,
+  isTrust,
   MCP_MODAL_FIELDS,
   type McpServerAction,
+  type McpToolChoice,
+  mcpModalGroups,
   mcpToolOption,
-  mcpToolPage,
   parseMcpCustomId,
+  readMcpPolicy,
 } from "../../utils/mcpPanel";
 
 /** The most of an upload that is not the file itself. */
 const REQUEST_OVERHEAD_BYTES = 64 * 1024;
 const INVALID_MESSAGE = "この操作は無効です。`/config` から開き直してください。";
+
+const TOOL_CHOICES = [
+  "read",
+  "write",
+  "unknown",
+  "trust-read",
+  "trust-write",
+  "trust-unknown",
+] as const satisfies McpToolChoice[];
 
 type McpError = McpRegistrationError | McpChangeError | McpSignInError;
 
@@ -98,8 +114,8 @@ export const MCP_ERROR_MESSAGES: Record<McpError, string> = {
     "画面を表示した後に登録が変わったため、操作を反映しませんでした。画面を最新の内容に作り直したので、確認してからもう一度操作してください。",
   not_registrant: "この操作は、MCP サーバを登録した人だけができます。",
   too_many_users: `使える人は ${MAX_MCP_USERS} 人まで選べます。`,
-  declared_write: "MCP サーバが書き込みをすると示しているツールは、確認なしにできません。",
-  too_many_tokens: `このサーバーで使うツールの定義の合計が、上限（${MAX_MCP_DEFINITION_TOKENS.toLocaleString("en-US")} トークン）を超えるため、保存しませんでした。使うツールを減らしてください。`,
+  too_many_tokens:
+    "このサーバーで使うツールが多すぎるため、保存しませんでした。使うツールを減らしてください。",
 };
 
 type McpInteraction =
@@ -109,26 +125,31 @@ type McpInteraction =
   | ModalSubmitInteraction;
 
 /**
- * What a menu decides, or null when a value is not one that the menu offers now.
+ * What a modal decides, or null when it holds a value that its menus do not offer now.
  * A tool that stays unused is left out, so that its mark of a changed definition stays.
  */
-function readMenu(
+function readToolModal(
   view: McpServerView,
-  action: McpServerAction,
-  values: readonly string[],
+  choice: McpToolChoice,
+  page: number,
+  valuesOf: (field: string) => readonly string[],
 ): Map<string, McpAccess> | null {
-  const { tools, readable } = mcpToolPage(view.tools, action.page);
-  const offered = action.action === "read" ? readable : tools;
-  if (!values.every((value) => offered.some((tool) => mcpToolOption(tool) === value))) return null;
   const access = new Map<string, McpAccess>();
-  for (const tool of offered) {
-    const chosen = values.includes(mcpToolOption(tool));
-    if (action.action === "read") access.set(tool.name, chosen ? "read" : "write");
-    else if (chosen !== (tool.access !== "unused"))
-      access.set(tool.name, chosen ? "write" : "unused");
+  for (const [index, { tools }] of mcpModalGroups(view.tools, choice, page).entries()) {
+    const values = valuesOf(`${index}`);
+    if (!values.every((value) => tools.some((tool) => mcpToolOption(tool) === value))) return null;
+    for (const tool of tools) {
+      const chosen = values.includes(mcpToolOption(tool));
+      if (isTrust(choice)) access.set(tool.name, chosen ? "read" : "write");
+      else if (chosen !== (tool.access !== "unused"))
+        access.set(tool.name, chosen ? "write" : "unused");
+    }
   }
   return access;
 }
+
+const POLICY_DROPPED =
+  "\nこのサーバーで使うツールが多すぎるため、まだどのツールも使いません。使うツールを選んでください。";
 
 function describeExcluded(excluded: number): string {
   return excluded > 0
@@ -139,10 +160,8 @@ function describeExcluded(excluded: number): string {
 /** The panel of the page that the action belongs to, as the registration is now. */
 function screenOf(view: McpServerView, action: McpServerAction, userId: string): ContainerBuilder {
   switch (action.action) {
-    case "tools":
-    case "use":
-    case "read":
-      return buildMcpTools(view, userId, action.page);
+    case "view":
+      return buildMcpDetail(view, userId, { page: action.page });
     case "users":
     case "self":
     case "everyone":
@@ -185,19 +204,29 @@ export function createMcpPanelHandler(
       }
       const userId = interaction.user.id;
       const startSignInId = mcp.waitingSignIn(guildId, userId)?.id;
-      const list = (): ContainerBuilder => buildMcpList(mcp.list(guildId), mcp.acceptsTokens);
+      const list = (): ContainerBuilder => {
+        const { components } = buildConfigPanel("mcp", settings, {
+          mcpEnabled: true,
+          mcpList: { servers: mcp.list(guildId), acceptsTokens: mcp.acceptsTokens },
+        });
+        return components[0];
+      };
       const newerSignIn = (): ContainerBuilder | null => {
         const waiting = mcp.waitingSignIn(guildId, userId);
         return waiting && waiting.id !== startSignInId ? buildMcpSignIn(waiting) : null;
       };
 
       const showRegistered = async (
-        { server, excluded }: { server: { id: string }; excluded: number },
+        { server, excluded, policyDropped }: McpRegistered,
         done: string,
       ): Promise<void> => {
         const view = mcp.get(guildId, server.id);
         await show(
-          view ? buildMcpDetail(view, userId, `${done}${describeExcluded(excluded)}`) : list(),
+          view
+            ? buildMcpDetail(view, userId, {
+                note: `${done}${describeExcluded(excluded)}${policyDropped ? POLICY_DROPPED : ""}`,
+              })
+            : list(),
         );
       };
 
@@ -226,7 +255,7 @@ export function createMcpPanelHandler(
               result,
               waiting?.current
                 ? "**サインインし直しました。**"
-                : "**サインインして、登録しました。**「使うツールを選ぶ」で選ぶまで、どのツールも使われません。",
+                : "**サインインして、登録しました。**",
             );
         } else await notice(INVALID_MESSAGE);
         return;
@@ -235,11 +264,16 @@ export function createMcpPanelHandler(
         if (action.action === "register" && interaction.isModalSubmit()) {
           await interaction.deferUpdate();
           const { fields } = interaction;
+          const policy = readMcpPolicy((field) =>
+            fields.fields.has(field) ? fields.getRadioGroup(field) : null,
+          );
           const result = await mcp.register({
             guildId,
             userId,
             name: fields.getTextInputValue(MCP_MODAL_FIELDS.name).trim(),
             url: fields.getTextInputValue(MCP_MODAL_FIELDS.url),
+            ...(policy?.read &&
+              policy.write && { policy: { read: policy.read, write: policy.write } }),
             // The form has no such field when the bot cannot store a token.
             ...(fields.fields.has(MCP_MODAL_FIELDS.token) && {
               token: fields.getTextInputValue(MCP_MODAL_FIELDS.token),
@@ -259,10 +293,7 @@ export function createMcpPanelHandler(
             );
             return;
           }
-          await showRegistered(
-            result,
-            "**登録しました。**「使うツールを選ぶ」で選ぶまで、どのツールも使われません。",
-          );
+          await showRegistered(result, "**登録しました。**");
         } else if (action.action === "open" && interaction.isButton()) {
           await interaction.reply(toNoticePayload(list(), true));
         } else if (action.action === "list" && interaction.isButton()) {
@@ -282,13 +313,40 @@ export function createMcpPanelHandler(
       }
       const change = { guildId, serverId, userId, version };
       let error: McpError | null = null;
-      if (action.action === "use" || action.action === "read") {
-        if (!interaction.isStringSelectMenu()) {
+      if (action.action === "save-policy") {
+        if (!interaction.isModalSubmit()) {
           await notice(INVALID_MESSAGE);
           return;
         }
-        const access = readMenu(view, action, interaction.values);
-        error = access ? mcp.setAccess(change, access) : "stale";
+        await interaction.deferUpdate();
+        const policy = readMcpPolicy((field) => interaction.fields.getRadioGroup(field));
+        const access = new Map<string, McpAccess>();
+        for (const { name, definition, access: now } of view.tools) {
+          const next = policy && accessByPolicy(parseDefinition(definition), policy);
+          // A tool that stays unused keeps the mark that its definition changed.
+          if (next && next !== now) access.set(name, next);
+        }
+        error = policy ? mcp.setAccess(change, access) : "stale";
+        const current = mcp.get(guildId, serverId);
+        await show(current ? buildMcpDetail(current, userId) : list());
+        if (error) await notice(MCP_ERROR_MESSAGES[error]);
+        return;
+      }
+      const opened = TOOL_CHOICES.find((choice) => action.action === choice);
+      const saved = TOOL_CHOICES.find((choice) => action.action === `save-${choice}`);
+      if (saved) {
+        if (!interaction.isModalSubmit()) {
+          await notice(INVALID_MESSAGE);
+          return;
+        }
+        await interaction.deferUpdate();
+        if (view.server.version === version) {
+          const { fields } = interaction;
+          const access = readToolModal(view, saved, action.page, (field) =>
+            fields.fields.has(field) ? fields.getCheckboxGroup(field) : [],
+          );
+          error = access ? mcp.setAccess(change, access) : "stale";
+        } else error = "stale";
       } else if (action.action === "people") {
         if (!interaction.isUserSelectMenu()) {
           await notice(INVALID_MESSAGE);
@@ -307,6 +365,21 @@ export function createMcpPanelHandler(
         return;
       } else if (action.action === "self" || action.action === "everyone") {
         error = mcp.setUsers(change, { everyone: action.action === "everyone", userIds: [] });
+      } else if (opened || action.action === "policy") {
+        if (!isMcpRegistrant(view, userId)) error = "not_registrant";
+        else {
+          const modal =
+            view.server.version !== version
+              ? null
+              : opened
+                ? buildMcpToolModal(view, opened, action.page)
+                : buildMcpPolicyModal(view);
+          if (modal) {
+            await interaction.showModal(modal);
+            return;
+          }
+          error = "stale";
+        }
       } else if (action.action === "definitions") {
         await sendDefinitions(interaction, view, notice);
         return;
@@ -332,11 +405,9 @@ export function createMcpPanelHandler(
           const current = mcp.get(guildId, serverId);
           if (!("error" in result) && current) {
             await show(
-              buildMcpDetail(
-                current,
-                userId,
-                `**ツールの一覧を更新しました。**${describeExcluded(result.excluded)}`,
-              ),
+              buildMcpDetail(current, userId, {
+                note: `**ツールの一覧を更新しました。**${describeExcluded(result.excluded)}`,
+              }),
             );
             return;
           }
@@ -371,8 +442,18 @@ async function sendDefinitions(
   }
   // Building and uploading megabytes can pass Discord's 3 seconds.
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const file = Buffer.from(formatMcpDefinitions(view));
-  if (file.byteLength > interaction.attachmentSizeLimit - REQUEST_OVERHEAD_BYTES) {
+  const files = [
+    {
+      name: `mcp-${view.server.name}-tools.txt`,
+      attachment: Buffer.from(formatMcpDescriptions(view)),
+    },
+    {
+      name: `mcp-${view.server.name}-tools.json`,
+      attachment: Buffer.from(formatMcpDefinitions(view)),
+    },
+  ];
+  const size = files.reduce((sum, { attachment }) => sum + attachment.byteLength, 0);
+  if (size > interaction.attachmentSizeLimit - REQUEST_OVERHEAD_BYTES) {
     await interaction.editReply(
       toNoticeEditPayload(
         buildErrorContainer("定義が大きすぎるため、添付できませんでした。", "MCP サーバ"),
@@ -380,13 +461,14 @@ async function sendDefinitions(
     );
     return;
   }
-  const name = `mcp-${view.server.name}-tools.json`;
   await interaction.editReply({
     ...toNoticeEditPayload(
       buildSuccessNoticeContainer(
-        `Bot が保存している、${view.server.name} の全ツールの定義です。見えない文字は \`\\u200b\` のような形で書いています。`,
-      ).addFileComponents(new FileBuilder().setURL(`attachment://${name}`)),
+        `Bot が保存している、${view.server.name} の全ツールの説明（txt）と、引数も含む定義（json）です。見えない文字は \`\\u200b\` のような形で書いています。`,
+      ).addFileComponents(
+        files.map(({ name }) => new FileBuilder().setURL(`attachment://${name}`)),
+      ),
     ),
-    files: [{ attachment: file, name }],
+    files,
   });
 }

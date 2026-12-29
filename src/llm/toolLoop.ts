@@ -29,6 +29,7 @@ import type {
 import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import { estimateTextTokens } from "../utils/tokenEstimate";
+import { usedToolsLine } from "../utils/usedToolsLine";
 import {
   CONTEXT_BUDGET_SAFETY_FACTOR,
   DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -190,6 +191,8 @@ export interface IToolLoopParams {
   /** Defaults to `new ToolDispatcher(registry)`. */
   dispatcher?: ToolDispatcher;
   serverTools?: ServerTool[];
+  /** Turns on top of `MAX_TURNS`, for tools whose definitions the model has to ask for first. */
+  extraTurns?: number;
   /** The container the shell tool in `serverTools` runs in; its items are checked against it. */
   shellContainerId?: string;
   /**
@@ -372,18 +375,29 @@ function reasoningItemDisplayText(item: ResponsesReasoningItem): string {
     .join("\n");
 }
 
+interface ReasoningTurn {
+  items: readonly ResponsesReasoningItem[];
+  /** What the tools called in the turn gave as `IToolHandlerResult.used`. */
+  used: string[];
+}
+
+/** Undefined when no turn has reasoning to show, whatever tools were used. */
 function buildReasoningDisplayText(
-  turns: readonly ResponsesReasoningItem[][],
+  turns: readonly ReasoningTurn[],
 ): ReasoningDisplayText | undefined {
-  const turnsWithItems = turns.filter((items) => items.length > 0).length;
-  const blocks = turns.flatMap((items, index) => {
+  const turnsWithItems = turns.filter(({ items }) => items.length > 0).length;
+  let hasReasoning = false;
+  const blocks = turns.flatMap(({ items, used }, index) => {
     const text = items
       .map(reasoningItemDisplayText)
       .filter((part) => part.length > 0)
       .join("\n");
-    return text.length > 0 ? [{ turn: index + 1, text }] : [];
+    hasReasoning ||= text.length > 0;
+    const parts = [text, used.length > 0 ? usedToolsLine(used) : ""];
+    const block = parts.filter((part) => part.length > 0).join("\n\n");
+    return block.length > 0 ? [{ turn: index + 1, text: block }] : [];
   });
-  if (blocks.length === 0) return undefined;
+  if (!hasReasoning) return undefined;
   if (turnsWithItems > 1) {
     return blocks.map(({ turn, text }) => `## ターン ${turn}\n\n${text}`).join("\n\n");
   }
@@ -1145,7 +1159,7 @@ interface DispatchCallsParams {
  */
 async function dispatchCalls(
   params: DispatchCallsParams,
-): Promise<{ cancelled: boolean; stopped: boolean }> {
+): Promise<{ cancelled: boolean; stopped: boolean; used: string[] }> {
   const {
     budget,
     normalizedCalls,
@@ -1159,6 +1173,7 @@ async function dispatchCalls(
     updaterCallMs,
   } = params;
   let stopped = false;
+  const used: string[] = [];
   const fillCancelledFrom = (start: number): void => {
     for (const call of normalizedCalls.slice(start)) {
       const cancelled = dispatcher.buildCancelledOutcome(call);
@@ -1173,7 +1188,7 @@ async function dispatchCalls(
 
     if (requestSignal?.aborted) {
       fillCancelledFrom(i);
-      return { cancelled: true, stopped };
+      return { cancelled: true, stopped, used };
     }
 
     if (stopped) {
@@ -1196,6 +1211,7 @@ async function dispatchCalls(
     });
     history.push(outcome.toolMessage);
     budget.charge(outcome.toolMessage);
+    if (outcome.used !== undefined) used.push(outcome.used);
     if (outcome.resultTooLarge) stopped = true;
     await invokeUpdater(
       () => updater.endToolBlock(call.name, outcome.render),
@@ -1205,11 +1221,11 @@ async function dispatchCalls(
 
     if (outcome.status === "cancelled") {
       fillCancelledFrom(i + 1);
-      return { cancelled: true, stopped };
+      return { cancelled: true, stopped, used };
     }
   }
 
-  return { cancelled: false, stopped };
+  return { cancelled: false, stopped, used };
 }
 
 /**
@@ -1363,7 +1379,7 @@ async function runTurns(
   // Every turn's server-side searches, in order, for the final result only:
   // a cancelled or failed reply shows no search results.
   let webSearch: WebSearchTrace | undefined;
-  const reasoningTurns: ResponsesReasoningItem[][] = [];
+  const reasoningTurns: ReasoningTurn[] = [];
   let clientToolsStopped = false;
   // Where the tool results of the previous turn start in `history`, while
   // they are the last thing appended; the context-overflow recovery
@@ -1453,10 +1469,11 @@ async function runTurns(
 
   // None of the recovery turn after a context overflow, the resend of a
   // rejected final turn, and the resend without reasoning items counts
-  // toward MAX_TURNS.
+  // toward maxTurns.
+  const maxTurns = MAX_TURNS + (params.extraTurns ?? 0);
   for (
     let turn = 1;
-    turn <= MAX_TURNS + (recovering ? 1 : 0) + (noneRejected ? 1 : 0) + (reasoningDropped ? 1 : 0);
+    turn <= maxTurns + (recovering ? 1 : 0) + (noneRejected ? 1 : 0) + (reasoningDropped ? 1 : 0);
     turn++
   ) {
     // Covers both "before the first request" and "before the next model
@@ -1465,7 +1482,7 @@ async function runTurns(
     if (requestSignal?.aborted) return cancelledOutcome();
 
     const finalTurn =
-      turn >= MAX_TURNS + (reasoningDropped ? 1 : 0) ||
+      turn >= maxTurns + (reasoningDropped ? 1 : 0) ||
       recovering ||
       clientToolsStopped ||
       (frozenToolNames.size > 0 && budget.finishing);
@@ -1727,7 +1744,8 @@ async function runTurns(
     }
 
     const { final, content, calls, reasoningItems } = turnResult;
-    reasoningTurns.push(reasoningItems);
+    const reasoningTurn: ReasoningTurn = { items: reasoningItems, used: [] };
+    reasoningTurns.push(reasoningTurn);
     if (final.webSearch) {
       webSearch = {
         calls: [...(webSearch?.calls ?? []), ...final.webSearch.calls],
@@ -1823,7 +1841,7 @@ async function runTurns(
         budget,
         normalizedCalls,
         dispatcher,
-        ctx,
+        ctx: { ...ctx, turn },
         requestSignal,
         frozenToolNames,
         requestId,
@@ -1832,6 +1850,7 @@ async function runTurns(
         updaterCallMs,
       });
 
+      reasoningTurn.used.push(...dispatchOutcome.used);
       if (dispatchOutcome.cancelled) {
         return cancelledOutcome();
       }

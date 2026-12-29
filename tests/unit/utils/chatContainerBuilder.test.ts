@@ -627,6 +627,28 @@ describe("chatContainerBuilder", () => {
     });
   });
 
+  describe("the MCP tools that ran", () => {
+    const line = "使った MCP ツール: `docs/search`";
+    const usedTools = { names: ["`docs/search`"], line };
+
+    test("have a line of their own above the rest, also when there is no rest", () => {
+      const page = { page: 2, total: 2 };
+      expect(buildFinalFooterText({ showDetails: false, usedTools })).toBe(line);
+      expect(buildFinalFooterText({ showDetails: false, note: "注記", usedTools }, page)).toBe(
+        `${line}\n注記 | ページ 2/2`,
+      );
+      expect(buildStoppedFooterText(1, 5, "user", line)).toBe(`🛑 Stopped | 1.0s | 5字\n${line}`);
+    });
+
+    test("have room on the page", () => {
+      const metadata: FinalMetadata = { showDetails: true, usage, note: "注記", usedTools };
+      const text = buildFinalFooterText(metadata, { page: 99, total: 99 }) ?? "";
+      const reserved = estimateFinalFooterBudget(metadata);
+      expect(measureTextBudget(text).chars).toBeLessThanOrEqual(reserved.chars);
+      expect(measureTextBudget(text).bytes).toBeLessThanOrEqual(reserved.bytes);
+    });
+  });
+
   describe("buildStoppedFooterText", () => {
     test("shutdown footer identifies restart with and without received characters", () => {
       expect(buildStoppedFooterText(4.9, 360, "shutdown")).toBe(
