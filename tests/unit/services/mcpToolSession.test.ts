@@ -278,6 +278,12 @@ describe("McpToolSession", () => {
       "使った MCP ツール: `docs/a\\u0060b\\u200b\\u000a[c](https://x.example)`",
     );
     expect(formatUsedMcpTools([])).toBeUndefined();
+    const ordinary = Array.from({ length: 10 }, (_, index) => `${index}${"a".repeat(99)}`);
+    expect(formatUsedMcpTools(ordinary)).toContain(`${ordinary[9]}\``);
+    // Six characters for each backtick, which would leave no room for the answer.
+    const long = formatUsedMcpTools(ordinary.map((name) => name.replaceAll("a", "`")));
+    expect(long?.length).toBeLessThanOrEqual(1_300);
+    expect(long).toMatch(/^使った MCP ツール: `0(\\u0060){99}`, `1(\\u0060){99}` ほか 8 件$/);
   });
 
   describe("a tool that writes", () => {
@@ -490,6 +496,26 @@ describe("McpToolSession", () => {
       const early = await use(fresh.callTools, { name: "mcp_docs_a", arguments: {} });
       expect(early.llmResult).toContain('"arg_a"');
       expect(callTool).not.toHaveBeenCalled();
+    });
+
+    test("do not free a call from the checks and limits of a direct one", async () => {
+      const { describeTools, callTools } = await load();
+      await use(describeTools, { names: ["mcp_docs_a"] });
+      const run = (): Promise<IToolHandlerResult> =>
+        use(callTools, { name: "mcp_docs_a", arguments: {} });
+      for (const [method, error] of [
+        ["check", "user_not_allowed"],
+        ["compareWithCurrent", "tool_changed"],
+        ["checkStored", "server_removed"],
+      ] as const) {
+        (service[method] as ReturnType<typeof mock>).mockReturnValueOnce(error);
+        expect(await run()).toEqual({ llmResult: JSON.stringify({ error }), terminal: true });
+      }
+      expect(callTool).not.toHaveBeenCalled();
+      for (let index = 3; index < 10; index++) await run();
+      expect(callTool).toHaveBeenCalledTimes(7);
+      expect((await run()).llmResult).toBe('{"error":"limit_reached"}');
+      expect(callTool).toHaveBeenCalledTimes(7);
     });
 
     test("never come in an answer over the budget, whatever else was asked for", async () => {

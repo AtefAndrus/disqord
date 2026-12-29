@@ -171,7 +171,7 @@ describe("Discord's limits on one message", () => {
     ["backticks", "`"],
   ])("holds with 200 tools, 25 users, and names of 100 characters: %s", (_, character) => {
     const server = worst(character);
-    const everyPage = Array.from({ length: 30 }, (_, page) =>
+    const everyPage = Array.from({ length: 80 }, (_, page) =>
       buildMcpDetail(server, OWNER, { page, note: "note".repeat(50) }),
     );
     const five = Array.from({ length: 5 }, (_, i) => ({
@@ -197,9 +197,7 @@ describe("Discord's limits on one message", () => {
     const shown = everyPage.map(textOf).join("\n");
     for (let i = 0; i < 200; i++) {
       const tail = (character === "`" ? "\\u0060" : character).repeat(97);
-      // Backticks take six characters each when written out, so that name is cut.
-      const whole = character === "`" ? tail.slice(0, 80) : tail;
-      expect(shown).toContain(`${i}`.padStart(3, "0") + whole);
+      expect(shown).toContain(`${i}`.padStart(3, "0") + tail);
     }
     const choices = ["read", "write", "unknown", "trust-read", "trust-write", "trust-unknown"];
     for (const choice of choices as McpToolChoice[])

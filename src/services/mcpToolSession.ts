@@ -352,8 +352,16 @@ export class McpToolSession implements IMcpToolSession {
   }
 }
 
+/** What the names in a footer may take of a page: ten of 100 characters fit. */
+const MAX_USED_TOOLS_CHARS = 1_200;
+
 /** For a line of a footer or a notice. In code spans, because the server chooses the names and could write a link. */
 export function formatUsedMcpTools(usedTools: readonly string[]): string | undefined {
   if (usedTools.length === 0) return undefined;
-  return `使った MCP ツール: ${usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``).join(", ")}`;
+  const names = usedTools.map((name) => `\`${name.replaceAll("`", "\\u0060")}\``);
+  let shown = names.length;
+  // One name always fits: written out in full it takes about 700 characters.
+  while (shown > 1 && names.slice(0, shown).join(", ").length > MAX_USED_TOOLS_CHARS) shown -= 1;
+  const rest = names.length - shown;
+  return `使った MCP ツール: ${names.slice(0, shown).join(", ")}${rest > 0 ? ` ほか ${rest} 件` : ""}`;
 }

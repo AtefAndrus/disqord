@@ -38,6 +38,8 @@ const TOOLS_PER_GROUP = 10;
 /** Discord's limit on the inputs of a modal. */
 const GROUPS_PER_MODAL = 5;
 const MAX_NAME_CHARS = 100;
+/** A name of nothing but characters that are written out, as `\\u0060`, in its code span. */
+const WHOLE_NAME: TextBudget = { chars: MAX_NAME_CHARS * 6 + 2, bytes: MAX_NAME_CHARS * 6 + 2 };
 /** Discord's limit on the label of an input. */
 const MAX_LABEL_CHARS = 45;
 /** Discord's limit on the description of a select option. */
@@ -778,11 +780,7 @@ function nameLines(names: readonly string[]): string[] {
       lines.push(`- **${escapeName(head)}** ${tails.map(escapeName).join("、")}`);
     else
       rest.push(
-        ...group.map((name) =>
-          isPlain(name)
-            ? escapeName(name)
-            : literal(name, { chars: MAX_NAME_CHARS + 2, bytes: 402 }),
-        ),
+        ...group.map((name) => (isPlain(name) ? escapeName(name) : literal(name, WHOLE_NAME))),
       );
   }
   return rest.length > 0 ? [...lines, `- ${rest.join("、")}`] : lines;
