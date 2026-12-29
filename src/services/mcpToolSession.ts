@@ -1,4 +1,3 @@
-import type { Message } from "discord.js";
 import { estimateToolResultTokens, FIXED_RESULT_TOKENS } from "../llm/contextBudget";
 import { type IMcpConnection, type McpCallResult, McpClientError } from "../llm/mcpClient";
 import type { IClientTool, IToolContext, IToolHandlerResult } from "../llm/tools/registry";
@@ -9,6 +8,7 @@ import { logger } from "../utils/logger";
 import { isPlainObject } from "../utils/plainObject";
 import type { UsedToolCall } from "../utils/usedToolItems";
 import { revealInvisible } from "../utils/visibleText";
+import type { IAttachmentInput } from "./attachmentParser";
 import {
   describeMcpIndexEntry,
   describeMcpTool,
@@ -65,8 +65,10 @@ export interface McpReplyStep {
 export interface McpContinuation {
   /** As the model was given it. The message can have been edited since, but the cards belong to this. */
   request: string;
-  /** The messages answered together with the one that the reply is to. */
-  answeredTogether: readonly Message[];
+  /** Those of the request. An edit changes them on the message itself. */
+  attachments: readonly IAttachmentInput[];
+  /** The other messages that the request was made of. Once one is deleted, no model is given it. */
+  requestedIn: readonly string[];
   steps: readonly McpReplyStep[];
 }
 

@@ -223,10 +223,10 @@ export class McpApprovals implements IMcpApprovals {
       outcome: describeMcpOutcome(state),
       result,
     }));
-    const { request, answeredTogether, answer, earlier } = said;
+    const { answer, earlier, ...asked } = said;
     const steps = [...earlier, { answer, calls }];
     this.track(
-      this.goOn(first.trigger, { request, answeredTogether, steps }).catch((error: unknown) => {
+      this.goOn(first.trigger, { ...asked, steps }).catch((error: unknown) => {
         logger.error("Failed to go on after an MCP confirmation card", {
           messageId: triggerId,
           error: errorName(error),

@@ -94,7 +94,7 @@ import {
   linkMessageRefs,
   linkMessageRefsWithPositions,
 } from "../../utils/messageRefLinks";
-import type { IMcpApprovals } from "../mcpApprovals";
+import type { IMcpApprovals, McpReplySaid } from "../mcpApprovals";
 import type { IReplyDeletion } from "../replyDeletion";
 import {
   deleteShellResults,
@@ -618,9 +618,13 @@ export function createMessageCreateHandler(
       : fragments.findLast((fragment) => fragment.message.type === MessageType.Reply)?.message;
     if (replying) rawMessage.message_reference = toRawDiscordMessage(replying).message_reference;
 
-    const answeredTogether =
-      continuation?.answeredTogether.filter(({ id }) => !deleted(id)) ??
-      fragments.map((fragment) => fragment.message);
+    if (continuation?.requestedIn.some(deleted)) return;
+    // History can have been turned off during the wait, and then no tool opens the earlier ones'.
+    const attachments =
+      continuation?.attachments ??
+      [...(settings.historyEnabled ? [] : fragments.map((item) => item.message)), message].flatMap(
+        (source) => [...source.attachments.values()],
+      );
     const needsRestart = (): boolean =>
       isDeleted() || fragments.some((item) => deleted(item.message.id));
     batch.cancelled = needsRestart;
@@ -655,13 +659,7 @@ export function createMessageCreateHandler(
     };
     const prepareInput = async (): Promise<PreparedInput | (() => Promise<void>) | undefined> => {
       // 添付ファイルをパース（画像はそのまま、PDF と動画は data URL 化）
-      const attachmentResult = await parseAttachments(
-        // History can be turned off during the wait, and then no tool opens the earlier ones'.
-        settings.historyEnabled
-          ? message.attachments
-          : [...answeredTogether, message].flatMap(({ attachments }) => [...attachments.values()]),
-        audioUse,
-      );
+      const attachmentResult = await parseAttachments(attachments, audioUse);
 
       if (attachmentResult.rejected.length > 0) {
         return () => replyRejected(attachmentResult.rejected);
@@ -1208,6 +1206,17 @@ export function createMessageCreateHandler(
       return true;
     };
     let shell: Pick<ShellPublication, "runs" | "completed"> | undefined;
+    const asked = {
+      request: requestText,
+      attachments,
+      requestedIn: continuation?.requestedIn ?? [...fragmentIds],
+    };
+    let said: McpReplySaid | undefined;
+    const recordNow = (): string => {
+      const record = options.replyRecordService?.findByTrigger(message.id);
+      return `${record?.status} ${record?.settledAt}`;
+    };
+    let recordWhenSaid = "";
     const stopTyping = mcpSteps ? keepTyping(message.channel) : undefined;
     try {
       // 初期メッセージ送信（Components V2、停止ボタン付き Section）
@@ -1466,12 +1475,7 @@ export function createMessageCreateHandler(
           if (wasAnsweredAnew()) return;
           // They also keep what the model was given from being shown to whoever asks for it.
           await options.replyRecordService?.saveGenerations(message.id, result.generations);
-          mcp?.approvals.replyEnded(message.id, {
-            request: requestText,
-            answeredTogether,
-            answer: "",
-            earlier: mcpSteps,
-          });
+          mcp?.approvals.replyEnded(message.id, { ...asked, answer: "", earlier: mcpSteps });
           return;
         }
         if (silent) finalText = result.artifacts?.length ? "" : "（伝えることはありません）";
@@ -1509,12 +1513,8 @@ export function createMessageCreateHandler(
           return;
         }
       } else await settleRecord("completed", renderedPageCount, result.model ?? selectedModel);
-      mcp?.approvals.replyEnded(message.id, {
-        request: requestText,
-        answeredTogether,
-        answer: finalText,
-        earlier: mcpSteps ?? [],
-      });
+      said = { ...asked, answer: finalText, earlier: mcpSteps ?? [] };
+      recordWhenSaid = recordNow();
     } catch (error) {
       // ログ検索とユーザーからの問い合わせ突合用の短いID（先頭8桁の16進数）
       const errorId = crypto.randomUUID().slice(0, 8);
@@ -1601,5 +1601,8 @@ export function createMessageCreateHandler(
         results: options.replyResults,
         closing: chatService.closingSignal,
       });
+    // After what the shell did is posted, because the reply that goes on can use the shell as well.
+    // The cards can be those of a regeneration by then.
+    if (said && recordNow() === recordWhenSaid) mcp?.approvals.replyEnded(message.id, said);
   };
 }

@@ -1071,7 +1071,8 @@ describe("regenerate button", () => {
     const goOn = async (trigger: Message): Promise<void> => {
       await onMessage(trigger, undefined, undefined, undefined, undefined, {
         request: "元の頼み",
-        answeredTogether: [],
+        attachments: [],
+        requestedIn: [],
         steps,
       });
       // The button of the earlier last page goes without holding up the reply.
@@ -1087,7 +1088,10 @@ describe("regenerate button", () => {
     test("adds pages to the reply, and moves the button to the new last one", async () => {
       const trigger = await reply();
       expect(replyEnded.mock.calls).toEqual([
-        [trigger.id, { request: "質問", answeredTogether: [], answer: "最初の回答", earlier: [] }],
+        [
+          trigger.id,
+          { request: "質問", attachments: [], requestedIn: [], answer: "最初の回答", earlier: [] },
+        ],
       ]);
       const before = records.findByTrigger(trigger.id);
       let given: ChatUserInput | undefined;
@@ -1127,7 +1131,8 @@ describe("regenerate button", () => {
       ]);
       expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
         request: "元の頼み",
-        answeredTogether: [],
+        attachments: [],
+        requestedIn: [],
         answer: "続きの回答",
         earlier: steps,
       });
@@ -1156,16 +1161,15 @@ describe("regenerate button", () => {
         expect(records.listGenerations(trigger.id)).toHaveLength(2);
         expect(replyEnded).toHaveBeenLastCalledWith(trigger.id, {
           request: "元の頼み",
-          answeredTogether: [],
+          attachments: [],
+          requestedIn: [],
           answer: "",
           earlier: steps,
         });
       },
     );
 
-    test("is given the attachments of what was answered together, when no history shows them", async () => {
-      settings = createMockGuildSettings({ historyEnabled: false });
-      const trigger = await reply();
+    describe("with the history off", () => {
       const withImage = (id: string): Message =>
         Object.assign(ask(), {
           attachments: new Collection([
@@ -1181,17 +1185,100 @@ describe("regenerate button", () => {
             ],
           ]),
         }) as Message;
-      let parts = "";
-      generate = async (updater, input, ctx) => {
-        parts = JSON.stringify(input.parts);
-        return answer("[SILENT]")(updater, input, ctx);
+      let inputs: ChatUserInput[];
+      let first: Message;
+      let trigger: Message;
+      /** Answers two messages together, and goes on with what the cards are told. */
+      const answerTogether = async (): Promise<() => Promise<void>> => {
+        generate = async (updater, input, ctx) => {
+          inputs.push(input);
+          return answer("最初の回答")(updater, input, ctx);
+        };
+        await onMessage(trigger, undefined, undefined, [
+          { message: first, text: "前の発言", plain: false },
+        ]);
+        const {
+          answer: _answer,
+          earlier: _earlier,
+          ...asked
+        } = replyEnded.mock.lastCall?.[1] ?? {
+          request: "",
+          attachments: [],
+          requestedIn: [],
+        };
+        return () =>
+          onMessage(trigger, undefined, undefined, undefined, undefined, { ...asked, steps });
       };
-      await onMessage(trigger, undefined, undefined, undefined, undefined, {
-        request: "元の頼み",
-        answeredTogether: [withImage("501")],
-        steps,
+      beforeEach(() => {
+        settings = createMockGuildSettings({ historyEnabled: false });
+        inputs = [];
+        first = withImage("501");
+        trigger = withImage("502");
       });
-      expect(parts).toContain("501.png");
+
+      test("is given what the messages answered together held before an edit", async () => {
+        const goOnWith = await answerTogether();
+        trigger.attachments = new Collection();
+        trigger.content = "<@30> 別の頼み";
+        await goOnWith();
+        expect(inputs).toHaveLength(2);
+        expect(inputs[0]?.text).toContain("前の発言");
+        expect(JSON.stringify(inputs[0]?.parts)).toMatch(/501\.png.*502\.png/);
+        expect(inputs[1]?.text).toBe(inputs[0]?.text ?? "");
+        expect(inputs[1]?.parts).toEqual(inputs[0]?.parts ?? []);
+      });
+
+      test("does not start once one of them is deleted", async () => {
+        const goOnWith = await answerTogether();
+        spyOn(deletion, "isDeleted").mockImplementation((id) => id === first.id);
+        await goOnWith();
+        expect(inputs).toHaveLength(1);
+      });
+    });
+
+    const shellRuns = {
+      containerId: "container",
+      items: [
+        {
+          type: "openrouter:shell",
+          status: "completed",
+          container_id: "container",
+          action: { commands: ["ls"] },
+          output: [{ stdout: "a", stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+        },
+      ],
+    } as never;
+
+    test("waits until what the shell did is posted", async () => {
+      let posted = 0;
+      replyEnded.mockImplementationOnce(() => {
+        posted = shown().length;
+      });
+      generate = async (...args) => ({
+        ...(await answer("回答")(...args)),
+        shellRuns,
+      });
+      await onMessage(ask());
+      expect(posted).toBe(2);
+    });
+
+    test("says nothing of an answer that was made anew while its shell results were posted", async () => {
+      const trigger = ask();
+      generate = async (...args) => ({
+        ...(await answer("最初の回答")(...args)),
+        shellRuns,
+      });
+      send.mockImplementation(async (payload) => {
+        if (records.findByTrigger(trigger.id)?.status === "completed") {
+          send.mockImplementation(async (next) => addPage(next as never));
+          generate = answer("作り直した回答");
+          await onPress(press(trigger.id).interaction);
+        }
+        return addPage(payload as never);
+      });
+      await onMessage(trigger);
+      expect(replyEnded.mock.calls.map(([, said]) => said?.answer)).toEqual(["作り直した回答"]);
+      expect(shown()[0]).toContain("作り直した回答");
     });
 
     test("shows a call that ran without a confirmation, though there is nothing to say", async () => {
@@ -1220,7 +1307,13 @@ describe("regenerate button", () => {
       expect(replyEnded.mock.calls).toEqual([
         [
           trigger.id,
-          { request: "質問", answeredTogether: [], answer: "作り直した回答", earlier: [] },
+          {
+            request: "質問",
+            attachments: [],
+            requestedIn: [],
+            answer: "作り直した回答",
+            earlier: [],
+          },
         ],
       ]);
       expect(cancelled).toHaveBeenCalledWith(trigger.id);
