@@ -638,6 +638,58 @@ describe("McpService", () => {
         expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
       });
 
+      test("are judged by the roles of the last check, not by those of the offer", async () => {
+        const id = await registerForRole();
+        roles = { friend: ["r1", "r2"] };
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        roles = { friend: ["r2"] };
+        expect(await service.check(grant)).toBeNull();
+        // While the connection opens, only the role is left that the user has lost.
+        service.setUsers(change(id), { everyone: false, userIds: [], roleIds: ["r1"] });
+        expect(service.checkStored(grant)).toBe("user_not_allowed");
+        roles = { friend: ["r1"] };
+        expect(await service.check(grant)).toBeNull();
+        expect(service.checkStored(grant)).toBeNull();
+      });
+
+      test("go on when a role takes the place of the chosen user", async () => {
+        const id = await registerForRole();
+        service.setUsers(change(id), { everyone: false, userIds: ["friend"], roleIds: [] });
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        roles = { friend: ["r1"] };
+        service.setUsers(change(id), { everyone: false, userIds: [], roleIds: ["r1"] });
+        expect(await service.check(grant)).toBeNull();
+      });
+
+      test("are not given when Discord does not tell the roles within 5 seconds", async () => {
+        await registerForRole();
+        roles = { friend: ["r1"] };
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        jest.useFakeTimers();
+        try {
+          for (const [ask, refused] of [
+            [() => service.check(grant), "user_not_allowed"],
+            [() => service.grantsFor(GUILD, "friend"), []],
+          ] as const) {
+            fetchRoleIds.mockImplementationOnce(() => new Promise(() => {}));
+            const asked: Promise<unknown> = ask();
+            let settled = false;
+            void asked.then(() => {
+              settled = true;
+            });
+            jest.advanceTimersByTime(4_999);
+            for (let turn = 0; turn < 100; turn++) await Promise.resolve();
+            expect(settled).toBe(false);
+            jest.advanceTimersByTime(1);
+            expect(await asked).toEqual(refused);
+          }
+        } finally {
+          jest.useRealTimers();
+        }
+        // One failure does not end the grant.
+        expect(await service.check(grant)).toBeNull();
+      });
+
       test("are not given when Discord does not tell the roles", async () => {
         await registerForRole();
         roles = { friend: ["r1"] };

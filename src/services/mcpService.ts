@@ -61,7 +61,7 @@ export interface McpGrant {
   serverHost: string;
   guildId: string;
   userId: string;
-  /** The user's roles when the tool was offered. Empty when no server asked for them. */
+  /** The user's roles at the offer or the last `check`. Empty when no role had to decide. */
   roleIds: readonly string[];
   /** The sign-in whose account the tool was offered for. Null for a server without one. */
   signInId: string | null;
@@ -560,21 +560,24 @@ export class McpService {
 
   /**
    * `checkStored`, and whether the registrant still has the permission and a user who is allowed
-   * by a role still has one.
+   * by a role still has one. The grant then holds the roles of now, for a later `checkStored`.
    */
   async check(grant: McpGrant): Promise<McpRefusal | null> {
     const refusal = this.checkStored(grant);
-    if (refusal) return refusal;
     const server = this.repository.find(grant.serverId);
     if (!server) return "server_removed";
+    const mayHaveRole = this.repository.listRoles(server.id).length > 0;
+    // The roles in the grant are those of an earlier time, so they alone refuse nobody.
+    if (refusal && !(refusal === "user_not_allowed" && mayHaveRole)) return refusal;
     const { guildId, userId } = grant;
     const [permitted, roleIds] = await Promise.all([
       this.mayManage(guildId, server.registeredBy),
       this.isAllowedUser(server, userId, []) ? [] : this.rolesOf(guildId, userId),
     ]);
+    grant.roleIds = roleIds;
     if (!permitted) return "registrant_not_allowed";
     // The registrant can withdraw the tool or the user during the wait.
-    return this.checkStored({ ...grant, roleIds });
+    return this.checkStored(grant);
   }
 
   /** Rejects with `McpClientError`. The caller closes the connection. */
