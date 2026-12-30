@@ -33,8 +33,9 @@ ENV NODE_ENV=production
 EXPOSE 3000
 
 # シェルが無いので exec 形式で書く。シェル形式は /bin/sh -c を経由するため distroless では必ず失敗する
+# ポートの既定値 3000 は src/config の healthPort と同じ値にする
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["bun", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+  CMD ["bun", "-e", "fetch('http://localhost:' + Number(process.env.HEALTH_PORT ?? 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
 
 # Security: run as non-root user (distroless の既定は root)
 USER 1000:1000
