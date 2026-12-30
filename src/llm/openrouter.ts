@@ -1,6 +1,6 @@
 import type { AppConfig } from "../config";
 import {
-  type AppError,
+  AppError,
   AuthenticationError,
   BadRequestError,
   ConfigurationError,
@@ -1888,7 +1888,12 @@ export class OpenRouterClient
       throw new RateLimitError(message, retryAfterSeconds);
     }
 
-    throw this.buildApiError(response.status, message);
+    throw this.buildApiError(
+      response.status,
+      message,
+      metadata,
+      response.status === 402 ? response.headers?.get("Retry-After") : null,
+    );
   }
 
   /**
@@ -1917,7 +1922,7 @@ export class OpenRouterClient
     if (typeof code === "string") {
       throw new UnknownApiError(message);
     }
-    throw this.buildApiError(code, message);
+    throw this.buildApiError(code, message, metadata);
   }
 
   /**
@@ -1950,7 +1955,52 @@ export class OpenRouterClient
   }
 
   /** Maps an OpenRouter error code + message to the corresponding AppError subclass. */
-  private buildApiError(status: number | undefined, message: string): AppError {
+  private buildApiError(
+    status: number | undefined,
+    message: string,
+    metadata?: unknown,
+    retryAfter?: string | null,
+  ): AppError {
+    // https://openrouter.ai/docs/api_reference/limits
+    const source = isPlainObject(metadata) ? metadata.limit_source : undefined;
+    if (status === 403) {
+      const account =
+        this.source === "user"
+          ? "接続したアカウント"
+          : this.source === "guild"
+            ? "このサーバー"
+            : "Bot";
+      const advice =
+        this.source === "user"
+          ? "OpenRouter の設定を確認してください。"
+          : "管理者にお問い合わせください。";
+      if (source === "openrouter_key_limit") {
+        return new AppError(
+          message,
+          `${account} で使用する OpenRouter キーの利用上限に達しました。${advice}`,
+          status,
+        );
+      }
+      if (source === "openrouter_workspace_budget" || source === "openrouter_guardrail_budget") {
+        return new AppError(
+          message,
+          `${account} で使用する OpenRouter の予算上限に達しました。${advice}`,
+          status,
+        );
+      }
+    }
+    if (status === 402 && source === "openrouter_in_flight_budget") {
+      const wait =
+        retryAfter && /^\d+$/.test(retryAfter)
+          ? `${Number(retryAfter)}秒後に`
+          : "しばらく待ってから";
+      return new AppError(
+        message,
+        `処理中のリクエストで一時的に予算上限に達しました。${wait}再度お試しください。`,
+        status,
+      );
+    }
+
     switch (status) {
       case 400:
         if (message.includes("is not a valid model ID")) {

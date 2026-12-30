@@ -144,6 +144,10 @@ describe("ModelService", () => {
       mockLLMClient.listModelsWithPricing = mock(() => Promise.resolve([]));
 
       expect(await modelService.getAllModels()).toEqual([]);
+      await modelService.getModelName("test");
+      await modelService.isMultimodalCapable("test", "video");
+      await modelService.isMultimodalCapable("test", "image");
+      await modelService.getModelDetails("test");
       now += 9_999;
       expect(await modelService.getAllModels()).toEqual([]);
       expect(mockLLMClient.listModelsWithPricing).toHaveBeenCalledTimes(1);

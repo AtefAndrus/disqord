@@ -1286,6 +1286,27 @@ describe("OpenRouterClient", () => {
       await expect(client.chat(request)).rejects.toBeInstanceOf(AuthenticationError);
     });
 
+    test.each([
+      [403, "openrouter_workspace_budget", "予算"],
+      [403, "openrouter_guardrail_budget", "予算"],
+      [403, "openrouter_key_limit", "キー"],
+      [402, "openrouter_in_flight_budget", "12秒"],
+    ] as const)("%i %s は制限に応じた案内を返す", async (status, limit_source, hint) => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json(
+          { error: { message: "limit", metadata: { limit_source } } },
+          { status, headers: { "Retry-After": "12" } },
+        ),
+      );
+      const error = await client
+        .chat({ model: "test-model", messages: [{ role: "user", content: "Hi" }] })
+        .catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(AppError);
+      expect(error).not.toBeInstanceOf(ModerationError);
+      expect(error).not.toBeInstanceOf(InsufficientCreditsError);
+      expect((error as AppError).userMessage).toContain(hint);
+    });
+
     test("402エラーはInsufficientCreditsErrorをスローする", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,
@@ -3239,6 +3260,20 @@ describe("OpenRouterClient", () => {
         await expect(drain(client.chatStream(REQUEST))).rejects.toBeInstanceOf(
           InsufficientCreditsError,
         );
+      });
+
+      test("配信中の予算超過もツールの制限と区別する", async () => {
+        respondWithEvents([
+          {
+            type: "error",
+            code: 403,
+            message: "limit",
+            metadata: { limit_source: "openrouter_workspace_budget" },
+          },
+        ]);
+        await expect(drain(client.chatStream(REQUEST))).rejects.toMatchObject({
+          userMessage: expect.stringContaining("予算上限"),
+        });
       });
 
       test("flat な error イベントの code がシンボリック文字列なら UnknownApiError になる", async () => {
