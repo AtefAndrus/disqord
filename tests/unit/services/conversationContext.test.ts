@@ -1,9 +1,5 @@
 import { expect, mock, test } from "bun:test";
-import type {
-  IReplyRecordRepository,
-  ReplyPage,
-  ReplyRecord,
-} from "../../../src/db/repositories/replyRecord";
+import type { ReplyPage, ReplyRecord } from "../../../src/db/repositories/replyRecord";
 import {
   CALL_ID_TOKEN_ALLOWANCE,
   estimateToolResultTokens,
@@ -24,6 +20,7 @@ import type {
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
 import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import {
   estimateNormalizedMessageTokens,
   type RawDiscordMessage,
@@ -80,23 +77,10 @@ class FakeReader implements IDiscordMessageReader {
   }
 }
 
-const records = (): IReplyRecordRepository => ({
-  deletePendingWithoutPages: mock(() => true),
-  createPending: mock(() => true),
-  appendPage: mock(() => true),
-  removePage: mock(() => true),
-  finalize: mock(() => true),
+const records = (): IReplyRecordLookup => ({
   findByTrigger: mock(() => null),
   findByPage: mock(() => null),
-  reopenLatest: mock(() => false),
-  findLatestReply: mock(() => null),
   listPages: mock(() => []),
-  appendGenerations: mock(() => 0),
-  listGenerations: mock(() => []),
-  markPendingFailed: mock(() => 0),
-  deleteByGuild: mock(() => 0),
-  deleteByChannel: mock(() => 0),
-  deleteGuildsNotIn: mock(() => 0),
 });
 
 test("FakeReader reports exhausted REST budgets", async () => {

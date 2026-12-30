@@ -1,4 +1,3 @@
-import type { IReplyRecordRepository } from "../db/repositories/replyRecord";
 import { estimateToolResultTokens } from "../llm/contextBudget";
 import { READ_EARLIER_MAX_COUNT } from "../llm/tools/readEarlierMessages";
 import type {
@@ -49,6 +48,7 @@ import {
 } from "./messageAuthorization";
 import {
   classifyNotFoundMessage,
+  type IReplyRecordLookup,
   type MessageEligibilityCache,
   type MessageEligibilityExternalDeletionSet,
   type MessageEligibilityFetchedMessages,
@@ -465,11 +465,11 @@ export class ConversationWindowService {
   private generationCounter = 0;
   private readonly committedGenerations = new Map<string, number>();
   private readonly eligibility: MessageEligibilityService;
-  private readonly records: IReplyRecordRepository;
+  private readonly records: IReplyRecordLookup;
 
   constructor(
     private readonly reader: IDiscordMessageReader,
-    records: IReplyRecordRepository,
+    records: IReplyRecordLookup,
     private readonly now: () => number = () => Date.now(),
     private readonly inputCapability: (
       model: string,

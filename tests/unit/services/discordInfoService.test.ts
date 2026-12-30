@@ -1,7 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import type { Message } from "discord.js";
 import { ChannelType, Collection, PermissionFlagsBits } from "discord.js";
-import type { IReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import { estimateToolResultTokens } from "../../../src/llm/contextBudget";
 import { ConversationWindowService } from "../../../src/services/conversationWindow";
 import {
@@ -16,6 +15,7 @@ import type {
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
 import { reauthorizeConversationAccess } from "../../../src/services/messageAuthorization";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
 const NOW = Date.parse("2026-10-09T00:00:00Z");
@@ -29,23 +29,10 @@ const raw = (id: string, overrides: Partial<RawDiscordMessage> = {}): RawDiscord
   content: `message-${id}`,
   ...overrides,
 });
-const records = (): IReplyRecordRepository => ({
-  deletePendingWithoutPages: mock(() => true),
-  createPending: mock(() => true),
-  appendPage: mock(() => true),
-  removePage: mock(() => true),
-  finalize: mock(() => true),
+const records = (): IReplyRecordLookup => ({
   findByTrigger: mock(() => null),
   findByPage: mock(() => null),
-  reopenLatest: mock(() => false),
-  findLatestReply: mock(() => null),
   listPages: mock(() => []),
-  appendGenerations: mock(() => 0),
-  listGenerations: mock(() => []),
-  markPendingFailed: mock(() => 0),
-  deleteByGuild: mock(() => 0),
-  deleteByChannel: mock(() => 0),
-  deleteGuildsNotIn: mock(() => 0),
 });
 const event = (
   name: string,
@@ -72,7 +59,7 @@ async function fixture(
     type?: ChannelType;
     locked?: boolean;
     timedOut?: boolean;
-    repository?: IReplyRecordRepository;
+    repository?: IReplyRecordLookup;
     history?: RawDiscordMessage[];
     deadlineMs?: number;
   } = {},
@@ -683,7 +670,7 @@ test("private-thread membership 5xx is a transient read failure and preserves wr
   });
 });
 
-function replyRepository(): IReplyRecordRepository {
+function replyRepository(): IReplyRecordLookup {
   const repository = records();
   const record = {
     triggerMsgId: "100",

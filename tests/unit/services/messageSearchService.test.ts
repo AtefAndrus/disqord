@@ -1,6 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
 import { ChannelType, Collection, type Message, PermissionFlagsBits } from "discord.js";
-import type { IReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import type { MessageSearchArgs } from "../../../src/llm/tools/registry";
 import { ConversationWindowService } from "../../../src/services/conversationWindow";
 import type {
@@ -13,6 +12,7 @@ import type {
   IGuildMessageSearcher,
   SearchedThread,
 } from "../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import { MessageSearchService } from "../../../src/services/messageSearchService";
 import { REASONING_COMPONENT_ID } from "../../../src/utils/chatContainerBuilder";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
@@ -71,7 +71,7 @@ interface ServerFixture {
   threadMember?: boolean;
   allowedChannels?: string[] | null;
   history?: RawDiscordMessage[];
-  records?: Partial<IReplyRecordRepository>;
+  records?: Partial<IReplyRecordLookup>;
   deadlineMs?: number;
   /** Runs while a search request is under way, to change the server mid-search. */
   onSearch?: (request: number) => void | Promise<void>;
@@ -173,9 +173,8 @@ function buildServer(server: ServerFixture) {
     findByTrigger: () => null,
     findByPage: () => null,
     listPages: () => [],
-    listGenerations: () => [],
     ...server.records,
-  } as unknown as IReplyRecordRepository;
+  } satisfies IReplyRecordLookup;
   return { trigger, guild, reader, records, remote, channelId };
 }
 

@@ -75,153 +75,25 @@ export function applyMigrations(db: Database): void {
     )
   `);
 
-  // Migration: Add free_models_only column
   const columns = db.query<{ name: string }, []>("PRAGMA table_info(guild_settings)").all();
-  const hasFreeModelsOnly = columns.some((c) => c.name === "free_models_only");
-  if (!hasFreeModelsOnly) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN free_models_only INTEGER NOT NULL DEFAULT 0
-    `);
-  }
-
-  // Migration: Add show_llm_details column
-  const columnsAfterFreeModels = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasShowLlmDetails = columnsAfterFreeModels.some((c) => c.name === "show_llm_details");
-  if (!hasShowLlmDetails) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN show_llm_details INTEGER NOT NULL DEFAULT 1
-    `);
-  }
-
-  // Migration: Add auto_reply_channels column (JSON array)
-  const columnsAfterLlmDetails = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasAutoReplyChannels = columnsAfterLlmDetails.some((c) => c.name === "auto_reply_channels");
-  if (!hasAutoReplyChannels) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN auto_reply_channels TEXT DEFAULT NULL
-    `);
-  }
-
-  // Migration: Add web_search_enabled column (off by default: every search is billed)
-  const columnsAfterAutoReply = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasWebSearchEnabled = columnsAfterAutoReply.some((c) => c.name === "web_search_enabled");
-  if (!hasWebSearchEnabled) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN web_search_enabled INTEGER NOT NULL DEFAULT 0
-    `);
-  }
-
-  // Migration: Add reasoning_display_enabled column (off by default: reasoning is private)
-  const columnsAfterWebSearch = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasReasoningDisplayEnabled = columnsAfterWebSearch.some(
-    (c) => c.name === "reasoning_display_enabled",
-  );
-  if (!hasReasoningDisplayEnabled) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN reasoning_display_enabled INTEGER NOT NULL DEFAULT 0
-    `);
-  }
-
-  // Migration: Add twitter_expand_enabled column (on by default: tweet expansion is free)
-  const columnsAfterReasoningDisplay = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasTwitterExpandEnabled = columnsAfterReasoningDisplay.some(
-    (c) => c.name === "twitter_expand_enabled",
-  );
-  if (!hasTwitterExpandEnabled) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN twitter_expand_enabled INTEGER NOT NULL DEFAULT 1
-    `);
-  }
-
-  // Migration: Add history_enabled column (off by default: persistence is opt-in)
-  const columnsAfterTwitterExpand = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasHistoryEnabled = columnsAfterTwitterExpand.some((c) => c.name === "history_enabled");
-  if (!hasHistoryEnabled) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN history_enabled INTEGER NOT NULL DEFAULT 0
-    `);
-  }
-
-  if (
-    !db
-      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-      .all()
-      .some((c) => c.name === "discord_tools_enabled")
-  ) {
-    db.run(
-      "ALTER TABLE guild_settings ADD COLUMN discord_tools_enabled INTEGER NOT NULL DEFAULT 0",
-    );
-  }
-  if (
-    !db
-      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-      .all()
-      .some((c) => c.name === "cron_enabled")
-  ) {
-    db.run("ALTER TABLE guild_settings ADD COLUMN cron_enabled INTEGER NOT NULL DEFAULT 0");
-  }
-
-  if (
-    !db
-      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-      .all()
-      .some((column) => column.name === "reply_gate_enabled")
-  ) {
-    db.run("ALTER TABLE guild_settings ADD COLUMN reply_gate_enabled INTEGER NOT NULL DEFAULT 0");
-  }
-  if (
-    !db
-      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-      .all()
-      .some((column) => column.name === "image_generation_enabled")
-  ) {
-    db.run(
-      "ALTER TABLE guild_settings ADD COLUMN image_generation_enabled INTEGER NOT NULL DEFAULT 0",
-    );
-  }
-  if (
-    !db
-      .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-      .all()
-      .some((column) => column.name === "transcription_enabled")
-  ) {
-    db.run(
-      "ALTER TABLE guild_settings ADD COLUMN transcription_enabled INTEGER NOT NULL DEFAULT 0",
-    );
-  }
-
-  // Migration: Add the optional guild settings administrator role
-  const columnsAfterHistory = db
-    .query<{ name: string }, []>("PRAGMA table_info(guild_settings)")
-    .all();
-  const hasAdminRoleId = columnsAfterHistory.some((c) => c.name === "admin_role_id");
-  if (!hasAdminRoleId) {
-    db.run(`
-      ALTER TABLE guild_settings
-      ADD COLUMN admin_role_id TEXT
-    `);
-  }
-
   for (const [name, definition] of [
+    ["free_models_only", "INTEGER NOT NULL DEFAULT 0"],
+    ["show_llm_details", "INTEGER NOT NULL DEFAULT 1"],
+    ["auto_reply_channels", "TEXT DEFAULT NULL"],
+    // off by default: every search is billed
+    ["web_search_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    // off by default: reasoning is private
+    ["reasoning_display_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    // on by default: tweet expansion is free
+    ["twitter_expand_enabled", "INTEGER NOT NULL DEFAULT 1"],
+    // off by default: persistence is opt-in
+    ["history_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["discord_tools_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["cron_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["reply_gate_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["image_generation_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["transcription_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["admin_role_id", "TEXT"],
     ["allowed_channels", "TEXT"],
     ["settings_version", "INTEGER NOT NULL DEFAULT 0"],
     ["updated_by", "TEXT"],
@@ -231,8 +103,10 @@ export function applyMigrations(db: Database): void {
     ["message_search_enabled", "INTEGER NOT NULL DEFAULT 0"],
     ["code_execution_enabled", "INTEGER NOT NULL DEFAULT 0"],
     ["code_execution_network_enabled", "INTEGER NOT NULL DEFAULT 0"],
+    ["image_model", "TEXT"],
+    ["transcription_model", "TEXT"],
   ]) {
-    if (!columnsAfterHistory.some((column) => column.name === name)) {
+    if (!columns.some((column) => column.name === name)) {
       db.run(`ALTER TABLE guild_settings ADD COLUMN ${name} ${definition}`);
     }
   }
@@ -428,8 +302,6 @@ export function applyMigrations(db: Database): void {
     )
   `);
   for (const [table, name] of [
-    ["guild_settings", "image_model"],
-    ["guild_settings", "transcription_model"],
     ["channel_settings", "image_model"],
     ["user_settings", "image_model"],
     ["mcp_servers", "sign_in_id"], // ブラウザでのサインインごとの UUID。サインインしていない登録では NULL

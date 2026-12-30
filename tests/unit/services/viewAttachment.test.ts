@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { IReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import type { ITranscriptionClient } from "../../../src/llm/openrouter";
 import { createViewAttachmentTool } from "../../../src/llm/tools/viewAttachment";
 import { ConversationWindowService } from "../../../src/services/conversationWindow";
@@ -9,6 +8,7 @@ import type {
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
 import type { ConversationAccess } from "../../../src/services/messageAuthorization";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import { TranscriptionSession } from "../../../src/services/transcriptionSession";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
@@ -45,24 +45,11 @@ function humanWithAttachments(): RawDiscordMessage {
   };
 }
 
-function records(): IReplyRecordRepository {
+function records(): IReplyRecordLookup {
   return {
-    deletePendingWithoutPages: mock(() => true),
-    createPending: () => true,
-    appendPage: () => true,
-    removePage: () => true,
-    finalize: () => true,
     findByTrigger: () => null,
     findByPage: () => null,
-    reopenLatest: () => false,
-    findLatestReply: () => null,
     listPages: () => [],
-    appendGenerations: () => 0,
-    listGenerations: () => [],
-    markPendingFailed: () => 0,
-    deleteByGuild: () => 0,
-    deleteByChannel: () => 0,
-    deleteGuildsNotIn: () => 0,
   };
 }
 
