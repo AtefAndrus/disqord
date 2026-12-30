@@ -1015,7 +1015,13 @@ describe("OpenRouterClient", () => {
       >;
       // function tool の定義は `function` ラッパーなしの flat な形で送る。
       expect(body.tools).toEqual([
-        { type: "function", name: "get_weather", description: "Get weather", parameters: {} },
+        {
+          type: "function",
+          name: "get_weather",
+          description: "Get weather",
+          parameters: {},
+          strict: false,
+        },
       ]);
       expect(body.tool_choice).toBe("auto");
       expect(body.parallel_tool_calls).toBe(false);
@@ -1039,7 +1045,7 @@ describe("OpenRouterClient", () => {
         unknown
       >;
       expect(body.tools).toEqual([
-        { type: "function", name: "ping", description: "", parameters: {} },
+        { type: "function", name: "ping", description: "", parameters: {}, strict: false },
         { type: "openrouter:web_search", parameters: { max_results: 3 } },
       ]);
       expect(body.tool_choice).toEqual({ type: "function", name: "ping" });
@@ -1700,7 +1706,7 @@ describe("OpenRouterClient", () => {
           (mockFetch.mock.calls[0][1] as RequestInit).body as string,
         ) as Record<string, unknown>;
         expect(body.tools).toEqual([
-          { type: "function", name: "ping", description: "", parameters: {} },
+          { type: "function", name: "ping", description: "", parameters: {}, strict: false },
         ]);
         expect(body.tool_choice).toBe("required");
         expect(body.parallel_tool_calls).toBe(true);
