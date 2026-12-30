@@ -10,7 +10,7 @@
 | 機能 | 優先度 | ステータス | 概要 |
 | ---- | ------ | ---------- | ---- |
 | [判定とツール選択の評価を分割し、1 変更ずつ改善する](changes/eval-hillclimbing/design.md) | 中 | in-progress | 返答判定と反応判定の評価の例を train と test に分け、ツール選択の評価を足し、1 回に 1 つの変更を両方の集合で測って採否を決める手順を定める |
-| [MCP サーバを使える人をロールで選ぶ](changes/mcp-user-roles/design.md) | 中 | in-progress | 登録した MCP サーバを使える人として、Discord のロールも選べるようにする。ロールが付いているかは、返答を始めるときとツールの実行を始めるときに確認する |
+| [MCP サーバを使える人をロールで選ぶ](changes/mcp-user-roles/design.md) | 中 | implemented | 登録した MCP サーバを使える人として、Discord のロールも選べるようにする。ロールが付いているかは、返答を始めるときとツールの実行を始めるときに確認する |
 | [生成中に同じ人が送った追加の発言の扱い](changes/busy-followup-handling/design.md) | 低 | investigating | 返答の生成中に同じ人が訂正や追加を送ったとき、前の生成を止めて、両方の発言に 1 つの返答で答え直す |
 | [選択肢のボタンで利用者に聞き返すツール](changes/clarify-choice-tool/design.md) | 低 | investigating | 依頼が曖昧なとき、モデルが選択肢のボタンの付いた質問を出し、依頼した人が押すと、その選択を受けて次の返答を始める |
 | [定期実行に flex の service tier を使う](changes/cron-flex-tier/design.md) | 低 | investigating | 定期実行の生成リクエストに flex の service tier を指定し、同じモデルのまま優先度の低い処理枠で生成する。費用が下がるかはモデルのエンドポイントの値段による。flex が使えないときは今と同じリクエストで送り直す |
