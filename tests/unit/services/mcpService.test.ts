@@ -605,6 +605,7 @@ describe("McpService", () => {
           [GUILD, "stranger"],
         ]);
         const [grant] = await service.grantsFor(GUILD, "friend");
+        expect(service.checkStored(grant)).toBeNull();
         fetchRoleIds.mockClear();
         expect(await service.check(grant)).toBeNull();
         expect(fetchRoleIds.mock.calls).toEqual([[GUILD, "friend"]]);

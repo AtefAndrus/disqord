@@ -115,6 +115,39 @@ describe("McpToolSession", () => {
     }
   });
 
+  test("judges each of two overlapping calls by the roles of its own check", async () => {
+    const lookups = [["r1"], ["r2"]];
+    service.check.mockImplementation(async (checked) => {
+      checked.roleIds = lookups.shift() ?? [];
+      return null;
+    });
+    const connected = Promise.withResolvers<void>();
+    service.connect.mockImplementation(async () => {
+      await connected.promise;
+      return { tools: [], callTool, close };
+    });
+    try {
+      const [tool] = await session.load();
+      const calls = [call(tool), call(tool)];
+      while (service.connect.mock.calls.length < 2) await Promise.resolve();
+      connected.resolve();
+      await Promise.all(calls);
+      expect(service.checkStored.mock.calls.map(([checked]) => checked.roleIds)).toEqual([
+        ["r1"],
+        ["r2"],
+      ]);
+
+      grants = [grant("post", { access: "write" })];
+      lookups.push(["r1"], ["r2"]);
+      const [write] = await session.load();
+      await Promise.all([call(write), call(write)]);
+      expect(propose.mock.calls.map(([proposed]) => proposed.roleIds)).toEqual([["r1"], ["r2"]]);
+    } finally {
+      service.check.mockImplementation(async () => null);
+      service.connect.mockImplementation(async () => ({ tools: [], callTool, close }));
+    }
+  });
+
   test("checks, connects, compares, checks again, and calls, in this order", async () => {
     const order: string[] = [];
     const step = <T>(name: string, value: T): T => {

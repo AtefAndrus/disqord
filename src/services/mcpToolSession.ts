@@ -336,9 +336,11 @@ export class McpToolSession implements IMcpToolSession {
     signal: AbortSignal,
     budgetTokens?: number,
   ): Promise<IToolHandlerResult> {
+    // `check` puts the user's roles of now into the grant, and calls of one tool can overlap.
+    const own = { ...grant };
     return grant.access === "write"
-      ? this.requestApproval(grant, args, signal)
-      : this.read(grant, args, signal, budgetTokens);
+      ? this.requestApproval(own, args, signal)
+      : this.read(own, args, signal, budgetTokens);
   }
 
   private toTool(grant: McpGrant): IClientTool {
