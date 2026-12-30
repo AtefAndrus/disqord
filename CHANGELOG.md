@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.29.0] - 2026-12-30
+
+
+### Added
+
+- MCP サーバを使える人に Discord のロールを選べるようにする ([#399](https://github.com/AtefAndrus/disqord/pull/399))
+
+
+### Fixed
+
+- MCP のツールが空の引数で呼ばれる不具合を修正 ([#398](https://github.com/AtefAndrus/disqord/pull/398))
+
+
 ## [1.28.0] - 2026-12-30
 
 
@@ -632,6 +645,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.29.0]: https://github.com/AtefAndrus/disqord/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/AtefAndrus/disqord/compare/v1.27.0...v1.28.0
 [1.27.0]: https://github.com/AtefAndrus/disqord/compare/v1.26.0...v1.27.0
 [1.26.0]: https://github.com/AtefAndrus/disqord/compare/v1.25.1...v1.26.0
