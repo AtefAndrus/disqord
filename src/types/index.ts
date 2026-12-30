@@ -315,6 +315,7 @@ export type ResponsesInputItem =
 
 export interface ResponsesFunctionTool extends FunctionToolDefinition {
   type: "function";
+  strict: boolean;
 }
 
 export type ResponsesToolChoice = "auto" | "none" | "required" | { type: "function"; name: string };

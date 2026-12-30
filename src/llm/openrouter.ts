@@ -805,9 +805,11 @@ function toResponsesBody(request: ChatCompletionRequest, stream: boolean): Recor
   const hasTools = Array.isArray(tools) && tools.length > 0;
   // Responses takes a function tool's definition flat, without Chat
   // Completions' `function` wrapper. Server tools are the same on both APIs.
+  // `strict` is not left out: without it, meta/muse-ember-1.1 left an object without fixed keys
+  // empty, and openai/gpt-6-luna filled in every optional argument (observed 2026-12-30).
   const responsesTools = tools?.map((tool): ResponsesFunctionTool | ServerTool =>
     tool.type === "function"
-      ? { type: "function", ...(tool as FunctionTool).function }
+      ? { type: "function", ...(tool as FunctionTool).function, strict: false }
       : (tool as ServerTool),
   );
   const responsesToolChoice: ResponsesToolChoice | undefined =
