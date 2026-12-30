@@ -1,10 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, mock, test } from "bun:test";
-import type {
-  IReplyRecordRepository,
-  ReplyPage,
-  ReplyRecord,
-} from "../../../src/db/repositories/replyRecord";
+import type { ReplyPage, ReplyRecord } from "../../../src/db/repositories/replyRecord";
 import { ReplyRecordRepository } from "../../../src/db/repositories/replyRecord";
 import { applyMigrations } from "../../../src/db/schema";
 import type {
@@ -13,6 +9,7 @@ import type {
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
 import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import {
   classifyNotFoundMessage,
   type MessageEligibilityCache,
@@ -62,25 +59,12 @@ function setup(
   pages: ReplyPage[],
   fetch: (id: string) => Promise<DiscordMessageFetchResult>,
 ): { service: MessageEligibilityService; budget: DiscordRestBudget } {
-  const records: IReplyRecordRepository = {
-    deletePendingWithoutPages: mock(() => true),
-    createPending: mock(() => true),
-    appendPage: mock(() => true),
-    removePage: mock(() => true),
-    finalize: mock(() => true),
+  const records: IReplyRecordLookup = {
     findByTrigger: mock((id: string) => (id === "trigger" ? triggerRecord : null)),
     findByPage: mock((id: string) =>
       pages.some((page) => page.pageMsgId === id) ? triggerRecord : null,
     ),
-    reopenLatest: mock(() => false),
-    findLatestReply: mock(() => null),
     listPages: mock(() => pages),
-    appendGenerations: mock(() => 0),
-    listGenerations: mock(() => []),
-    markPendingFailed: mock(() => 0),
-    deleteByGuild: mock(() => 0),
-    deleteByChannel: mock(() => 0),
-    deleteGuildsNotIn: mock(() => 0),
   };
   const reader: IDiscordMessageReader = {
     list: mock(async (): Promise<DiscordMessageListResult> => ({ status: "ok", messages: [] })),
@@ -150,26 +134,13 @@ describe("MessageEligibilityService", () => {
     const page = botPage("page");
     const replyRecord = record();
     let pageListCalls = 0;
-    const records: IReplyRecordRepository = {
-      deletePendingWithoutPages: mock(() => true),
-      createPending: mock(() => true),
-      appendPage: mock(() => true),
-      removePage: mock(() => true),
-      finalize: mock(() => true),
+    const records: IReplyRecordLookup = {
       findByTrigger: mock((id: string) => (id === "trigger" ? replyRecord : null)),
       findByPage: mock((id: string) => (id === "page" ? replyRecord : null)),
-      reopenLatest: mock(() => false),
-      findLatestReply: mock(() => null),
       listPages: mock(() => {
         pageListCalls += 1;
         return pageListCalls === 1 ? [{ pageMsgId: "page", triggerMsgId: "trigger", seq: 0 }] : [];
       }),
-      appendGenerations: mock(() => 0),
-      listGenerations: mock(() => []),
-      markPendingFailed: mock(() => 0),
-      deleteByGuild: mock(() => 0),
-      deleteByChannel: mock(() => 0),
-      deleteGuildsNotIn: mock(() => 0),
     };
     const reader: IDiscordMessageReader = {
       list: mock(async (): Promise<DiscordMessageListResult> => ({ status: "ok", messages: [] })),
@@ -252,23 +223,10 @@ describe("MessageEligibilityService", () => {
 
   test("excludes a human message when no record exists at its 404", async () => {
     const trigger = human("trigger");
-    const records: IReplyRecordRepository = {
-      deletePendingWithoutPages: mock(() => true),
-      createPending: mock(() => true),
-      appendPage: mock(() => true),
-      removePage: mock(() => true),
-      finalize: mock(() => true),
+    const records: IReplyRecordLookup = {
       findByTrigger: mock(() => null),
       findByPage: mock(() => null),
-      reopenLatest: mock(() => false),
-      findLatestReply: mock(() => null),
       listPages: mock(() => []),
-      appendGenerations: mock(() => 0),
-      listGenerations: mock(() => []),
-      markPendingFailed: mock(() => 0),
-      deleteByGuild: mock(() => 0),
-      deleteByChannel: mock(() => 0),
-      deleteGuildsNotIn: mock(() => 0),
     };
     const reader: IDiscordMessageReader = {
       list: mock(async (): Promise<DiscordMessageListResult> => ({ status: "ok", messages: [] })),

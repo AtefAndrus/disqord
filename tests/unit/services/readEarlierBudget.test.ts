@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import type { IReplyRecordRepository, ReplyRecord } from "../../../src/db/repositories/replyRecord";
+import type { ReplyRecord } from "../../../src/db/repositories/replyRecord";
 import { estimateToolResultTokens } from "../../../src/llm/contextBudget";
 import {
   type BuildConversationWindowInput,
@@ -12,6 +12,7 @@ import type {
   DiscordRestBudget,
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import type { RawDiscordMessage } from "../../../src/utils/discordMessageNormalizer";
 
 const NOW = Date.parse("2026-09-22T12:00:00.000Z");
@@ -90,24 +91,11 @@ class ScriptedReader implements IDiscordMessageReader {
   }
 }
 
-function records(overrides: Partial<IReplyRecordRepository> = {}): IReplyRecordRepository {
+function records(overrides: Partial<IReplyRecordLookup> = {}): IReplyRecordLookup {
   return {
-    deletePendingWithoutPages: mock(() => true),
-    createPending: () => true,
-    appendPage: () => true,
-    removePage: () => true,
-    finalize: () => true,
     findByTrigger: () => null,
     findByPage: () => null,
-    reopenLatest: () => false,
-    findLatestReply: () => null,
     listPages: () => [],
-    appendGenerations: () => 0,
-    listGenerations: () => [],
-    markPendingFailed: () => 0,
-    deleteByGuild: () => 0,
-    deleteByChannel: () => 0,
-    deleteGuildsNotIn: () => 0,
     ...overrides,
   };
 }

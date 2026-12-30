@@ -1,10 +1,5 @@
 import { afterEach, test } from "bun:test";
-import type {
-  IReplyRecordRepository,
-  ReplyGeneration,
-  ReplyPage,
-  ReplyRecord,
-} from "../../../src/db/repositories/replyRecord";
+import type { ReplyPage, ReplyRecord } from "../../../src/db/repositories/replyRecord";
 import type { ToolLlmResult } from "../../../src/llm/tools/registry";
 import type {
   BuildConversationWindowInput,
@@ -23,6 +18,7 @@ import type {
   IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
 import { DiscordRestBudget } from "../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import {
   authorNames,
   estimateNormalizedMessageTokens,
@@ -171,36 +167,8 @@ function okList(messages: RawDiscordMessage[]): DiscordMessageListResult {
   return { status: "ok", messages };
 }
 
-class ScenarioRecords implements IReplyRecordRepository {
+class ScenarioRecords implements IReplyRecordLookup {
   constructor(readonly state: RecordStateSnapshot) {}
-
-  deletePendingWithoutPages(): boolean {
-    return false;
-  }
-
-  createPending(): boolean {
-    return true;
-  }
-
-  appendPage(): boolean {
-    return true;
-  }
-
-  removePage(): boolean {
-    return true;
-  }
-
-  finalize(): boolean {
-    return true;
-  }
-
-  reopenLatest(): boolean {
-    return false;
-  }
-
-  findLatestReply(): ReplyRecord | null {
-    return null;
-  }
 
   findByTrigger(triggerMsgId: string): ReplyRecord | null {
     return this.state.records.get(triggerMsgId) ?? null;
@@ -215,35 +183,11 @@ class ScenarioRecords implements IReplyRecordRepository {
     return null;
   }
 
-  appendGenerations(): number {
-    return 0;
-  }
-
-  listGenerations(): ReplyGeneration[] {
-    return [];
-  }
-
   listPages(triggerMsgId: string): ReplyPage[] {
     const pages = [...(this.state.pages.get(triggerMsgId) ?? [])];
     this.state.afterListPages?.(triggerMsgId);
     this.state.afterListPages = undefined;
     return pages;
-  }
-
-  markPendingFailed(): number {
-    return 0;
-  }
-
-  deleteByGuild(): number {
-    return 0;
-  }
-
-  deleteByChannel(): number {
-    return 0;
-  }
-
-  deleteGuildsNotIn(): number {
-    return 0;
   }
 
   recordForTrigger(triggerMsgId: string): ReplyRecord | undefined {

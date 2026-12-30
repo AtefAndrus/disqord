@@ -1,9 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import type {
-  IReplyRecordRepository,
-  ReplyPage,
-  ReplyRecord,
-} from "../../../src/db/repositories/replyRecord";
+import type { ReplyPage, ReplyRecord } from "../../../src/db/repositories/replyRecord";
 import {
   type BuildConversationWindowInput,
   ConversationWindowService,
@@ -14,6 +10,7 @@ import {
   DiscordRestBudget,
   type IDiscordMessageReader,
 } from "../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../src/services/messageEligibility";
 import { MessageEligibilityService } from "../../../src/services/messageEligibility";
 import type {
   NormalizedMessage,
@@ -124,28 +121,15 @@ interface StoredReply {
   pages: ReplyPage[];
 }
 
-function records(replies: StoredReply[] = []): IReplyRecordRepository {
+function records(replies: StoredReply[] = []): IReplyRecordLookup {
   const byTrigger = (id: string): StoredReply | undefined =>
     replies.find((reply) => reply.record.triggerMsgId === id);
   const byPage = (id: string): StoredReply | undefined =>
     replies.find((reply) => reply.pages.some((page) => page.pageMsgId === id));
   return {
-    deletePendingWithoutPages: mock(() => true),
-    createPending: mock(() => true),
-    appendPage: mock(() => true),
-    removePage: mock(() => true),
-    finalize: mock(() => true),
     findByTrigger: mock((id: string) => byTrigger(id)?.record ?? null),
     findByPage: mock((id: string) => byPage(id)?.record ?? null),
-    reopenLatest: mock(() => false),
-    findLatestReply: mock(() => null),
     listPages: mock((id: string) => byTrigger(id)?.pages ?? []),
-    appendGenerations: mock(() => 0),
-    listGenerations: mock(() => []),
-    markPendingFailed: mock(() => 0),
-    deleteByGuild: mock(() => 0),
-    deleteByChannel: mock(() => 0),
-    deleteGuildsNotIn: mock(() => 0),
   };
 }
 

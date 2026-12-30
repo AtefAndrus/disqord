@@ -21,10 +21,7 @@ import {
   createMessageCreateHandler,
   toRawDiscordMessage,
 } from "../../../../src/bot/events/messageCreate";
-import type {
-  IReplyRecordRepository,
-  ReplyGeneration,
-} from "../../../../src/db/repositories/replyRecord";
+import type { ReplyGeneration } from "../../../../src/db/repositories/replyRecord";
 import { ApiKeyUnreadableError, AppError, RateLimitError } from "../../../../src/errors";
 import type { ILLMClient } from "../../../../src/llm/openrouter";
 import type { IToolLoopUpdater, ToolLoopOutcome } from "../../../../src/llm/toolLoop";
@@ -39,6 +36,7 @@ import {
   ConversationWindowService,
 } from "../../../../src/services/conversationWindow";
 import type { IDiscordMessageReader } from "../../../../src/services/discordMessageReader";
+import type { IReplyRecordLookup } from "../../../../src/services/messageEligibility";
 import { type IModelService, ModelService } from "../../../../src/services/modelService";
 import { ReplyGateService } from "../../../../src/services/replyGateService";
 import type { IReplyRecordService } from "../../../../src/services/replyRecordService";
@@ -343,6 +341,18 @@ describe("createMessageCreateHandler", () => {
   // 指定したidのbotMessageの delete() を意図的に失敗させるための述語（指摘4のテスト用）
   let deleteShouldFail: (id: string) => boolean;
 
+  function createHandler(
+    options?: Parameters<typeof createMessageCreateHandler>[4],
+  ): ReturnType<typeof createMessageCreateHandler> {
+    return createMessageCreateHandler(
+      mockChatService,
+      mockSettingsService,
+      mockModelService,
+      createMockApiKeyService(),
+      options,
+    );
+  }
+
   function createMockBotMessage(id: string): MockBotMessage {
     return {
       id,
@@ -510,16 +520,10 @@ describe("createMessageCreateHandler", () => {
       if (!mention) await enableGate();
       const takeFor = mock(() => []);
       const add = mock(async () => null);
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        {
-          batcher: { has: () => false, takeFor, add } as never,
-          replyDeletion: { isDeleted: () => true } as never,
-        },
-      )(mockMessage as never);
+      await createHandler({
+        batcher: { has: () => false, takeFor, add } as never,
+        replyDeletion: { isDeleted: () => true } as never,
+      })(mockMessage as never);
       expect(takeFor).not.toHaveBeenCalled();
       expect(add).not.toHaveBeenCalled();
     });
@@ -558,21 +562,15 @@ describe("createMessageCreateHandler", () => {
         attachments: [],
         ref: "m1",
       });
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        {
-          conversationWindow: window,
-          replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
-          reactionGate: { judge: reaction },
-          replyDeletion: {
-            isDeleted: (id) => deleted && id === mockMessage.id,
-            deleteReply: async () => {},
-          },
+      await createHandler({
+        conversationWindow: window,
+        replyGate: { judge, wasSilenced: () => false, wasAnswered: () => false },
+        reactionGate: { judge: reaction },
+        replyDeletion: {
+          isDeleted: (id) => deleted && id === mockMessage.id,
+          deleteReply: async () => {},
         },
-      )(mockMessage as never);
+      })(mockMessage as never);
       expect(judge).toHaveBeenCalledTimes(1);
       expect(reaction).toHaveBeenCalledTimes(remove ? 0 : 1);
     },
@@ -592,12 +590,7 @@ describe("createMessageCreateHandler", () => {
         ["2", { username: "bob", globalName: null }],
       ]),
     });
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    )(mockMessage as never);
+    await createHandler()(mockMessage as never);
     expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
       "guild-123",
       expect.objectContaining({ text: expected }),
@@ -729,15 +722,9 @@ describe("createMessageCreateHandler", () => {
         wasSilenced: mock(() => false),
         wasAnswered: mock(() => false),
       };
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        {
-          replyGate,
-        },
-      )(mockMessage as never);
+      await createHandler({
+        replyGate,
+      })(mockMessage as never);
       expect(replyGate.judge).not.toHaveBeenCalled();
       expect(replyGate.wasSilenced).not.toHaveBeenCalled();
       if (kind !== "outside-auto") expect(mockSend).toHaveBeenCalled();
@@ -807,19 +794,13 @@ describe("createMessageCreateHandler", () => {
     ],
   ])("%s answers with the auto-reply instruction", async (_label, judge) => {
     await enableGate();
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        replyGate: {
-          judge: mock(judge),
-          wasSilenced: mock(() => false),
-          wasAnswered: mock(() => false),
-        },
+    await createHandler({
+      replyGate: {
+        judge: mock(judge),
+        wasSilenced: mock(() => false),
+        wasAnswered: mock(() => false),
       },
-    )(mockMessage as never);
+    })(mockMessage as never);
     expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
       "guild-123",
       expect.objectContaining({ autoReply: true }),
@@ -830,12 +811,7 @@ describe("createMessageCreateHandler", () => {
   });
 
   test("a mention is answered without the auto-reply instruction", async () => {
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
     const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
       .calls[0]?.[1] as { autoReply?: boolean };
@@ -852,15 +828,9 @@ describe("createMessageCreateHandler", () => {
       wasSilenced: mock(() => false),
       wasAnswered: mock(() => false),
     };
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        replyGate,
-      },
-    )(mockMessage as never);
+    await createHandler({
+      replyGate,
+    })(mockMessage as never);
     expect(replyGate.judge).toHaveBeenCalledTimes(1);
     expect(mockFetch).not.toHaveBeenCalled();
     expect(mockReply).not.toHaveBeenCalled();
@@ -876,20 +846,14 @@ describe("createMessageCreateHandler", () => {
       throw new Error("Unknown Message");
     });
     const replyRecordService = gateRecords();
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        replyGate: {
-          judge: mock(async () => "reply" as const),
-          wasSilenced: mock(() => false),
-          wasAnswered: mock(() => false),
-        },
-        replyRecordService,
+    const handler = createHandler({
+      replyGate: {
+        judge: mock(async () => "reply" as const),
+        wasSilenced: mock(() => false),
+        wasAnswered: mock(() => false),
       },
-    );
+      replyRecordService,
+    });
     await expect(handler(mockMessage as never)).rejects.toThrow("Unknown Message");
     expect(replyRecordService.deletePendingWithoutPages).toHaveBeenCalledWith(mockMessage.id);
     expect(mockSend).not.toHaveBeenCalled();
@@ -904,16 +868,10 @@ describe("createMessageCreateHandler", () => {
       wasAnswered: mock(() => false),
     };
     const replyRecordService = gateRecords();
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        replyGate,
-        replyRecordService,
-      },
-    )(mockMessage as never);
+    await createHandler({
+      replyGate,
+      replyRecordService,
+    })(mockMessage as never);
     expect(replyGate.judge).not.toHaveBeenCalled();
     expect(replyRecordService.createPending).not.toHaveBeenCalled();
     expect(mockReply).not.toHaveBeenCalled();
@@ -940,16 +898,10 @@ describe("createMessageCreateHandler", () => {
         wasAnswered: mock(() => false),
       };
       const replyRecordService = gateRecords();
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        {
-          replyGate,
-          replyRecordService,
-        },
-      )(mockMessage as never);
+      await createHandler({
+        replyGate,
+        replyRecordService,
+      })(mockMessage as never);
       expect(replyGate.judge).toHaveBeenCalledTimes(1);
       if (kind === "text") {
         expect(mockSend).toHaveBeenCalled();
@@ -1007,17 +959,11 @@ describe("createMessageCreateHandler", () => {
       });
       // The bot's reply is looked up by the message it answered.
       const wasAnswered = mock((id: string) => answered && id === "old");
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        {
-          replyGate: { judge, wasSilenced: mock(() => false), wasAnswered },
-          replyRecordService,
-          conversationWindow: { build } as unknown as ConversationWindowService,
-        },
-      )(mockMessage as never);
+      await createHandler({
+        replyGate: { judge, wasSilenced: mock(() => false), wasAnswered },
+        replyRecordService,
+        conversationWindow: { build } as unknown as ConversationWindowService,
+      })(mockMessage as never);
       expect(judge).toHaveBeenCalledTimes(1);
     },
   );
@@ -1040,16 +986,10 @@ describe("createMessageCreateHandler", () => {
       });
       return "silent" as const;
     });
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        replyGate: { judge, wasSilenced: mock(() => false), wasAnswered: mock(() => false) },
-        conversationWindow: { build } as unknown as ConversationWindowService,
-      },
-    )(mockMessage as never);
+    await createHandler({
+      replyGate: { judge, wasSilenced: mock(() => false), wasAnswered: mock(() => false) },
+      conversationWindow: { build } as unknown as ConversationWindowService,
+    })(mockMessage as never);
     expect(judge).toHaveBeenCalledTimes(1);
     expect(build.mock.calls.length).toBe(kind === "history-off" ? 0 : 1);
   });
@@ -1093,15 +1033,9 @@ describe("createMessageCreateHandler", () => {
       guild: { id: "guild-123", members: { fetch: members }, channels: { fetch: channels } },
     });
     const build = mock(async (_input: BuildConversationWindowInput) => null);
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: { build } as unknown as ConversationWindowService,
-      },
-    )(mockMessage as never);
+    await createHandler({
+      conversationWindow: { build } as unknown as ConversationWindowService,
+    })(mockMessage as never);
     const input = build.mock.calls[0]?.[0];
     if (!input) throw new Error("missing conversation input");
     const attachment: RawDiscordMessage = {
@@ -1125,23 +1059,10 @@ describe("createMessageCreateHandler", () => {
       list: mock(async () => ({ status: "ok" as const, messages: [attachment] })),
       fetch: mock(async () => ({ status: "found" as const, message: attachment })),
     };
-    const repository: IReplyRecordRepository = {
-      deletePendingWithoutPages: mock(() => true),
-      createPending: () => true,
-      appendPage: () => true,
-      removePage: () => true,
-      finalize: () => true,
+    const repository: IReplyRecordLookup = {
       findByTrigger: () => null,
       findByPage: () => null,
-      reopenLatest: () => false,
-      findLatestReply: () => null,
       listPages: () => [],
-      appendGenerations: () => 0,
-      listGenerations: () => [],
-      markPendingFailed: () => 0,
-      deleteByGuild: () => 0,
-      deleteByChannel: () => 0,
-      deleteGuildsNotIn: () => 0,
     };
     const context = await new ConversationWindowService(
       reader,
@@ -1219,12 +1140,7 @@ describe("createMessageCreateHandler", () => {
     (mockMessage as unknown as { member: { nickname: string } }).member = {
       nickname: "みんな同じ",
     };
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1239,12 +1155,7 @@ describe("createMessageCreateHandler", () => {
   });
 
   test("Discord operations are omitted when disabled and history-off references cannot resolve", async () => {
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
     const disabledInput = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
       .calls[0]?.[1] as ChatUserInput;
@@ -1289,13 +1200,9 @@ describe("createMessageCreateHandler", () => {
         resolveMessageRef: (ref: string) => describeMessageRef(ref).messageId,
       },
     }));
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      { conversationWindow: { build } as unknown as ConversationWindowService },
-    );
+    const handler = createHandler({
+      conversationWindow: { build } as unknown as ConversationWindowService,
+    });
     await handler(mockMessage as never);
     const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
       .calls[0]?.[1] as ChatUserInput;
@@ -1314,13 +1221,9 @@ describe("createMessageCreateHandler", () => {
       historyEnabled: false,
     });
     const build = mock(async () => null);
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      { conversationWindow: { build } as unknown as ConversationWindowService },
-    );
+    const handler = createHandler({
+      conversationWindow: { build } as unknown as ConversationWindowService,
+    });
     await handler(mockMessage as never);
     const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
       .calls[0]?.[1] as ChatUserInput;
@@ -1341,16 +1244,10 @@ describe("createMessageCreateHandler", () => {
       messageSearchEnabled: search,
     });
     const build = mock(async () => ({ messages: [], toolContext: {} }));
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: { build } as unknown as ConversationWindowService,
-        messageSearcher: { search: mock(async () => ({ status: "failed" as const })) },
-      },
-    );
+    const handler = createHandler({
+      conversationWindow: { build } as unknown as ConversationWindowService,
+      messageSearcher: { search: mock(async () => ({ status: "failed" as const })) },
+    });
     await handler(mockMessage as never);
     const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
       .calls[0]?.[1] as ChatUserInput;
@@ -1359,12 +1256,7 @@ describe("createMessageCreateHandler", () => {
 
   test("Botからのメッセージは無視する", async () => {
     mockMessage.author.bot = true;
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1374,13 +1266,7 @@ describe("createMessageCreateHandler", () => {
   describe("e2e テスト bot の許可", () => {
     test("e2eTesterBotId と一致する bot の発言には応答する", async () => {
       mockMessage.author = { bot: true, id: "tester-bot" };
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        { e2eTesterBotId: "tester-bot" },
-      );
+      const handler = createHandler({ e2eTesterBotId: "tester-bot" });
 
       await handler(mockMessage as never);
 
@@ -1389,13 +1275,7 @@ describe("createMessageCreateHandler", () => {
 
     test("e2eTesterBotId と一致しない bot の発言は無視する", async () => {
       mockMessage.author = { bot: true, id: "another-bot" };
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        { e2eTesterBotId: "tester-bot" },
-      );
+      const handler = createHandler({ e2eTesterBotId: "tester-bot" });
 
       await handler(mockMessage as never);
 
@@ -1443,13 +1323,7 @@ describe("createMessageCreateHandler", () => {
             updatedAt: "",
           }),
         );
-        const handler = createMessageCreateHandler(
-          mockChatService,
-          mockSettingsService,
-          mockModelService,
-          createMockApiKeyService(),
-          { e2eTesterBotId: "tester-bot" },
-        );
+        const handler = createHandler({ e2eTesterBotId: "tester-bot" });
 
         await handler(mockMessage as never);
 
@@ -1460,13 +1334,7 @@ describe("createMessageCreateHandler", () => {
 
     test("e2eTesterBotId が自分自身の ID でも、自分の発言には応答しない（自己応答ループの防止）", async () => {
       mockMessage.author = { bot: true, id: "123456789" };
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        { e2eTesterBotId: "123456789" },
-      );
+      const handler = createHandler({ e2eTesterBotId: "123456789" });
 
       await handler(mockMessage as never);
 
@@ -1476,12 +1344,7 @@ describe("createMessageCreateHandler", () => {
 
   test("Guild外のメッセージは無視する", async () => {
     mockMessage.guild = null;
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1490,12 +1353,7 @@ describe("createMessageCreateHandler", () => {
 
   test("メンションがない場合は無視する", async () => {
     mockMessage.mentions.has.mockReturnValue(false);
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1510,12 +1368,7 @@ describe("createMessageCreateHandler", () => {
       );
       mockMessage.content = "@everyone こんにちは";
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       expect(mockMessage.mentions.has).toHaveBeenCalledWith("123456789", {
@@ -1527,12 +1380,7 @@ describe("createMessageCreateHandler", () => {
     test("Botへの直接メンションには応答する", async () => {
       (mockMessage.mentions.has as ReturnType<typeof mock>).mockImplementation(() => true);
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       expect(mockMessage.mentions.has).toHaveBeenCalledWith("123456789", {
@@ -1544,12 +1392,7 @@ describe("createMessageCreateHandler", () => {
 
   test("空のコンテンツは入力エラーContainerを返す", async () => {
     mockMessage.content = "<@123456789>";
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1576,12 +1419,7 @@ describe("createMessageCreateHandler", () => {
       expiresTimestamp: Date.parse("2099-01-01T00:00:00.000Z"),
       allowMultiselect: false,
     };
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1594,12 +1432,7 @@ describe("createMessageCreateHandler", () => {
   });
 
   test("正常なメッセージに対してストリーミングレスポンスを生成する", async () => {
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1636,12 +1469,7 @@ describe("createMessageCreateHandler", () => {
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       createFatalErrorChatResponseFn("", error),
     );
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1660,12 +1488,7 @@ describe("createMessageCreateHandler", () => {
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       createFatalErrorChatResponseFn("", error),
     );
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1688,12 +1511,7 @@ describe("createMessageCreateHandler", () => {
       return fail(...args);
     };
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(respond);
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1713,12 +1531,7 @@ describe("createMessageCreateHandler", () => {
       createFatalErrorChatResponseFn("", error),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     // console.error はspyOnの実装上、以前のテストの呼び出し履歴を引き継ぎうるため、
@@ -1753,12 +1566,7 @@ describe("createMessageCreateHandler", () => {
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       createFatalErrorChatResponseFn("", error),
     );
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1798,12 +1606,7 @@ describe("createMessageCreateHandler", () => {
     // チャンネルIDを自動応答チャンネルに設定
     mockMessage.channel.id = "auto-reply-channel-id";
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1818,12 +1621,7 @@ describe("createMessageCreateHandler", () => {
       autoReplyChannels: [mockMessage.channel.id],
     }));
     mockMessage.mentions.has.mockReturnValue(mention);
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    )(mockMessage as never);
+    await createHandler()(mockMessage as never);
     expect(mockChatService.generateChatResponse).not.toHaveBeenCalled();
     expect(mockReply).not.toHaveBeenCalled();
     expect(mockSend).not.toHaveBeenCalled();
@@ -1845,12 +1643,7 @@ describe("createMessageCreateHandler", () => {
       }));
       Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
       mockMessage.mentions.has.mockReturnValue(mention);
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      )(mockMessage as never);
+      await createHandler()(mockMessage as never);
       expect(mockChatService.generateChatResponse).toHaveBeenCalledTimes(1);
       expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
         "guild-123",
@@ -1868,12 +1661,7 @@ describe("createMessageCreateHandler", () => {
       createMockChatResponseFn(longResponse),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -1892,12 +1680,7 @@ describe("createMessageCreateHandler", () => {
       createMockChatResponseFn(longResponse),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     // 複数messageに分割されていること
@@ -1930,12 +1713,7 @@ describe("createMessageCreateHandler", () => {
       ),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     // 複数messageに分割されていること
@@ -1975,12 +1753,7 @@ describe("createMessageCreateHandler", () => {
         if (id === 2) return new Response(null, { status: 404 });
         return new Response(new Uint8Array([id]), { headers: { "content-type": "image/webp" } });
       });
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      )(mockMessage as never);
+      await createHandler()(mockMessage as never);
       const input = (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock
         .calls[0]?.[1];
       expect(input.text).toBe(":one: :one: :two: :three: :four: :five: :six:");
@@ -2010,12 +1783,7 @@ describe("createMessageCreateHandler", () => {
           async () =>
             new Response(new Uint8Array([1]), { headers: { "content-type": "image/png" } }),
         );
-        await createMessageCreateHandler(
-          mockChatService,
-          mockSettingsService,
-          mockModelService,
-          createMockApiKeyService(),
-        )(mockMessage as never);
+        await createHandler()(mockMessage as never);
         expect(mockReply).not.toHaveBeenCalled();
         expect(mockChatService.generateChatResponse).toHaveBeenCalledWith(
           "guild-123",
@@ -2058,12 +1826,7 @@ describe("createMessageCreateHandler", () => {
           async () =>
             new Response(new Uint8Array([1]), { headers: { "content-type": "image/gif" } }),
         );
-        await createMessageCreateHandler(
-          mockChatService,
-          mockSettingsService,
-          mockModelService,
-          createMockApiKeyService(),
-        )(mockMessage as never);
+        await createHandler()(mockMessage as never);
         expect(wait).toHaveBeenCalledWith(1_500);
         expect(fetchMessage).toHaveBeenCalledTimes(1);
         expect(fetchMessage).toHaveBeenCalledWith({
@@ -2096,12 +1859,7 @@ describe("createMessageCreateHandler", () => {
         const fetchMessage = mock(async () => ({ embeds: [] }));
         mockMessage.content = `<@123456789> ${url}`;
         mockMessage.channel.messages = { fetch: fetchMessage };
-        await createMessageCreateHandler(
-          mockChatService,
-          mockSettingsService,
-          mockModelService,
-          createMockApiKeyService(),
-        )(mockMessage as never);
+        await createHandler()(mockMessage as never);
         expect(fetchMessage).not.toHaveBeenCalled();
         expect(mockChatService.generateChatResponse).toHaveBeenCalled();
       },
@@ -2113,12 +1871,7 @@ describe("createMessageCreateHandler", () => {
         ...(await resolve(...args)),
         modelError: "利用できないモデルです",
       }));
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
       expect(extractTextContents(toContainerJSON(lastCallArg(mockReply))).join("\n")).toContain(
         "利用できないモデルです",
@@ -2145,12 +1898,7 @@ describe("createMessageCreateHandler", () => {
       Object.assign(mockMessage.channel, { isThread: () => true, parentId: "parent" });
       mockSettingsService.resolveSettings = mock(async () => resolved);
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2202,12 +1950,7 @@ describe("createMessageCreateHandler", () => {
         false,
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2229,12 +1972,7 @@ describe("createMessageCreateHandler", () => {
       ]);
       (mockModelService.isMultimodalCapable as ReturnType<typeof mock>).mockResolvedValueOnce(null);
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2262,12 +2000,7 @@ describe("createMessageCreateHandler", () => {
         const isCapable = mock(async () => capable);
         mockModelService.isMultimodalCapable = isCapable;
 
-        const handler = createMessageCreateHandler(
-          mockChatService,
-          mockSettingsService,
-          mockModelService,
-          createMockApiKeyService(),
-        );
+        const handler = createHandler();
 
         await handler(mockMessage as never);
 
@@ -2302,12 +2035,7 @@ describe("createMessageCreateHandler", () => {
           Promise.resolve(new Uint8Array([0x50, 0x44, 0x46]).buffer satisfies ArrayBuffer),
       });
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2347,12 +2075,7 @@ describe("createMessageCreateHandler", () => {
       ]);
       mockFetch.mockRejectedValueOnce(new Error("network down"));
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2381,12 +2104,7 @@ describe("createMessageCreateHandler", () => {
         (attachment as unknown as { size: number }).size = 21 * 1024 * 1024;
       }
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2412,12 +2130,7 @@ describe("createMessageCreateHandler", () => {
         },
       ]);
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2435,12 +2148,7 @@ describe("createMessageCreateHandler", () => {
         },
       ]);
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2460,12 +2168,7 @@ describe("createMessageCreateHandler", () => {
       ]);
       (mockModelService.isMultimodalCapable as ReturnType<typeof mock>).mockResolvedValueOnce(true);
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -2495,12 +2198,7 @@ describe("createMessageCreateHandler", () => {
       createCancelledChatResponseFn(),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -2551,26 +2249,15 @@ describe("createMessageCreateHandler", () => {
       deleteByChannel: mock(async () => 0),
       deleteGuildsNotIn: mock(async () => 0),
     } satisfies IReplyRecordService;
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        replyRecordService,
-      },
-    )(mockMessage as never);
+    await createHandler({
+      replyRecordService,
+    })(mockMessage as never);
     expect(finalize).toHaveBeenCalledWith("msg-123", "stopped", 1, "test-model:fixture");
   });
 
   test("does not send the initial message once shutdown has begun", async () => {
     mockChatService = { ...mockChatService, isClosing: true };
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    )(mockMessage as never);
+    await createHandler()(mockMessage as never);
     expect(mockMessage.channel.send).not.toHaveBeenCalled();
     expect(mockChatService.generateChatResponse).not.toHaveBeenCalled();
   });
@@ -2586,12 +2273,7 @@ describe("createMessageCreateHandler", () => {
       }),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const texts = extractTextContents(
@@ -2640,15 +2322,9 @@ describe("createMessageCreateHandler", () => {
       (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
         response,
       );
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        {
-          conversationWindow: messageRefWindow(),
-        },
-      )(mockMessage as never);
+      await createHandler({
+        conversationWindow: messageRefWindow(),
+      })(mockMessage as never);
       const pages = [mockBotMessage, ...extraBotMessages].map((message) =>
         extractTextContents(toContainerJSON(lastCallArg(message.edit))).join("\n"),
       );
@@ -2689,15 +2365,9 @@ describe("createMessageCreateHandler", () => {
         return { status: "final", text: fullText, finishReason: "stop", history: [] };
       },
     );
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: messageRefWindow(),
-      },
-    )(mockMessage as never);
+    await createHandler({
+      conversationWindow: messageRefWindow(),
+    })(mockMessage as never);
     expect(fixedPage.join("\n")).toContain(
       "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)",
     );
@@ -2726,15 +2396,9 @@ describe("createMessageCreateHandler", () => {
         return { status: "final", text: raw, finishReason: "stop", history: [] };
       },
     );
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: messageRefWindow(),
-      },
-    )(mockMessage as never);
+    await createHandler({
+      conversationWindow: messageRefWindow(),
+    })(mockMessage as never);
     expect(mockChatService.generateChatResponse).toHaveBeenCalledTimes(1);
     expect(streaming).toContain(
       "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)",
@@ -2771,12 +2435,7 @@ describe("createMessageCreateHandler", () => {
         return { status: "final", text: "Great :okay:", finishReason: "stop", history: [] };
       },
     );
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    )(mockMessage as never);
+    await createHandler()(mockMessage as never);
     expect(
       (mockChatService.generateChatResponse as ReturnType<typeof mock>).mock.calls[0]?.[1],
     ).toMatchObject({ customEmojiNames: ["okay"] });
@@ -2797,12 +2456,7 @@ describe("createMessageCreateHandler", () => {
     (mockChatService.generateChatResponse as ReturnType<typeof mock>).mockImplementation(
       createMockChatResponseFn("Great :okay:\n$$a :okay: b$$"),
     );
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    )(mockMessage as never);
+    await createHandler()(mockMessage as never);
     const final = JSON.stringify(toContainerJSON(lastCallArg(mockBotMessage.edit)));
     expect(final).toContain("Great <:okay:101>");
     expect(final).toContain('"description":"a :okay: b"');
@@ -2816,15 +2470,9 @@ describe("createMessageCreateHandler", () => {
       createMockChatResponseFn("[m12] [current]"),
     );
     const window = messageRefWindow();
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: window,
-      },
-    )(mockMessage as never);
+    await createHandler({
+      conversationWindow: window,
+    })(mockMessage as never);
     expect(window.build).not.toHaveBeenCalled();
     expect(
       extractTextContents(toContainerJSON(lastCallArg(mockBotMessage.edit))).join("\n"),
@@ -2842,15 +2490,9 @@ describe("createMessageCreateHandler", () => {
         reasoningText: rawReasoning,
       }),
     );
-    await createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      {
-        conversationWindow: messageRefWindow(),
-      },
-    )(mockMessage as never);
+    await createHandler({
+      conversationWindow: messageRefWindow(),
+    })(mockMessage as never);
     const payload = lastCallArg(mockBotMessage.edit);
     const reasoning = reasoningItemOf(toContainerJSON(payload))?.components[0];
     const link = "[Alice の発言](https://discord.com/channels/guild-123/earlier-channel/100)";
@@ -2875,12 +2517,7 @@ describe("createMessageCreateHandler", () => {
       }),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const payload = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -2904,12 +2541,7 @@ describe("createMessageCreateHandler", () => {
       async (id: string) => (id === "provider/answered-model" ? "Answered Model" : "Router"),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const texts = extractTextContents(
@@ -2956,12 +2588,7 @@ describe("createMessageCreateHandler", () => {
       },
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const texts = extractTextContents(
@@ -2985,12 +2612,7 @@ describe("createMessageCreateHandler", () => {
       }),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const payload = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3018,12 +2640,7 @@ describe("createMessageCreateHandler", () => {
       }),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const firstPage = (mockBotMessage.edit as ReturnType<typeof mock>).mock.calls
@@ -3054,12 +2671,7 @@ describe("createMessageCreateHandler", () => {
       }),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const payload = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3082,12 +2694,7 @@ describe("createMessageCreateHandler", () => {
           : createFatalErrorChatResponseFn("partial", new Error("failed")),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const payload = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3122,13 +2729,7 @@ describe("createMessageCreateHandler", () => {
         ],
       }),
     );
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-      { webSearchEngine: "perplexity" },
-    );
+    const handler = createHandler({ webSearchEngine: "perplexity" });
 
     await handler(mockMessage as never);
 
@@ -3157,12 +2758,7 @@ describe("createMessageCreateHandler", () => {
         webSearch: { calls: [], results: [{ url: "https://a.test/", title: "A" }] },
       }),
     );
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     await handler(mockMessage as never);
 
@@ -3179,12 +2775,7 @@ describe("createMessageCreateHandler", () => {
       createMockChatResponseFn("前半\n\n---\n\n後半"),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const container = toContainerJSON(lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>));
@@ -3202,12 +2793,7 @@ describe("createMessageCreateHandler", () => {
       createCancelledChatResponseFn(partialText),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3225,12 +2811,7 @@ describe("createMessageCreateHandler", () => {
         createPreambleThenFinalChatResponseFn("確認します...\n", "晴れです。"),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3242,12 +2823,7 @@ describe("createMessageCreateHandler", () => {
         createMockChatResponseFn("Mock response"),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3259,12 +2835,7 @@ describe("createMessageCreateHandler", () => {
         createMockChatResponseFn("途中まで...", "length"),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3279,12 +2850,7 @@ describe("createMessageCreateHandler", () => {
         createMockChatResponseFn("穏当な内容", "content_filter"),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3297,12 +2863,7 @@ describe("createMessageCreateHandler", () => {
         createMockChatResponseFn("普通の応答", "stop"),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3320,12 +2881,7 @@ describe("createMessageCreateHandler", () => {
         createTimedChatResponseFn([{ content: bigChunk, advanceMs: 2100 }], bigChunk),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       // ストリーミング更新サイクルで最初に発生するeditは旧message(index0)向けで、Sectionが外れている
@@ -3354,12 +2910,7 @@ describe("createMessageCreateHandler", () => {
         Promise.reject(new Error("simulated 429")),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       // break していなければ、editが失敗した直後にそのサイクル内でSection付きの新message(index1)を
@@ -3399,12 +2950,7 @@ describe("createMessageCreateHandler", () => {
         return Promise.resolve(extra);
       });
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       // streamingサイクル内でmockBotMessageは最低2回editされる:
@@ -3434,12 +2980,7 @@ describe("createMessageCreateHandler", () => {
         createMockChatResponseFn(longResponse),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
       await handler(mockMessage as never);
 
       const allSendArgs = (mockSend as ReturnType<typeof mock>).mock.calls.map(
@@ -3465,12 +3006,7 @@ describe("createMessageCreateHandler", () => {
       createMockChatResponseFn(""),
     );
 
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
 
     // 例外が投げられず正常完了すること自体もこのawaitが検証する
     await handler(mockMessage as never);
@@ -3498,12 +3034,7 @@ describe("createMessageCreateHandler", () => {
         usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       }),
     );
-    const handler = createMessageCreateHandler(
-      mockChatService,
-      mockSettingsService,
-      mockModelService,
-      createMockApiKeyService(),
-    );
+    const handler = createHandler();
     await handler(mockMessage as never);
 
     const lastEditArg = lastCallArg(mockBotMessage.edit as ReturnType<typeof mock>);
@@ -3523,12 +3054,7 @@ describe("createMessageCreateHandler", () => {
         ),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -3558,12 +3084,7 @@ describe("createMessageCreateHandler", () => {
         ),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -3614,12 +3135,7 @@ describe("createMessageCreateHandler", () => {
         return Promise.reject(new Error("simulated send failure (e.g. 429/5xx)"));
       });
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -3648,12 +3164,7 @@ describe("createMessageCreateHandler", () => {
           : Promise.reject(new Error("simulated send failure")),
       );
 
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      )(mockMessage as never);
+      await createHandler()(mockMessage as never);
 
       const edits = (mockBotMessage.edit as ReturnType<typeof mock>).mock.calls.map(
         ([payload]) =>
@@ -3681,13 +3192,7 @@ describe("createMessageCreateHandler", () => {
       );
       const replyRecordService = gateRecords();
 
-      await createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-        { replyRecordService },
-      )(mockMessage as never);
+      await createHandler({ replyRecordService })(mockMessage as never);
 
       // The final render and the cleanup each tried the second page.
       expect(sendCount).toBe(3);
@@ -3708,12 +3213,7 @@ describe("createMessageCreateHandler", () => {
         createFatalErrorChatResponseFn("", new Error("fatal upstream failure before first chunk")),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -3735,12 +3235,7 @@ describe("createMessageCreateHandler", () => {
         createFatalErrorChatResponseFn("", new Error("fatal upstream failure before first chunk")),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       await handler(mockMessage as never);
 
@@ -3760,12 +3255,7 @@ describe("createMessageCreateHandler", () => {
         ),
       );
 
-      const handler = createMessageCreateHandler(
-        mockChatService,
-        mockSettingsService,
-        mockModelService,
-        createMockApiKeyService(),
-      );
+      const handler = createHandler();
 
       // streamingサイクルで生成される2番目のmessageのidを狙ってdelete失敗させる
       deleteShouldFail = (id) => id === "bot-msg-extra-1";

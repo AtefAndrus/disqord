@@ -9,6 +9,54 @@ describe("conversation-context migration", () => {
     for (const database of databases.splice(0)) database.close();
   });
 
+  test.each([0, 3, 12, 23, 24])(
+    "設定列が %i 個ある DB で値を保ち、不足分だけ既定値で補う",
+    (count) => {
+      const db = new Database(":memory:");
+      databases.push(db);
+      applyMigrations(db);
+      const schema = (): unknown[] => db.query("PRAGMA table_info(guild_settings)").all();
+      const expected = schema();
+      db.run("INSERT INTO guild_settings (guild_id,default_model) VALUES ('g','model')");
+      const read = (): Record<string, unknown> =>
+        db.query<Record<string, unknown>, []>("SELECT * FROM guild_settings").get() ?? {};
+      const row = read();
+      expect(row).toMatchObject({
+        free_models_only: 0,
+        show_llm_details: 1,
+        auto_reply_channels: null,
+        web_search_enabled: 0,
+        reasoning_display_enabled: 0,
+        twitter_expand_enabled: 1,
+        history_enabled: 0,
+        discord_tools_enabled: 0,
+        cron_enabled: 0,
+        reply_gate_enabled: 0,
+        image_generation_enabled: 0,
+        transcription_enabled: 0,
+        admin_role_id: null,
+        image_model: null,
+        transcription_model: null,
+      });
+      const names = Object.keys(row).slice(4);
+      expect(names).toHaveLength(24);
+      for (const [index, name] of names.entries()) {
+        if (index >= count) {
+          db.run(`ALTER TABLE guild_settings DROP COLUMN ${name}`);
+        } else {
+          const value = row[name] === null ? "custom" : Number(!row[name]);
+          db.run(`UPDATE guild_settings SET ${name} = ?`, [value]);
+          row[name] = value;
+        }
+      }
+      applyMigrations(db);
+      expect(schema()).toEqual(expected);
+      expect(read()).toEqual(row);
+      applyMigrations(db);
+      expect(read()).toEqual(row);
+    },
+  );
+
   test("drops the old tables and disables history in an old database", () => {
     const database = new Database(":memory:");
     databases.push(database);
