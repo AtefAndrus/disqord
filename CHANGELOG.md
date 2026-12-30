@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.28.0] - 2026-12-30
+
+
+### Added
+
+- MCP サーバにブラウザでサインインして登録できるようにする ([#387](https://github.com/AtefAndrus/disqord/pull/387))
+- MCP のツールをまとめて選べるようにし、定義が多くても使えるようにする ([#393](https://github.com/AtefAndrus/disqord/pull/393))
+- MCP の書き込みを実行した後に返答を続け、使ったツールの結果を見せる ([#394](https://github.com/AtefAndrus/disqord/pull/394))
+
+
+### Fixed
+
+- モデル一覧の取得が時間切れのとき、返信せずに終わらないようにする ([#390](https://github.com/AtefAndrus/disqord/pull/390))
+- 返答の記録を読めないときに再生成ボタンを外さないようにする ([#389](https://github.com/AtefAndrus/disqord/pull/389))
+- 送信のやり直しで同じ返信が 2 回投稿されないようにする ([#391](https://github.com/AtefAndrus/disqord/pull/391))
+- OpenRouter の予算上限で再送を止め、一時的な制限には待ち時間を案内する ([#395](https://github.com/AtefAndrus/disqord/pull/395))
+
+
 ## [1.27.0] - 2026-12-28
 
 
@@ -614,6 +632,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.28.0]: https://github.com/AtefAndrus/disqord/compare/v1.27.0...v1.28.0
 [1.27.0]: https://github.com/AtefAndrus/disqord/compare/v1.26.0...v1.27.0
 [1.26.0]: https://github.com/AtefAndrus/disqord/compare/v1.25.1...v1.26.0
 [1.25.1]: https://github.com/AtefAndrus/disqord/compare/v1.25.0...v1.25.1
