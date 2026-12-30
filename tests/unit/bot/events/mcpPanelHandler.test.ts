@@ -39,8 +39,10 @@ const OWNER = "owner";
 const SECRET = "token-value";
 
 interface Options {
-  kind?: "button" | "string" | "user" | "modal";
+  kind?: "button" | "string" | "mentionable" | "modal";
+  /** The chosen users. */
   values?: string[];
+  roles?: string[];
   bots?: string[];
   user?: string;
   manage?: boolean;
@@ -66,10 +68,11 @@ function press(customId: string, options: Options = {}) {
     customId,
     guildId: GUILD,
     user: { id: options.user ?? OWNER },
-    values: options.values ?? [],
+    values: [...(options.values ?? []), ...(options.roles ?? [])],
     users: new Collection(
       (options.values ?? []).map((id) => [id, { id, bot: options.bots?.includes(id) === true }]),
     ),
+    roles: new Collection((options.roles ?? []).map((id) => [id, { id }])),
     member: { roles: [] as string[] },
     memberPermissions: new PermissionsBitField(
       options.manage === false ? [] : [PermissionFlagsBits.ManageGuild],
@@ -90,7 +93,8 @@ function press(customId: string, options: Options = {}) {
     isAutocomplete: () => false,
     isButton: () => kind === "button",
     isStringSelectMenu: () => kind === "string",
-    isUserSelectMenu: () => kind === "user",
+    isUserSelectMenu: () => false,
+    isMentionableSelectMenu: () => kind === "mentionable",
     isChannelSelectMenu: () => false,
     isRoleSelectMenu: () => false,
     isModalSubmit: () => kind === "modal",
@@ -135,6 +139,7 @@ describe("MCP panel", () => {
       crypto,
       new Map(),
       async () => true,
+      async () => [],
       () => {},
     );
     handler = handlerWith(service);
@@ -244,7 +249,7 @@ describe("MCP panel", () => {
       "save-trust-unknown": { kind: "modal" },
       self: {},
       everyone: {},
-      people: { kind: "user", values: ["3"] },
+      people: { kind: "mentionable", values: ["3"] },
       signin: {},
     };
     const refused = [
@@ -510,7 +515,7 @@ describe("MCP panel", () => {
       await save("unknown", id, ["beta"], old),
       await save("trust-unknown", id, ["alpha"], old),
       await act("save-policy", id, { kind: "modal", fields: { write: "write" }, ...old }),
-      await act("people", id, { kind: "user", values: ["3"], ...old }),
+      await act("people", id, { kind: "mentionable", values: ["3"], ...old }),
       await act("everyone", id, old),
       await act("self", id, old),
       await act("refresh", id, old),
@@ -532,7 +537,7 @@ describe("MCP panel", () => {
       await save("unknown", id, ["beta"], other),
       await save("trust-unknown", id, ["alpha"], other),
       await act("save-policy", id, { kind: "modal", fields: { write: "write" }, ...other }),
-      await act("people", id, { kind: "user", values: ["other"], ...other }),
+      await act("people", id, { kind: "mentionable", values: ["other"], ...other }),
       await act("everyone", id, other),
       await act("self", id, other),
       await act("refresh", id, other),
@@ -550,21 +555,47 @@ describe("MCP panel", () => {
 
   test("the users are the registrant, the chosen people, or everyone", async () => {
     const id = await registered();
-    await act("people", id, { kind: "user", values: ["3", OWNER, "4"] });
+    await act("people", id, { kind: "mentionable", values: ["3", OWNER, "4"] });
     expect(viewOf(id)).toMatchObject({ users: ["3", "4"], server: { everyone: false } });
     await act("everyone", id);
     expect(viewOf(id)).toMatchObject({ users: [], server: { everyone: true } });
-    await act("people", id, { kind: "user", values: ["3"] });
+    await act("people", id, { kind: "mentionable", values: ["3"] });
     expect(viewOf(id)).toMatchObject({ users: ["3"], server: { everyone: false } });
     const shown = await act("self", id);
     expect(viewOf(id)).toMatchObject({ users: [], server: { everyone: false } });
     expect(panelOf(shown)).toContain("docs を使える人");
   });
 
+  test("roles are chosen with people or alone, and end with the other settings", async () => {
+    const id = await registered();
+    const shown = await act("people", id, { kind: "mentionable", values: ["3"], roles: ["7"] });
+    expect(viewOf(id)).toMatchObject({ users: ["3"], roles: ["7"], server: { everyone: false } });
+    expect(panelOf(shown)).toContain("<@3> <@&7>");
+    await act("people", id, { kind: "mentionable", roles: ["8", "7"] });
+    expect(viewOf(id)).toMatchObject({ users: [], roles: ["8", "7"] });
+    for (const action of ["everyone", "self"] as const) {
+      await act("people", id, { kind: "mentionable", roles: ["7"] });
+      await act(action, id);
+      expect(viewOf(id)).toMatchObject({ users: [], roles: [] });
+    }
+  });
+
+  test("@everyone cannot be chosen as a role", async () => {
+    const id = await registered();
+    const before = viewOf(id);
+    const fixture = await act("people", id, { kind: "mentionable", roles: ["7", GUILD] });
+    expect(noticeOf(fixture)).toContain("@everyone は選べません");
+    expect(viewOf(id)).toEqual(before);
+  });
+
   test("a bot cannot be chosen", async () => {
     const id = await registered();
     const before = viewOf(id);
-    const fixture = await act("people", id, { kind: "user", values: ["3", "9"], bots: ["9"] });
+    const fixture = await act("people", id, {
+      kind: "mentionable",
+      values: ["3", "9"],
+      bots: ["9"],
+    });
     expect(noticeOf(fixture)).toContain("Bot は選べません");
     expect(viewOf(id)).toEqual(before);
   });
@@ -674,6 +705,7 @@ describe("MCP panel", () => {
         new CryptoService("12".repeat(32)),
         new Map(),
         async () => true,
+        async () => [],
         () => {},
         Date.now,
         oauth,

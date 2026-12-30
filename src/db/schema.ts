@@ -292,6 +292,13 @@ export function applyMigrations(db: Database): void {
     )
   `);
   db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_server_roles (
+      server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+      role_id   TEXT NOT NULL,
+      PRIMARY KEY (server_id, role_id)
+    )
+  `);
+  db.run(`
     CREATE TABLE IF NOT EXISTS mcp_server_tools (
       server_id  TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
       name       TEXT NOT NULL,                   -- MCP サーバでのツール名

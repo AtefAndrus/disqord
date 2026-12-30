@@ -99,6 +99,7 @@ export async function registerMcpFixture(
       null,
       new Map(),
       async () => !env.interrupted?.aborted,
+      async () => [],
       () => {},
     );
     const userId = env.testerBotId;

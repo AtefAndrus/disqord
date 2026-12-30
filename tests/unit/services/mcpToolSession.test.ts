@@ -34,6 +34,7 @@ function grant(name: string, extra: Partial<McpGrant> = {}): McpGrant {
     serverHost: "docs.example",
     guildId: "1",
     userId: "3",
+    roleIds: [],
     signInId: null,
     access: "read",
     tool,
@@ -111,6 +112,39 @@ describe("McpToolSession", () => {
       ]);
     } finally {
       log.mockRestore();
+    }
+  });
+
+  test("judges each of two overlapping calls by the roles of its own check", async () => {
+    const lookups = [["r1"], ["r2"]];
+    service.check.mockImplementation(async (checked) => {
+      checked.roleIds = lookups.shift() ?? [];
+      return null;
+    });
+    const connected = Promise.withResolvers<void>();
+    service.connect.mockImplementation(async () => {
+      await connected.promise;
+      return { tools: [], callTool, close };
+    });
+    try {
+      const [tool] = await session.load();
+      const calls = [call(tool), call(tool)];
+      await Promise.all(service.check.mock.results.map(({ value }) => value));
+      connected.resolve();
+      await Promise.all(calls);
+      expect(service.checkStored.mock.calls.map(([checked]) => checked.roleIds)).toEqual([
+        ["r1"],
+        ["r2"],
+      ]);
+
+      grants = [grant("post", { access: "write" })];
+      lookups.push(["r1"], ["r2"]);
+      const [write] = await session.load();
+      await Promise.all([call(write), call(write)]);
+      expect(propose.mock.calls.map(([proposed]) => proposed.roleIds)).toEqual([["r1"], ["r2"]]);
+    } finally {
+      service.check.mockImplementation(async () => null);
+      service.connect.mockImplementation(async () => ({ tools: [], callTool, close }));
     }
   });
 

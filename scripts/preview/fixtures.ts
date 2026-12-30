@@ -431,6 +431,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     names: readonly string[],
     server: Partial<McpServerView["server"]> = {},
     users: string[] = [],
+    roles: string[] = [],
   ): McpServerView => ({
     server: {
       id: "11111111-2222-3333-4444-555555555555",
@@ -447,6 +448,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     },
     signedOut: false,
     users,
+    roles,
     tools: names.map((tool, i) => ({
       name: tool,
       definition: serializeDefinition({
@@ -473,6 +475,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     Array.from({ length: 60 }, (_, i) => `project_tracker_operation_with_a_long_name_${i + 1}`),
     {},
     ["200000000000000001", "200000000000000002"],
+    ["300000000000000001"],
   );
   const registrant = mcpDocs.server.registeredBy;
   const mcpSignedOut: McpServerView = {
@@ -548,7 +551,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     {
       id: "config-mcp-users",
       title: "/config · MCP · 使える人",
-      note: "登録した人だけのとき、人を選んだとき",
+      note: "登録した人だけのとき、人とロールを選んだとき",
       messages: packContainers([buildMcpUsers(mcpDocs), buildMcpUsers(mcpLarge)]),
     },
     {
@@ -714,6 +717,7 @@ export async function buildFixtures(): Promise<IFixture[]> {
     serverHost: "mcp.notes.example",
     guildId: settings.guildId,
     userId: "200000000000000000",
+    roleIds: [],
     signInId: null,
     access: "write",
     tool: { name: "create-page", inputSchema: { type: "object" } },

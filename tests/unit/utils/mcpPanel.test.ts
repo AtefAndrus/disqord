@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ContainerBuilder, type ModalBuilder } from "discord.js";
+import { ComponentType, ContainerBuilder, type ModalBuilder } from "discord.js";
 import type { McpAccess, McpToolRecord } from "../../../src/db/repositories/mcpServer";
 import type { McpToolDefinition } from "../../../src/llm/mcpClient";
 import {
@@ -43,6 +43,7 @@ function view(
   tools: McpToolRecord[] = [],
   server: Partial<McpServerView["server"]> = {},
   users: string[] = [],
+  roles: string[] = [],
 ): McpServerView {
   return {
     server: {
@@ -60,6 +61,7 @@ function view(
     },
     signedOut: false,
     users,
+    roles,
     tools,
   };
 }
@@ -161,7 +163,9 @@ describe("Discord's limits on one message", () => {
         ),
       ),
       { name: "n".repeat(16), url: `https://${host}/mcp` },
-      users,
+      // The mention of a role is longer than that of a user.
+      users.slice(0, 1),
+      users.slice(1),
     );
 
   test.each([
@@ -169,57 +173,60 @@ describe("Discord's limits on one message", () => {
     ["Japanese", "あ"],
     ["Markdown", "*"],
     ["backticks", "`"],
-  ])("holds with 200 tools, 25 users, and names of 100 characters: %s", (_, character) => {
-    const server = worst(character);
-    const detailAt = (page: number): ContainerBuilder =>
-      buildMcpDetail(server, OWNER, { page, note: "note".repeat(50) });
-    const pageCount = Number(/\(1\/(\d+)\)/.exec(JSON.stringify(detailAt(0).toJSON()))?.[1]);
-    expect(pageCount).toBeGreaterThan(1);
-    const everyPage = Array.from({ length: pageCount }, (_, page) => detailAt(page));
-    const five = Array.from({ length: 5 }, (_, i) => ({
-      ...server,
-      server: { ...server.server, id: SERVER_ID.replace("0", `${i}`) },
-    }));
-    const containers = [
-      ...everyPage,
-      list(five),
-      list(five.slice(1), false),
-      buildMcpDetail(server, "other"),
-      buildMcpUsers(server),
-      buildMcpRemoval(server),
-    ];
-    for (const container of containers) {
-      const found = nodes(container);
-      const text = textOf(container);
-      expect(found.length).toBeLessThanOrEqual(40);
-      expect(text.length).toBeLessThanOrEqual(4000);
-      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9000);
-      const ids = found.flatMap(({ custom_id }) => (custom_id ? [custom_id] : []));
-      expect(new Set(ids).size).toBe(ids.length);
-    }
-    // Each tool that is used or was withdrawn is on some page, whole.
-    const shown = everyPage.map(textOf).join("\n");
-    for (let i = 0; i < 200; i++) {
-      const tail = (character === "`" ? "\\u0060" : character).repeat(97);
-      expect(shown).toContain(`${i}`.padStart(3, "0") + tail);
-    }
-    const choices = ["read", "write", "unknown", "trust-read", "trust-write", "trust-unknown"];
-    for (const choice of choices as McpToolChoice[])
-      for (const page of choice.startsWith("trust-") ? [0] : [0, 1]) {
-        const modal = buildMcpToolModal(server, choice, page);
-        const fields = fieldsOf(modal);
-        expect(fields.length).toBeGreaterThan(0);
-        expect(fields.length).toBeLessThanOrEqual(5);
-        expect(modal?.toJSON().title.length).toBeLessThanOrEqual(45);
-        for (const { label, description = "", component } of fields) {
-          expect(label.length).toBeLessThanOrEqual(45);
-          expect(description.length).toBeLessThanOrEqual(100);
-          expect(component.options.length).toBeLessThanOrEqual(10);
-          for (const option of component.options)
-            expect(option.description?.length ?? 0).toBeLessThanOrEqual(100);
-        }
+  ])(
+    "holds with 200 tools, 25 users and roles, and names of 100 characters: %s",
+    (_, character) => {
+      const server = worst(character);
+      const detailAt = (page: number): ContainerBuilder =>
+        buildMcpDetail(server, OWNER, { page, note: "note".repeat(50) });
+      const pageCount = Number(/\(1\/(\d+)\)/.exec(JSON.stringify(detailAt(0).toJSON()))?.[1]);
+      expect(pageCount).toBeGreaterThan(1);
+      const everyPage = Array.from({ length: pageCount }, (_, page) => detailAt(page));
+      const five = Array.from({ length: 5 }, (_, i) => ({
+        ...server,
+        server: { ...server.server, id: SERVER_ID.replace("0", `${i}`) },
+      }));
+      const containers = [
+        ...everyPage,
+        list(five),
+        list(five.slice(1), false),
+        buildMcpDetail(server, "other"),
+        buildMcpUsers(server),
+        buildMcpRemoval(server),
+      ];
+      for (const container of containers) {
+        const found = nodes(container);
+        const text = textOf(container);
+        expect(found.length).toBeLessThanOrEqual(40);
+        expect(text.length).toBeLessThanOrEqual(4000);
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9000);
+        const ids = found.flatMap(({ custom_id }) => (custom_id ? [custom_id] : []));
+        expect(new Set(ids).size).toBe(ids.length);
       }
-  });
+      // Each tool that is used or was withdrawn is on some page, whole.
+      const shown = everyPage.map(textOf).join("\n");
+      for (let i = 0; i < 200; i++) {
+        const tail = (character === "`" ? "\\u0060" : character).repeat(97);
+        expect(shown).toContain(`${i}`.padStart(3, "0") + tail);
+      }
+      const choices = ["read", "write", "unknown", "trust-read", "trust-write", "trust-unknown"];
+      for (const choice of choices as McpToolChoice[])
+        for (const page of choice.startsWith("trust-") ? [0] : [0, 1]) {
+          const modal = buildMcpToolModal(server, choice, page);
+          const fields = fieldsOf(modal);
+          expect(fields.length).toBeGreaterThan(0);
+          expect(fields.length).toBeLessThanOrEqual(5);
+          expect(modal?.toJSON().title.length).toBeLessThanOrEqual(45);
+          for (const { label, description = "", component } of fields) {
+            expect(label.length).toBeLessThanOrEqual(45);
+            expect(description.length).toBeLessThanOrEqual(100);
+            expect(component.options.length).toBeLessThanOrEqual(10);
+            for (const option of component.options)
+              expect(option.description?.length ?? 0).toBeLessThanOrEqual(100);
+          }
+        }
+    },
+  );
 });
 
 describe("text that the MCP server chose", () => {
@@ -398,6 +405,12 @@ describe("registration screens", () => {
     expect(text).toContain("`docs.example`");
     expect(text).toContain(`**登録した人** <@${OWNER}>`);
     expect(text).toContain("選んだ 1 人");
+    const usersOf = (users: string[], roles: string[], everyone = false): string | undefined =>
+      /\*\*使える人\*\* (.*)/.exec(textOf(list([view([], { everyone }, users, roles)])))?.[1];
+    expect(usersOf(["3"], ["7", "8"])).toBe("登録した人と、選んだ 1 人、ロール 2 個");
+    expect(usersOf([], ["7"])).toBe("登録した人と、選んだロール 1 個");
+    expect(usersOf([], [])).toBe("登録した人だけ");
+    expect(usersOf([], [], true)).toBe("サーバーの全員");
     expect(text).toContain("**使うツール** 2 個（確認なし 1 個、確認あり 1 個）");
     expect(text).toContain("**変更あり** 1 個");
   });
@@ -454,6 +467,21 @@ describe("registration screens", () => {
       ...always.slice(1),
     ]);
     expect(actions("other", view([tool("a", "write")]))).toEqual(["remove", "list"]);
+  });
+
+  test("the user screen shows the chosen roles and lets them be taken back", () => {
+    const container = buildMcpUsers(view([], {}, ["3"], ["7"]));
+    expect(textOf(container)).toContain(`**今の設定** <@${OWNER}> <@3> <@&7>`);
+    expect(menu(container, "people")).toMatchObject({
+      type: ComponentType.MentionableSelect,
+      default_values: [
+        { id: "3", type: "user" },
+        { id: "7", type: "role" },
+      ],
+    });
+    const isSelfDisabled = (roles: string[]): unknown =>
+      menu(buildMcpUsers(view([], {}, [], roles)), "self")?.disabled;
+    expect([["7"], []].map(isSelfDisabled)).toEqual([false, true]);
   });
 
   test("the user screen repeats who sees the replies and who receives what is read", () => {

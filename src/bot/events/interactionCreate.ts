@@ -133,7 +133,7 @@ export function createInteractionCreateHandler(
       handleMcp &&
       (interaction.isButton() ||
         interaction.isStringSelectMenu() ||
-        interaction.isUserSelectMenu() ||
+        interaction.isMentionableSelectMenu() ||
         interaction.isModalSubmit()) &&
       interaction.customId.startsWith("mcp:")
     ) {
