@@ -33,7 +33,9 @@ describe("McpService", () => {
   let opened: McpEndpoint[];
   let signals: (AbortSignal | undefined)[];
   let onOpen: () => void;
+  let roles: Record<string, string[]> = {};
   const canManage = mock(async (_guildId: string, userId: string) => managers.has(userId));
+  const fetchRoleIds = mock(async (_guildId: string, userId: string) => roles[userId] ?? []);
 
   function build(crypto: CryptoService | null = new CryptoService("12".repeat(32))): McpService {
     const client: IMcpClient = {
@@ -50,6 +52,7 @@ describe("McpService", () => {
       crypto,
       new Map([[GUILD, new Set(["http://mcp.internal:8080"])]]),
       canManage,
+      fetchRoleIds,
       () => {},
     );
   }
@@ -77,6 +80,8 @@ describe("McpService", () => {
     applyMigrations(db);
     repository = new McpServerRepository(db);
     managers = new Set([OWNER, "admin"]);
+    roles = {};
+    fetchRoleIds.mockClear();
     tools = [tool("search"), tool("write")];
     opened = [];
     signals = [];
@@ -287,7 +292,7 @@ describe("McpService", () => {
     test("are for the registrant alone, while removal is not", async () => {
       const id = await register();
       const access = new Map([["search", "read" as const]]);
-      const users = { everyone: true, userIds: ["admin"] };
+      const users = { everyone: true, userIds: ["admin"], roleIds: [] };
       const admin = change(id, { userId: "admin" });
       expect(service.setUsers(admin, users)).toBe("not_registrant");
       expect(service.setAccess(admin, access)).toBe("not_registrant");
@@ -302,8 +307,8 @@ describe("McpService", () => {
     test("from a panel built before another change are refused", async () => {
       const id = await register();
       const old = change(id);
-      expect(service.setUsers(old, { everyone: false, userIds: ["u"] })).toBeNull();
-      expect(service.setUsers(old, { everyone: true, userIds: [] })).toBe("stale");
+      expect(service.setUsers(old, { everyone: false, userIds: ["u"], roleIds: [] })).toBeNull();
+      expect(service.setUsers(old, { everyone: true, userIds: [], roleIds: [] })).toBe("stale");
       expect(service.setAccess(old, new Map([["search", "read"]]))).toBe("stale");
       expect(service.setAccess(change(id, { guildId: "2" }), new Map())).toBe("stale");
       expect(service.setAccess(change(id), new Map([["gone", "read"]]))).toBe("stale");
@@ -311,12 +316,29 @@ describe("McpService", () => {
       expect(service.get(GUILD, id)?.users).toEqual(["u"]);
     });
 
+    test("count users and roles together against the limit of 25", async () => {
+      const id = await register();
+      const ids = (count: number): string[] => Array.from({ length: count }, (_, i) => `${i}`);
+      const set = (users: number, roleCount: number) =>
+        service.setUsers(change(id), {
+          everyone: false,
+          userIds: ids(users),
+          roleIds: ids(roleCount),
+        });
+      expect(set(13, 13)).toBe("too_many_users");
+      expect(set(0, 26)).toBe("too_many_users");
+      expect(set(12, 13)).toBeNull();
+      expect(service.get(GUILD, id)).toMatchObject({ users: ids(12), roles: ids(13) });
+    });
+
     test("hold the limit of 25 users", async () => {
       const id = await register();
       const userIds = Array.from({ length: 26 }, (_, index) => `u${index}`);
-      expect(service.setUsers(change(id), { everyone: false, userIds })).toBe("too_many_users");
+      expect(service.setUsers(change(id), { everyone: false, userIds, roleIds: [] })).toBe(
+        "too_many_users",
+      );
       expect(
-        service.setUsers(change(id), { everyone: false, userIds: userIds.slice(1) }),
+        service.setUsers(change(id), { everyone: false, userIds: userIds.slice(1), roleIds: [] }),
       ).toBeNull();
     });
 
@@ -493,8 +515,8 @@ describe("McpService", () => {
       await register("none");
       for (const id of [own, some, all])
         service.setAccess(change(id), new Map([["search", "read"]]));
-      service.setUsers(change(some), { everyone: false, userIds: ["friend"] });
-      service.setUsers(change(all), { everyone: true, userIds: [] });
+      service.setUsers(change(some), { everyone: false, userIds: ["friend"], roleIds: [] });
+      service.setUsers(change(all), { everyone: true, userIds: [], roleIds: [] });
       expect(await grantTo(OWNER)).toEqual([
         ["own", "search"],
         ["some", "search"],
@@ -546,7 +568,7 @@ describe("McpService", () => {
 
     test("follow a withdrawal made while Discord is asked about the registrant", async () => {
       const id = await register();
-      service.setUsers(change(id), { everyone: false, userIds: ["friend"] });
+      service.setUsers(change(id), { everyone: false, userIds: ["friend"], roleIds: [] });
       service.setAccess(change(id), new Map([["search", "read"]]));
       const [grant] = await service.grantsFor(GUILD, "friend");
       const during = (act: () => void): void => {
@@ -561,8 +583,89 @@ describe("McpService", () => {
       during(() => service.setAccess(change(id), new Map([["search", "unused"]])));
       expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
       service.setAccess(change(id), new Map([["search", "read"]]));
-      during(() => service.setUsers(change(id), { everyone: false, userIds: [] }));
+      during(() => service.setUsers(change(id), { everyone: false, userIds: [], roleIds: [] }));
       expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+    });
+
+    describe("by a role", () => {
+      async function registerForRole(): Promise<string> {
+        const id = await register();
+        service.setUsers(change(id), { everyone: false, userIds: [], roleIds: ["r1", "r2"] });
+        service.setAccess(change(id), new Map([["search", "read"]]));
+        return id;
+      }
+
+      test("go to whoever has one of the roles, and end when the role is taken away", async () => {
+        await registerForRole();
+        roles = { friend: ["other", "r2"], stranger: ["other"] };
+        expect(await grantTo("friend")).toEqual([["docs", "search"]]);
+        expect(await grantTo("stranger")).toEqual([]);
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        expect(await service.check(grant)).toBeNull();
+        expect(fetchRoleIds).toHaveBeenLastCalledWith(GUILD, "friend");
+        // Another role of the server is as good as the first one.
+        roles = { friend: ["r1"] };
+        expect(await service.check(grant)).toBeNull();
+        roles = { friend: ["other"] };
+        expect(await service.check(grant)).toBe("user_not_allowed");
+        expect(await grantTo("friend")).toEqual([]);
+      });
+
+      test("end when the registrant withdraws the role, also during the wait", async () => {
+        const id = await registerForRole();
+        roles = { friend: ["r1"] };
+        const withdraw = (): unknown =>
+          service.setUsers(change(id), { everyone: false, userIds: [], roleIds: ["r2"] });
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        fetchRoleIds.mockImplementationOnce(async () => {
+          withdraw();
+          return ["r1"];
+        });
+        expect(await service.check(grant)).toBe("user_not_allowed");
+        expect(service.checkStored(grant)).toBe("user_not_allowed");
+
+        service.setUsers(change(id), { everyone: false, userIds: [], roleIds: ["r1"] });
+        expect(service.checkStored(grant)).toBeNull();
+        fetchRoleIds.mockImplementationOnce(async () => {
+          withdraw();
+          return ["r1"];
+        });
+        expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+      });
+
+      test("are not given when Discord does not tell the roles", async () => {
+        await registerForRole();
+        roles = { friend: ["r1"] };
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        fetchRoleIds.mockRejectedValueOnce(new Error("Unknown Member"));
+        expect(await service.check(grant)).toBe("user_not_allowed");
+        fetchRoleIds.mockRejectedValueOnce(new Error("Unknown Member"));
+        expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+      });
+
+      test("still need the permission of the registrant", async () => {
+        await registerForRole();
+        roles = { friend: ["r1"] };
+        const [grant] = await service.grantsFor(GUILD, "friend");
+        managers.clear();
+        expect(await service.check(grant)).toBe("registrant_not_allowed");
+        expect(await service.grantsFor(GUILD, "friend")).toEqual([]);
+      });
+
+      test("ask for the roles only when they decide", async () => {
+        const id = await registerForRole();
+        const [own] = await service.grantsFor(GUILD, OWNER);
+        expect(await service.check(own)).toBeNull();
+        service.setUsers(change(id), { everyone: false, userIds: ["friend"], roleIds: ["r1"] });
+        const [friend] = await service.grantsFor(GUILD, "friend");
+        expect(await service.check(friend)).toBeNull();
+        service.setAccess(change(id), new Map([["search", "unused"]]));
+        expect(await service.grantsFor(GUILD, "stranger")).toEqual([]);
+        service.setUsers(change(id), { everyone: false, userIds: ["friend"], roleIds: [] });
+        service.setAccess(change(id), new Map([["search", "read"]]));
+        expect(await service.grantsFor(GUILD, "stranger")).toEqual([]);
+        expect(fetchRoleIds).not.toHaveBeenCalled();
+      });
     });
 
     test("read no definition that nobody chose, and none for a user without access", async () => {
@@ -608,7 +711,7 @@ describe("McpService", () => {
 
     test("are refused after a change that concerns them, and only then", async () => {
       const id = await register();
-      service.setUsers(change(id), { everyone: false, userIds: ["friend"] });
+      service.setUsers(change(id), { everyone: false, userIds: ["friend"], roleIds: [] });
       service.setAccess(change(id), new Map([["search", "read"]]));
       const [grant] = await service.grantsFor(GUILD, "friend");
       service.setAccess(change(id), new Map([["write", "write"]]));
@@ -618,7 +721,7 @@ describe("McpService", () => {
       expect(service.checkStored(grant)).toBe("tool_changed");
       service.setAccess(change(id), new Map([["search", "read"]]));
       expect(service.checkStored(grant)).toBeNull();
-      service.setUsers(change(id), { everyone: false, userIds: [] });
+      service.setUsers(change(id), { everyone: false, userIds: [], roleIds: [] });
       expect(service.checkStored(grant)).toBe("user_not_allowed");
       service.remove(GUILD, id);
       expect(service.checkStored(grant)).toBe("server_removed");

@@ -6,11 +6,11 @@ import {
   CheckboxGroupBuilder,
   ContainerBuilder,
   LabelBuilder,
+  MentionableSelectMenuBuilder,
   ModalBuilder,
   RadioGroupBuilder,
   TextInputBuilder,
   TextInputStyle,
-  UserSelectMenuBuilder,
 } from "discord.js";
 import type { McpAccess, McpToolRecord } from "../db/repositories/mcpServer";
 import type { McpToolDefinition } from "../llm/mcpClient";
@@ -217,11 +217,15 @@ export function addMcpList(
     ),
   );
   for (const view of servers) {
-    const { server, users } = view;
+    const { server, users, roles } = view;
+    const chosen = [
+      ...(users.length > 0 ? [` ${users.length} 人`] : []),
+      ...(roles.length > 0 ? [`ロール ${roles.length} 個`] : []),
+    ];
     const scope = server.everyone
       ? "サーバーの全員"
-      : users.length > 0
-        ? `登録した人と、選んだ ${users.length} 人`
+      : chosen.length > 0
+        ? `登録した人と、選んだ${chosen.join("、")}`
         : "登録した人だけ";
     container.addSectionComponents((section) =>
       section
@@ -449,12 +453,11 @@ const RISKS = [
   "- MCP サーバに渡した内容には、ZDR は効きません。保存するかどうかは、MCP サーバの運営者が決めます。",
 ].join("\n");
 
-function describeUsers({ server, users }: McpServerView): string {
+function describeUsers({ server, users, roles }: McpServerView): string {
   if (server.everyone) return "サーバーの全員";
   const registrant = `<@${server.registeredBy}>`;
-  return users.length > 0
-    ? `${[registrant, ...users.map((id) => `<@${id}>`)].join(" ")}`
-    : `${registrant} だけ`;
+  const chosen = [...users.map((id) => `<@${id}>`), ...roles.map((id) => `<@&${id}>`)];
+  return chosen.length > 0 ? [registrant, ...chosen].join(" ") : `${registrant} だけ`;
 }
 
 /** What the longest note of `mcpPanelHandler.ts` takes. */
@@ -822,7 +825,7 @@ function listPages({ server, tools }: McpServerView, budget: TextBudget): string
 }
 
 export function buildMcpUsers(view: McpServerView): ContainerBuilder {
-  const { server, users } = view;
+  const { server, users, roles } = view;
   const to = serverActions(view);
   return panel(
     [
@@ -838,21 +841,27 @@ export function buildMcpUsers(view: McpServerView): ContainerBuilder {
   )
     .addActionRowComponents(
       row(
-        button(to("self"), "自分だけ").setDisabled(!server.everyone && users.length === 0),
+        button(to("self"), "自分だけ").setDisabled(
+          !server.everyone && users.length === 0 && roles.length === 0,
+        ),
         button(to("everyone"), "サーバーの全員").setDisabled(server.everyone),
       ),
     )
     .addTextDisplayComponents((text) =>
       text.setContent(
-        `**選んだ人** ${MAX_MCP_USERS} 人まで選べます。自分は、選ばなくても使えます。Bot は選べません。`,
+        [
+          `**選んだ人とロール** 合わせて ${MAX_MCP_USERS} 件まで選べます。自分は、選ばなくても使えます。Bot は選べません。`,
+          "ロールを選ぶと、そのロールが付いている人が使えます。後から付いた人も使えるようになり、外れた人は使えなくなります。",
+        ].join("\n"),
       ),
     )
     .addActionRowComponents(
-      new ActionRowBuilder<UserSelectMenuBuilder>().addComponents(
-        new UserSelectMenuBuilder()
+      new ActionRowBuilder<MentionableSelectMenuBuilder>().addComponents(
+        new MentionableSelectMenuBuilder()
           .setCustomId(mcpCustomId(to("people")))
-          .setPlaceholder("使える人を選択")
-          .setDefaultUsers(users)
+          .setPlaceholder("使える人とロールを選択")
+          .addDefaultUsers(users)
+          .addDefaultRoles(roles)
           .setMinValues(0)
           .setMaxValues(MAX_MCP_USERS),
       ),

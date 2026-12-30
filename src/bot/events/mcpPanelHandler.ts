@@ -2,10 +2,10 @@ import {
   type ButtonInteraction,
   type ContainerBuilder,
   FileBuilder,
+  type MentionableSelectMenuInteraction,
   MessageFlags,
   type ModalSubmitInteraction,
   type StringSelectMenuInteraction,
-  type UserSelectMenuInteraction,
 } from "discord.js";
 import type { McpAccess } from "../../db/repositories/mcpServer";
 import {
@@ -113,7 +113,7 @@ export const MCP_ERROR_MESSAGES: Record<McpError, string> = {
   stale:
     "画面を表示した後に登録が変わったため、操作を反映しませんでした。画面を最新の内容に作り直したので、確認してからもう一度操作してください。",
   not_registrant: "この操作は、MCP サーバを登録した人だけができます。",
-  too_many_users: `使える人は ${MAX_MCP_USERS} 人まで選べます。`,
+  too_many_users: `使える人は、人とロールを合わせて ${MAX_MCP_USERS} 件まで選べます。`,
   too_many_tokens:
     "このサーバーで使うツールが多すぎるため、保存しませんでした。使うツールを減らしてください。",
 };
@@ -121,7 +121,7 @@ export const MCP_ERROR_MESSAGES: Record<McpError, string> = {
 type McpInteraction =
   | ButtonInteraction
   | StringSelectMenuInteraction
-  | UserSelectMenuInteraction
+  | MentionableSelectMenuInteraction
   | ModalSubmitInteraction;
 
 /**
@@ -348,23 +348,38 @@ export function createMcpPanelHandler(
           error = access ? mcp.setAccess(change, access) : "stale";
         } else error = "stale";
       } else if (action.action === "people") {
-        if (!interaction.isUserSelectMenu()) {
+        if (!interaction.isMentionableSelectMenu()) {
           await notice(INVALID_MESSAGE);
           return;
         }
         if (interaction.users.some(({ bot }) => bot)) {
           await show(screenOf(view, action, userId));
-          await notice("Bot は選べません。人だけを選び直してください。");
+          await notice("Bot は選べません。Bot を外して選び直してください。");
           return;
         }
-        // The registrant can always use the server, so choosing only oneself is 「自分だけ」.
-        const userIds = interaction.values.filter((id) => id !== view.server.registeredBy);
-        error = mcp.setUsers(change, { everyone: false, userIds });
+        // The menu offers @everyone as a role, whose id is that of the guild.
+        if (interaction.roles.has(guildId)) {
+          await show(screenOf(view, action, userId));
+          await notice(
+            "@everyone は選べません。全員に使わせるには「サーバーの全員」を押してください。",
+          );
+          return;
+        }
+        error = mcp.setUsers(change, {
+          everyone: false,
+          // The registrant can always use the server, so choosing only oneself is 「自分だけ」.
+          userIds: [...interaction.users.keys()].filter((id) => id !== view.server.registeredBy),
+          roleIds: [...interaction.roles.keys()],
+        });
       } else if (!interaction.isButton()) {
         await notice(INVALID_MESSAGE);
         return;
       } else if (action.action === "self" || action.action === "everyone") {
-        error = mcp.setUsers(change, { everyone: action.action === "everyone", userIds: [] });
+        error = mcp.setUsers(change, {
+          everyone: action.action === "everyone",
+          userIds: [],
+          roleIds: [],
+        });
       } else if (opened || action.action === "policy") {
         if (!isMcpRegistrant(view, userId)) error = "not_registrant";
         else {

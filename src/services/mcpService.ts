@@ -4,6 +4,7 @@ import type {
   McpAccess,
   McpServerRecord,
   McpToolRecord,
+  McpUsers,
 } from "../db/repositories/mcpServer";
 import {
   type IMcpClient,
@@ -31,7 +32,7 @@ import { McpTokenStore } from "./mcpTokenStore";
 
 export const MAX_MCP_SERVERS_PER_GUILD = 5;
 export const MAX_MCP_TOOLS_PER_SERVER = 200;
-/** The most that Discord's user select menu returns. */
+/** The most that Discord's select menu returns, users and roles together. */
 export const MAX_MCP_USERS = 25;
 /** Up to this, the definitions of the tools go into every request; above it, only an index of them. */
 export const MAX_MCP_DEFINITION_TOKENS = 8_000;
@@ -41,7 +42,7 @@ export const MAX_MCP_INDEX_TOKENS = 8_000;
 const MAX_TOOL_LABEL_CHARS = 100;
 /** Bounds what a guild can store. */
 const MAX_DEFINITION_CHARS = 32_000;
-const PERMISSION_TIMEOUT_MS = 5_000;
+const DISCORD_TIMEOUT_MS = 5_000;
 const MAX_FUNCTION_NAME_CHARS = 64;
 /** The tools that `McpToolSession` offers in place of too many definitions. */
 export const MCP_DESCRIBE_TOOL = "mcp_describe_tools";
@@ -60,6 +61,8 @@ export interface McpGrant {
   serverHost: string;
   guildId: string;
   userId: string;
+  /** The user's roles when the tool was offered. Empty when no server asked for them. */
+  roleIds: readonly string[];
   /** The sign-in whose account the tool was offered for. Null for a server without one. */
   signInId: string | null;
   access: Exclude<McpAccess, "unused">;
@@ -119,6 +122,7 @@ export interface McpServerView {
   /** The registrant has to sign in again before any tool runs. */
   signedOut: boolean;
   users: string[];
+  roles: string[];
   tools: McpToolRecord[];
 }
 
@@ -253,6 +257,8 @@ export class McpService {
     private readonly privateOrigins: ReadonlyMap<string, ReadonlySet<string>>,
     /** Whether the user is in the guild and may use `/config`, asked of Discord each time. */
     private readonly canManage: (guildId: string, userId: string) => Promise<boolean>,
+    /** The roles that the user has in the guild now, asked of Discord each time. */
+    private readonly fetchRoleIds: (guildId: string, userId: string) => Promise<readonly string[]>,
     track: (work: Promise<unknown>) => void,
     private readonly now: () => number = Date.now,
     private readonly oauth: IMcpOAuth = new McpOAuth(),
@@ -436,13 +442,14 @@ export class McpService {
     return this.get(guildId, serverId) !== null && this.repository.delete(serverId);
   }
 
-  setUsers(
-    change: McpChange,
-    users: { everyone: boolean; userIds: readonly string[] },
-  ): McpChangeError | null {
-    if (users.userIds.length > MAX_MCP_USERS) return "too_many_users";
+  setUsers(change: McpChange, { everyone, userIds, roleIds }: McpUsers): McpChangeError | null {
+    if (userIds.length + roleIds.length > MAX_MCP_USERS) return "too_many_users";
     return this.change(change, () => {
-      this.repository.setUsers(change.serverId, users.everyone, [...new Set(users.userIds)]);
+      this.repository.setUsers(change.serverId, {
+        everyone,
+        userIds: [...new Set(userIds)],
+        roleIds: [...new Set(roleIds)],
+      });
       return null;
     });
   }
@@ -487,24 +494,31 @@ export class McpService {
 
   /** The tools a user may have in one response, in a stable order, which keeps the prompt cache valid. */
   async grantsFor(guildId: string, userId: string): Promise<McpGrant[]> {
-    const usable = (): { server: McpServerRecord; tools: McpToolRecord[] }[] =>
+    const usable = (
+      isUser: (server: McpServerRecord) => boolean,
+    ): { server: McpServerRecord; tools: McpToolRecord[] }[] =>
       this.repository
         .list(guildId)
-        .filter((server) => this.isAllowedUser(server, userId))
+        .filter(isUser)
         .map((server) => ({ server, tools: this.repository.listTools(server.id, true) }))
         .filter(({ tools }) => tools.length > 0);
-    const registrants = [...new Set(usable().map(({ server }) => server.registeredBy))];
-    const allowed = new Set(
-      (
-        await Promise.all(
-          registrants.map(async (id) => ((await this.mayManage(guildId, id)) ? id : null)),
-        )
-      ).filter((id) => id !== null),
+    const candidates = usable(
+      (server) =>
+        this.isAllowedUser(server, userId, []) || this.repository.listRoles(server.id).length > 0,
     );
+    const needsRoles = candidates.some(({ server }) => !this.isAllowedUser(server, userId, []));
+    const registrants = [...new Set(candidates.map(({ server }) => server.registeredBy))];
+    const [roleIds, managers] = await Promise.all([
+      needsRoles ? this.rolesOf(guildId, userId) : [],
+      Promise.all(registrants.map(async (id) => ((await this.mayManage(guildId, id)) ? id : null))),
+    ]);
+    const allowed = new Set(managers.filter((id) => id !== null));
     const names = new Set<string>();
     const grants: McpGrant[] = [];
     // Read again: the registrant can withdraw a tool or a user during the wait.
-    for (const { server, tools } of usable()) {
+    for (const { server, tools } of usable((server) =>
+      this.isAllowedUser(server, userId, roleIds),
+    )) {
       if (!allowed.has(server.registeredBy)) continue;
       for (const { access, definition } of tools) {
         if (access === "unused") continue;
@@ -519,6 +533,7 @@ export class McpService {
           serverHost: new URL(server.url).host,
           guildId,
           userId,
+          roleIds,
           signInId: server.signInId,
           access,
           tool,
@@ -529,11 +544,11 @@ export class McpService {
     return grants;
   }
 
-  /** Whether the database still allows what the grant says. */
+  /** Whether the database still allows what the grant says, by the roles that the grant holds. */
   checkStored(grant: McpGrant): McpRefusal | null {
     const server = this.repository.find(grant.serverId);
     if (!server) return "server_removed";
-    if (!this.isAllowedUser(server, grant.userId)) return "user_not_allowed";
+    if (!this.isAllowedUser(server, grant.userId, grant.roleIds)) return "user_not_allowed";
     if (server.signInId !== grant.signInId) return "signin_changed";
     // A connection from before the sign-in ended could still work.
     if (this.tokens.isSignedOut(server)) return "signin_required";
@@ -543,15 +558,23 @@ export class McpService {
       : "tool_changed";
   }
 
-  /** `checkStored`, and whether the registrant still has the permission. */
+  /**
+   * `checkStored`, and whether the registrant still has the permission and a user who is allowed
+   * by a role still has one.
+   */
   async check(grant: McpGrant): Promise<McpRefusal | null> {
     const refusal = this.checkStored(grant);
     if (refusal) return refusal;
     const server = this.repository.find(grant.serverId);
-    if (!server || !(await this.mayManage(grant.guildId, server.registeredBy)))
-      return "registrant_not_allowed";
+    if (!server) return "server_removed";
+    const { guildId, userId } = grant;
+    const [permitted, roleIds] = await Promise.all([
+      this.mayManage(guildId, server.registeredBy),
+      this.isAllowedUser(server, userId, []) ? [] : this.rolesOf(guildId, userId),
+    ]);
+    if (!permitted) return "registrant_not_allowed";
     // The registrant can withdraw the tool or the user during the wait.
-    return this.checkStored(grant);
+    return this.checkStored({ ...grant, roleIds });
   }
 
   /** Rejects with `McpClientError`. The caller closes the connection. */
@@ -587,11 +610,16 @@ export class McpService {
     return "tool_changed";
   }
 
-  private isAllowedUser(server: McpServerRecord, userId: string): boolean {
+  private isAllowedUser(
+    server: McpServerRecord,
+    userId: string,
+    roleIds: readonly string[],
+  ): boolean {
     return (
       server.everyone ||
       server.registeredBy === userId ||
-      this.repository.listUsers(server.id).includes(userId)
+      this.repository.listUsers(server.id).includes(userId) ||
+      this.repository.listRoles(server.id).some((role) => roleIds.includes(role))
     );
   }
 
@@ -600,6 +628,7 @@ export class McpService {
       server,
       signedOut: this.tokens.isSignedOut(server),
       users: this.repository.listUsers(server.id),
+      roles: this.repository.listRoles(server.id),
       tools: this.repository.listTools(server.id),
     };
   }
@@ -842,18 +871,28 @@ export class McpService {
   }
 
   /** False also when Discord does not confirm it in time. */
-  private async mayManage(guildId: string, userId: string): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), PERMISSION_TIMEOUT_MS);
-    });
-    try {
-      return await Promise.race([this.canManage(guildId, userId), timeout]);
-    } catch {
-      return false;
-    } finally {
-      clearTimeout(timer);
-    }
+  private mayManage(guildId: string, userId: string): Promise<boolean> {
+    return answerInTime(() => this.canManage(guildId, userId), false);
+  }
+
+  /** None also when Discord does not tell them in time. */
+  private rolesOf(guildId: string, userId: string): Promise<readonly string[]> {
+    return answerInTime(() => this.fetchRoleIds(guildId, userId), []);
+  }
+}
+
+/** What Discord answers, or `fallback` when it fails or takes too long. */
+async function answerInTime<T>(ask: () => Promise<T>, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), DISCORD_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([ask(), timeout]);
+  } catch {
+    return fallback;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

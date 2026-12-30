@@ -53,6 +53,7 @@ const GRANT: McpGrant = {
   serverHost: "notes.example",
   guildId: "1",
   userId: "3",
+  roleIds: [],
   signInId: null,
   access: "write",
   tool: TOOL,

@@ -34,6 +34,7 @@ function grant(name: string, extra: Partial<McpGrant> = {}): McpGrant {
     serverHost: "docs.example",
     guildId: "1",
     userId: "3",
+    roleIds: [],
     signInId: null,
     access: "read",
     tool,

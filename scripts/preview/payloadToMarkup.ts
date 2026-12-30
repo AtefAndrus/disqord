@@ -341,6 +341,7 @@ function actionRowInnerToMarkup(
       if (c.type === ComponentType.Button) return buttonToMarkup(c);
       if (
         c.type === ComponentType.ChannelSelect ||
+        c.type === ComponentType.MentionableSelect ||
         c.type === ComponentType.RoleSelect ||
         c.type === ComponentType.UserSelect
       ) {

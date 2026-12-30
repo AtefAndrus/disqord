@@ -196,6 +196,7 @@ async function bootstrap(): Promise<void> {
             await fetchSettingsActor(client, guildId, userId),
             await settingsService.getGuildSettings(guildId),
           ),
+        async (guildId, userId) => (await fetchSettingsActor(client, guildId, userId)).roleIds,
         tracker.track,
       )
     : undefined;

@@ -44,11 +44,12 @@ describe("MCP server persistence", () => {
     expect(repo.find("missing")).toBeNull();
   });
 
-  test("replaces the users, and updates one tool without touching the others", () => {
+  test("replaces the users and the roles, and updates one tool without touching the others", () => {
     repo.insert(server("a"));
-    repo.setUsers("a", false, ["u2", "u1"]);
-    repo.setUsers("a", true, ["u3"]);
+    repo.setUsers("a", { everyone: false, userIds: ["u2", "u1"], roleIds: ["r1"] });
+    repo.setUsers("a", { everyone: true, userIds: ["u3"], roleIds: ["r3", "r2"] });
     expect(repo.listUsers("a")).toEqual(["u3"]);
+    expect(repo.listRoles("a")).toEqual(["r3", "r2"]);
     expect(repo.find("a")?.everyone).toBe(true);
 
     const tool = { name: "z", definition: "{}", access: "unused", changed: false } as const;
@@ -64,7 +65,7 @@ describe("MCP server persistence", () => {
     expect(repo.findTool("a", "z")?.definition).toBe("new");
   });
 
-  test("removes the users and the tools with their server, and only the guilds left", () => {
+  test("removes the users, the roles, and the tools with their server, and only the guilds left", () => {
     for (const [id, guildId] of [
       ["a", "g1"],
       ["b", "g1"],
@@ -72,14 +73,14 @@ describe("MCP server persistence", () => {
       ["d", "g3"],
     ]) {
       repo.insert(server(id, guildId));
-      repo.setUsers(id, false, ["u"]);
+      repo.setUsers(id, { everyone: false, userIds: ["u"], roleIds: ["r"] });
       repo.putTool(id, { name: "t", definition: "{}", access: "read", changed: false });
     }
     expect(repo.delete("a")).toBe(true);
     expect(repo.delete("a")).toBe(false);
     expect(repo.deleteByGuild("g1")).toBe(1);
     expect(repo.deleteGuildsNotIn(["g3"])).toBe(1);
-    for (const table of ["mcp_server_users", "mcp_server_tools"])
+    for (const table of ["mcp_server_users", "mcp_server_roles", "mcp_server_tools"])
       expect(db.query(`SELECT DISTINCT server_id AS id FROM ${table}`).all()).toEqual([
         { id: "d" },
       ]);

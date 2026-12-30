@@ -24,6 +24,14 @@ export interface McpServerRecord {
   createdAt: number;
 }
 
+/** Who may use a server besides its registrant. */
+export interface McpUsers {
+  everyone: boolean;
+  userIds: readonly string[];
+  /** Whoever has one of these roles when a tool is offered or runs. */
+  roleIds: readonly string[];
+}
+
 export interface McpToolRecord {
   name: string;
   /** JSON written by `serializeDefinition`, so that equal definitions are equal strings. */
@@ -70,7 +78,9 @@ export interface IMcpServerRepository {
   deleteByGuild(guildId: string): number;
   deleteGuildsNotIn(guildIds: readonly string[]): number;
   listUsers(id: string): string[];
-  setUsers(id: string, everyone: boolean, userIds: readonly string[]): void;
+  listRoles(id: string): string[];
+  /** Replaces the users and the roles. */
+  setUsers(id: string, users: McpUsers): void;
   /** In the order of the names. With `chosen`, only those that a reply may use. */
   listTools(id: string, chosen?: boolean): McpToolRecord[];
   findTool(id: string, name: string): McpToolRecord | null;
@@ -195,13 +205,27 @@ export class McpServerRepository implements IMcpServerRepository {
       .map(({ user_id }) => user_id);
   }
 
-  setUsers(id: string, everyone: boolean, userIds: readonly string[]): void {
+  listRoles(id: string): string[] {
+    return this.db
+      .query<{ role_id: string }, [string]>(
+        "SELECT role_id FROM mcp_server_roles WHERE server_id = ? ORDER BY rowid",
+      )
+      .all(id)
+      .map(({ role_id }) => role_id);
+  }
+
+  setUsers(id: string, { everyone, userIds, roleIds }: McpUsers): void {
     this.db.query("UPDATE mcp_servers SET everyone = ? WHERE id = ?").run(everyone ? 1 : 0, id);
     this.db.query("DELETE FROM mcp_server_users WHERE server_id = ?").run(id);
     for (const userId of userIds)
       this.db
         .query("INSERT INTO mcp_server_users (server_id, user_id) VALUES (?, ?)")
         .run(id, userId);
+    this.db.query("DELETE FROM mcp_server_roles WHERE server_id = ?").run(id);
+    for (const roleId of roleIds)
+      this.db
+        .query("INSERT INTO mcp_server_roles (server_id, role_id) VALUES (?, ?)")
+        .run(id, roleId);
   }
 
   listTools(id: string, chosen = false): McpToolRecord[] {

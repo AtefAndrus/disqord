@@ -40,6 +40,7 @@ function build(
     crypto,
     new Map([[GUILD, origins]]),
     async (_guildId, userId) => managers.has(userId),
+    async () => [],
     track,
     () => clock,
   );
@@ -761,7 +762,7 @@ describe("signing in again", () => {
     if (!("signIn" in result)) throw new Error(result.error);
     service.setUsers(
       { guildId: GUILD, serverId: id, userId: OWNER, version: before?.version ?? 0 },
-      { everyone: true, userIds: [] },
+      { everyone: true, userIds: [], roleIds: [] },
     );
     const refused = await complete(result.signIn);
     if (!("signIn" in refused) || !refused.signIn) throw new Error(JSON.stringify(refused));
@@ -782,7 +783,7 @@ describe("signing in again", () => {
       const version = repository.find(id)?.version ?? 0;
       service.setUsers(
         { guildId: GUILD, serverId: id, userId: OWNER, version },
-        { everyone: true, userIds: [] },
+        { everyone: true, userIds: [], roleIds: [] },
       );
     });
     const result = await again(id);
@@ -921,7 +922,7 @@ describe("signing in again", () => {
     const first = started.signIn;
     service.setUsers(
       { guildId: GUILD, serverId: id, userId: OWNER, version: before?.version ?? 0 },
-      { everyone: true, userIds: [] },
+      { everyone: true, userIds: [], roleIds: [] },
     );
     const changed = await complete(first, approvedAddress(first.url, { state: "other" }));
     if (!("signIn" in changed) || !changed.signIn) throw new Error(JSON.stringify(changed));
@@ -955,7 +956,7 @@ describe("signing in again", () => {
     const first = started.signIn;
     service.setUsers(
       { guildId: GUILD, serverId: id, userId: OWNER, version: before?.version ?? 0 },
-      { everyone: true, userIds: [] },
+      { everyone: true, userIds: [], roleIds: [] },
     );
     const wrong = approvedAddress(first.url, { state: "other" });
     const results = await Promise.all([complete(first, wrong), complete(first, wrong)]);

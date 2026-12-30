@@ -188,6 +188,7 @@ describe("config panel interactions", () => {
         createdAt: 0,
       },
       users: [],
+      roles: [],
       tools: [],
       signedOut: false,
     };
