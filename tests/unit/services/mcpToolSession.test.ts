@@ -129,7 +129,7 @@ describe("McpToolSession", () => {
     try {
       const [tool] = await session.load();
       const calls = [call(tool), call(tool)];
-      while (service.connect.mock.calls.length < 2) await Promise.resolve();
+      await Promise.all(service.check.mock.results.map(({ value }) => value));
       connected.resolve();
       await Promise.all(calls);
       expect(service.checkStored.mock.calls.map(([checked]) => checked.roleIds)).toEqual([
