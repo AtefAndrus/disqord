@@ -600,9 +600,14 @@ describe("McpService", () => {
         roles = { friend: ["other", "r2"], stranger: ["other"] };
         expect(await grantTo("friend")).toEqual([["docs", "search"]]);
         expect(await grantTo("stranger")).toEqual([]);
+        expect(fetchRoleIds.mock.calls).toEqual([
+          [GUILD, "friend"],
+          [GUILD, "stranger"],
+        ]);
         const [grant] = await service.grantsFor(GUILD, "friend");
+        fetchRoleIds.mockClear();
         expect(await service.check(grant)).toBeNull();
-        expect(fetchRoleIds).toHaveBeenLastCalledWith(GUILD, "friend");
+        expect(fetchRoleIds.mock.calls).toEqual([[GUILD, "friend"]]);
         // Another role of the server is as good as the first one.
         roles = { friend: ["r1"] };
         expect(await service.check(grant)).toBeNull();

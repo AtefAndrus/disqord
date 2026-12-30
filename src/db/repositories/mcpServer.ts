@@ -28,7 +28,7 @@ export interface McpServerRecord {
 export interface McpUsers {
   everyone: boolean;
   userIds: readonly string[];
-  /** Whoever has one of these roles when a tool is offered or runs. */
+  /** Whoever has one of these roles when a tool is offered and when its run starts. */
   roleIds: readonly string[];
 }
 
