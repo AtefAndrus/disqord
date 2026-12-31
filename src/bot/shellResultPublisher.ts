@@ -396,9 +396,20 @@ async function lookUp(
 
 export type OwnMessages = Pick<Message["channel"]["messages"], "delete">;
 
+async function retryDeletion<T>(operation: () => T | Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= 2 || (error instanceof DiscordAPIError && error.status < 500)) throw error;
+      await Bun.sleep(500);
+    }
+  }
+}
+
 async function deleteOwnMessage(messages: OwnMessages, id: string): Promise<void> {
   try {
-    await messages.delete(id);
+    await retryDeletion(() => messages.delete(id));
   } catch (error) {
     if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage)
       return;
@@ -418,7 +429,7 @@ export async function deleteOwnMessages(
   try {
     const ids = list();
     if (ids.length === 0) return;
-    const messages = await findMessages();
+    const messages = await retryDeletion(findMessages);
     for (const id of ids) await deleteOwnMessage(messages, id);
   } catch (error) {
     logger.warn("Failed to look up the messages of a reply to delete", {

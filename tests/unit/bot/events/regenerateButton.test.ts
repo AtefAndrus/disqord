@@ -384,7 +384,7 @@ describe("regenerate button", () => {
       },
     );
 
-    test("a page that is already gone is passed over, and another failure is logged", async () => {
+    test("a missing page is skipped and persistent deletion failures are logged", async () => {
       const warn = spyOn(logger, "warn").mockImplementation(() => {});
       try {
         const trigger = await reply("a".repeat(5_000));
@@ -397,9 +397,11 @@ describe("regenerate button", () => {
           expect.objectContaining({ error: "Error" }),
         ] as const;
         expect(warn).not.toHaveBeenCalledWith(failure[0], expect.anything());
-        channel.messages.delete.mockImplementationOnce(async () => {
-          throw new Error("network");
-        });
+        for (let attempt = 0; attempt < 3; attempt++) {
+          channel.messages.delete.mockImplementationOnce(async () => {
+            throw new Error("network");
+          });
+        }
         await remove(await reply());
         expect(warn).toHaveBeenCalledWith(...failure);
       } finally {
