@@ -791,6 +791,26 @@ describe("the messages of a publication", () => {
     }
   });
 
+  test("retry a transient failure when the trigger is deleted", async () => {
+    const remove = mock(async (_id: string) => {});
+    remove.mockImplementationOnce(async () => {
+      throw new Error("connection reset");
+    });
+    await deleteShellResults("trigger", { append: locked, list: () => ["result"] }, () => ({
+      delete: remove,
+    }));
+    expect(remove).toHaveBeenCalledTimes(2);
+  });
+
+  test("recover when the first channel lookup fails", async () => {
+    const find = mock(async () => channel.messages as never);
+    find.mockImplementationOnce(async () => {
+      throw new Error("connection reset");
+    });
+    await deleteShellResults("trigger", { append: locked, list: () => ["result"] }, find);
+    expect(channel.messages.delete).toHaveBeenCalledWith("result");
+  });
+
   test("survive a failed look-up of what to delete", async () => {
     const results = { append: locked, list: locked };
     expect(
