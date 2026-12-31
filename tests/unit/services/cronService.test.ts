@@ -1538,6 +1538,37 @@ describe("cron service", () => {
     expect(success).not.toHaveBeenCalled();
     expect(failure).not.toHaveBeenCalled();
   });
+  test("a slow first send keeps the job busy until delivery succeeds", async () => {
+    const job = await add();
+    const original = globalThis.setTimeout;
+    globalThis.setTimeout = ((...args: Parameters<typeof original>) => {
+      const [handler, delay, ...rest] = args;
+      return original(handler, delay === 15_000 ? 0 : delay, ...rest);
+    }) as typeof globalThis.setTimeout;
+    const delivery = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    send.mockImplementation(() => {
+      started.resolve();
+      return delivery.promise;
+    });
+    try {
+      now += 5 * 60_000;
+      const tick = service.tick();
+      await started.promise;
+      await tick;
+      const retry = await service.runNow(job.id, "guild", actor, job.version);
+      expect(retry.ok).toBe(false);
+      expect(send).toHaveBeenCalledTimes(1);
+      repo.saveFailure(job.id, job.version, now, "previous failure");
+      delivery.resolve();
+      await new Promise((resolve) => original(resolve, 0));
+      expect(repo.getJob(job.id)).toMatchObject({ failCount: 0, lastError: null });
+    } finally {
+      delivery.resolve();
+      globalThis.setTimeout = original;
+    }
+  });
+
   test("a generation timeout records one failure", async () => {
     const job = await add();
     const original = globalThis.setTimeout;
