@@ -3,6 +3,7 @@ import { loadConfig } from "../../../src/config";
 import { buildSwitchConfirmation } from "../../../src/utils/configPanel";
 
 const KEYS = [
+  "DATABASE_PATH",
   "DISCORD_TOKEN",
   "DISCORD_APPLICATION_ID",
   "OPENROUTER_API_KEY",
@@ -35,6 +36,12 @@ describe("loadConfig: E2E_TESTER_BOT_ID", () => {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+  });
+
+  test("rejects an empty database path before opening a temporary database", () => {
+    process.env.NODE_ENV = "development";
+    process.env.DATABASE_PATH = "";
+    expect(() => loadConfig()).toThrow("databasePath");
   });
 
   test("development では設定値をそのまま返す", () => {
