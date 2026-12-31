@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [1.29.1] - 2026-12-31
+
+
+### Fixed
+
+- コンテナのヘルスチェックが HEALTH_PORT を読むようにする ([#401](https://github.com/AtefAndrus/disqord/pull/401))
+- DB の保存先が空なら起動を止め、初回起動時に保存先を作る ([#402](https://github.com/AtefAndrus/disqord/pull/402))
+- 表示枠に収まる MCP ツールの結果を呼び出し順によらず全文表示する ([#403](https://github.com/AtefAndrus/disqord/pull/403))
+- 定期投稿の送信結果が決まるまで同じジョブの再実行を防ぐ ([#404](https://github.com/AtefAndrus/disqord/pull/404))
+- 通信エラーで削除できなかった返答と実行結果の削除を再試行する ([#405](https://github.com/AtefAndrus/disqord/pull/405))
+- /config でチャンネルの閲覧権限を確認し、管理用スクリプトで制御文字を可視化する ([#406](https://github.com/AtefAndrus/disqord/pull/406))
+
+
 ## [1.29.0] - 2026-12-30
 
 
@@ -645,6 +658,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bump zod from 4.1.13 to 4.2.0
 - bump @biomejs/biome from 2.3.8 to 2.3.9
 <!-- ends the last list, so the link definitions below are not read as part of its final item -->
+[1.29.1]: https://github.com/AtefAndrus/disqord/compare/v1.29.0...v1.29.1
 [1.29.0]: https://github.com/AtefAndrus/disqord/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/AtefAndrus/disqord/compare/v1.27.0...v1.28.0
 [1.27.0]: https://github.com/AtefAndrus/disqord/compare/v1.26.0...v1.27.0
