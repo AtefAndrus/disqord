@@ -99,7 +99,7 @@ async function bootstrap(): Promise<void> {
 
   logger.info("Configuration loaded", { nodeEnv: config.nodeEnv, version: packageJson.version });
 
-  const db = getDatabase();
+  const db = getDatabase(config.databasePath);
   assertEncryptionKeyConfigured(db, config.encryptionKey);
   logger.info("Database initialized");
 
