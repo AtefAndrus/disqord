@@ -6,6 +6,7 @@ import {
   ButtonStyle,
   type ChannelSelectMenuInteraction,
   ComponentType,
+  type GuildMember,
   type InteractionReplyOptions,
   type Message,
   MessageFlags,
@@ -37,6 +38,7 @@ import { describeSearchBilling, type WebSearchEngine } from "../../llm/tools/web
 import type { IApiKeyService } from "../../services/apiKeyService";
 import type { McpService } from "../../services/mcpService";
 import type { IMediaModelService } from "../../services/mediaModelService";
+import { canViewChannel } from "../../services/messageAuthorization";
 import type { IModelService } from "../../services/modelService";
 import { resolveReleaseChannel } from "../../services/releaseAnnouncer";
 import {
@@ -193,6 +195,29 @@ export function createConfigPanelHandler(
       return;
     }
     const serverId = guildId;
+    const unavailable = new AppError(
+      "Config channel is unavailable",
+      "対象のチャンネルを確認できませんでした。",
+    );
+    const visibleChannel = async (
+      id: string,
+    ): Promise<{ parentId: string | null; member: GuildMember }> => {
+      // The member's permissions also depend on the roles stored on the guild.
+      const [guild, channel] = await Promise.all([
+        interaction.client.guilds.fetch({ guild: serverId, force: true }),
+        interaction.client.channels.fetch(id, { force: true }).catch(() => null),
+      ]);
+      if (!channel || channel.isDMBased() || channel.guildId !== serverId) throw unavailable;
+      // Thread permissions come from the parent cached by discord.js.
+      const parentId = channel.isThread() ? channel.parentId : null;
+      const [member, parent] = await Promise.all([
+        guild.members.fetch({ user: userId, force: true, cache: false }),
+        parentId ? guild.channels.fetch(parentId, { force: true }).catch(() => null) : null,
+      ]);
+      if (channel.isThread() && !parent) throw unavailable;
+      if (!(await canViewChannel(channel, member))) throw unavailable;
+      return { parentId, member };
+    };
     const render = async (
       target: ScopedSettingsTarget | null,
     ): Promise<ReturnType<typeof buildConfigPanel>> => {
@@ -205,16 +230,11 @@ export function createConfigPanelHandler(
             ? (interaction.channelId ?? undefined)
             : undefined;
       let parentChannelId: string | null = null;
-      if (channelId) {
-        const channel =
-          (channelId === interaction.channelId ? interaction.channel : null) ??
-          (await interaction.client.channels.fetch(channelId));
-        if (!channel || channel.isDMBased() || channel.guildId !== serverId) {
-          throw new AppError(
-            "Config channel is unavailable",
-            "対象のチャンネルを確認できませんでした。",
-          );
-        }
+      if (target.scope === "channel") {
+        parentChannelId = (await visibleChannel(target.channelId)).parentId;
+      } else if (channelId) {
+        const channel = interaction.channel ?? (await interaction.client.channels.fetch(channelId));
+        if (!channel || channel.isDMBased() || channel.guildId !== serverId) throw unavailable;
         parentChannelId = channel.isThread() ? channel.parentId : null;
       }
       let keySource: ApiKeySource = "default";
@@ -329,6 +349,7 @@ export function createConfigPanelHandler(
             return;
           }
         }
+        if (target.scope === "channel") await visibleChannel(target.channelId);
         const stored = await settingsService.getScopedSettings(serverId, target);
         await interaction.showModal(
           buildSettingsModal(
@@ -379,10 +400,15 @@ export function createConfigPanelHandler(
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         privateDeferred = true;
       }
-      const actor =
-        target.scope === "user"
-          ? undefined
-          : await fetchSettingsActor(interaction.client, serverId, userId);
+      const channel = target.scope === "channel" ? await visibleChannel(target.channelId) : null;
+      const actor = channel
+        ? settingsActorFromInteraction({
+            member: channel.member,
+            memberPermissions: channel.member.permissions,
+          })
+        : target.scope === "guild"
+          ? await fetchSettingsActor(interaction.client, serverId, userId)
+          : undefined;
       if (actor) {
         const guild = await settingsService.getGuildSettings(serverId);
         if (!canManageGuildSettings(actor, guild)) {

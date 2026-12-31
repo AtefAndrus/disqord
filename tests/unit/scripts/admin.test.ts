@@ -88,6 +88,21 @@ describe("messageText with a Collapsible", () => {
 });
 
 describe("formatMessage", () => {
+  test("shows controls visibly throughout the message while keeping tabs and newlines", () => {
+    const text = formatMessage(
+      {
+        id: "1",
+        author: { username: "user\x07" },
+        content: "a\tb\nc\r\x1b\x7f\u009b",
+        attachments: [{ filename: "file\x00" }],
+      },
+      "",
+    );
+    expect(text).toContain("user\\x07");
+    expect(text).toContain("a\tb\n   c\\x0d\\x1b\\x7f\\x9b");
+    expect(text).toContain("file\\x00");
+  });
+
   test("marks the linked message and lists its reply target and links", () => {
     const text = formatMessage(
       {
@@ -205,5 +220,6 @@ describe("formatReport", () => {
     expect(formatReport(report)).toBe(
       "#7 1970-01-01T00:00:00.000Z slow by 44, model unknown https://discord.com/channels/1/22/333",
     );
+    expect(formatReport({ ...report, model: "model\x1b" })).toContain("model\\x1b");
   });
 });
