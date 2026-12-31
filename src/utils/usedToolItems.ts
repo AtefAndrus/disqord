@@ -82,12 +82,10 @@ export function buildUsedToolItems(
   const separate =
     calls.length > MAX_USED_TOOL_ITEMS ? calls.slice(0, MAX_USED_TOOL_ITEMS - 1) : calls;
   const rest = calls.slice(separate.length);
-  const items: UsedToolItem[] = [];
   let left = room;
-  const take = (item: UsedToolItem): void => {
+  const deduct = (item: UsedToolItem): void => {
     const { chars, bytes } = measureTextBudget(item.text);
     left = { chars: left.chars - chars, bytes: left.bytes - bytes };
-    items.push(item);
   };
   const restItem: UsedToolItem | undefined =
     rest.length > 0
@@ -96,24 +94,37 @@ export function buildUsedToolItems(
           text: codeBlock(rest.map(({ name }) => ellipsizeUtf16(name, MAX_LABEL_CHARS)).join("\n")),
         }
       : undefined;
-  if (restItem) take(restItem);
-  for (const [index, call] of separate.entries()) {
-    const count = separate.length - index;
-    take(
-      buildItem(call, {
-        chars: Math.floor(left.chars / count),
-        bytes: Math.floor(left.bytes / count),
-      }),
-    );
+  if (restItem) deduct(restItem);
+  const items = separate.map((call) => buildItem(call, UNLIMITED));
+  const total = usedToolsBudget(items);
+  if (total.chars <= left.chars && total.bytes <= left.bytes)
+    return restItem ? [...items, restItem] : items;
+
+  // Give short calls their share first without changing the display order.
+  const order = items.map((item, index) => {
+    const { chars, bytes } = measureTextBudget(item.text);
+    return { index, size: Math.max(chars / left.chars, bytes / left.bytes) };
+  });
+  order.sort((a, b) => a.size - b.size);
+  for (const [position, { index }] of order.entries()) {
+    const count = order.length - position;
+    const call = separate[index];
+    if (!call) continue;
+    const item = buildItem(call, {
+      chars: Math.floor(left.chars / count),
+      bytes: Math.floor(left.bytes / count),
+    });
+    items[index] = item;
+    deduct(item);
   }
-  return restItem ? [...items.slice(1), restItem] : items;
+  return restItem ? [...items, restItem] : items;
 }
+
+const UNLIMITED = { chars: Number.MAX_SAFE_INTEGER, bytes: Number.MAX_SAFE_INTEGER };
 
 /** What the calls take off the first page's budget before the answer is split. */
 export function usedToolsReserve(calls: readonly UsedToolCall[]): TextBudget {
-  const whole = usedToolsBudget(
-    buildUsedToolItems(calls, { chars: Number.MAX_SAFE_INTEGER, bytes: Number.MAX_SAFE_INTEGER }),
-  );
+  const whole = usedToolsBudget(buildUsedToolItems(calls, UNLIMITED));
   return {
     chars: Math.min(whole.chars, TOOLS_RESERVE.chars),
     bytes: Math.min(whole.bytes, TOOLS_RESERVE.bytes),

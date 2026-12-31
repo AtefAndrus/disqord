@@ -205,14 +205,15 @@ function isUnknownChannel(error: unknown): boolean {
 }
 async function withTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
-  ms: number,
+  ms: number | undefined,
   parent: AbortSignal,
+  onTimeout?: () => void,
 ): Promise<T> {
   if (parent.aborted) throw new Error("中断されました。");
   const controller = new AbortController();
   const abort = (): void => controller.abort();
   parent.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, ms);
+  const timer = ms === undefined ? undefined : setTimeout(onTimeout ?? abort, ms);
   try {
     const interrupted = new Promise<T>((_, reject) => {
       controller.signal.addEventListener(
@@ -682,7 +683,11 @@ export class CronService implements ICronService {
           if (this.closing) break;
           if (this.running.has(job.id)) continue;
           if (!this.repo.consume(job, next, now)) continue;
-          await this.run(job, true);
+          const slow = Promise.withResolvers<void>();
+          const run = this.run(job, true, undefined, slow.resolve).catch((error) => {
+            logger.error("Cron job failed during tick", { jobId: job.id, error });
+          });
+          await Promise.race([run, slow.promise]);
         } catch (error) {
           logger.error("Cron job failed during tick", { jobId: job.id, error });
         }
@@ -702,11 +707,12 @@ export class CronService implements ICronService {
     job: CronJob,
     scheduled: boolean,
     actor?: SettingsActor,
+    onSlowSend?: () => void,
   ): Promise<CronResult<void>> {
     if (this.closing || this.running.has(job.id)) return failure("終了中か実行中です。");
     const controller = new AbortController();
     this.running.set(job.id, controller);
-    const promise = this.perform(job, scheduled, controller.signal, actor);
+    const promise = this.perform(job, scheduled, controller.signal, actor, onSlowSend);
     this.work.add(promise);
     try {
       return await promise;
@@ -721,6 +727,7 @@ export class CronService implements ICronService {
     scheduled: boolean,
     signal: AbortSignal,
     actor?: SettingsActor,
+    onSlowSend?: () => void,
   ): Promise<CronResult<void>> {
     const startedAt = this.now();
     let model: string | null = null;
@@ -803,10 +810,13 @@ export class CronService implements ICronService {
           return failure("中断されました。");
         }
         try {
+          // Discord cannot cancel a queued send. A slow first page releases the
+          // tick but keeps the job busy until delivery settles or the bot stops.
           await withTimeout(
             () => channel.send(toComponentsV2Payload(container)),
-            PAGE_TIMEOUT_MS,
+            index === 0 && !scheduled ? undefined : PAGE_TIMEOUT_MS,
             signal,
+            index === 0 ? onSlowSend : undefined,
           );
         } catch (error) {
           if (index === 0) throw error;
