@@ -51,9 +51,13 @@ function interaction(
     manage ? [PermissionFlagsBits.ManageGuild] : [],
   );
   const fetchMember = mock(async () => ({
+    id: "actor",
     permissions: memberPermissions,
     roles: { cache: new Map(roles.map((id) => [id, {}])) },
   }));
+  const permissionsFor = mock(() => new PermissionsBitField(PermissionFlagsBits.ViewChannel));
+  const fetchThreadMember = mock(async () => ({}));
+  const fetchParent = mock(async () => ({}));
   const followUpMessage = { id: `follow-up-${++followUpSeq}` };
   const fixture = {
     customId,
@@ -70,15 +74,26 @@ function interaction(
       user: { id: "bot" },
       channels: {
         fetch: mock(async (_id: string) => ({
+          type: ChannelType.PublicThread as ChannelType,
+          permissionsFor,
+          members: { fetch: fetchThreadMember },
           guildId: "guild",
           isDMBased: () => false,
           isThread: () => true,
           parentId: "100",
         })),
       },
-      guilds: { fetch: mock(async () => ({ members: { fetch: fetchMember } })) },
+      guilds: {
+        fetch: mock(async () => ({
+          members: { fetch: fetchMember },
+          channels: { fetch: fetchParent },
+        })),
+      },
     },
     fetchMember,
+    permissionsFor,
+    fetchThreadMember,
+    fetchParent,
     isAutocomplete: () => false,
     isButton: () => kind === "button",
     isStringSelectMenu: () => kind === "string",
@@ -295,6 +310,88 @@ describe("config panel interactions", () => {
     );
   });
 
+  test("a channel the presser cannot view is refused before reading its settings", async () => {
+    const read = spyOn(service, "getScopedSettings");
+    const select = interaction("cfg:prompts:channel", "channel", ["101"], false);
+    select.permissionsFor.mockReturnValue(new PermissionsBitField());
+    await handler(select as unknown as Interaction);
+    expect(select.editReply).not.toHaveBeenCalled();
+    expect(JSON.stringify(select.followUp.mock.calls)).toContain(
+      "対象のチャンネルを確認できませんでした。",
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(select.client.guilds.fetch).toHaveBeenCalledWith({ guild: "guild", force: true });
+    expect(select.fetchParent).toHaveBeenCalledWith("100", { force: true });
+  });
+
+  test("a channel that cannot be fetched gets the same notice", async () => {
+    const select = interaction("cfg:prompts:channel", "channel", ["101"], false);
+    select.client.channels.fetch.mockRejectedValue({ status: 404 });
+    await handler(select as unknown as Interaction);
+    expect(select.editReply).not.toHaveBeenCalled();
+    expect(JSON.stringify(select.followUp.mock.calls)).toContain(
+      "対象のチャンネルを確認できませんでした。",
+    );
+  });
+
+  test("private threads refuse nonmembers without ManageThreads even with access to the parent", async () => {
+    const select = interaction("cfg:prompts:channel", "channel", ["101"], false);
+    const channel = await select.client.channels.fetch("101");
+    select.client.channels.fetch.mockResolvedValue({ ...channel, type: ChannelType.PrivateThread });
+    select.fetchThreadMember.mockRejectedValue({ status: 404 });
+    await handler(select as unknown as Interaction);
+    expect(select.editReply).not.toHaveBeenCalled();
+    expect(JSON.stringify(select.followUp.mock.calls)).toContain(
+      "対象のチャンネルを確認できませんでした。",
+    );
+    expect(select.fetchThreadMember).toHaveBeenCalledWith({ member: "actor", force: true });
+  });
+
+  test("thread managers can view a private thread without joining", async () => {
+    const select = interaction("cfg:prompts:channel", "channel", ["101"], false);
+    const channel = await select.client.channels.fetch("101");
+    select.client.channels.fetch.mockResolvedValue({ ...channel, type: ChannelType.PrivateThread });
+    select.permissionsFor.mockReturnValue(
+      new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ManageThreads]),
+    );
+    await handler(select as unknown as Interaction);
+    expect(select.fetchThreadMember).not.toHaveBeenCalled();
+    expect(select.editReply).toHaveBeenCalledTimes(1);
+  });
+
+  test("a private thread member can see the settings without managing the guild", async () => {
+    const select = interaction("cfg:prompts:channel", "channel", ["101"], false);
+    const channel = await select.client.channels.fetch("101");
+    select.client.channels.fetch.mockResolvedValue({ ...channel, type: ChannelType.PrivateThread });
+    await handler(select as unknown as Interaction);
+    expect(select.fetchThreadMember).toHaveBeenCalledWith({ member: "actor", force: true });
+    expect(select.editReply).toHaveBeenCalledTimes(1);
+  });
+
+  test("channel access is checked again before editing, saving and removing", async () => {
+    const target = { scope: "channel", channelId: "101" } as const;
+    const open = interaction(scopedEditId("systemPrompt", target));
+    await handler(open as unknown as Interaction);
+    const modal = open.showModal.mock.calls[0][0].toJSON().custom_id;
+    for (const event of [
+      interaction(scopedEditId("systemPrompt", target)),
+      interaction(modal, "modal", ["draft"]),
+      interaction("cfg:prompts:remove:systemPrompt:channel:101:0"),
+    ]) {
+      event.permissionsFor.mockReturnValue(new PermissionsBitField());
+      await handler(event as unknown as Interaction);
+      expect(event.showModal).not.toHaveBeenCalled();
+      expect(
+        JSON.stringify([
+          ...event.reply.mock.calls,
+          ...event.editReply.mock.calls,
+          ...event.followUp.mock.calls,
+        ]),
+      ).toContain("対象のチャンネルを確認できませんでした。");
+      expect((await service.getScopedSettings("guild", target)).version).toBe(0);
+    }
+  });
+
   test("removing an override from a stale channel panel preserves another administrator's prompt", async () => {
     const target = { scope: "channel", channelId: "101" } as const;
     const actor = {
@@ -337,6 +434,7 @@ describe("config panel interactions", () => {
     expect(id).toBe("cfg:modal:systemPrompt:channel:101:0");
     const denied = interaction(id, "modal", ["forbidden"], false, ["admin"]);
     denied.fetchMember.mockResolvedValue({
+      id: "actor",
       permissions: new PermissionsBitField(),
       roles: { cache: new Map() },
     });
@@ -482,6 +580,19 @@ describe("config panel interactions", () => {
     const editId = scopedEditId("sampling", guild);
     const draftIdIn = (payload: unknown): string =>
       JSON.stringify(payload).match(/cfg:draft:[\w-]{12}/)?.[0] ?? "";
+    test("a saved channel draft cannot be reopened after losing visibility", async () => {
+      const invalid = interaction("cfg:modal:sampling:channel:101:0", "modal", {
+        temperature: "5",
+      });
+      await handler(invalid as unknown as Interaction);
+      const retry = interaction(draftIdIn(invalid.editReply.mock.calls[0][0]));
+      retry.permissionsFor.mockReturnValue(new PermissionsBitField());
+      await handler(retry as unknown as Interaction);
+      expect(retry.showModal).not.toHaveBeenCalled();
+      expect(JSON.stringify(retry.reply.mock.calls)).toContain(
+        "対象のチャンネルを確認できませんでした。",
+      );
+    });
     /** Submits from the panel, and returns the submission and the draft button of its notice. */
     const failFromPanel = async (fields: Record<string, string> = { temperature: "5" }) => {
       const panel = interaction("cfg:modal:sampling:guild:0", "modal", fields);
@@ -1469,6 +1580,7 @@ describe("config panel interactions", () => {
     const press = interaction("cfg:response:set:free_only:on");
     model.isFreeModel = mock(async () => {
       press.fetchMember.mockResolvedValueOnce({
+        id: "actor",
         permissions: new PermissionsBitField(),
         roles: { cache: new Map() },
       });
@@ -1804,6 +1916,7 @@ describe("config panel interactions", () => {
         kind === "pick" ? await pick() : interaction(`cfg:features:stt-reset:${await version()}`);
       const before = await service.getGuildSettings("guild");
       press.fetchMember.mockImplementation(async () => ({
+        id: "actor",
         permissions: new PermissionsBitField(),
         roles: { cache: new Map() },
       }));

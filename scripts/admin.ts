@@ -145,6 +145,14 @@ export function messageText(message: Pick<DiscordMessage, "content" | "component
   return texts.join("\n");
 }
 
+function terminalText(text: string): string {
+  return text.replace(/\p{Cc}/gu, (char) =>
+    char === "\n" || char === "\t"
+      ? char
+      : `\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`,
+  );
+}
+
 export function formatMessage(message: DiscordMessage, target: string): string {
   const marker = message.id === target ? ">>" : "  ";
   const bot = message.author.bot ? " [bot]" : "";
@@ -159,7 +167,7 @@ export function formatMessage(message: DiscordMessage, target: string): string {
     ...(message.attachments ?? []).map((attachment) => `attachment: ${attachment.filename}`),
   ];
   const header = `${marker} ${message.id} ${snowflakeToDate(message.id).toISOString()} ${message.author.username}${bot}${reply}`;
-  return [header, messageText(message), ...extras].join("\n").replace(/\n/g, "\n   ");
+  return terminalText([header, messageText(message), ...extras].join("\n")).replace(/\n/g, "\n   ");
 }
 
 export function linesBetween(log: string, from: Date, to: Date): string[] {
@@ -173,7 +181,9 @@ export function linesBetween(log: string, from: Date, to: Date): string[] {
 
 export function formatReport(report: ReplyReport): string {
   const link = `https://discord.com/channels/${report.guildId}/${report.channelId}/${report.replyMsgId}`;
-  return `#${report.id} ${new Date(report.reportedAt).toISOString()} ${report.reason} by ${report.reporterId}, model ${report.model ?? "unknown"} ${link}`;
+  return terminalText(
+    `#${report.id} ${new Date(report.reportedAt).toISOString()} ${report.reason} by ${report.reporterId}, model ${report.model ?? "unknown"} ${link}`,
+  );
 }
 
 function env(name: string): string {
@@ -262,7 +272,7 @@ async function fetchHealth(): Promise<HealthSnapshot | undefined> {
 
 async function printHealth(at: Date): Promise<void> {
   const health = await fetchHealth();
-  console.log(health ? describeHealth(health, at) : "health: unreadable");
+  console.log(health ? terminalText(describeHealth(health, at)) : "health: unreadable");
 }
 
 async function printLastStart(at: Date): Promise<void> {
@@ -273,7 +283,7 @@ async function printLastStart(at: Date): Promise<void> {
   const start = lastStartLine(log, at);
   console.log(
     start
-      ? `last start before it: ${start}`
+      ? `last start before it: ${terminalText(start)}`
       : `last start before it: none in the newest ${MAX_LOG_LINES} info lines`,
   );
 }
@@ -300,7 +310,7 @@ async function main(args: string[]): Promise<void> {
     const log = await fetchAdmin("/admin/logs", query);
     if (log.length === 0)
       console.error("logs: no matching lines (logBytes 0 in metrics means none are stored)");
-    process.stdout.write(log);
+    process.stdout.write(process.stdout.isTTY ? terminalText(log) : log);
   } else if (command === "message" && rest[0]) {
     const link = parseMessageLink(rest[0]);
     const postedAt = snowflakeToDate(link.messageId);
@@ -329,12 +339,14 @@ async function main(args: string[]): Promise<void> {
       console.log("logs: earlier lines in this time window may be missing");
     const lines = linesBetween(log, from, to);
     console.log(`logs ${from.toISOString()} .. ${to.toISOString()}: ${lines.length} lines`);
-    for (const line of lines) console.log(line);
+    for (const line of lines) console.log(terminalText(line));
   } else if (command === "channel" && rest[0] && option(rest, "since")) {
     const since = new Date(option(rest, "since") ?? "");
     if (Number.isNaN(since.getTime())) throw new Error("--since must be an ISO 8601 time");
     const messages = await fetchChannelSince(rest[0], since);
-    console.log(`channel ${rest[0]}: ${messages.length} messages since ${since.toISOString()}\n`);
+    console.log(
+      `channel ${terminalText(rest[0])}: ${messages.length} messages since ${since.toISOString()}\n`,
+    );
     for (const message of messages) console.log(`${formatMessage(message, "")}\n`);
 
     const log = await fetchAdmin(
@@ -345,7 +357,7 @@ async function main(args: string[]): Promise<void> {
     // because restarts, release announcements, and Web search lines name none.
     const lines = log.split("\n").filter((line) => line.length > 0);
     console.log(`logs since ${since.toISOString()}: ${lines.length} lines (all channels)`);
-    for (const line of lines) console.log(line);
+    for (const line of lines) console.log(terminalText(line));
   } else if (command === "reports") {
     const since = option(rest, "since");
     const { reports } = JSON.parse(
@@ -371,7 +383,7 @@ async function main(args: string[]): Promise<void> {
 
 if (import.meta.main) {
   main(process.argv.slice(2)).catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : error);
+    console.error(terminalText(error instanceof Error ? error.message : String(error)));
     process.exit(1);
   });
 }

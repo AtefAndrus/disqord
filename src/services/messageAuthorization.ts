@@ -1,5 +1,6 @@
 import {
   ChannelType,
+  type GuildBasedChannel,
   type GuildMember,
   type GuildTextBasedChannel,
   type Message,
@@ -170,6 +171,23 @@ export async function canReadConversation(
   budget: DiscordRestBudget,
 ): Promise<boolean> {
   return (await checkConversationAccess(message, botUser, budget)) === "allowed";
+}
+
+export async function canViewChannel(
+  channel: GuildBasedChannel,
+  member: GuildMember,
+): Promise<boolean> {
+  const permissions = channel.permissionsFor(member);
+  if (!permissions?.has(PermissionFlagsBits.ViewChannel)) return false;
+  if (channel.type !== ChannelType.PrivateThread) return true;
+  return (
+    (await privateThreadAccess(
+      channel as unknown as AuthorizationChannelLike,
+      member.id,
+      permissions,
+      new DiscordRestBudget(1),
+    )) === "allowed"
+  );
 }
 
 /** Whether `member` could post a message in the channel now. */
